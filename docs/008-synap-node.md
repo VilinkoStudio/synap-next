@@ -23,7 +23,7 @@ flowchart LR
     CLI[CLI]
     HTTP[synap-http<br/>HTTP · WebSocket · MCP]
     STATIC[Web 客户端静态文件]
-    NET[synap-sync · 同步]
+    NET[synap-net · 同步]
     RT[synap-runtime + synap-store]
     CLI --> RT
     HTTP --> RT
@@ -92,7 +92,7 @@ flowchart LR
 
 ---
 
-## 五、`synap-sync`：同步对账
+## 五、`synap-net`：同步传输
 
 * **职责：** 包装 `synap-store` 的 Sans-IO 同步状态机，引入 `tokio` 和具体传输通道。
 * **传输解耦：** 同一套同步状态机可以接入多种后端——局域网直连（mDNS + WebSocket/QUIC）、个人节点或中继、纯静态对象存储（S3 / WebDAV，将块集合打包同步）。
