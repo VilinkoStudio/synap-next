@@ -24,3 +24,6 @@ app/android/app/src/main/jniLibs/
 
 # 评测运行产物
 /evals/runs/
+
+# 本地节点数据（compose / docker run 默认挂载目录）
+/data/
