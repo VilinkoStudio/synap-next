@@ -1,13 +1,17 @@
-//! Redis 后端集成测试：需要真实 redis（`SYNAP_RELAY_TEST_REDIS`
-//! 未设置时默认连 127.0.0.1:6399，连不上则跳过）。
+//! Redis 后端集成测试：需要真实 redis，默认不跑。
 //!
-//! 跑法：先起一个本地 redis，再 `cargo test -p synap-relay`。
+//! 设了 `SYNAP_RELAY_TEST_REDIS` 才连：
+//! `SYNAP_RELAY_TEST_REDIS=redis://127.0.0.1:6399/ cargo test -p synap-relay --test relay_redis`。
+//! 不设时直接跳过；以前默认去连 127.0.0.1:6399，没有 redis 时连接管理器会一直重试，
+//! 整个 `cargo test` 卡住。
 
 use synap_relay::{RedisRelayStore, RelayBackend, RelayStore};
 use synap_sync::SyncId;
 
-fn redis_url() -> String {
-    std::env::var("SYNAP_RELAY_TEST_REDIS").unwrap_or("redis://127.0.0.1:6399/".to_string())
+fn redis_url() -> Option<String> {
+    std::env::var("SYNAP_RELAY_TEST_REDIS")
+        .ok()
+        .filter(|url| !url.is_empty())
 }
 
 fn id(n: u8) -> SyncId {
@@ -19,7 +23,10 @@ fn id(n: u8) -> SyncId {
 }
 
 async fn try_connect(prefix: &str) -> Option<RedisRelayStore> {
-    let url = redis_url();
+    let Some(url) = redis_url() else {
+        eprintln!("skip redis test (set SYNAP_RELAY_TEST_REDIS to run it)");
+        return None;
+    };
     match RedisRelayStore::connect(&url, prefix.to_string()).await {
         Ok(s) => Some(s),
         Err(e) => {
