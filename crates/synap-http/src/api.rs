@@ -122,10 +122,10 @@ async fn rows(
     Query(query): Query<RowsQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let limit = query.limit.unwrap_or(50);
-    if limit > 200 {
+    if limit > 1000 {
         return Err((
             StatusCode::BAD_REQUEST,
-            "limit must be at most 200".to_owned(),
+            "limit must be at most 1000".to_owned(),
         ));
     }
     let key = match query.key {

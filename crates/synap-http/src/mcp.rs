@@ -15,6 +15,11 @@ use rmcp::{
     tool, tool_handler, tool_router, ServerHandler,
 };
 
+use synap_tools::descriptions;
+use synap_tools::{
+    CallArgs, ConstructArgs, DescribeArgs, GetArgs, PluginArgs, QueryArgs, StatusArgs,
+};
+
 use crate::{Library, LibraryError, NodeState};
 
 #[derive(Debug, Clone)]
@@ -30,58 +35,6 @@ impl NodeMcp {
             state,
         }
     }
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-struct NoArgs {}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-struct GetArgs {
-    /// Entity id (uuid v7).
-    entity: String,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-struct QueryArgs {
-    /// Projection name, as listed by `describe`.
-    projection: String,
-    /// Max rows, default 50, at most 1000.
-    limit: Option<usize>,
-    /// Optional sort-key prefix: a JSON array of scalars, e.g. ["fact"].
-    #[serde(default)]
-    key: Option<serde_json::Value>,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-struct ConstructArgs {
-    /// Schema id with major, e.g. `std/context@1`.
-    schema: String,
-    /// Construct arguments as a JSON object.
-    #[serde(default)]
-    args: serde_json::Value,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-struct CallArgs {
-    /// Entity id (uuid v7).
-    entity: String,
-    /// Trait id with major, e.g. `std/Titled@1`.
-    #[serde(rename = "trait")]
-    trait_id: String,
-    /// Write method declared by the trait.
-    method: String,
-    /// Method arguments as a JSON object.
-    #[serde(default)]
-    args: serde_json::Value,
-}
-
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-struct PluginArgs {
-    /// Full Lua source of one plugin. Same plugin id replaces the installed version.
-    source: String,
-    /// false (default): only check it against the vault. true: install if the check passes.
-    #[serde(default)]
-    install: bool,
 }
 
 impl NodeMcp {
@@ -108,16 +61,15 @@ impl NodeMcp {
 
 #[tool_router]
 impl NodeMcp {
-    #[tool(
-        description = "Start here. Everything the vault knows: plugins, schemas (fields, components, traits, entity counts), traits (read shape, write methods), projections, current issues, and a short guide to writing plugins."
-    )]
-    async fn describe(&self, Parameters(NoArgs {}): Parameters<NoArgs>) -> Result<String, String> {
+    #[tool(description = descriptions::DESCRIBE)]
+    async fn describe(
+        &self,
+        Parameters(DescribeArgs {}): Parameters<DescribeArgs>,
+    ) -> Result<String, String> {
         self.with_library(|library| library.describe()).await
     }
 
-    #[tool(
-        description = "One entity: schema, flat fields, the value of every trait it has, and recent history."
-    )]
+    #[tool(description = descriptions::GET)]
     async fn get(
         &self,
         Parameters(GetArgs { entity }): Parameters<GetArgs>,
@@ -126,9 +78,7 @@ impl NodeMcp {
             .await
     }
 
-    #[tool(
-        description = "Rows of a projection, in key order. Each row is the projection's covering value."
-    )]
+    #[tool(description = descriptions::QUERY)]
     async fn query(
         &self,
         Parameters(QueryArgs {
@@ -142,9 +92,7 @@ impl NodeMcp {
             .await
     }
 
-    #[tool(
-        description = "Create an entity of a schema. Returns its id. See `describe` for the schema's fields."
-    )]
+    #[tool(description = descriptions::CONSTRUCT)]
     async fn construct(
         &self,
         Parameters(ConstructArgs { schema, args }): Parameters<ConstructArgs>,
@@ -157,9 +105,7 @@ impl NodeMcp {
         .await
     }
 
-    #[tool(
-        description = "Change an entity through a trait's write method. The only way to edit data."
-    )]
+    #[tool(description = descriptions::CALL)]
     async fn call(
         &self,
         Parameters(CallArgs {
@@ -177,9 +123,7 @@ impl NodeMcp {
         .await
     }
 
-    #[tool(
-        description = "Check a plugin's Lua source against the vault: does it load alongside the others, and can existing entities of this plugin still be read with it. Set install=true to install it once the check passes; projections rebuild afterwards."
-    )]
+    #[tool(description = descriptions::PLUGIN)]
     async fn plugin(
         &self,
         Parameters(PluginArgs { source, install }): Parameters<PluginArgs>,
@@ -188,8 +132,8 @@ impl NodeMcp {
             .await
     }
 
-    #[tool(description = "Node status: server name, version, data dir, uptime, open vault")]
-    async fn status(&self, Parameters(NoArgs {}): Parameters<NoArgs>) -> String {
+    #[tool(description = descriptions::STATUS)]
+    async fn status(&self, Parameters(StatusArgs {}): Parameters<StatusArgs>) -> String {
         let mut body = serde_json::json!({
             "service": "synap-node",
             "version": env!("CARGO_PKG_VERSION"),

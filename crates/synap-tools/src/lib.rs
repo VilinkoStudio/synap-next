@@ -24,6 +24,27 @@ pub mod names {
     pub const PLUGIN: &str = "plugin";
 }
 
+/// Tool descriptions. One copy, used by the catalog and by the node's MCP
+/// endpoint so external agents and `synap-agent` see the same wording.
+pub mod descriptions {
+    /// `describe`.
+    pub const DESCRIBE: &str = "Start here. Everything the vault knows: plugins, schemas (fields, components, traits, entity counts), traits (read shape, write methods), projections, current issues, and a short guide to writing plugins.";
+    /// `get`.
+    pub const GET: &str =
+        "One entity: schema, flat fields, the value of every trait it has, and recent history.";
+    /// `query`.
+    pub const QUERY: &str = "Rows of a projection in key order, optionally restricted to a sort-key prefix. Each row is the projection's covering value.";
+    /// `construct`.
+    pub const CONSTRUCT: &str = "Create an entity of a schema. Returns its id. Call `describe` first to see the schema's constructor arguments.";
+    /// `call`.
+    pub const CALL: &str =
+        "Change an entity through a trait's write method. The only way to edit data.";
+    /// `plugin`.
+    pub const PLUGIN: &str = "Check a plugin's Lua source against the vault, and install it when it passes. Installing triggers migrations and projection rebuilds.";
+    /// `status`.
+    pub const STATUS: &str = "Node status: server name, version, data dir, uptime, open vault.";
+}
+
 /// A tool failure. `status` is the transport status when one exists.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
@@ -65,7 +86,7 @@ pub struct DescribeArgs {}
 pub struct QueryArgs {
     /// Projection name, as listed by `describe`.
     pub projection: String,
-    /// Max rows. The node caps this at 200.
+    /// Max rows. The node caps this at 1000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// Optional sort-key prefix: a JSON array of scalars, e.g. `["fact"]`.
@@ -142,39 +163,13 @@ pub fn specs() -> Vec<ToolSpec> {
         }
     }
     vec![
-        spec::<StatusArgs>(
-            names::STATUS,
-            "Node status: server name, version, data dir, uptime, open vault.",
-        ),
-        spec::<DescribeArgs>(
-            names::DESCRIBE,
-            "Start here. Everything the vault knows: plugins, schemas (fields, components, \
-             traits, entity counts), traits (read shape, write methods), projections, current \
-             issues, and a short guide to writing plugins.",
-        ),
-        spec::<QueryArgs>(
-            names::QUERY,
-            "Rows of a projection in key order, optionally restricted to a sort-key prefix. \
-             Each row is the projection's covering value.",
-        ),
-        spec::<GetArgs>(
-            names::GET,
-            "One entity: schema, flat fields, the value of every trait it has, and recent history.",
-        ),
-        spec::<ConstructArgs>(
-            names::CONSTRUCT,
-            "Create an entity of a schema. Returns its id. Call `describe` first to see the \
-             schema's constructor arguments.",
-        ),
-        spec::<CallArgs>(
-            names::CALL,
-            "Change an entity through a trait's write method. The only way to edit data.",
-        ),
-        spec::<PluginArgs>(
-            names::PLUGIN,
-            "Check a plugin's Lua source against the vault, and install it when it passes. \
-             Installing triggers migrations and projection rebuilds.",
-        ),
+        spec::<StatusArgs>(names::STATUS, descriptions::STATUS),
+        spec::<DescribeArgs>(names::DESCRIBE, descriptions::DESCRIBE),
+        spec::<QueryArgs>(names::QUERY, descriptions::QUERY),
+        spec::<GetArgs>(names::GET, descriptions::GET),
+        spec::<ConstructArgs>(names::CONSTRUCT, descriptions::CONSTRUCT),
+        spec::<CallArgs>(names::CALL, descriptions::CALL),
+        spec::<PluginArgs>(names::PLUGIN, descriptions::PLUGIN),
     ]
 }
 
@@ -271,6 +266,19 @@ mod tests {
             assert!(!spec.description.is_empty());
             assert_eq!(spec.parameters["type"], "object", "{}", spec.name);
         }
+    }
+
+    #[test]
+    fn call_arguments_keep_the_wire_name() {
+        let spec = specs()
+            .into_iter()
+            .find(|spec| spec.name == names::CALL)
+            .expect("call spec");
+        let properties = spec.parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        assert!(properties.contains_key("trait"), "{properties:?}");
+        assert!(!properties.contains_key("trait_id"));
     }
 
     #[test]
