@@ -91,7 +91,7 @@ git push -u origin HEAD
 gh pr create --base main --title "feat(store): 块表加 SyncId 索引"
 ```
 
-PR 标题和正文就是 squash 之后 `main` 上的提交，也是发布说明的一行，所以标题必须符合上面的提交格式；不合规、scope 不在词表里，`pr-title` 检查会直接失败，改了标题会自动重跑。squash 时 GitHub 会在标题后面加上 PR 号，比如 `feat(store): 块表加 SyncId 索引 (#12)`；GitHub Release 会把 `#12` 渲染成链接，所以发布说明里每一行都能直接点进对应的 PR，看讨论和原始提交。CI 通过后 squash 合并，然后删掉这个分支：
+PR 标题和正文就是 squash 之后 `main` 上的提交，也是发布说明的一行，所以标题必须符合上面的提交格式；不合规、scope 不在词表里，`pr-title` 检查会直接失败，改了标题会自动重跑。squash 时 GitHub 会在标题后面加上 PR 号，比如 `feat(store): 块表加 SyncId 索引 (#12)`；`cliff.toml` 的 postprocessor 会把发布说明里的这一整行变成指向 PR #12 的链接（不调 GitHub API，本地预览也一样），点进去就是讨论和原始提交。CI 通过后 squash 合并，然后删掉这个分支：
 
 ```bash
 gh pr merge --squash --delete-branch

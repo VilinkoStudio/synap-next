@@ -17,6 +17,11 @@ body = """{% if version %}## {{ version | trim_start_matches(pat="v") }} — {{ 
 footer = ""
 # trim 会吃掉每行前导空格，嵌套列表的缩进就没了；保持 false。
 trim = false
+# GitHub squash 默认在标题末尾加上 (#123)。把整条说明变成链到该 PR 的链接。
+# 不调 GitHub API，本地 git cliff 和 CI 结果一致。
+postprocessors = [
+    { pattern = '(^|\n)(  - )(.+?) \(#([0-9]+)\)', replace = "${1}${2}[${3}](https://github.com/VilinkoStudio/synap-next/pull/${4})" },
+]
 
 [git]
 conventional_commits = true
