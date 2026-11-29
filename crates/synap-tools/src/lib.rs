@@ -80,13 +80,17 @@ pub struct GetArgs {
     pub entity: String,
 }
 
+fn empty_object() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
 /// Arguments of `construct`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConstructArgs {
     /// Schema id with major, e.g. `mem/note@1`.
     pub schema: String,
     /// Constructor arguments, validated by the schema's `args` declaration.
-    #[serde(default)]
+    #[serde(default = "empty_object")]
     pub args: Value,
 }
 
@@ -101,7 +105,7 @@ pub struct CallArgs {
     /// Write method declared by the trait.
     pub method: String,
     /// Method arguments.
-    #[serde(default)]
+    #[serde(default = "empty_object")]
     pub args: Value,
 }
 
@@ -196,13 +200,38 @@ pub trait ToolHost: Send + Sync {
     /// Parse `args` for `name` and run it. Unknown names and bad arguments are
     /// reported as tool errors so the model can correct itself.
     async fn dispatch(&self, name: &str, args: Value) -> Result<Value, ToolError> {
+        // Every tool takes a JSON object (or nothing). A string here means the
+        // provider could not parse the model's arguments; say so with the raw
+        // text instead of letting serde report an opaque type error.
+        if let Value::String(raw) = &args {
+            return Err(ToolError::new(format!(
+                "arguments for `{name}` are not valid JSON: {raw}"
+            )));
+        }
+        if !args.is_object() && !args.is_null() {
+            return Err(ToolError::new(format!(
+                "arguments for `{name}` must be a JSON object"
+            )));
+        }
         fn parse<T: serde::de::DeserializeOwned>(args: Value, name: &str) -> Result<T, ToolError> {
             serde_json::from_value(args)
                 .map_err(|error| ToolError::new(format!("bad arguments for `{name}`: {error}")))
         }
+        fn no_args(args: &Value, name: &str) -> Result<(), ToolError> {
+            if args.as_object().is_some_and(|map| !map.is_empty()) {
+                return Err(ToolError::new(format!("`{name}` takes no arguments")));
+            }
+            Ok(())
+        }
         match name {
-            names::STATUS => self.status().await,
-            names::DESCRIBE => self.describe().await,
+            names::STATUS => {
+                no_args(&args, name)?;
+                self.status().await
+            }
+            names::DESCRIBE => {
+                no_args(&args, name)?;
+                self.describe().await
+            }
             names::QUERY => self.query(parse(args, name)?).await,
             names::GET => self.get(parse(args, name)?).await,
             names::CONSTRUCT => self.construct(parse(args, name)?).await,
