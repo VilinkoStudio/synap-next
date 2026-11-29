@@ -620,3 +620,63 @@ fn migrate_copy(parent: &synap_core::Block, source: &str, node: u32) -> synap_co
     assert_eq!(engine.migration()["migrated"], 1, "{}", engine.migration());
     head_block(&engine, parent.header.entity_id)
 }
+
+/// 实体最新块的物理时间。
+fn head_ms(engine: &Engine, entity: synap_core::EntityId) -> u64 {
+    let snapshot = engine.volume().snapshot().expect("snapshot");
+    let heads = snapshot.heads(&entity).expect("heads");
+    let block = snapshot
+        .block(&heads[0])
+        .expect("read block")
+        .expect("head block exists");
+    block.header.hlc.physical_ms
+}
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_millis() as u64
+}
+
+#[test]
+fn definition_blocks_do_not_push_the_write_clock_into_the_future() {
+    // 回归：定义块的时间戳曾由哈希派生，开库时把时钟追到远期，之后每次写入
+    // 都停在同一个巨大的 physical_ms 上，`at_ms` 溢出 i64，实体被所有投影丢掉。
+    let file = TempFile::new();
+    let todo = name("vilinko.todo/item@1");
+    let before = wall_ms();
+    let mut engine = open_engine(&file.path);
+    let first = engine
+        .create(&todo, &args("开库之后", 10, "open"))
+        .expect("create");
+    let first_ms = head_ms(&engine, first);
+    assert!(
+        first_ms >= before && first_ms <= wall_ms(),
+        "write clock must follow the wall clock, got {first_ms}"
+    );
+    drop(engine);
+
+    // 重开时会遍历全部块，包括定义块；时钟仍然要贴着墙上时间。
+    let volume = Volume::open(&file.path, None).expect("reopen volume");
+    let mut engine =
+        Engine::open(volume, &[STDLIB.as_bytes(), TODO.as_bytes()], 7).expect("reopen engine");
+    let second = engine
+        .create(&todo, &args("重开之后", 20, "open"))
+        .expect("create after reopen");
+    let second_ms = head_ms(&engine, second);
+    assert!(
+        second_ms >= first_ms && second_ms <= wall_ms(),
+        "write clock must follow the wall clock after reopen, got {second_ms}"
+    );
+    assert_eq!(
+        rows(
+            &engine,
+            &engine
+                .projection_namespace("vilinko.todo/open_by_due")
+                .unwrap()
+        )
+        .len(),
+        2
+    );
+}
