@@ -39,7 +39,7 @@ jobs:
           # 代码类提交的 scope 只能是模块词表里的名字（见 CONTRIBUTING）
           if [[ "$TITLE" =~ ^(feat|fix|refactor|perf|build|ci)\(([a-z0-9._-]+)\) ]]; then
             scope="${BASH_REMATCH[2]}"
-            case ",core,store,runtime,node,relay,http,sync,bridge,app,repo,ci,deps," in
+            case ",core,store,runtime,node,relay,http,sync,bridge,ai,app,repo,ci,deps," in
               *",$scope,"*) ;;
               *) echo "::error::scope '$scope' 不在词表里"; exit 1 ;;
             esac
