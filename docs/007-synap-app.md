@@ -17,13 +17,14 @@ flowchart LR
   R --> H[synap-http · 远端节点]
 ```
 
-`SynapBackend` 的方法与 002 定义的窄腰一一对应，只有 5 类：
+`SynapBackend` 的方法与 002 定义的窄腰一一对应，只有 6 类：
 
 1. `open_vault / close_vault`：打开数据目录并解锁（本地），或连接并认证某个节点上的库（远端）。
 2. `get / range / range_many / watch`：读取原语（语义见 006 §10.4）。`range` 一次调用返回一整批行和下一个游标；`range_many` 把多个前缀的 `range` 合成一次调用（导图逐层展开用）；`watch(index, key_range) -> Stream<DeltaBatch>` 只推送落入该区间的 Delta。临时投影也走这一入口，只算一次。
 3. `dispatch(WriteReq)`：唯一写入口。`WriteReq` 只有两种形态——`TraitCall { entity_id, trait_id, method, args }` 与 `Construct { schema_id, args }`；插件管理（信任升级、归档）走保留的 `sys/*` Trait。
 4. `inspect_entity(entity_id)`：拉取实体的 `SchemaId`、当前具备的 Trait 列表、Heads、历史版本链与字段级冲突详情（用于 Lens 切换、时间轴和冲突 Diff 界面）。
-5. `sync_trigger / export_trigger`：触发同步或文件导入导出。
+5. 元数据目录：`catalog`（插件/Schema/Trait/投影的一行清单，不带写作指南）与 `schema/trait/projection` 的按需详情。UI 启动与 Lens/`embed` 解析走这里，不读 AI 的 `describe`。
+6. `sync_trigger / export_trigger`：触发同步或文件导入导出。
 
 视图、`RangeStore` 与宿主只依赖这个接口，从不判断数据在本地还是远端。
 

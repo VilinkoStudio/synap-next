@@ -44,6 +44,19 @@ enum Job {
         reply: mpsc::Sender<Result<Vec<serde_json::Value>, LibraryError>>,
     },
     Describe(mpsc::Sender<Result<serde_json::Value, LibraryError>>),
+    Catalog(mpsc::Sender<Result<serde_json::Value, LibraryError>>),
+    SchemaInfo {
+        name: String,
+        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
+    },
+    TraitInfo {
+        name: String,
+        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
+    },
+    ProjectionInfo {
+        name: String,
+        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
+    },
     Get {
         entity: EntityId,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
@@ -178,6 +191,18 @@ fn engine_thread(mut engine: Engine, rx: mpsc::Receiver<Job>, data_dir: &Path) {
             }
             Job::Describe(reply) => {
                 let _ = reply.send(engine.describe().map_err(engine_error));
+            }
+            Job::Catalog(reply) => {
+                let _ = reply.send(engine.catalog().map_err(engine_error));
+            }
+            Job::SchemaInfo { name, reply } => {
+                let _ = reply.send(engine.schema_info(&name).map_err(engine_error));
+            }
+            Job::TraitInfo { name, reply } => {
+                let _ = reply.send(engine.trait_info(&name).map_err(engine_error));
+            }
+            Job::ProjectionInfo { name, reply } => {
+                let _ = reply.send(engine.projection_info(&name).map_err(engine_error));
             }
             Job::Get { entity, reply } => {
                 let _ = reply.send(engine.get_entity(entity).map_err(engine_error));
@@ -482,6 +507,44 @@ impl Library for EngineLibrary {
     fn describe(&self) -> Result<serde_json::Value, LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(Job::Describe(reply), rx)
+    }
+
+    fn catalog(&self) -> Result<serde_json::Value, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::Catalog(reply), rx)
+    }
+
+    fn schema_info(&self, name: &str) -> Result<serde_json::Value, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::SchemaInfo {
+                name: name.to_owned(),
+                reply,
+            },
+            rx,
+        )
+    }
+
+    fn trait_info(&self, name: &str) -> Result<serde_json::Value, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::TraitInfo {
+                name: name.to_owned(),
+                reply,
+            },
+            rx,
+        )
+    }
+
+    fn projection_info(&self, name: &str) -> Result<serde_json::Value, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::ProjectionInfo {
+                name: name.to_owned(),
+                reply,
+            },
+            rx,
+        )
     }
 
     fn get_entity(&self, entity: &str) -> Result<serde_json::Value, LibraryError> {
