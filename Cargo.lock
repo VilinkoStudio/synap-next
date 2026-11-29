@@ -2705,17 +2705,21 @@ name = "synap-node"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "clap",
+ "futures-util",
  "serde",
  "serde_json",
  "synap-core",
  "synap-http",
  "synap-mcp",
+ "synap-relay",
  "synap-runtime",
  "synap-store",
  "synap-surface",
  "thiserror",
  "tokio",
+ "tokio-tungstenite 0.28.0",
 ]
 
 [[package]]

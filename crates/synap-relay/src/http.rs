@@ -3,6 +3,7 @@
 //! 同步批量建议客户端按 ≤200 帧分片（默认 2MB body 上限），丢了下次补上。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use axum::{
@@ -35,6 +36,55 @@ struct Inner {
     auth: RelayAuth,
     relay: tokio::sync::RwLock<RelayBackend>,
     mailbox: tokio::sync::Mutex<MailboxStore>,
+    live: LiveHub,
+}
+
+/// 实时扇出：进程内广播，容量环形覆盖。
+///
+/// P2P 为主、relay 只做兜底时订阅者通常只有 0–1 个对端，
+/// 不做房间/话题。`put`/`Batch` 入库后往这里 `send`，已 `Subscribe`
+/// 的 WS 连接收到后以 unsolicited `Batch` 转发。溢出（Lagged）时
+/// 给订阅端发 `Stale`，让它发 `Hello` 重新对账补齐——幂等兜底。
+/// 多实例部署需换成 Redis Pub/Sub；单进程内这个足够。
+#[derive(Debug, Clone)]
+struct LiveHub {
+    tx: tokio::sync::broadcast::Sender<Vec<FrameJson>>,
+    live_n: Arc<AtomicUsize>,
+}
+
+/// 推送环形缓冲：突发 >256 批未消费就溢出走 Stale→Hello 补齐。
+const LIVE_BUFFER: usize = 256;
+
+impl LiveHub {
+    fn new() -> Self {
+        let (tx, _) = tokio::sync::broadcast::channel(LIVE_BUFFER);
+        Self {
+            tx,
+            live_n: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn publish(&self, frames: Vec<FrameJson>) {
+        if !frames.is_empty() {
+            let _ = self.tx.send(frames);
+        }
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<FrameJson>> {
+        self.tx.subscribe()
+    }
+
+    fn mark_live(&self) {
+        self.live_n.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn unmark_live(&self) {
+        self.live_n.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn live_count(&self) -> usize {
+        self.live_n.load(Ordering::Relaxed)
+    }
 }
 
 impl AppState {
@@ -46,6 +96,7 @@ impl AppState {
                 auth,
                 relay: tokio::sync::RwLock::new(backend),
                 mailbox: tokio::sync::Mutex::new(MailboxStore::new()),
+                live: LiveHub::new(),
             }),
         }
     }
@@ -220,6 +271,7 @@ struct StatusResponse {
     buffered_slots: usize,
     total_post: u64,
     total_ack: u64,
+    live_subscribers: usize,
     uptime_ms: u64,
 }
 
@@ -236,6 +288,7 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         buffered_slots: mailbox.buffered_slots(),
         total_post: mailbox.total_post,
         total_ack: mailbox.total_ack,
+        live_subscribers: state.inner.live.live_count(),
         uptime_ms: now_ms().saturating_sub(state.inner.started_at_ms),
     })
 }
@@ -296,6 +349,9 @@ async fn sync_put(
         relay.put(id, raw).await;
         accepted += 1;
     }
+    drop(relay);
+    // 入库即扇出：已 Subscribe 的长连接以 unsolicited Batch 收到。
+    state.inner.live.publish(body.frames.clone());
     Ok(Json(PutResponse { accepted }))
 }
 
@@ -317,113 +373,163 @@ async fn sync_fetch(
     Ok(Json(FetchResponse { frames }))
 }
 
-// ---- 双向对账 WS：任一端先 Hello，对称状态机 ----
-
+// ---- 双向对账 WS：对称状态机 + 可选长连接实时推送 ----
+//
+// 一轮制对账（Hello→Diff→Offer→Want→Batch→Ack）语义不变；
+// 发过 `Subscribe` 的连接升级为长连接：之后任何入库帧（REST put
+// 或任一 WS 的 Batch）都以 unsolicited `Batch` 推送。`Done` 不挂断。
 async fn sync_ws(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> impl IntoResponse {
     upgrade.on_upgrade(move |socket| ws_loop(state, socket))
 }
 
 async fn ws_loop(state: AppState, mut socket: WebSocket) {
-    while let Some(msg) = socket.recv().await {
-        let msg = match msg {
-            Ok(Message::Text(text)) => text.to_string(),
-            Ok(Message::Close(_)) | Err(_) => break,
-            _ => continue,
-        };
-        let incoming: WsMsg = match serde_json::from_str(&msg) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let reply: Option<WsMsg> = match incoming {
-            WsMsg::Hello {
-                count,
-                root,
-                buckets,
-            } => {
-                let remote = DigestBody {
-                    count,
-                    root,
-                    buckets,
-                }
-                .to_digest();
-                match remote {
-                    Ok(d) => {
+    let mut live_rx = state.inner.live.subscribe();
+    let mut live = false;
+    loop {
+        tokio::select! {
+            next = socket.recv() => {
+                let text = match next {
+                    Some(Ok(Message::Text(text))) => text.to_string(),
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => continue,
+                };
+                let incoming: WsMsg = match serde_json::from_str(&text) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let reply: Option<WsMsg> = match incoming {
+                    WsMsg::Hello {
+                        count,
+                        root,
+                        buckets,
+                    } => {
+                        let remote = DigestBody {
+                            count,
+                            root,
+                            buckets,
+                        }
+                        .to_digest();
+                        match remote {
+                            Ok(d) => {
+                                let relay = state.inner.relay.read().await;
+                                let buckets = relay.sync_ids().await.digest().diff_buckets(&d);
+                                Some(WsMsg::Diff { buckets })
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                    WsMsg::Offer { ids } => {
+                        let mut offered = Vec::with_capacity(ids.len());
+                        let mut ok = true;
+                        for s in &ids {
+                            match id_from_hex(s) {
+                                Ok(id) => offered.push(id),
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            None
+                        } else {
+                            let relay = state.inner.relay.read().await;
+                            let want = store::missing_from_offer(&*relay, &offered).await;
+                            Some(WsMsg::Want {
+                                want: want.iter().map(id_to_hex).collect(),
+                            })
+                        }
+                    }
+                    WsMsg::WantReq { ids } => {
+                        let mut wanted = Vec::with_capacity(ids.len());
+                        let mut ok = true;
+                        for s in &ids {
+                            match id_from_hex(s) {
+                                Ok(id) => wanted.push(id),
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            None
+                        } else {
+                            let relay = state.inner.relay.read().await;
+                            let frames = relay
+                                .batch_get(&wanted)
+                                .await
+                                .iter()
+                                .map(|(id, raw)| FrameJson::encode(id, raw))
+                                .collect();
+                            Some(WsMsg::Batch { frames })
+                        }
+                    }
+                    WsMsg::IdsReq { buckets } => {
                         let relay = state.inner.relay.read().await;
-                        let buckets = relay.sync_ids().await.digest().diff_buckets(&d);
-                        Some(WsMsg::Diff { buckets })
+                        let ids = store::ids_in_buckets(&*relay, &buckets).await;
+                        Some(WsMsg::Ids {
+                            ids: ids.iter().map(id_to_hex).collect(),
+                        })
                     }
-                    Err(_) => None,
-                }
-            }
-            WsMsg::Offer { ids } => {
-                let mut offered = Vec::with_capacity(ids.len());
-                let mut ok = true;
-                for s in &ids {
-                    match id_from_hex(s) {
-                        Ok(id) => offered.push(id),
-                        Err(_) => {
-                            ok = false;
-                            break;
+                    WsMsg::Batch { frames } => {
+                        let mut relay = state.inner.relay.write().await;
+                        let mut accepted = 0;
+                        let mut valid = Vec::new();
+                        for f in &frames {
+                            if let Ok((id, raw)) = f.decode() {
+                                relay.put(id, raw).await;
+                                accepted += 1;
+                                valid.push(f.clone());
+                            }
                         }
+                        drop(relay);
+                        // 入库即扇出（含回声：发送方自己若已订阅也会收到一份，去重即可）。
+                        state.inner.live.publish(valid);
+                        Some(WsMsg::Ack { accepted })
                     }
-                }
-                if !ok {
-                    None
-                } else {
-                    let relay = state.inner.relay.read().await;
-                    let want = store::missing_from_offer(&*relay, &offered).await;
-                    Some(WsMsg::Want {
-                        want: want.iter().map(id_to_hex).collect(),
-                    })
-                }
-            }
-            WsMsg::WantReq { ids } => {
-                let mut wanted = Vec::with_capacity(ids.len());
-                let mut ok = true;
-                for s in &ids {
-                    match id_from_hex(s) {
-                        Ok(id) => wanted.push(id),
-                        Err(_) => {
-                            ok = false;
-                            break;
+                    WsMsg::Subscribe {} => {
+                        if !live {
+                            live = true;
+                            state.inner.live.mark_live();
                         }
+                        Some(WsMsg::Subscribed {})
+                    }
+                    WsMsg::Ping {} => Some(WsMsg::Pong {}),
+                    WsMsg::Want { .. }
+                    | WsMsg::Diff { .. }
+                    | WsMsg::Ack { .. }
+                    | WsMsg::Done {}
+                    | WsMsg::Subscribed {}
+                    | WsMsg::Pong {}
+                    | WsMsg::Stale {}
+                    | WsMsg::Ids { .. } => None,
+                };
+                if let Some(reply) = reply {
+                    let text = serde_json::to_string(&reply).unwrap_or_default();
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        break;
                     }
                 }
-                if !ok {
-                    None
-                } else {
-                    let relay = state.inner.relay.read().await;
-                    let frames = relay
-                        .batch_get(&wanted)
-                        .await
-                        .iter()
-                        .map(|(id, raw)| FrameJson::encode(id, raw))
-                        .collect();
-                    Some(WsMsg::Batch { frames })
+            }
+            frames = live_rx.recv() => {
+                if !live {
+                    continue;
                 }
-            }
-            WsMsg::Batch { frames } => {
-                let mut relay = state.inner.relay.write().await;
-                let mut accepted = 0;
-                for f in &frames {
-                    if let Ok((id, raw)) = f.decode() {
-                        relay.put(id, raw).await;
-                        accepted += 1;
-                    }
+                let push = match frames {
+                    Ok(frames) => WsMsg::Batch { frames },
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => WsMsg::Stale {},
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let text = serde_json::to_string(&push).unwrap_or_default();
+                if socket.send(Message::Text(text.into())).await.is_err() {
+                    break;
                 }
-                Some(WsMsg::Ack { accepted })
-            }
-            WsMsg::Want { .. } | WsMsg::Diff { .. } | WsMsg::Ack { .. } | WsMsg::Done {} => None,
-        };
-        if let Some(reply) = reply {
-            let text = serde_json::to_string(&reply).unwrap_or_default();
-            if socket.send(Message::Text(text.into())).await.is_err() {
-                break;
-            }
-            if matches!(reply, WsMsg::Done {}) {
-                break;
             }
         }
+    }
+    if live {
+        state.inner.live.unmark_live();
     }
 }
 
