@@ -1,6 +1,6 @@
 # 给评测里的 agent
 
-你在一个全新的 Synap 库里完成一个任务。库由本机的 synap-node 提供，HTTP 与 MCP 都在 `$SYNAP_NODE_URL`（MCP 在 `/mcp`）。先 `describe`，里面有现有定义和写插件的说明。
+你在一个全新的 Synap 库里完成一个任务。你只有工具面：`describe`、`construct`、`query`、`get`、`call`、`plugin`、`status`。先 `describe`，里面有现有定义和写插件的说明。
 
 做任务的同时，把你**用起来不顺的地方**记下来。这是这次运行最重要的产出之一，和任务本身一样重要。
 
@@ -15,20 +15,21 @@
 
 ## 怎么记
 
-一条摩擦一个实体，用库里已经装好的 `mem/note`：
+一条摩擦一个实体，库里已经装好了 `mem/note`，用 `construct` 工具记（schema `mem/note@1`）：
 
-```bash
-synap-node create --url "$SYNAP_NODE_URL" --schema mem/note@1 --args '{
-  "kind": "friction",
-  "title": "一句话现象",
-  "text": "现象：做了什么、看到什么（带命令或报错原文）\n期望：本来以为会怎样\n代价：多花了几次调用、绕了什么路",
-  "tags": ["plugin"]
-}'
+```json
+{
+  "schema": "mem/note@1",
+  "args": {
+    "kind": "friction",
+    "title": "一句话现象",
+    "text": "现象：做了什么、看到什么（带调用或报错原文）\n期望：本来以为会怎样\n代价：多花了几次调用、绕了什么路",
+    "tags": ["plugin"]
+  }
+}
 ```
 
 `tags` 写相关的部分：`plugin`、`construct`、`call`、`projection`、`describe`、`error`、`docs`。
-
-只写现象，不用提方案。“建议加一个 X”可以写在正文最后一行，但标题必须是现象。
 
 ## 结束前
 
