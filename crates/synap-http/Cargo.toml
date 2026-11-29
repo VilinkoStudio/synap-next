@@ -7,11 +7,9 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-synap-tools = { path = "../synap-tools" }
-thiserror.workspace = true
+synap-surface = { path = "../synap-surface" }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 axum = { version = "0.8" }
-rmcp = { version = "3.12.0", features = ["server", "macros", "transport-streamable-http-server", "client", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

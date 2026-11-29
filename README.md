@@ -92,7 +92,7 @@ synap-node init --data-dir ./data
 synap-node serve --data-dir ./data
 ```
 
-在仓库里也可以 `cargo install --locked --path crates/synap-node`，或 `just install-node`。默认听 `127.0.0.1:8790`。
+在仓库里也可以 `cargo install --locked --path crates/synap-node`，或 `just install-node`。默认 App 监听 `127.0.0.1:8790`，MCP 监听 `127.0.0.1:8791`。
 
 ```bash
 docker compose up --build
@@ -102,10 +102,10 @@ docker compose up --build
 
 ```bash
 docker build -t synap-node .
-docker run --rm -p 8790:8790 -v "$PWD/data:/data" synap-node
+docker run --rm -p 8790:8790 -p 8791:8791 -v "$PWD/data:/data" synap-node
 ```
 
-镜像默认听 `0.0.0.0:8790`，数据写在 `/data`；`serve` 会在空目录里建库。若 `docker build` 提示缺少 buildx，前面加上 `DOCKER_BUILDKIT=0`，或先安装 docker-buildx。
+镜像默认 App 听 `0.0.0.0:8790`、MCP 听 `0.0.0.0:8791`，数据写在 `/data`；`serve` 会在空目录里建库。若 `docker build` 提示缺少 buildx，前面加上 `DOCKER_BUILDKIT=0`，或先安装 docker-buildx。
 
 ## 状态
 

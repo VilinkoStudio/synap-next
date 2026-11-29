@@ -5,11 +5,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
-use axum::http::StatusCode;
 use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar, TraitId};
-use synap_http::{Library, LibraryError, VaultFacts};
 use synap_runtime::{Engine, VersionedName, STDLIB};
 use synap_store::{KeyWindow, ScanDir, Volume};
+use synap_surface::{Library, LibraryError, VaultFacts};
 
 use crate::vault::{self, VaultError};
 
@@ -185,7 +184,7 @@ fn engine_thread(mut engine: Engine, rx: mpsc::Receiver<Job>, data_dir: &Path) {
                 let id = report["plugin"].as_str().unwrap_or_default().to_owned();
                 if let Err(message) = write_plugin_file(&data_dir.join("plugins"), &id, &source) {
                     let _ = reply.send(Err(LibraryError {
-                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        status: 500,
                         message,
                     }));
                     continue;
@@ -205,7 +204,7 @@ fn engine_thread(mut engine: Engine, rx: mpsc::Receiver<Job>, data_dir: &Path) {
                     }
                     Err(message) => {
                         let _ = reply.send(Err(LibraryError {
-                            status: StatusCode::INTERNAL_SERVER_ERROR,
+                            status: 500,
                             message: message.clone(),
                         }));
                         eprintln!("synap-engine: stopped after plugin install failed: {message}");
@@ -304,7 +303,7 @@ fn read_rows(
     let namespace = engine
         .projection_namespace(projection)
         .ok_or_else(|| LibraryError {
-            status: StatusCode::NOT_FOUND,
+            status: 404,
             message: format!("projection `{projection}` is unknown"),
         })?;
     // 前缀是 `range` 的窗口；没有前缀就顺着整条索引走。
@@ -324,7 +323,7 @@ fn read_rows(
             snapshot.projection_range(&namespace, &window, ScanDir::Forward, None, limit)
         })
         .map_err(|err| LibraryError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
+            status: 500,
             message: err.to_string(),
         })?;
     page.rows
@@ -333,7 +332,7 @@ fn read_rows(
             CanonicalValue::decode(&row.value)
                 .map(to_json)
                 .map_err(|err| LibraryError {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    status: 500,
                     message: err.to_string(),
                 })
         })
@@ -343,7 +342,7 @@ fn read_rows(
 /// 把 `["fact", -1800000000000]` 变成排序键前缀的标量。
 fn key_scalars(value: serde_json::Value) -> Result<Vec<KeyScalar>, LibraryError> {
     let bad = |message: &str| LibraryError {
-        status: StatusCode::BAD_REQUEST,
+        status: 400,
         message: message.to_owned(),
     };
     let serde_json::Value::Array(items) = value else {
@@ -418,7 +417,7 @@ impl Library for EngineLibrary {
 
     fn create_entity(&self, schema: &str, args: serde_json::Value) -> Result<String, LibraryError> {
         let schema = VersionedName::parse(schema).map_err(|err| LibraryError {
-            status: StatusCode::BAD_REQUEST,
+            status: 400,
             message: err.to_string(),
         })?;
         let args = object_args(args)?;
@@ -442,15 +441,15 @@ impl Library for EngineLibrary {
     ) -> Result<(), LibraryError> {
         let entity = parse_entity(entity)?;
         let (name, major) = trait_name.rsplit_once('@').ok_or_else(|| LibraryError {
-            status: StatusCode::BAD_REQUEST,
+            status: 400,
             message: format!("trait `{trait_name}` must end with @major"),
         })?;
         let major: u16 = major.parse().map_err(|_| LibraryError {
-            status: StatusCode::BAD_REQUEST,
+            status: 400,
             message: format!("trait `{trait_name}` has a bad major version"),
         })?;
         let trait_id = TraitId::parse(name, major).map_err(|_| LibraryError {
-            status: StatusCode::BAD_REQUEST,
+            status: 400,
             message: format!("trait `{name}` is not namespace/name"),
         })?;
         let args = object_args(args)?;
@@ -489,14 +488,14 @@ impl Library for EngineLibrary {
 
 fn parse_entity(entity: &str) -> Result<EntityId, LibraryError> {
     entity.parse().map_err(|_| LibraryError {
-        status: StatusCode::BAD_REQUEST,
+        status: 400,
         message: format!("entity id `{entity}` is not a uuid v7"),
     })
 }
 
 fn stopped() -> LibraryError {
     LibraryError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
+        status: 500,
         message: "library thread stopped".to_owned(),
     }
 }
@@ -507,7 +506,7 @@ fn object_args(value: serde_json::Value) -> Result<CanonicalValue, LibraryError>
     }
     if !value.is_object() {
         return Err(LibraryError {
-            status: StatusCode::BAD_REQUEST,
+            status: 400,
             message: "args must be a JSON object".to_owned(),
         });
     }
@@ -525,7 +524,7 @@ fn to_canonical(value: serde_json::Value) -> Result<CanonicalValue, LibraryError
                 Ok(CanonicalValue::Float(float))
             } else {
                 Err(LibraryError {
-                    status: StatusCode::BAD_REQUEST,
+                    status: 400,
                     message: "number is out of range".to_owned(),
                 })
             }
@@ -586,17 +585,17 @@ fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
     let status = match &err {
         synap_runtime::EngineError::EntityNotFound(_)
         | synap_runtime::EngineError::UnknownSchema(_)
-        | synap_runtime::EngineError::UnknownProjection(_) => StatusCode::NOT_FOUND,
+        | synap_runtime::EngineError::UnknownProjection(_) => 404,
         synap_runtime::EngineError::MultipleHeads { .. }
-        | synap_runtime::EngineError::PluginConflict(_) => StatusCode::CONFLICT,
+        | synap_runtime::EngineError::PluginConflict(_) => 409,
         synap_runtime::EngineError::AmbiguousSchema(_)
         | synap_runtime::EngineError::Plugin(_)
-        | synap_runtime::EngineError::Codec(_) => StatusCode::BAD_REQUEST,
+        | synap_runtime::EngineError::Codec(_) => 400,
         synap_runtime::EngineError::Store(_)
         | synap_runtime::EngineError::ProjectionAhead { .. }
         | synap_runtime::EngineError::Pool(_)
         | synap_runtime::EngineError::Worker(_)
-        | synap_runtime::EngineError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        | synap_runtime::EngineError::Io(_) => 500,
     };
     LibraryError {
         status,

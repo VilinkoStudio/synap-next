@@ -11,7 +11,7 @@
 | 产出 | 形态 | 用途 |
 | --- | --- | --- |
 | **Synap 客户端** | Flutter 应用。桌面与手机把内核嵌在本地（FFI）；Web 版是浏览器里的薄客户端，经网络连接节点 | 普通用户的日常使用 |
-| **`synap-node`** | 无头节点：一个二进制或 Docker 镜像，提供 CLI、HTTP / MCP、同步，并托管 Web 客户端的静态文件 | 个人服务器、一直在线的同步对端、AI 的接入点，也可以作为自己其他项目的小型数据后端 |
+| **`synap-node`** | 无头节点：一个二进制或 Docker 镜像，提供 CLI、App HTTP 与 MCP 两套接入、同步，并托管 Web 客户端的静态文件 | 个人服务器、一直在线的同步对端、AI 的接入点，也可以作为自己其他项目的小型数据后端 |
 
 两者是同一套 Rust 代码的两种装配。节点可以先于客户端独立迭代：存储、同步、类型系统与投影都能在没有任何界面时经 CLI 跑通。
 
@@ -20,12 +20,14 @@ flowchart TB
   subgraph clients [客户端与外部协作者]
     NAT[Flutter 桌面 / 手机]
     WEB[Flutter Web · 薄客户端]
-    EXT[外部工具 / CLI / AI Agent]
+    EXT[外部工具 / Web 应用]
+    AI[AI Agent / MCP 客户端]
   end
 
-  subgraph iface [窄腰：同一契约的两种传输]
+  subgraph iface [接入面]
     BR[synap-bridge · FFI]
-    HTTP[synap-http · HTTP / WebSocket / MCP]
+    HTTP[synap-http · App REST / WebSocket]
+    MCP[synap-mcp · MCP]
   end
 
   subgraph rt [synap-runtime · 语义层]
@@ -43,15 +45,17 @@ flowchart TB
   NAT <--> BR
   WEB <--> HTTP
   EXT <--> HTTP
+  AI <--> MCP
   BR <--> CG
   HTTP <--> CG
+  MCP <--> CG
   LP <--> CG
   CG <--> BL
   BL <--> SY
   SY <--> NET
 ```
 
-Rust 侧的核心是三个无头 Crate（`synap-core`、`synap-store`、`synap-runtime`），单向依赖，模块映射见 [004 synap-core](004-synap-core.md)；外围按接入方式各挂一个薄层：`synap-bridge`（FFI）、`synap-http`（网络接口）、`synap-net`（同步传输）。桌面与手机客户端装配 `synap-bridge` 与 `synap-net`，`synap-node` 装配 `synap-http` 与 `synap-net`，见 [008](008-synap-node.md)。Todo、Wiki、个人记录全部落在数据插件（Schema、组件、Impl）和投影里，内核一行业务代码都不写。
+Rust 侧的核心是三个无头 Crate（`synap-core`、`synap-store`、`synap-runtime`），单向依赖，模块映射见 [004 synap-core](004-synap-core.md)；外围按接入方式各挂一个薄层：`synap-bridge`（FFI）、`synap-http`（App REST）、`synap-mcp`（AI 工具面）、`synap-net`（同步传输）。桌面与手机客户端装配 `synap-bridge` 与 `synap-net`，`synap-node` 装配 `synap-http`、`synap-mcp` 与 `synap-net`，见 [008](008-synap-node.md)。Todo、Wiki、个人记录全部落在数据插件（Schema、组件、Impl）和投影里，内核一行业务代码都不写。
 
 ---
 
@@ -89,7 +93,8 @@ Rust 负责类型系统、调度与状态维护，嵌入 LuaJIT（`mlua`）运�
 内核面向的调用方——官方客户端、宿主内置的 AI 面板、外部脚本、AI Agent——在权限和能力上完全平等，看到的是同一组入口：打开库、读取原语（`get` / `range` / `watch`）、唯一写入口（Trait 写方法或构造）、实体自省、同步与导入导出。区别只在传输：
 
 * **`synap-bridge`（进程内 FFI）：** 内核嵌在本机进程里时使用。`flutter_rust_bridge` 的代码生成只扫描这里的公开函数；它严禁写业务逻辑，只负责类型翻译与转发，把 `watch` 封装成异步 `Stream` 推给 Dart。
-* **`synap-http`（网络）：** 内核运行在节点上时使用。同一组入口映射为 HTTP 请求，`watch` 走 WebSocket；另外提供 MCP 端点：几个通用工具加上自省，供 AI Agent 使用（见 006 §12）。Flutter Web 客户端和外部工具都走这一层。
+* **`synap-http`（App 网络）：** 内核运行在节点上时使用。同一组入口映射为 HTTP 请求，`watch` 走 WebSocket。Flutter Web 客户端和外部应用走这一层，形状与 `synap-bridge` 对齐。
+* **`synap-mcp`（AI 网络）：** 独立 listener，只提供工具面：几个通用工具加上自省，供 AI Agent 使用（见 006 §12）。`synap-cli` 把 stdio 上的 MCP 转发到这一层。它不镜像 App REST，进程和库仍与 App 网络共用。
 
 两层都只是翻译，不各自扩展语义；任何新能力先进契约，再同时出现在两种传输上。外部写入与本地写入一样经过沙箱校验与 CoW 不可变块保护，随时可回滚。
 

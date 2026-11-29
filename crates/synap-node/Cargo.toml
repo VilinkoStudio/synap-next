@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 synap-core.workspace = true
 synap-http = { path = "../synap-http" }
+synap-mcp = { path = "../synap-mcp" }
+synap-surface = { path = "../synap-surface" }
 synap-runtime.workspace = true
 synap-store.workspace = true
 serde.workspace = true
