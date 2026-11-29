@@ -1,0 +1,9 @@
+[package]
+name = "synap-surface"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Neutral contract shared by Synap's app and AI surfaces"
+
+[dependencies]
+serde_json.workspace = true

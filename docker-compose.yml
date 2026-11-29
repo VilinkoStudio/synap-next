@@ -4,5 +4,6 @@ services:
     image: synap-node:dev
     ports:
       - "8790:8790"
+      - "8791:8791"
     volumes:
       - ./data:/data

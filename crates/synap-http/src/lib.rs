@@ -1,105 +1,25 @@
-//! synap-http：节点的网络翻译层，与 `synap-bridge`（FFI）对等。
+//! `synap-http`: the App-facing REST surface.
 //!
-//! 一个 crate，两套接口（同端口、同进程、同认证，共享 `NodeState`）：
-//! - HTTP REST：给通用 App 用的。面向界面，按屏取数：稳定、分页、可 `watch`
-//!   流。回答“这块界面要什么数据”。
-//! - MCP tools（`/mcp`，见 `mcp` 模块）：给 AI 用的。面向上下文，组合、稠密、
-//!   自描述：一次调用带回“能做什么 + 怎么做”。回答“智能体要理解什么、能干什么”。
-//!
-//! 两套接口**不要求一一对应**。镜像式 tool（和某条路由干同一件事）是坏味道；
-//! 每个 MCP tool 必须靠“省 round trip 或编码一段工作流”证明自己。
-//! 读写路由只做翻译：创建实体、调用 Trait、按投影读一页。
-//! 命令行是这个进程的客户端，不另开一份库。MCP 不镜像这些路由。
+//! Parallel to `synap-bridge` (FFI): both carry the same application-shaped
+//! contract. The AI-facing tools live in `synap-mcp` on their own listener;
+//! this crate does not depend on the tool catalog.
 
 mod api;
-pub mod mcp;
-
-pub use api::{Library, LibraryError};
-
-pub use mcp::NodeMcp;
 
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
+use serde::Serialize;
+use synap_surface::NodeState;
 
 use crate::api::library_routes;
-use serde::Serialize;
 
-/// 已经打开的库，给控制面看一眼。具体读写仍由节点进程持有。
-pub trait VaultFacts: Send + Sync {
-    /// 本机到达序号的末端。还没有块时是 0。
-    fn tip(&self) -> Result<u64, String>;
-    /// 主密钥放在哪：`embedded` 或 `external`。
-    fn custody(&self) -> Result<String, String>;
-}
-
-/// 节点运行态。库在 `serve` 里打开，挂到这里给 HTTP 和 MCP 共用。
-#[derive(Clone)]
-pub struct NodeState {
-    pub server_name: String,
-    pub data_dir: String,
-    pub started_at_ms: u64,
-    pub library: Option<Arc<dyn Library>>,
-}
-
-impl std::fmt::Debug for NodeState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NodeState")
-            .field("server_name", &self.server_name)
-            .field("data_dir", &self.data_dir)
-            .field("started_at_ms", &self.started_at_ms)
-            .field("library", &self.library.is_some())
-            .finish()
-    }
-}
-
-impl NodeState {
-    pub fn new(server_name: String, data_dir: String) -> Self {
-        Self {
-            server_name,
-            data_dir,
-            started_at_ms: now_ms(),
-            library: None,
-        }
-    }
-
-    /// 挂上已经打开的库。请求在库自己的锁后面串行执行。
-    pub fn with_library(mut self, library: Arc<dyn Library>) -> Self {
-        self.library = Some(library);
-        self
-    }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-pub(crate) fn uptime_ms(state: &NodeState) -> u64 {
-    now_ms().saturating_sub(state.started_at_ms)
-}
-
-pub fn build_router(state: Arc<NodeState>) -> Router {
-    let mcp: rmcp::transport::streamable_http_server::StreamableHttpService<
-        NodeMcp,
-        rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
-    > = rmcp::transport::streamable_http_server::StreamableHttpService::new(
-        {
-            let state = state.clone();
-            move || Ok(NodeMcp::new(state.clone()))
-        },
-        Default::default(),
-        rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default(),
-    );
+pub fn build_app_router(state: Arc<NodeState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/version", get(version))
         .route("/v1/status", get(status))
         .merge(library_routes())
-        .nest_service("/mcp", mcp)
         .with_state(state)
 }
 
@@ -151,7 +71,7 @@ async fn status(State(state): State<Arc<NodeState>>) -> Result<Json<Status>, (St
         service: "synap-node",
         server_name: state.server_name.clone(),
         data_dir: state.data_dir.clone(),
-        uptime_ms: now_ms().saturating_sub(state.started_at_ms),
+        uptime_ms: synap_surface::uptime_ms(&state),
         tip,
         custody,
     }))
@@ -171,7 +91,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn router() -> Router {
-        build_router(Arc::new(NodeState::new(
+        build_app_router(Arc::new(NodeState::new(
             "test-node".to_string(),
             "/tmp/synap-test".to_string(),
         )))

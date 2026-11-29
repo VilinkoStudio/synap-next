@@ -9,7 +9,8 @@ use rmcp::{
     },
     ServiceExt,
 };
-use synap_http::{build_router, NodeState};
+use synap_mcp::build_router;
+use synap_surface::NodeState;
 
 #[tokio::test]
 async fn mcp_status_tool_round_trip() {

@@ -1,4 +1,6 @@
-//! MCP 工具面：窄腰契约的机器入口，与 `synap-bridge`（FFI）对等。
+//! MCP 工具面：只给 AI 用的契约，跑在自己的 listener 上。
+//!
+//! App 的 REST 与 FFI 在 `synap-http` / `synap-bridge`，两边不共享形状。
 //!
 //! 设计规则（见 crate 根文档）：**MCP 不镜像 HTTP**。tool 面向上下文——
 //! 组合、稠密、自描述，目标是智能体用最少的 round trip 从“理解”走到“动手”。
@@ -20,7 +22,7 @@ use synap_tools::{
     CallArgs, ConstructArgs, DescribeArgs, GetArgs, PluginArgs, QueryArgs, StatusArgs,
 };
 
-use crate::{Library, LibraryError, NodeState};
+use synap_surface::{Library, LibraryError, NodeState};
 
 #[derive(Debug, Clone)]
 pub struct NodeMcp {
@@ -139,7 +141,7 @@ impl NodeMcp {
             "version": env!("CARGO_PKG_VERSION"),
             "server_name": self.state.server_name,
             "data_dir": self.state.data_dir,
-            "uptime_ms": crate::uptime_ms(&self.state),
+            "uptime_ms": synap_surface::uptime_ms(&self.state),
         });
         if let Some(vault) = &self.state.library {
             match (vault.tip(), vault.custody()) {

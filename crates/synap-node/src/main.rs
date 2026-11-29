@@ -15,6 +15,9 @@
 //! synap-node import --data-dir <dir> --from <dir> [--dry-run] [--delete-missing]
 //! ```
 //!
+//! `serve` 同时起两个 listener：App HTTP（默认 `127.0.0.1:8790`）与
+//! AI 的 MCP（默认 `127.0.0.1:8791`），共用同一个库。
+//!
 //! `synap-node --version` 仍是本机这个二进制的版本，不访问服务器。
 
 mod client;
@@ -27,7 +30,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use synap_http::{build_router, NodeState};
+use synap_http::build_app_router;
+use synap_mcp::build_router as build_mcp_router;
+use synap_surface::NodeState;
 
 #[derive(Debug, Parser)]
 #[command(name = "synap-node", about = "Headless Synap node", version)]
@@ -104,6 +109,9 @@ struct ServeArgs {
     server_name: String,
     #[arg(long, env = "SYNAP_NODE_LISTEN", default_value = "127.0.0.1:8790")]
     listen: SocketAddr,
+    /// AI-facing MCP listener. Separate from the App REST listener.
+    #[arg(long, env = "SYNAP_NODE_MCP_LISTEN", default_value = "127.0.0.1:8791")]
+    mcp_listen: SocketAddr,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -330,20 +338,32 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         .to_owned();
     let state =
         Arc::new(NodeState::new(session.server_name, data_dir).with_library(session.library));
-    let listener = tokio::net::TcpListener::bind(args.listen)
+    let app_listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .map_err(|err| err.to_string())?;
-    let local = listener.local_addr().map_err(|err| err.to_string())?;
+    let mcp_listener = tokio::net::TcpListener::bind(args.mcp_listen)
+        .await
+        .map_err(|err| err.to_string())?;
+    let local = app_listener.local_addr().map_err(|err| err.to_string())?;
+    let mcp_local = mcp_listener.local_addr().map_err(|err| err.to_string())?;
     if session.created {
         println!("created vault {}", args.data_dir.display());
     } else {
         println!("opened vault {}", args.data_dir.display());
     }
-    println!("synap-node on {local}");
-    axum::serve(listener, build_router(state))
-        .with_graceful_shutdown(shutdown())
-        .await
-        .map_err(|err| err.to_string())?;
+    println!("synap-node app on {local}");
+    println!("synap-node mcp on {mcp_local}");
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = stop_tx.send(());
+    });
+    let app = axum::serve(app_listener, build_app_router(state.clone()))
+        .with_graceful_shutdown(wait_stop(stop_rx.clone()));
+    let mcp = axum::serve(mcp_listener, build_mcp_router(state))
+        .with_graceful_shutdown(wait_stop(stop_rx));
+    tokio::try_join!(app, mcp).map_err(|err| err.to_string())?;
     Ok(())
 }
 
@@ -361,8 +381,8 @@ fn print_status(body: &serde_json::Value) {
     }
 }
 
-async fn shutdown() {
-    let _ = tokio::signal::ctrl_c().await;
+async fn wait_stop(mut stop: tokio::sync::watch::Receiver<()>) {
+    let _ = stop.changed().await;
 }
 
 #[cfg(test)]
@@ -389,7 +409,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            let _ = axum::serve(listener, build_app_router(state)).await;
         });
 
         let url = format!("http://{addr}");
@@ -491,7 +511,7 @@ projection "vilinko.todo/open_by_due" {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            let _ = axum::serve(listener, build_app_router(state)).await;
         });
         let url = format!("http://{addr}");
 

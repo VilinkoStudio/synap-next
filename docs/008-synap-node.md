@@ -20,25 +20,29 @@
 ```mermaid
 flowchart LR
   subgraph node [synap-node]
-    CLI[CLI]
-    HTTP[synap-http<br/>HTTP · WebSocket · MCP]
+    CLI[synap-node CLI]
+    HTTP[synap-http<br/>App REST / WebSocket]
+    MCP[synap-mcp<br/>MCP]
     STATIC[Web 客户端静态文件]
     NET[synap-net · 同步]
     RT[synap-runtime + synap-store]
-    CLI --> RT
+    CLI --> HTTP
     HTTP --> RT
+    MCP --> RT
     NET --> RT
   end
   BROWSER[浏览器 · Flutter Web] --> HTTP
   BROWSER -.加载.-> STATIC
-  AGENT[AI Agent / 脚本 / 其他项目] --> HTTP
+  AGENT[AI Agent / MCP 客户端] --> MCP
+  AICLI[synap-cli · stdio] --> MCP
   PHONE[手机 / 桌面客户端] <-->|块同步| NET
 ```
 
 一个二进制，也发布为 Docker 镜像：
 
 * **CLI：** 建库、装插件、导入导出、查询与写入。插件作者（常常是 AI）可以直接对着 CLI 开发和调试。
-* **HTTP / WebSocket / MCP：** 与客户端相同的窄腰契约，加上一组通用 MCP 工具。
+* **App HTTP / WebSocket：** 与客户端相同的窄腰契约，给界面和外部应用取数。
+* **MCP：** 独立 listener 上的 AI 工具面；外部 agent 直接连，或经 `synap-cli` 从 stdio 转发。
 * **同步对端：** 手机与桌面在打开时同它交换块，不再需要两台设备同时在线。
 * **托管 Web 客户端：** Flutter Web 的构建产物作为静态文件由节点提供，浏览器即客户端。
 * **多个库：** 像 CouchDB 的多个数据库一样，一个节点可以承载多个相互隔离的库，各自装各自的插件。个人数据是一个库，自己其他项目的小数据可以是另一个库。
@@ -50,7 +54,7 @@ flowchart LR
 | | 盲中继 | 可信节点 |
 | --- | --- | --- |
 | 持有密钥 | 否，只保存加密后的块 | 是 |
-| 能做什么 | 作为同步对端参与 Merkle 对账，保存密文 | 运行插件与投影，提供 HTTP / MCP 与 Web 界面 |
+| 能做什么 | 作为同步对端参与 Merkle 对账，保存密文 | 运行插件与投影，提供 App HTTP / MCP 与 Web 界面 |
 | 被攻破时 | 内容不泄露 | 内容泄露 |
 | 适合部署在 | 任何地方，包括第三方托管 | 自己控制的机器 |
 
@@ -99,9 +103,12 @@ flowchart LR
 * **传输解耦：** 同一套同步状态机可以接入多种后端——局域网直连（mDNS + WebSocket/QUIC）、个人节点或中继、纯静态对象存储（S3 / WebDAV，将块集合打包同步）。
 * **运行方式：** 在节点与桌面上作为后台常驻任务；在手机上由宿主按系统保活策略触发增量同步。
 
-## 六、`synap-http`：网络接口与 MCP
+## 六、两套网络接口：App 与 AI
 
-* **职责：** 直接依赖 `synap-runtime`，把窄腰契约映射到网络，让外部调用方与官方客户端处于完全平等的地位。它与 `synap-bridge` 一样只做翻译，不扩展语义。
-* **两类协议：**
-  * **结构化 HTTP / WebSocket 接口：** 与 `SynapBackend` 一一对应（见 007），供 Flutter Web 客户端、CLI 工具、本地脚本、浏览器插件以及未来的 Markdown 文件夹双向桥接器使用。
-  * **MCP 端点：** 面向外部 AI Agent。只有几个固定的通用工具（`describe`、`query`、`call`、`construct`、`plugin`、`export` / `import` 等），能力靠 `describe` 自省发现，不随插件增多而膨胀（见 006 §12）。节点不写大模型代码，只把内核的完整上下文安全地暴露出去：Schema 与 Trait 自省、投影读取、经沙箱与不可变块保护的写入，乃至注册新的数据插件。
+两套接口同进程、同一个库，但各有自己的 listener，因为受众和形状不同。
+
+* **`synap-http`（App）：** 直接依赖 `synap-runtime`，把窄腰契约映射成与 `SynapBackend` 一一对应的 HTTP / WebSocket 接口（见 007），供 Flutter Web 客户端、本地脚本、浏览器插件以及未来的 Markdown 文件夹双向桥接器使用。它与 `synap-bridge` 一样只做翻译，不扩展语义。
+* **`synap-mcp`（AI）：** 面向外部 AI Agent，只有几个固定的通用工具（`describe`、`query`、`call`、`construct`、`plugin` 等），能力靠 `describe` 自省发现，不随插件增多而膨胀（见 006 §12）。它不镜像 App REST，也不共享路由形状；节点只把内核的完整上下文安全地暴露出去。
+* **`synap-cli`：** 独立的小二进制，把 stdio 上的 MCP JSON-RPC 转发到节点的 MCP listener，让只会 stdio 的 AI 客户端也能用。它不打开库，不成为第二个写入口。
+
+默认 `serve` 起两个 listener：`127.0.0.1:8790` 给 App，`127.0.0.1:8791` 给 AI。`--listen` / `--mcp-listen` 分别改它们；暴露到公网时分开授权。

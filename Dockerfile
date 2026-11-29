@@ -17,6 +17,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY evals ./evals
 
 # 不用 BuildKit cache mount，这样没有 buildx 的环境也能编。
 ENV CARGO_TERM_COLOR=always
@@ -28,8 +29,9 @@ RUN cargo build --release --locked -p synap-node --target x86_64-unknown-linux-m
 FROM scratch
 COPY --from=builder /out/synap-node /usr/local/bin/synap-node
 ENV SYNAP_NODE_DATA_DIR=/data \
-    SYNAP_NODE_LISTEN=0.0.0.0:8790
-EXPOSE 8790
+    SYNAP_NODE_LISTEN=0.0.0.0:8790 \
+    SYNAP_NODE_MCP_LISTEN=0.0.0.0:8791
+EXPOSE 8790 8791
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/synap-node"]
 CMD ["serve"]

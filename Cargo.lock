@@ -1987,6 +1987,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -2639,6 +2640,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "synap-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "reqwest",
+ "serde_json",
+]
+
+[[package]]
 name = "synap-core"
 version = "0.1.0"
 dependencies = [
@@ -2668,14 +2679,25 @@ name = "synap-http"
 version = "0.1.0"
 dependencies = [
  "axum",
- "rmcp",
  "serde",
  "serde_json",
- "synap-tools",
- "thiserror",
+ "synap-surface",
  "tokio",
  "tokio-util",
  "tower",
+]
+
+[[package]]
+name = "synap-mcp"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "synap-surface",
+ "synap-tools",
+ "tokio",
 ]
 
 [[package]]
@@ -2688,8 +2710,10 @@ dependencies = [
  "serde_json",
  "synap-core",
  "synap-http",
+ "synap-mcp",
  "synap-runtime",
  "synap-store",
+ "synap-surface",
  "thiserror",
  "tokio",
 ]
@@ -2744,6 +2768,13 @@ dependencies = [
  "x25519-dalek",
  "zeroize",
  "zrip",
+]
+
+[[package]]
+name = "synap-surface"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

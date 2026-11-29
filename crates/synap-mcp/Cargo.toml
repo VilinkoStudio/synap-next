@@ -1,0 +1,19 @@
+[package]
+name = "synap-mcp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "AI-facing MCP surface for the Synap node"
+
+[dependencies]
+axum = "0.8"
+rmcp = { version = "3.12.0", features = ["server", "macros", "transport-streamable-http-server"] }
+serde.workspace = true
+serde_json.workspace = true
+synap-surface = { path = "../synap-surface" }
+synap-tools = { path = "../synap-tools" }
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+rmcp = { version = "3.12.0", features = ["client", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
