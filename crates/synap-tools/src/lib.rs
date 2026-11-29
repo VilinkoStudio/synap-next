@@ -1,0 +1,259 @@
+//! The tool surface Synap exposes to agents.
+//!
+//! One catalog serves every caller: the node's MCP endpoint, the host's AI
+//! panel (through FFI), and the reference agent in `synap-agent`. The catalog
+//! is deliberately small and fixed; capabilities are discovered through
+//! `describe`, not by adding tools.
+//!
+//! This crate has no runtime, storage or transport dependency. Implementations
+//! map the trait onto the narrow waist (`get` / `range` / `dispatch`).
+
+use async_trait::async_trait;
+use schemars::{schema_for, JsonSchema};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// Tool names. Keep in sync with `specs()`.
+pub mod names {
+    pub const STATUS: &str = "status";
+    pub const DESCRIBE: &str = "describe";
+    pub const QUERY: &str = "query";
+    pub const GET: &str = "get";
+    pub const CONSTRUCT: &str = "construct";
+    pub const CALL: &str = "call";
+    pub const PLUGIN: &str = "plugin";
+}
+
+/// A tool failure. `status` is the transport status when one exists.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+pub struct ToolError {
+    /// HTTP-like status, when the failure came from a transport.
+    pub status: Option<u16>,
+    /// What went wrong, in the caller's terms.
+    pub message: String,
+}
+
+impl ToolError {
+    /// A failure without a transport status.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            message: message.into(),
+        }
+    }
+
+    /// A failure with an HTTP status.
+    pub fn status(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            status: Some(status),
+            message: message.into(),
+        }
+    }
+}
+
+/// Arguments of `status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct StatusArgs {}
+
+/// Arguments of `describe`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DescribeArgs {}
+
+/// Arguments of `query`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct QueryArgs {
+    /// Projection name, as listed by `describe`.
+    pub projection: String,
+    /// Max rows. The node caps this at 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Optional sort-key prefix: a JSON array of scalars, e.g. `["fact"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<Value>,
+}
+
+/// Arguments of `get`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GetArgs {
+    /// Entity id (UUIDv7).
+    pub entity: String,
+}
+
+/// Arguments of `construct`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ConstructArgs {
+    /// Schema id with major, e.g. `mem/note@1`.
+    pub schema: String,
+    /// Constructor arguments, validated by the schema's `args` declaration.
+    #[serde(default)]
+    pub args: Value,
+}
+
+/// Arguments of `call`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CallArgs {
+    /// Entity id (UUIDv7).
+    pub entity: String,
+    /// Trait id with major, e.g. `std/Titled@1`.
+    #[serde(rename = "trait")]
+    pub trait_id: String,
+    /// Write method declared by the trait.
+    pub method: String,
+    /// Method arguments.
+    #[serde(default)]
+    pub args: Value,
+}
+
+/// Arguments of `plugin`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PluginArgs {
+    /// Full Lua source of one plugin.
+    pub source: String,
+    /// `false` only checks the source; `true` installs it when the check passes.
+    #[serde(default)]
+    pub install: bool,
+}
+
+/// One tool as the model sees it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolSpec {
+    /// Tool name.
+    pub name: String,
+    /// What the tool does, for the model.
+    pub description: String,
+    /// JSON Schema of the arguments.
+    pub parameters: Value,
+}
+
+/// Every tool, in a stable order.
+pub fn specs() -> Vec<ToolSpec> {
+    fn spec<T: JsonSchema>(name: &str, description: &str) -> ToolSpec {
+        let parameters =
+            serde_json::to_value(schema_for!(T)).expect("argument schema serializes to JSON");
+        ToolSpec {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            parameters,
+        }
+    }
+    vec![
+        spec::<StatusArgs>(
+            names::STATUS,
+            "Node status: server name, version, data dir, uptime, open vault.",
+        ),
+        spec::<DescribeArgs>(
+            names::DESCRIBE,
+            "Start here. Everything the vault knows: plugins, schemas (fields, components, \
+             traits, entity counts), traits (read shape, write methods), projections, current \
+             issues, and a short guide to writing plugins.",
+        ),
+        spec::<QueryArgs>(
+            names::QUERY,
+            "Rows of a projection in key order, optionally restricted to a sort-key prefix. \
+             Each row is the projection's covering value.",
+        ),
+        spec::<GetArgs>(
+            names::GET,
+            "One entity: schema, flat fields, the value of every trait it has, and recent history.",
+        ),
+        spec::<ConstructArgs>(
+            names::CONSTRUCT,
+            "Create an entity of a schema. Returns its id. Call `describe` first to see the \
+             schema's constructor arguments.",
+        ),
+        spec::<CallArgs>(
+            names::CALL,
+            "Change an entity through a trait's write method. The only way to edit data.",
+        ),
+        spec::<PluginArgs>(
+            names::PLUGIN,
+            "Check a plugin's Lua source against the vault, and install it when it passes. \
+             Installing triggers migrations and projection rebuilds.",
+        ),
+    ]
+}
+
+/// The narrow waist an agent talks to. Implementations live where the kernel
+/// does: in-process for a host, over HTTP for the node and the reference agent.
+#[async_trait]
+pub trait ToolHost: Send + Sync {
+    /// Node status.
+    async fn status(&self) -> Result<Value, ToolError>;
+    /// The vault's definitions and counts.
+    async fn describe(&self) -> Result<Value, ToolError>;
+    /// Rows of a projection.
+    async fn query(&self, args: QueryArgs) -> Result<Value, ToolError>;
+    /// One entity.
+    async fn get(&self, args: GetArgs) -> Result<Value, ToolError>;
+    /// Construct an entity.
+    async fn construct(&self, args: ConstructArgs) -> Result<Value, ToolError>;
+    /// Call a trait's write method.
+    async fn call(&self, args: CallArgs) -> Result<Value, ToolError>;
+    /// Check or install a plugin.
+    async fn plugin(&self, args: PluginArgs) -> Result<Value, ToolError>;
+
+    /// Parse `args` for `name` and run it. Unknown names and bad arguments are
+    /// reported as tool errors so the model can correct itself.
+    async fn dispatch(&self, name: &str, args: Value) -> Result<Value, ToolError> {
+        fn parse<T: serde::de::DeserializeOwned>(args: Value, name: &str) -> Result<T, ToolError> {
+            serde_json::from_value(args)
+                .map_err(|error| ToolError::new(format!("bad arguments for `{name}`: {error}")))
+        }
+        match name {
+            names::STATUS => self.status().await,
+            names::DESCRIBE => self.describe().await,
+            names::QUERY => self.query(parse(args, name)?).await,
+            names::GET => self.get(parse(args, name)?).await,
+            names::CONSTRUCT => self.construct(parse(args, name)?).await,
+            names::CALL => self.call(parse(args, name)?).await,
+            names::PLUGIN => self.plugin(parse(args, name)?).await,
+            other => Err(ToolError::new(format!("unknown tool `{other}`"))),
+        }
+    }
+}
+
+/// A compact JSON view used in traces and tool messages.
+pub fn value_preview(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| json!({"error": "unserializable"}).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_names_are_unique_and_complete() {
+        let specs = specs();
+        let names: Vec<_> = specs.iter().map(|spec| spec.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                names::STATUS,
+                names::DESCRIBE,
+                names::QUERY,
+                names::GET,
+                names::CONSTRUCT,
+                names::CALL,
+                names::PLUGIN,
+            ]
+        );
+        for spec in &specs {
+            assert!(!spec.description.is_empty());
+            assert_eq!(spec.parameters["type"], "object", "{}", spec.name);
+        }
+    }
+
+    #[test]
+    fn query_schema_accepts_a_sort_key_prefix() {
+        let spec = specs()
+            .into_iter()
+            .find(|spec| spec.name == names::QUERY)
+            .expect("query spec");
+        let properties = spec.parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        assert!(properties.contains_key("key"));
+        assert!(properties.contains_key("projection"));
+    }
+}

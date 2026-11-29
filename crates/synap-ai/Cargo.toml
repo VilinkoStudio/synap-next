@@ -1,0 +1,16 @@
+[package]
+name = "synap-ai"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Agent runtime for Synap: models, tool loop, traces"
+
+[dependencies]
+async-trait = "0.1"
+reqwest = { version = "0.13", features = ["json"] }
+rig-core = { version = "=0.44.0", features = ["reqwest"] }
+serde.workspace = true
+serde_json.workspace = true
+synap-tools = { path = "../synap-tools" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
