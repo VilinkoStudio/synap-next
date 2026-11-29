@@ -21,3 +21,6 @@ app/macos/Pods/
 
 # flutter_rust_bridge 运行时下载物，不进仓
 app/android/app/src/main/jniLibs/
+
+# 评测运行产物
+/evals/runs/
