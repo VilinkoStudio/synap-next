@@ -956,7 +956,15 @@ async fn reopen(
     let mut node = match start_node(node_bin, vault, http_port, mcp_port, log_path).await {
         Ok(node) => node,
         Err(error) => {
-            let _ = std::fs::write(log_path, format!("reopen failed to start: {error}\n"));
+            // Append: the log already holds whatever the node printed before dying.
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+            {
+                let _ = writeln!(file, "reopen failed to start: {error}");
+            }
             return false;
         }
     };
