@@ -10,11 +10,11 @@
 * **`BlobHash([u8; 32])`**：大二进制内容块的 BLAKE3 哈希，仅在快照 Payload 中按值引用。
 * **`EntityId([u8; 16])`**：实体全局唯一标识（UUIDv7，兼具时间局部性与无中心生成能力）。
 * **`SchemaId(String)`**：Schema 的稳定名义身份，形如 `namespace/name`（如 `vilinko.todo/item`），跨版本不变。
-* **`TraitId { name: String, major: u16 }`**：Trait 身份，如 `std/Checkable@1`；只有大版本参与身份，小版本须向后兼容。
+* **`TraitId { name: String, major: u16 }`**：Trait 身份，如 `std/Checkable@1`；只有大版本参与身份；同一大版本内的修订须向后兼容，由 runtime 校验（见 006 §6.1）。
 * **`LocalSeq(u64)`**：本机单调自增到达流水号，永不跨端同步。
 * **`Hlc`**：混合逻辑时钟 `{ physical_ms: u64, logical: u16, node_id: u32 }`，实现 `Ord`，用于跨端偏序收敛与 LWW 决断。
 * **`SyncId([u8; 32])`**：块在同步层的对外身份，`SyncId = BLAKE3_keyed(sync_key, BlockHash)`，`sync_key` 由库密钥派生。同一个库的所有设备对同一块算出同一个 `SyncId`，而不持有密钥的一方无法从它反推 `BlockHash`，也无法用猜测的明文去比对。
-* **`ProjNamespace`**：`{ proj_id: String, def_hash: [u8; 32] }`，投影的完整物理身份，定义哈希涵盖所依赖的 Trait 版本、相关 Impl 所在插件版本、算子定义与 Host API 版本。
+* **`ProjNamespace`**：`{ proj_id: String, def_hash: [u8; 32] }`，投影的完整物理身份，定义哈希涵盖算子定义、所依赖的 Trait 与相关 Impl 各自的修订，以及 Host API 版本。
 
 ## 2. 逻辑 Block 与物理帧分离
 
@@ -22,14 +22,18 @@
 
 ```rust
 pub struct BlockHeader {
+    /// 块格式版本。规范化编码按版本冻结，引擎永远能读所有历史版本，
+    /// 从不改写旧块；原型期固定为 0，允许破坏性修改（见 005 §5）
+    pub format: u16,
     pub entity_id: EntityId,
     /// 本 Entity 的祖先哈希；规范化编码前必须按字典序排序去重
     pub parents: Vec<BlockHash>,
     /// 稳定名义身份；同一 Entity 的所有块必须一致（store 落盘校验）
     pub schema_id: SchemaId,
-    /// 定义该 Schema 的插件源码块哈希。
-    /// 全零 [0; 32] 表示创世约定：本块 payload 即 UTF-8 Lua 插件源码，
-    /// 此时 schema_id 固定为 `sys/plugin`
+    /// 这条 Schema 定义的内容哈希（SchemaVersion，见 006 §6.1）。
+    /// 版本落在每条定义上，不落在插件上；只由定义内容决定，
+    /// 两台设备各自安装同一份定义得到同一个值。
+    /// 定义本身也以块进库（schema_id 为 `sys/definition`），此时本字段全零
     pub schema_version: BlockHash,
     pub hlc: Hlc,
     pub is_tombstone: bool,
@@ -44,8 +48,6 @@ pub struct Block {
 }
 
 ```
-
-块的格式版本 `format` 不是头里的字段，而是规范化编码的第一个字节（目前是 1），因此也参与哈希。编码按版本冻结，引擎永远能读所有历史版本，从不改写旧块（见 005 §5）。
 
 * **逻辑哈希计算：** `BlockHash = BLAKE3(canonical_encode(Block))`。
 * **迁移块确定性：** 插件升级时 runtime 写入的迁移块，内容只由父块与新版本决定，`hlc` 取父块中的最大值、不读本机时钟，因此多台设备迁移同一实体得到同一个 `BlockHash`（见 006 §6.3）。

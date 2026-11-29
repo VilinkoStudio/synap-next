@@ -29,7 +29,9 @@ L0 内核        Block · Entity · Projection · ref 值类型 · 实现表
 | **Projection（投影）** | 从池子里算出什么 | 迭代器链（在 Delta 上执行） | 有序 B-Tree 索引 |
 | **View（视图）** | 一组行怎么画 | 带 trait bound 的泛型函数 | Dart，纯本地 |
 
-**插件不是概念层，而是分发单位。** 一个插件包可以装任意组合：一个 Schema 加几条 Impl、一个只发 Trait 定义的标准库包、一组组件、一组视图。数据侧插件（Schema / 组件 / Trait / Impl / 投影定义）是 Lua，作为 Block 进库同步；视图插件是 Dart，纯本地。
+**插件不是概念层，而是分发单位。** 一个插件包可以装任意组合：一个 Schema 加几条 Impl、一个只发 Trait 定义的标准库包、一组组件、一组视图。数据侧插件（Schema / 组件 / Trait / Impl / 投影定义）是 Lua，进库同步；视图插件是 Dart，纯本地。
+
+插件也不是版本单位。进库的是一条条定义，每条有自己的版本；一个 Lua 文件只是把几条定义一起带进来的安装包，下一次安装可以只带变了的那一条（§6.1）。插件这个名字剩下的含义是命名空间：`vilinko.todo/*` 归谁，谁才能更新它。
 
 **明确不做的：继承、类型转换。** 继承加持久化数据是"脆弱基类"的放大版——基类一改，所有历史数据跟着出事。类型转换见 §7。
 
@@ -38,8 +40,8 @@ L0 内核        Block · Entity · Projection · ref 值类型 · 实现表
 ## 1. Schema：名义身份与版本分离
 
 * **`SchemaId`**：稳定的名义身份，如 `vilinko.todo/item`，跨版本不变。投影、视图、实现表都只认它。
-* **大版本号**：由作者声明，写作 `vilinko.todo/item@1`。和 Trait 一样，小版本只允许兼容扩展；拆字段、改含义这类不兼容的变化要升大版本。别的插件依赖这个 Schema 时，锁定的是大版本。
-* **`SchemaVersion`**：具体实现 = 定义该 Schema 的插件源码块的 `BlockHash`。
+* **大版本号**：由作者声明，写作 `vilinko.todo/item@1`。拆字段、改含义这类不兼容的变化要升大版本；别的插件依赖这个 Schema 时，锁定的是大版本。号码由作者定，兼不兼容由 runtime 判（§6.1）。
+* **`SchemaVersion`**：具体实现 = 这条 Schema 定义的内容哈希。同一个大版本里的每一次兼容修改都是一个新的 `SchemaVersion`，不需要人起名字。
 
 每个 Block 头部记录 `SchemaId` 与 `SchemaVersion`（见 004）。
 
@@ -59,7 +61,7 @@ trait "std/Checkable@1" {
 
 一条 Trait 定义包含三部分：**读取形状**（extract 产出的规范化值）、**写入方法**（带签名的动作）、**文档**。
 
-* `TraitId@major` 版本化；小版本只允许向后兼容扩展（加可选字段、加方法）。
+* `TraitId@major` 版本化；同一个大版本里只允许向后兼容的修改（加可选字段、加方法），runtime 会校验（§6.1）。
 * Trait 定义本身也作为 Block 入库同步。
 * 标准库 Trait 在 `std/` 命名空间；领域 Trait 先放插件自己的命名空间，**有两个以上插件需要共享时再提进 std**——标准词汇表要小、稳、慢，这是从 `embedded-hal` 学的节奏。
 
@@ -91,7 +93,7 @@ component "std/Text@1" {
   merge     = "text-3way",
   impl      = { "std/HasText@1" },
   construct = function(args) return { body = args.text or "" } end,
-  upgrade   = { },                     -- 小版本迁移，跟着组件走
+  upgrade   = { },                     -- 迁移，跟着组件走
 }
 ```
 
@@ -193,22 +195,58 @@ merge(todo 的 N 个 Head)
 
 这和投影的 GC（§10.5）是同一套逻辑：投影靠 `watch` 保活，旧版本靠仍停在它上面的实体保活。
 
-### 6.1 依赖一律写明版本
+### 6.1 版本落在每条定义上
 
-插件对外的每一条依赖都锁定大版本：用 Trait 写 `std/Checkable@1`，扩展别人的 Schema 写 `vilinko.todo/item@1`。依赖是显式的，runtime 就能画出完整的依赖图。改一个插件之前，可以先知道哪些扩展、投影、视图会受影响。
+被引用的从来不是“一个插件”。`compose` 里写的是 `std/Title@1`，扩展 Impl 锁的是 `vilinko.todo/item@1`，实体的 payload 按组件分区、每个分区带自己的定义版本。所以版本的单位是一条定义：Schema、组件、Trait、Impl、投影各自进库，各自有版本。
+
+如果版本落在整个插件上，改一个投影，插件版本就变了，所有实体名义上都要升一次级，所有投影都要换命名空间。版本落在定义上，变的只是那一条：实体只在自己的 Schema 变了时迁移，投影只在它依赖的定义变了时重建（§10.5）。AI 改东西也一样，只想改一个 Schema 时，提交的文件里就只有这个 Schema 和受它影响的 Impl，别的定义动不到，也就改不坏：
+
+```lua
+-- 一次增量安装：只带要变的定义
+schema "me.course/grade@2" {
+  compose = { title = "std/Title@1" },
+  fields  = { score = "float", credits = "float", term = "text" },
+  upgrade = function(r) r.term = "unknown"; return r end,
+}
+impl("me.course/Graded@1", "me.course/grade@2", {
+  extract = function(r) return { score = r.score } end,
+})
+```
+
+版本因此分成两种：
+
+| | 是什么 | 谁来定 |
+| --- | --- | --- |
+| **修订** | 定义内容的哈希。Impl、投影没有接口可言，改了就是新修订；Schema、组件、Trait 的兼容修改（加可选字段、改文档、改函数体）也只是新修订 | 自动，没有号码 |
+| **大版本** | 名字的一部分，`@1`、`@2`，别人引用它 | 作者声明，runtime 校验 |
+
+大版本不交给 runtime 自动加一。号码要在分享时有意义：两个人各自在本地改同一个定义，机器会各自分配一个 `@2`，同一个名字就指向了两样东西。所以号码由命名空间的主人定，runtime 只负责不让它撒谎：删字段、改类型、加必填字段、删 Trait 方法这类改动，它能机械地判出不兼容，作者还写着 `@1` 就拒绝安装，并提示“这是不兼容的改动：改成 `@2` 并写 `upgrade`”。自己用的时候，AI 照着提示改号码，和自动加一几乎没有差别；分享的时候，号码是作者的承诺，runtime 保证承诺属实。
+
+依赖照旧一律写明大版本：用 Trait 写 `std/Checkable@1`，扩展别人的 Schema 写 `vilinko.todo/item@1`。具体用的是哪个修订，记在每个块上，不需要另一份锁文件。依赖是显式的，runtime 就能画出完整的依赖图，改一条定义之前就知道哪些扩展、投影、视图会受影响。
+
+拆成定义以后，还有三件事要守住：
+
+* **安装是原子的一组。** Schema 升到 `@2`，引用它的 Impl 通常也得跟着改。一次安装是一组定义的变更集（§10.7），校验的是装完以后的整体，过了才一起生效。
+* **定义之间不共享 Lua 局部变量。** 每条定义要能单独存、单独加载，文件顶层的 `local helper = ...` 不能被几条定义共用。v1 先不允许，AI 复制一个小函数几乎没有代价；真有需要，再加一种可被引用、有版本的 `lib` 定义。
+* **文件只是视图。** 存储按定义，明文导出（§6.7）时按命名空间把定义拼回一个可读的文件；导入时拆开，和已装的逐条比较，只写变了的那几条。
+
+命名空间则接下了插件剩下的职责：归属（谁能更新 `me.course/*`）、信任与签名都挂在它上面。一个可分享的“包版本”，比如“me.course 2025.11”，只是一份定义哈希清单的标签，人可以说“装这个版本”，引擎并不依赖它。
 
 ### 6.2 升级：所有实体一起迁移
 
-新版本激活后，runtime 立即对该 Schema 的全部实体执行迁移，不在新旧两个版本之间长期并行：
+新版本激活后（引擎打开、`plugin --install` 重开时），runtime 扫描全部实体，把每个还停在旧 `SchemaVersion` 上的实体升到当前版本，不在新旧之间长期并行：
 
-* **只加东西**（新增可选字段或组件）：新代码能直接读旧块，什么都不用写，旧代码立刻可以回收。
-* **结构变化**（新版本带了 `upgrade`）：为每个实体写一个迁移块。`upgrade` 以迁移链的形式随最新版本一起发布，像 SQL 的 migration 目录，从任何仍可能出现的旧版本都能一路升上来。
-* **先试运行：** `upgrade` 是纯函数，所以可以先不落块地对全部实体跑一遍，报告成功多少、失败多少、哪些投影要重建，再决定是否激活。
-* **迁移失败的实体**（`upgrade` 报错或返回 `nil`）留在旧版本，进入冲突中心，等 `upgrade` 修好后重试。
+* **升级函数是纯函数**：Schema 写 `upgrade(record)`，组件写 `upgrade(fields)`（先跑组件，再跑 Schema）。没有 `ctx.now`，同一份输入必须得到同一份输出。
+* **纯加法也会落块**：v1 对每个实体写一个只换 `schema_version`、payload 不变的迁移块。文档原来的写法是"只加东西什么都不用写"，这里换成"总是落块"，换取版本计数与弃用状态一次收敛；以后可以按需优化成不落块。
+* **先试运行：** `plugin` 的检查（`synap-node plugin --file …` 不带 `--install`）会用候选定义把旧 payload 全升一遍，报告 `would_migrate` 与失败列表，不落块。
+* **迁移失败的实体**（`upgrade` 报错或返回 `nil`）留在旧版本，报告里带 entity 与原因，并记一条 `Issue`。新版 `get` 目前读不了它的旧字段——§6.6 要求的"退回原始字段展示"还没实现，这是已知缺口。
+* **多 Head 的实体不迁移**：合并还没落地，报告里记为失败，等分叉闭合后下次打开自动重试。
 
 ### 6.3 迁移块是确定性的
 
 手机和电脑各自迁移同一条待办，如果写出两个不同的块，就会凭空制造一次分叉。所以**迁移块的内容只由父块和新版本决定**，`hlc` 取父块中最大的一个，不读本机时钟（见 004）。两台设备的迁移结果哈希相同，同步时自然去重。
+
+前提是两端用的是**同一个 `SchemaVersion`**。版本是定义内容的哈希（§6.1），同一份源码在两端得到同一个修订，迁移块随之相同。
 
 这还顺带保证了一件事：迁移块的时间戳不会比它的父块新，所以并发的真实修改在 lww 合并中总是胜过迁移。
 
@@ -220,7 +258,7 @@ merge(todo 的 N 个 Head)
 
 | 升级类型 | 依赖它的东西 | 结果 |
 | --- | --- | --- |
-| 小版本 | 锁定 `@1` 的依赖自动满足 | 无影响 |
+| 兼容修订 | 锁定 `@1` 的依赖自动满足 | 无影响 |
 | 大版本，依赖的是 Trait | 新版本继续实现 `Checkable@1` 即可（一个 Schema 可以同时实现同一 Trait 的多个大版本） | 无影响 |
 | 大版本，依赖的是 Schema 本身（扩展 Impl、扩展组件） | 新结构不再满足 `@1` | 该扩展暂停生效，数据休眠不丢，"需要更新"进入待处理 |
 
@@ -228,9 +266,17 @@ merge(todo 的 N 个 Head)
 
 ### 6.5 回收是卸载，不是删除
 
-常驻系统投影 `sys/schema_versions` 统计每个 `SchemaVersion` 上还有多少实体的当前 Head。计数归零，这个版本的代码就从运行时卸载。
+每个 `SchemaVersion` 上还有多少实体的当前 Head，由 `describe` 的 `plugins[].versions` 给出：
 
-块本身不删：块不可变，还要参与同步和历史回看。历史版本也不需要旧代码才能看，payload 是规范化编码，由 Rust 直接解码，通用视图不运行任何 Lua 就能显示旧版本的字段。作者也可以在旧版本计数长期为零后删减迁移链；此后才冒出来的更旧写入按迁移失败处理。
+| 字段 | 含义 |
+| --- | --- |
+| `current` | 这个版本是否是插件当前版本 |
+| `entities` | 还停在这个版本上的实体数 |
+| `deprecated` | 不是当前版本、但还有实体引用它：保留，只读，新数据不会再写进来 |
+
+实体迁走后 `entities` 归零，这个版本就只剩归档块，运行时不加载它（引擎本来就只加载每个插件的最新源码）。这是"弃用 → 卸载"的实际含义。
+
+**物理删除不在 v1。** 块不可变，还要参与同步与历史回看；"删掉弃用数据"只能是一次普通写入（Tombstone），块本身不回收。真正的存储回收要等 Pruning（005 §4），它需要 `payload_hash` 承诺与因果稳定窗口，v1 不做。迁移失败、长期停在被弃用版本上的实体，会一直在 `plugins[].versions` 里显示 `deprecated`，直到 `upgrade` 修好、下次打开重试成功。
 
 ### 6.6 新版本在本机未受信时
 
@@ -269,16 +315,35 @@ me.plan/Estimate: { minutes: 30 }   # 扩展组件、休眠的组件照样导出
 
 ## 7. 构造，以及为什么不做类型转换
 
-### 构造即 Trait，自动委托
+### 构造是一个普通函数
 
-`std/Construct@1` 是唯一的构造契约。组合 Schema 的构造默认 = 逐个调用必需组件的 `construct`，再由 Schema 补上自有字段（类似 C++ 委托构造、Rust 的 `..Default::default()`）：
+构造分两种，Schema 作者选一种：
+
+**没有 `construct`：自动组合。** 运行时逐个调用必需组件的 `construct`（组件读自己的参数名），Schema 自有字段取同名参数。适合没有派生字段、没有可选形态的简单结构；参数面是宽松的，组件读什么名字，调用方就传什么。
+
+**有 `construct`：显式构造函数。** 必须同时声明 `args`，它是唯一的输入面——未知参数、缺必填、类型不对，都在进 Lua 之前拒绝；函数返回一条完整的平坦记录，运行时再检查必需组件与必填字段是否齐全。派生字段与可选组件的存在只由这个函数决定，调用方写不到：
 
 ```lua
-construct = function(args, base)      -- base 已由组件构造好
-  base.priority = args.priority or 0
-  return base
-end
+schema "mem/note" {
+  compose = { title = "std/Title@1", body = "std/Text@1", check = "std/Check@1?" },
+  fields  = { kind = "text", at_ms = "i64" },
+  args    = { title = "text", text = "text", kind = "text?" },
+  construct = function(args, ctx)
+    local kind = args.kind or "fact"
+    local record = { title = args.title, body = args.text, kind = kind,
+                     at_ms = ctx.now.physical_ms }
+    if kind == "todo" then record.done = false end
+    return record
+  end,
+}
 ```
+
+`ctx.now` 是这次写入的 `Hlc`，只在写路径存在：`construct` 与 Trait 写方法拿得到，`extract` / `merge` / `upgrade` / 投影闭包拿不到——读路径必须对同一份数据给出同一个结果。沙箱仍然没有 `os`，墙钟不是插件能读的全局。
+
+两条兼容规则：
+
+* 归档的旧插件块（只有 `construct`、没有 `args`）仍能加载，历史数据因此永远读得出来；但用它们构造新实体会被明确拒绝。
+* `std/Construct@1` 仍是构造契约的名字；显式构造函数的参数声明就是它的写方法参数。
 
 ### 不做类型转换
 
@@ -425,7 +490,7 @@ B-Tree 擅长两件事：按 key 定位（`O(log n)`）和从当前位置顺着�
 
 * **Roots** = 活跃的 `watch` + pin 住的常驻索引（含 `sys/backlinks`、全文倒排）。
 * 失去 watch 的管道进入休眠池并记下 `local_seq` 断点，短时间切回只补算差值；超时或内存吃紧按 LRU 回收。有状态算子的中间结果本身就是 `index`，可以落盘，不必全在内存。
-* **心跳与身份：** `local_seq` 推进唤醒管道，本地写入与远端同步走同一路径；按拓扑深度批处理，输出不变时早停。`ProjNamespace = 名字 + 定义哈希`（涵盖算子定义、依赖的 Trait 版本、Impl 所在插件版本），定义一变即切新命名空间，**后台重建期间旧命名空间继续服务读取，建好后原子切换**，用户不会看到空白页。
+* **心跳与身份：** `local_seq` 推进唤醒管道，本地写入与远端同步走同一路径；按拓扑深度批处理，输出不变时早停。`ProjNamespace = 名字 + 定义哈希`（涵盖算子定义，以及它依赖的 Trait 与 Impl 各自的修订），只有这几条定义变了才切新命名空间，别处的修改不惊动它；**后台重建期间旧命名空间继续服务读取，建好后原子切换**，用户不会看到空白页。
 
 ### 10.6 验算：思维导图
 
@@ -456,11 +521,78 @@ projection "std/tree_children" {
 * **改标题：** 子节点写入新块 → 父节点的 `flat_map` 因 `get` 依赖被重算 → 只有那一行 `-1/+1` → 落在被 watch 的父节点前缀里 → 只重绘一个节点。拖动节点、远端同步走同一路径。
 * **顺带得到：** 节点可以是任何实现了相应 Trait 的类型；大纲视图读同一条投影；一个节点可以挂在多棵树下，改一处处处更新。
 
+### 10.7 换一个出口：写回去的管线
+
+投影的出口是索引，读出来给人看。整理数据要的是另一种出口：给三百篇没有标签的笔记打上标签，从一学期的随手记里抽出待办，把一门课的成绩汇总写到学期实体上。这些都是同一条算子链，只是终点换成写入：
+
+```lua
+from("std/HasText@1")
+  :filter(function(t) return not t.Tagged end)
+  :ask { prompt = "给这条笔记打 1-3 个主题标签", returns = { tags = "[text]" } }
+  :map(function(t, out)
+    return call(t.id, "std/Tagged@1", "set_tags", { tags = out.tags })
+  end)
+```
+
+不需要新原语。`from`、`filter`、`map` 照旧是只看一条记录的纯函数；`map` 返回的不是索引行，而是想做的写入：`call(...)` 或 `construct(...)`，只是一份描述，不会当场执行。
+
+**`:ask` 让模型成为算子。** 它不是 Lua 函数，是 runtime 的一级：把记录批量送给模型，按 `returns` 声明的类型校验输出，再交给下一级。前后的 Lua 照旧是纯函数，沙箱里依然没有网络。AI 写的是这十行，而不是把三千条笔记读进上下文；数据不动，只在需要判断的地方调用模型。这是结构化数据比一堆 Markdown 更适合 AI 的地方：读的是投影，写的是有类型的方法，格式坏不了。
+
+#### 外面的一级：模型、脚本、人
+
+模型只是“这一步要请外面帮忙”的一种情况。扫描件要 OCR，PDF 要解析，一批数字要交给 pandas，这些都在沙箱之外，而且不该进沙箱。所以 `:ask` 不限定是模型，`to` 写明由谁来做：
+
+```lua
+from("me.docs/Scanned@1")
+  :filter(function(t) return not t.HasText end)
+  :ask {
+    to      = "ocr",                                        -- model、某个外部工具的名字，或 human
+    sends   = function(t) return { image = t.Scanned.blob } end,  -- 只送出这些字段
+    returns = { text = "text", lang = "text?" },
+  }
+  :map(function(t, out)
+    return call(t.id, "std/HasText@1", "set_body", { body = out.text })
+  end)
+```
+
+管线跑到 `:ask` 就停下，成为一个**作业**：每条记录经 `sends` 算出一个待办项，等外面交回结果。`to = "model"` 时 runtime 自己调模型；`to = "human"` 时交给宿主的审阅界面，由人来填；其他名字等外部客户端来领。领取和提交是几个通用接口（§12）：
+
+| 接口 | 作用 |
+| --- | --- |
+| `jobs.claim(to, limit)` | 领一批待办项，可以长轮询 |
+| `jobs.submit(item, result)` | 交回结果，按 `returns` 校验；按项幂等，重复提交无害 |
+| `jobs.fail(item, reason)` | 这一项做不了 |
+
+一个 Python 脚本因此就是一个循环：领、算、交。交回的结果格式不对，只有那一项失败，不影响整个作业。全部交齐，或者决定不再等了，后面的 `map` 接着跑，产出变更集。
+
+**是外面来领，而不是 Synap 回调。** 回调意味着节点主动连向外部：要知道工具的地址、处理认证、能出网，工具还得是一个常驻的服务，到了手机上这条路完全不通。反过来由外面来领，Synap 就永远不主动向外调用，也不执行任何外部代码：脚本只是又一个客户端，桌面上跑起来就行，不用部署。手机上没有谁来领 `ocr` 的活，作业就挂着，`describe` 会显示“40 项在等 ocr”；内置 AI 面板只领 `model` 的活。
+
+**分工因此很清楚。** 脚本当然可以自己查投影、自己调 `call`，但那样它就得认识 Schema、Trait 和方法名。放进管线以后，选哪些记录（`filter`）、写回哪里（`map`）、变更集、审阅与撤销都由 Synap 负责；脚本只是一个有类型的函数，`{ image } → { text, lang }`，跨库、跨插件都能复用，写管线的 AI 也不用关心 OCR 怎么做。`sends` 同时是隐私边界：模型、脚本或别人只看得到声明要送出去的字段。
+
+作业的几条规矩：
+
+* **作业是本机的中间态，不同步。** 它的结果最终冻结成变更集，再变成块；作业本身存在本机，重启后能接着等。
+* **大文件不进待办项。** `sends` 里放 blob 引用，外部工具凭引用另取，作业本身保持很小。
+* **能取消，也能部分应用。** 作业随时可以取消；已经交回的那部分可以先出一份变更集。
+
+**确定性的界线由此画清。** 投影与迁移要在每台设备上各自重算，结果必须一样，所以不能有 `:ask`，写了就加载报错。写回去的管线只跑一次，结果冻结成块再同步出去，块本身就是真相，没有人需要重算它，所以可以包含不确定的步骤，无论这一步是模型、脚本还是人。
+
+#### 变更集
+
+管线跑完不直接写库，而是给出一组待执行的构造与写调用，每一条都附带写之前和写之后的样子。这个形状此前已经出现过两次：明文导入的差异（§6.7）和插件安装的试运行（§6.2）。三者统一成一件事：
+
+1. 产出变更集，什么都不写；
+2. 给人（或调用它的 AI）看差异；
+3. 应用：每一条照常走唯一的写入通路，沙箱校验一条不少。每一项都记着它当时基于的 Head；等待期间这个实体被改过，这一项就标成过期，跳过或者重跑这一条，不会盖掉新的修改；
+4. 每次应用带一个运行 id，“撤销这次整理”就是对这批实体各写一个恢复块。历史还在，撤销本身也只是一次普通写入。
+
+少量写入可以直接应用；超过一定条数、或者含有删除的变更集，默认要先审再应用。阈值由宿主决定（见 003 第八节）。
+
 ---
 
 ## 11. 插件运行环境
 
-* **纯函数沙箱：** LuaJIT（`mlua`），屏蔽时间、随机数、文件 IO 等非确定性接口；需要时间的地方由 runtime 以参数注入（写入时的 `Hlc`）。
+* **纯函数沙箱：** LuaJIT（`mlua`），屏蔽时间、随机数、文件 IO 等非确定性接口；需要时间的地方由 runtime 以参数注入（写入时的 `Hlc`）。整理数据时真正缺的通常不是 Python，而是几个纯函数：正则、日期解析、分词、数值统计，它们作为宿主函数加进沙箱。沙箱之外的计算（模型、外部脚本、人）经 `:ask` 接进一次性管线，它是 runtime 的一级，不是沙箱里的函数（§10.7）。
 * **宿主 API 带版本：** LuaJIT 停在 Lua 5.1 语义上多年，语言本身不会再变；会变的是本文定义的写法（`schema`、`component`、`impl`、`from`、`get`……）。插件声明自己依赖的宿主 API 版本，引擎为旧版本保留兼容层，或者明确拒绝加载并说明原因，不能悄悄出错。原型期 API 有破坏性修改时，走 §6.7 的导出、改写、导入。
 * **作者要写的东西，汇总：**
 
@@ -468,127 +600,14 @@ projection "std/tree_children" {
 | --- | --- | --- |
 | 组件 | `construct` / `merge`（可选，覆盖内置策略） / `upgrade` | 创建 / 分叉收敛 / 升级迁移 |
 | Impl | `extract` + 每个写方法 | Trait 值更新 / 派发写动作 |
-| Schema | `construct` 补充、私有 action、`upgrade` | 同上 |
+| Schema | `construct(args, ctx)` + `args` 声明、私有 action、`upgrade` | 新建 / 同上 |
 | 投影 | 算子闭包（只看一条记录） | Delta 流过时 |
+| 写回去的管线 | 同样的算子闭包，`map` 返回写入描述 | 只跑一次，产出变更集 |
 
-  每一项都是"针对一条记录的纯函数"。遍历、增量、合并、缓存、索引、游标全部由 runtime 承担——原语少、靠组合，AI 只需学会这一种写法。
+  每一项都是"针对一条记录的纯函数"；写路径的 `ctx.now` 是唯一被注入的值。遍历、增量、合并、缓存、索引、游标全部由 runtime 承担——原语少、靠组合，AI 只需学会这一种写法。
 
   旧设计中的四层契约（decode / resolve / extract / action）对应关系：decode 由 runtime 原生完成；resolve 变成按组件委托的 merge；extract 归 Impl；action 拆为 Trait 写方法（公开）与 Schema 私有 action。
 * **写入通路只有一条：** 任何写入——UI、外部工具、AI——都表达为 `(EntityId, TraitId, method, args)` 或 `(SchemaId, Construct, args)`，经沙箱执行后生成新 Block。读取通路也只有一条：`get` / `range` / `watch`。
-
-### 11.1 清单的真实语法（已落地）
-
-文档里的 `schema "x" { ... }` 是 Lua 的调用糖，能直接编译；`impl "T" for "S"` 不能——`for` 是 Lua 关键字。实际写法：
-
-```lua
-plugin "vilinko.todo" { api = 1 }
-
-trait "std/Checkable@1" {
-  read = { done = "bool" },
-  write = { set_done = { args = { done = "bool" } } },
-}
-
-component "std/Check@1" {
-  fields = { done = "bool" },
-  merge = "lww",
-  impl = { "std/Checkable@1" },
-  construct = function(args) return { done = args.done == true } end,
-}
-
-schema "vilinko.todo/item" {
-  compose = { title = "std/Title@1", check = "std/Check@1" },
-  fields = { priority = "u8", status = "text" },
-  merge = { priority = "lww", status = "lww" },
-}
-
-impl("std/Checkable@1", "vilinko.todo/item@1", {
-  extract = function(r) return { done = r.status == "done" } end,
-  set_done = function(r, a) r.status = a.done and "done" or "open"; return r end,
-})
-```
-
-* 声明处可以省略 `@major`（默认 `@1`）；**引用**（`compose`、`impl`、`delegate`）必须写全。
-* `plugin.api` 必须等于宿主 API 版本；不匹配直接拒绝加载。
-* 组合组件的字段与 Schema 自有字段在**同一个平坦 Lua 记录**里，字段名不得重复。落盘 payload 按组件别名分区，自有字段在保留分区 `$self`；Lua 读写时看不到分区。不认识的扩展分区原样带到下一个块。
-* 可选组件在 `Construct` 参数里以**别名键存在**为入选条件；实例一旦没有该组件，对它写方法的调用报错，而不是悄悄补一个。
-* Impl 解析顺序：Schema 所属插件的显式 Impl → `delegate` 指定的组件 → 唯一实现该 Trait 的组件 → 其它插件的显式 Impl（无归属优先者时报歧义）。多个组件实现同一 Trait 且没有 `delegate`，加载即报错。
-* 其它插件给你的 Schema 写的 Impl 只能读：可以 `extract`，不能带写方法。别人能让你的类型“看起来像”某个能力，但改你的数据只能走你自己声明的写法；你自己的组件已经实现了这个能力时，别人的 Impl 不生效。
-* 组件委托的写方法只允许设置该组件自己的字段，并按字段类型校验；不会碰到别的分区。
-* 沙箱只加载 `table`、`string`、`math`、`bit`；没有 `os`、`io`、`package`、`debug`、`ffi`、`load*`、`print`、`rawset`、`setfenv`，`math.random` 被移除；`coroutine`、`string.dump`、`newproxy`、`gcinfo` 也不在。`pairs` 换成按键排序的确定性版本，`next` 隐藏；每个插件一个 Lua 状态，跨插件只传 `CanonicalValue`。
-* 插件 chunk 使用独立环境：读真实全局，**写未知全局直接报错**，`_G` 指向这个受限环境。插件要在调用之间保存状态，只能用实体数据，不能用 Lua 全局。
-* 单次调用有指令数与内存上限；死循环返回错误，不会挂住节点。预算耗尽后 `pcall` 接不住，错误一路抛到宿主。
-* LuaJIT 的数字模型是 double，整数精确范围到 2^53，超出这个范围的整数进 Lua 时直接报错，不悄悄取整；`time` 类型目前落到 `Hlc`，v1 没有独立的墙上时间类型。
-
-* 类型写错（比如 `"txet"`）加载即报错并列出可用类型；`any` 表示不检查。
-* Schema 没写 `construct` 时，自有字段按同名参数取，按类型校验，必填的缺了就报错；整数会被接受为 `float`。写方法返回的记录里少了某个字段，等于把它清空（`r.x = nil`）。
-
-本层已实现 `construct`、`extract`、Trait 写方法，以及投影的最小闭环 `from(Trait) → filter → map → index`。`merge`、`upgrade`、私有 `action` 的声明可以解析，但执行留给下一层；`extend` 在加载时明确报“未实现”，不做空操作。标准库 `std.lua` 是一个普通插件源码，随运行时发行，与第三方走同一条加载路径。
-
-### 11.2 投影与内存闭环（已落地的最小版本）
-
-投影的声明是同一个 Lua 文件里的一条流水线：
-
-```lua
-projection "vilinko.todo/open_by_due" {
-  from("std/Checkable@1")
-    :filter(function(t) return not t.Checkable.done end)
-    :map(function(t)
-      local due = t.Temporal and t.Temporal.due
-      local title = t.Titled and t.Titled.title or ""
-      return { due and due.physical_ms or 0, title },
-             { id = t.id, title = title, done = t.Checkable.done }
-    end)
-    :index()
-}
-```
-
-* 闭包参数 `t` 是**按能力分组**的视图：`t.Checkable`、`t.Titled`、`t.Temporal` 是短名，`t.id` 是实体引用。只看一条记录，`from` 已经把集合遍历交给 runtime。
-* `map` 返回两个值：key 元组和覆盖索引的 value；返回 nil 表示这一行不存在。v1 每个实体最多产出一行。
-* `filter` 为假或 nil 时跳过。key 只接受标量：null / bool / int / text / bytes / ref；浮点被拒绝；`time`/`Hlc` 暂用 `physical_ms` 参与排序。
-* 算子集目前只有 `filter` / `map` / `index`；`flat_map`、`group_by`、`join`、`from(Schema)` 都还没有。
-* 投影身份 = 所有已加载插件的定义合起来的哈希 + 投影名 + 源 Trait。任何一个插件变了，所有投影都换命名空间重建：别人新加的扩展 Impl 也会改变“谁具备这个能力”，只看自己插件的版本会留下幽灵行。
-
-`Engine` 把这一层接到 `synap-store`：
-
-* `Engine::open(volume, sources, node_id)`：发现并复用库里已有的 `sys/plugin` 块，只给新插件写块；然后加载插件、追平投影。
-* `Engine::create(schema, args)`：构造 payload → 追加创世块 → 追平投影。
-* `Engine::write(entity, trait, method, args)`：读当前 Head → 跑写方法 → 追加块 → 追平投影。
-* 追平用 store 的 `Snapshot::world` 拿前后两个头，算 `Put/Delete`，一次 `commit_round` 提交；不登记 `ProjectionDriver`，因为 Lua 状态不跨线程。
-* merge 还没落地。实体分叉时读写都取 `Hlc` 最大的那个 Head，并记一条问题（见 11.4），不报错。Tombstone 只读取时不投影，写入删除还没有。
-
-### 11.3 定义与解释器分离（已落地）
-
-为了以后能同时跑任意多个解释器，元数据和 Lua 状态已经拆开：
-
-* `Definitions`：trait/component/schema/impl/projection 的形状、实现表、字段归属与函数 id（`FnId`）。它不含 Lua 句柄，`Send + Sync`，可以在线程之间共享。
-* `Plugin`：源码 + 声明，仍是 `Send + Sync`；加载时只解析元数据，函数句柄立即丢弃。
-* `Interpreter`：一个插件在一个线程里的 Lua 状态 + `FnId -> RegistryKey`。`Lua` 是 `!Send`，所以解释器必须在将要使用它的线程里创建，永不搬运。
-* `Registry`：`Arc<Definitions>` + 每个插件一个 `Interpreter`，负责构造、extract、写方法与投影行。`Registry::from_shared(Arc<Definitions>)` 让多套解释器共用同一份定义；解释器本身仍各线程各建。
-
-执行单位已经是任务：
-
-```rust
-Task { plugin, function: FnId, args: Vec<CanonicalValue>, budget: Budget }
-TaskOutcome::{ Value(CanonicalValue), Preempted }
-```
-
-* 单次调用的指令预算由 `Budget` 指定；超限返回 `Preempted`，整个调用中止。纯函数没有副作用，调用方可以重试、拆小或报错。
-* **LuaJIT 不支持从 hook yield**；这里没有“挂起后恢复”。要可恢复的抢占只能换 Lua 5.4 / Luau，或者把任务拆到足够小。
-* `Pool` 已接：`Pool::new(Arc<Definitions>, n)` 让每个 worker 在自己的线程里 `Registry::from_shared`，`run_many` 分发泛型闭包并按提交顺序收结果；Lua 状态永不跨线程。
-* `Engine::open_with_workers` 把投影行计算放到 worker 池；主线程只读快照、解码、diff 和 `commit_round`。写入与构造仍在主线程，避免和投影提交抢同一套状态。
-* `table`、`string`、`math`、`bit` 已经被冻结（写入报 read-only），元表也锁上了（`__metatable = false`），`setmetatable` 绕不过去；`tostring` 不暴露地址。
-* 代价与边界：每个 worker 一套解释器（内存 × N）；插件升级/卸载需要重建 worker；`Task` 最多两个参数；worker 内的错误跨线程只保留文本。
-
-### 11.4 坏东西只坏它自己
-
-插件由 AI 快速改写，难免有一版写错，数据里也难免有一条插件读不懂。原则是：**库永远能打开**，出问题的那一部分被隔离并记下来，其余照常工作。
-
-* 插件源码加载失败、和别的插件冲突（同名声明、歧义 Impl），这个插件被停用，其余插件照常加载；先出现在库里的那个优先，标准库最先。
-* 某个实体的 `extract` 或投影闭包抛错，这一行不进投影，投影的其余部分照常建好。
-* 打开时发现插件源码和库里存的不一样，就当作升级写一个新版本块（§6.2），不当作冲突。
-* 这些情况都记成一条 `Issue { subject, message }`，同样的问题只记一次，最多留 1000 条。`describe` 会把它们一起带回去，AI 读到就知道该修哪个插件、哪条数据。
-
-值的形状也有上限：嵌套超过 64 层（解码时 128 层）、带环的表、块编码后面多出来的字节，都是错误而不是崩溃。
 
 ---
 
@@ -599,22 +618,16 @@ TaskOutcome::{ Value(CanonicalValue), Preempted }
 | 工具 | 作用 |
 | --- | --- |
 | `describe` | 有哪些 Schema、组件、Trait、方法签名、文档，以及各自的数量 |
-| `query` | 读一个已有投影，或提交一条只算一次的管道 |
+| `query` | 读一个已有投影，或提交一条只算一次的管道；出口是写入时返回变更集（§10.7） |
+| `apply` | 应用一份变更集，或按运行 id 撤销它 |
+| `jobs` | 领取、提交、放弃管线里等外面来做的待办项（§10.7） |
 | `get` / `history` | 读一个实体及其历史 |
 | `call` / `construct` | 调用 Trait 写方法，或构造新实体 |
-| `plugin` | 写入、试运行（§6.2）、激活插件 |
+| `plugin` | 安装一组定义：试运行（§6.2）、校验大版本（§6.1）、激活 |
 | `export` / `import` | 明文导出与按差异导入（§6.7） |
 
-AI 先 `describe`，再用通用的 `call` 调具体方法：工具数量不变，能力随插件增长。
+AI 先 `describe`，再用通用的 `call` 调具体方法：工具数量不变，能力随插件增长。它看到的不是一堆 Markdown，而是"这里有 214 个 Checkable，37 个未完成，每个都可以 `set_done`，其中 12 个被这篇周报引用"。第一阶段先用这组工具跑起来，在使用中再看 `describe` 还缺哪些信息。
 
-第一版已经接上 `describe`、`get`、`query`、`construct`、`call`、`plugin`（008 的 `/mcp`）：
-
-* `describe` 除了定义和数量，还带回 11.4 的问题列表，以及一份写插件的简短说明。这份说明本身就是一个能加载的插件，有测试保证它和真实语法一致，AI 照着写不会学到过时的写法。
-* `get` 带回平坦字段、每个能力的当前值和最近的版本历史，所以不单列 `history`。
-* `query` 目前只读已有投影；只算一次的临时管道还没做。
-* `plugin` 默认只试运行：和现有插件一起加载，再用新定义重读这个插件名下的已有实体，报告读不出来的那些。加上 `install` 才写进 `plugins/`（同 id 的文件就地覆盖）并重开库，投影随后重建。
-* `export` / `import` 目前是离线命令（`synap-node export` / `import`），节点运行时库被锁住；做成工具留到以后。
-
-它看到的不是一堆 Markdown，而是"这里有 214 个 Checkable，37 个未完成，每个都可以 `set_done`，其中 12 个被这篇周报引用"。第一阶段先用这组工具跑起来，在使用中再看 `describe` 还缺哪些信息。
+用这组工具的有三种调用方，看到的完全一样：宿主内置的 AI 面板经 FFI 调用（见 003 第八节），外部 agent 经节点的 MCP 调用，脚本经 HTTP 调用。内置的 AI 没有任何特权。Python 这类外部计算也只是又一个客户端：可以自己读投影、写回来，也可以经 `jobs` 领管线里的一步，只做那一步的计算（§10.7）。无论哪种，它都不进沙箱，Synap 也从不主动调用它。
 
 对人而言，"一池数据"的感觉取决于宿主和视图的设计（见 003、007）；对 AI 而言，这一点由类型系统直接保证。
