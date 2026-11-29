@@ -4,6 +4,8 @@
 use serde_json::Value;
 use synap_tools::{QueryArgs, ToolHost};
 
+use super::rows_of;
+
 const SCHEMA: &str = "course/grade@1";
 const PROJECTION: &str = "course/failing";
 
@@ -35,16 +37,6 @@ pub async fn check(host: &dyn ToolHost) -> Result<Vec<String>, String> {
     Ok(evaluate(&describe, rows.as_deref()))
 }
 
-fn rows_of(value: Value) -> Vec<Value> {
-    match value {
-        Value::Array(rows) => rows,
-        Value::Object(mut object) => object
-            .remove("rows")
-            .and_then(|rows| rows.as_array().cloned())
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
-}
 
 fn evaluate(describe: &Value, rows: Option<&[Value]>) -> Vec<String> {
     let mut failed = Vec::new();
