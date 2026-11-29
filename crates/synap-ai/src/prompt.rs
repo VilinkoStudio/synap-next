@@ -1,26 +1,22 @@
 //! System prompt assembly.
 //!
-//! The prompt is derived from `describe` instead of hard-coding schemas: the
-//! definitions are the contract, and they change as plugins are installed.
+//! The prompt does **not** embed `describe`. Definitions change, the prompt
+//! should not be a second stale copy, and the evaluation wants to measure
+//! whether `describe` alone is enough. The model is told to call it first.
 
-use serde_json::Value;
-
-/// Build the default system prompt from a `describe` result and an optional
-/// host-specific instruction block.
-pub fn system_prompt(describe: &Value, extra: Option<&str>) -> String {
-    let definitions = serde_json::to_string(describe)
-        .unwrap_or_else(|_| "{\"error\":\"unserializable\"}".to_owned());
-    let mut prompt = String::new();
-    prompt.push_str(
+/// Build the default system prompt, with optional host instructions.
+pub fn system_prompt(extra: Option<&str>) -> String {
+    let mut prompt = String::from(
         "You are Synap's assistant. Synap is a local-first structured store: entities have \
-         schemas, capabilities (traits) and projections. You act only through the tools provided; \
-         never invent entity ids, schema names or field names.\n\n\
+         schemas, capabilities (traits) and projections. You act only through the tools \
+         provided; never invent entity ids, schema names or field names.\n\n\
          Work in this order: call `describe` to learn the current schemas, constructor \
          arguments, traits and projections; call `query` to read rows; call `construct` to \
          create an entity and `call` to change one. `plugin` checks or installs Lua definitions \
          and may migrate existing entities. Tool errors are actionable: read them and adjust \
          rather than retrying unchanged.\n\n\
          Rules:\n\
+         - Definitions come from `describe`, not from memory. Call it before assuming a schema.\n\
          - Prefer the smallest number of writes. One entity per construct.\n\
          - After creating or changing entities, read the relevant projection back to verify.\n\
          - Do not fabricate counts or row contents; query them.\n\
@@ -32,9 +28,6 @@ pub fn system_prompt(describe: &Value, extra: Option<&str>) -> String {
         prompt.push_str(extra);
         prompt.push('\n');
     }
-    prompt.push_str("\n## Current vault\n\n```json\n");
-    prompt.push_str(&definitions);
-    prompt.push_str("\n```\n");
     prompt
 }
 
@@ -43,11 +36,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_carries_the_describe_payload() {
-        let describe = serde_json::json!({"schemas": [{"id": "mem/note@1"}]});
-        let prompt = system_prompt(&describe, Some("be terse"));
-        assert!(prompt.contains("Current vault"));
-        assert!(prompt.contains("mem/note@1"));
+    fn prompt_points_at_describe_instead_of_embedding_it() {
+        let prompt = system_prompt(Some("be terse"));
+        assert!(prompt.contains("call `describe`"));
         assert!(prompt.contains("be terse"));
+        assert!(!prompt.contains("Current vault"));
     }
 }

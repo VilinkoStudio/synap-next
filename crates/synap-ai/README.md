@@ -46,7 +46,11 @@ cargo run -p synap-agent -- \
   --trace runs/grades-basic.jsonl
 ```
 
-`--prompt` 省掉时从 stdin 读；系统提示省掉时由 `describe` 现场生成。
+`--prompt` 省掉时从 stdin 读。系统提示默认**不嵌入 `describe`**：只给规则，要求模型
+先自己调 `describe`。这样提示词不随插件变旧，评测量的也是"describe 够不够用"。
+
+超时：`--model-timeout-s`（默认 120）与 `--tool-timeout-s`（默认 300）。模型超时会以
+失败的 `AgentRun` 结束；工具超时按一次普通工具失败回到模型。
 
 ## 一次运行的事件
 
@@ -58,13 +62,17 @@ cargo run -p synap-agent -- \
 {"type":"tool_result","id":"call_1","name":"describe","ok":true,"output":"…"}
 {"type":"text","text":"…"}
 {"type":"done","text":"…","turns":2,"tool_calls":1,"input_tokens":…,"output_tokens":…}
+{"type":"error","message":"…","turns":…,"tool_calls":…,"input_tokens":…,"output_tokens":…}
 ```
 
-评测 harness 把它和节点的调用轨迹合起来算指标（docs/009）。
+失败也带 `turns / tool_calls / tokens`，所以评测能统计失败的运行。`run_with_events`
+总是返回 `AgentRun { outcome, error }`，不再在失败时丢掉指标。
 
 ## 还没做
 
 * 宿主的 FFI 接入与 AI 面板（`synap-bridge` 里加 `ai_*` 流式接口）。
+* `synap-http` 的 MCP 还没有改用 `synap-tools` 的工具目录；等分支变基到带
+  `/v1/describe`、`/v1/entities/{id}`、`rows --key` 的节点改动后统一。
 * 变更集：`apply` / 撤销 / 审阅；现在 agent 直接调用 `call` / `construct`。
 * `:ask` 与 `jobs.claim/submit/fail`。
 * 节点侧 `--trace`（与用哪个 agent 无关的调用指标）。

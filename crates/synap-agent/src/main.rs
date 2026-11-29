@@ -6,10 +6,11 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use clap::Parser;
-use synap_ai::{agent::AgentEvent, system_prompt, Agent, AgentConfig, HttpToolHost, RigModel};
+use synap_ai::{agent::AgentEvent, trace::Trace, Agent, AgentConfig, HttpToolHost, RigModel};
 use synap_tools::ToolHost;
 use tokio::sync::mpsc;
 
@@ -28,7 +29,7 @@ struct Cli {
     /// API key. Prefer `SYNAP_AI_API_KEY` or `OPENAI_API_KEY`.
     #[arg(long, env = "SYNAP_AI_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
-    /// System prompt file. Defaults to one built from `describe`.
+    /// System prompt file. Defaults to the built-in one.
     #[arg(long)]
     system_prompt_file: Option<PathBuf>,
     /// The task for this run. Reads stdin when omitted.
@@ -40,6 +41,12 @@ struct Cli {
     /// Maximum tool calls.
     #[arg(long, default_value_t = 64)]
     max_tool_calls: usize,
+    /// Deadline for one model turn, in seconds.
+    #[arg(long, default_value_t = 120)]
+    model_timeout_s: u64,
+    /// Deadline for one tool call, in seconds.
+    #[arg(long, default_value_t = 300)]
+    tool_timeout_s: u64,
     /// Sampling temperature.
     #[arg(long)]
     temperature: Option<f64>,
@@ -57,36 +64,30 @@ struct Cli {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let host = HttpToolHost::new(cli.url.clone()).map_err(|error| anyhow!(error))?;
-    let describe = host.describe().await.map_err(|error| {
-        anyhow!(
-            "cannot describe the vault at {}: {}",
-            cli.url,
-            error.message
-        )
-    })?;
+    let host = HttpToolHost::with_timeout(
+        cli.url.clone(),
+        Duration::from_secs(cli.tool_timeout_s.max(1)),
+    )
+    .map_err(|error| anyhow!(error))?;
+
     if cli.check {
-        let schemas = describe
-            .get("schemas")
-            .and_then(|value| value.as_array())
-            .map(Vec::len)
-            .unwrap_or(0);
-        let projections = describe
-            .get("projections")
-            .and_then(|value| value.as_array())
-            .map(Vec::len)
-            .unwrap_or(0);
-        let issues = describe
-            .get("issues")
-            .and_then(|value| value.as_array())
-            .map(Vec::len)
-            .unwrap_or(0);
+        let describe = host.describe().await.map_err(|error| {
+            anyhow!(
+                "cannot describe the vault at {}: {}",
+                cli.url,
+                error.message
+            )
+        })?;
+        let schemas = count(&describe, "schemas");
+        let projections = count(&describe, "projections");
+        let issues = count(&describe, "issues");
         println!(
             "{}: {schemas} schemas, {projections} projections, {issues} issues",
             cli.url
         );
         return Ok(());
     }
+
     let model_id = cli
         .model
         .clone()
@@ -108,11 +109,10 @@ async fn main() -> anyhow::Result<()> {
             text
         }
     };
-
     let system_prompt = match &cli.system_prompt_file {
         Some(path) => std::fs::read_to_string(path)
             .with_context(|| format!("read system prompt {}", path.display()))?,
-        None => system_prompt(&describe, None),
+        None => synap_ai::system_prompt(None),
     };
 
     let model = Arc::new(RigModel::openai_compatible(
@@ -129,26 +129,45 @@ async fn main() -> anyhow::Result<()> {
             max_tool_calls: cli.max_tool_calls,
             max_tool_output_bytes: 32 * 1024,
             temperature: cli.temperature,
+            model_timeout: Duration::from_secs(cli.model_timeout_s.max(1)),
+            tool_timeout: Duration::from_secs(cli.tool_timeout_s.max(1)),
         },
     );
 
     let (events_tx, mut events_rx) = mpsc::channel(64);
-    let trace = cli.trace.clone();
+    let mut trace = match &cli.trace {
+        Some(path) => Some(
+            Trace::create(path)
+                .await
+                .with_context(|| format!("open trace {}", path.display()))?,
+        ),
+        None => None,
+    };
     let quiet = cli.quiet;
     let printer = tokio::spawn(async move {
+        let mut trace_failed = false;
         while let Some(event) = events_rx.recv().await {
-            if let Some(path) = &trace {
-                let _ = synap_ai::trace::append(path, &event).await;
+            if let Some(trace) = trace.as_mut() {
+                if let Err(error) = trace.event(&event).await {
+                    if !trace_failed {
+                        eprintln!("trace write failed: {error}");
+                        trace_failed = true;
+                    }
+                }
             }
             if quiet {
                 continue;
             }
             match &event {
                 AgentEvent::Text { text } => println!("{text}"),
-                AgentEvent::ToolCall { name, arguments, .. } => {
+                AgentEvent::ToolCall {
+                    name, arguments, ..
+                } => {
                     eprintln!("→ {name} {}", compact(arguments));
                 }
-                AgentEvent::ToolResult { name, ok, output, .. } => {
+                AgentEvent::ToolResult {
+                    name, ok, output, ..
+                } => {
                     eprintln!(
                         "← {name} {} ({} bytes)",
                         if *ok { "ok" } else { "error" },
@@ -164,18 +183,43 @@ async fn main() -> anyhow::Result<()> {
                 } => eprintln!(
                     "done: {turns} turns, {tool_calls} tool calls, {input_tokens}+{output_tokens} tokens"
                 ),
-                AgentEvent::Turn { .. } | AgentEvent::Error { .. } => {}
+                AgentEvent::Error {
+                    message,
+                    turns,
+                    tool_calls,
+                    input_tokens,
+                    output_tokens,
+                } => eprintln!(
+                    "failed: {message} ({turns} turns, {tool_calls} tool calls, {input_tokens}+{output_tokens} tokens)"
+                ),
+                AgentEvent::Turn { .. } => {}
             }
         }
     });
 
-    let result = agent.run_with_events(prompt, Some(events_tx)).await;
+    let report = agent.run_with_events(prompt, Some(events_tx)).await;
     let _ = printer.await;
-    let outcome = result.map_err(|error| anyhow!(error.to_string()))?;
-    if !quiet {
-        eprintln!("final: {} chars", outcome.text.len());
+    if !cli.quiet {
+        eprintln!(
+            "run: {} turns, {} tool calls, {}+{} tokens",
+            report.outcome.turns,
+            report.outcome.tool_calls,
+            report.outcome.usage.input_tokens,
+            report.outcome.usage.output_tokens
+        );
     }
-    Ok(())
+    match report.error {
+        Some(error) => Err(anyhow!(error.to_string())),
+        None => Ok(()),
+    }
+}
+
+fn count(describe: &serde_json::Value, key: &str) -> usize {
+    describe
+        .get(key)
+        .and_then(|value| value.as_array())
+        .map(Vec::len)
+        .unwrap_or(0)
 }
 
 fn compact(value: &serde_json::Value) -> String {

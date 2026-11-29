@@ -5,18 +5,19 @@
 //! review, auto-apply thresholds and credentials belong to the host.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use synap_tools::{specs, ToolHost, ToolSpec};
 use tokio::sync::mpsc;
 
 use crate::error::AiError;
-use crate::model::{ChatMessage, ChatModel, ModelReply, ModelRequest, Usage};
+use crate::model::{ChatMessage, ChatModel, ModelRequest, Usage};
 
 /// Limits and prompt for one run.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    /// System prompt, usually built from `describe` plus host instructions.
+    /// System prompt, usually built by [`crate::prompt::system_prompt`].
     pub system_prompt: String,
     /// Maximum model turns before the run is stopped.
     pub max_turns: usize,
@@ -26,6 +27,10 @@ pub struct AgentConfig {
     pub max_tool_output_bytes: usize,
     /// Sampling temperature.
     pub temperature: Option<f64>,
+    /// Deadline for one model turn.
+    pub model_timeout: Duration,
+    /// Deadline for one tool call.
+    pub tool_timeout: Duration,
 }
 
 impl Default for AgentConfig {
@@ -36,6 +41,8 @@ impl Default for AgentConfig {
             max_tool_calls: 64,
             max_tool_output_bytes: 32 * 1024,
             temperature: None,
+            model_timeout: Duration::from_secs(120),
+            tool_timeout: Duration::from_secs(300),
         }
     }
 }
@@ -87,17 +94,44 @@ pub enum AgentEvent {
         /// Completion tokens.
         output_tokens: u64,
     },
-    /// The run failed.
+    /// The run failed after this many turns and calls.
     Error {
         /// Why.
         message: String,
+        /// Turns attempted.
+        turns: usize,
+        /// Tool calls used.
+        tool_calls: usize,
+        /// Prompt tokens.
+        input_tokens: u64,
+        /// Completion tokens.
+        output_tokens: u64,
     },
+}
+
+/// Result of one run, successful or not.
+#[derive(Debug, Clone)]
+pub struct AgentRun {
+    /// What the run did. Valid on failure too, so metrics survive.
+    pub outcome: AgentOutcome,
+    /// `None` when the model finished; the failure otherwise.
+    pub error: Option<AiError>,
+}
+
+impl AgentRun {
+    /// Convert to the usual `Result`, dropping the partial outcome.
+    pub fn into_result(self) -> Result<AgentOutcome, AiError> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.outcome),
+        }
+    }
 }
 
 /// Result of a completed run.
 #[derive(Debug, Clone)]
 pub struct AgentOutcome {
-    /// Final visible text.
+    /// Final visible text (possibly partial when the run failed).
     pub text: String,
     /// Turns used.
     pub turns: usize,
@@ -130,47 +164,72 @@ impl Agent {
     }
 
     /// Run a prompt to completion, emitting events as they happen.
+    ///
+    /// Always returns an [`AgentRun`]: failures still carry turns, tool calls
+    /// and token usage, and an `Error` event is emitted before returning.
     pub async fn run_with_events(
         &self,
         prompt: impl Into<String>,
         events: Option<mpsc::Sender<AgentEvent>>,
-    ) -> Result<AgentOutcome, AiError> {
+    ) -> AgentRun {
         let mut messages = vec![
             ChatMessage::system(self.config.system_prompt.clone()),
             ChatMessage::user(prompt),
         ];
         let mut usage = Usage::default();
         let mut tool_calls = 0usize;
+        let mut text = String::new();
 
         for turn in 1..=self.config.max_turns {
             emit(&events, AgentEvent::Turn { turn }).await;
-            let reply = match self
-                .model
-                .complete(ModelRequest {
+            let completion = tokio::time::timeout(
+                self.config.model_timeout,
+                self.model.complete(ModelRequest {
                     messages: messages.clone(),
                     tools: self.tools(),
                     temperature: self.config.temperature,
-                })
-                .await
-            {
-                Ok(reply) => reply,
-                Err(error) => {
-                    let error = AiError::Model(error.to_string());
-                    emit(
+                }),
+            )
+            .await;
+            let reply = match completion {
+                Err(_) => {
+                    return fail(
                         &events,
-                        AgentEvent::Error {
-                            message: error.to_string(),
-                        },
+                        text,
+                        turn,
+                        tool_calls,
+                        usage,
+                        AiError::Model(format!(
+                            "timed out after {}s",
+                            self.config.model_timeout.as_secs()
+                        )),
                     )
                     .await;
-                    return Err(error);
                 }
+                Ok(Err(error)) => {
+                    return fail(
+                        &events,
+                        text,
+                        turn,
+                        tool_calls,
+                        usage,
+                        AiError::Model(error.to_string()),
+                    )
+                    .await;
+                }
+                Ok(Ok(reply)) => reply,
             };
             usage.add(reply.usage);
-            self.record_reply(&mut messages, &reply, &events).await;
+            if let Some(reply_text) = &reply.text {
+                text = reply_text.clone();
+                emit(&events, AgentEvent::Text { text: text.clone() }).await;
+            }
+            messages.push(ChatMessage::Assistant {
+                content: reply.text.clone(),
+                tool_calls: reply.tool_calls.clone(),
+            });
 
             if reply.tool_calls.is_empty() {
-                let text = reply.text.unwrap_or_default();
                 emit(
                     &events,
                     AgentEvent::Done {
@@ -182,29 +241,32 @@ impl Agent {
                     },
                 )
                 .await;
-                return Ok(AgentOutcome {
-                    text,
-                    turns: turn,
-                    tool_calls,
-                    usage,
-                });
+                return AgentRun {
+                    outcome: AgentOutcome {
+                        text,
+                        turns: turn,
+                        tool_calls,
+                        usage,
+                    },
+                    error: None,
+                };
             }
 
             for call in reply.tool_calls {
                 tool_calls += 1;
                 if tool_calls > self.config.max_tool_calls {
-                    let error = AiError::Stopped(format!(
-                        "tool call budget ({}) exhausted",
-                        self.config.max_tool_calls
-                    ));
-                    emit(
+                    return fail(
                         &events,
-                        AgentEvent::Error {
-                            message: error.to_string(),
-                        },
+                        text,
+                        turn,
+                        tool_calls,
+                        usage,
+                        AiError::Stopped(format!(
+                            "tool call budget ({}) exhausted",
+                            self.config.max_tool_calls
+                        )),
                     )
                     .await;
-                    return Err(error);
                 }
                 emit(
                     &events,
@@ -215,17 +277,30 @@ impl Agent {
                     },
                 )
                 .await;
-                let (content, ok) = match self.host.dispatch(&call.name, call.arguments).await {
-                    Ok(value) => (
+                let dispatched = tokio::time::timeout(
+                    self.config.tool_timeout,
+                    self.host.dispatch(&call.name, call.arguments),
+                )
+                .await;
+                let (content, ok) = match dispatched {
+                    Err(_) => (
+                        format!(
+                            "tool `{}` timed out after {}s",
+                            call.name,
+                            self.config.tool_timeout.as_secs()
+                        ),
+                        false,
+                    ),
+                    Ok(Err(error)) => (
+                        truncate(&error.message, self.config.max_tool_output_bytes),
+                        false,
+                    ),
+                    Ok(Ok(value)) => (
                         truncate(
                             &synap_tools::value_preview(&value),
                             self.config.max_tool_output_bytes,
                         ),
                         true,
-                    ),
-                    Err(error) => (
-                        truncate(&error.message, self.config.max_tool_output_bytes),
-                        false,
                     ),
                 };
                 emit(
@@ -247,35 +322,50 @@ impl Agent {
             }
         }
 
-        let error = AiError::Stopped(format!("turn budget ({}) exhausted", self.config.max_turns));
-        emit(
+        fail(
             &events,
-            AgentEvent::Error {
-                message: error.to_string(),
-            },
+            text,
+            self.config.max_turns,
+            tool_calls,
+            usage,
+            AiError::Stopped(format!("turn budget ({}) exhausted", self.config.max_turns)),
         )
-        .await;
-        Err(error)
+        .await
     }
 
     /// Run without an event stream.
     pub async fn run(&self, prompt: impl Into<String>) -> Result<AgentOutcome, AiError> {
-        self.run_with_events(prompt, None).await
+        self.run_with_events(prompt, None).await.into_result()
     }
+}
 
-    async fn record_reply(
-        &self,
-        messages: &mut Vec<ChatMessage>,
-        reply: &ModelReply,
-        events: &Option<mpsc::Sender<AgentEvent>>,
-    ) {
-        if let Some(text) = &reply.text {
-            emit(events, AgentEvent::Text { text: text.clone() }).await;
-        }
-        messages.push(ChatMessage::Assistant {
-            content: reply.text.clone(),
-            tool_calls: reply.tool_calls.clone(),
-        });
+async fn fail(
+    events: &Option<mpsc::Sender<AgentEvent>>,
+    text: String,
+    turns: usize,
+    tool_calls: usize,
+    usage: Usage,
+    error: AiError,
+) -> AgentRun {
+    emit(
+        events,
+        AgentEvent::Error {
+            message: error.to_string(),
+            turns,
+            tool_calls,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+        },
+    )
+    .await;
+    AgentRun {
+        outcome: AgentOutcome {
+            text,
+            turns,
+            tool_calls,
+            usage,
+        },
+        error: Some(error),
     }
 }
 
@@ -299,6 +389,7 @@ fn truncate(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ModelReply;
     use async_trait::async_trait;
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -307,6 +398,17 @@ mod tests {
     struct Scripted {
         replies: Mutex<VecDeque<ModelReply>>,
         requests: Mutex<Vec<ModelRequest>>,
+        delay: Duration,
+    }
+
+    impl Scripted {
+        fn new(replies: Vec<ModelReply>) -> Self {
+            Self {
+                replies: Mutex::new(VecDeque::from(replies)),
+                requests: Mutex::new(Vec::new()),
+                delay: Duration::ZERO,
+            }
+        }
     }
 
     #[async_trait]
@@ -315,6 +417,9 @@ mod tests {
             &self,
             request: ModelRequest,
         ) -> Result<ModelReply, crate::model::ModelError> {
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
             self.requests.lock().unwrap().push(request);
             Ok(self
                 .replies
@@ -374,23 +479,20 @@ mod tests {
         }
     }
 
+    fn reply(text: Option<&str>, tool_calls: Vec<crate::model::ModelToolCall>) -> ModelReply {
+        ModelReply {
+            text: text.map(str::to_owned),
+            tool_calls,
+            usage: Usage::default(),
+        }
+    }
+
     #[tokio::test]
     async fn runs_tool_calls_until_the_model_stops() {
-        let model = Arc::new(Scripted {
-            replies: Mutex::new(VecDeque::from(vec![
-                ModelReply {
-                    text: None,
-                    tool_calls: vec![call("1", "describe", serde_json::json!({}))],
-                    usage: Usage::default(),
-                },
-                ModelReply {
-                    text: Some("done".to_owned()),
-                    tool_calls: Vec::new(),
-                    usage: Usage::default(),
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let model = Arc::new(Scripted::new(vec![
+            reply(None, vec![call("1", "describe", serde_json::json!({}))]),
+            reply(Some("done"), Vec::new()),
+        ]));
         let host = Arc::new(Host::default());
         let agent = Agent::new(model.clone(), host.clone(), AgentConfig::default());
         let outcome = agent.run("hello").await.expect("run");
@@ -412,21 +514,13 @@ mod tests {
 
     #[tokio::test]
     async fn tool_errors_go_back_to_the_model_instead_of_aborting() {
-        let model = Arc::new(Scripted {
-            replies: Mutex::new(VecDeque::from(vec![
-                ModelReply {
-                    text: None,
-                    tool_calls: vec![call("1", "query", serde_json::json!({"projection": "x"}))],
-                    usage: Usage::default(),
-                },
-                ModelReply {
-                    text: Some("recovered".to_owned()),
-                    tool_calls: Vec::new(),
-                    usage: Usage::default(),
-                },
-            ])),
-            requests: Mutex::new(Vec::new()),
-        });
+        let model = Arc::new(Scripted::new(vec![
+            reply(
+                None,
+                vec![call("1", "query", serde_json::json!({"projection": "x"}))],
+            ),
+            reply(Some("recovered"), Vec::new()),
+        ]));
         let agent = Agent::new(
             model.clone(),
             Arc::new(Host::default()),
@@ -439,6 +533,114 @@ mod tests {
             requests[1].messages.last(),
             Some(ChatMessage::Tool { is_error: true, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn invalid_json_arguments_are_reported_verbatim() {
+        let model = Arc::new(Scripted::new(vec![
+            reply(
+                None,
+                vec![call(
+                    "1",
+                    "query",
+                    serde_json::Value::String("{bad".to_owned()),
+                )],
+            ),
+            reply(Some("fixed"), Vec::new()),
+        ]));
+        let agent = Agent::new(
+            model.clone(),
+            Arc::new(Host::default()),
+            AgentConfig::default(),
+        );
+        let outcome = agent.run("hello").await.expect("run");
+        assert_eq!(outcome.text, "fixed");
+        let requests = model.requests.lock().unwrap();
+        match requests[1].messages.last() {
+            Some(ChatMessage::Tool {
+                content, is_error, ..
+            }) => {
+                assert!(is_error);
+                assert!(content.contains("not valid JSON"), "{content}");
+                assert!(content.contains("{bad"), "{content}");
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn no_arg_tools_reject_arguments() {
+        let model = Arc::new(Scripted::new(vec![
+            reply(None, vec![call("1", "status", serde_json::json!({"x": 1}))]),
+            reply(Some("fixed"), Vec::new()),
+        ]));
+        let agent = Agent::new(
+            model.clone(),
+            Arc::new(Host::default()),
+            AgentConfig::default(),
+        );
+        let outcome = agent.run("hello").await.expect("run");
+        assert_eq!(outcome.text, "fixed");
+        let requests = model.requests.lock().unwrap();
+        match requests[1].messages.last() {
+            Some(ChatMessage::Tool {
+                content, is_error, ..
+            }) => {
+                assert!(is_error);
+                assert!(content.contains("takes no arguments"), "{content}");
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_runs_keep_their_metrics() {
+        let model = Arc::new(Scripted::new(vec![reply(
+            None,
+            vec![call("1", "describe", serde_json::json!({}))],
+        )]));
+        let agent = Agent::new(
+            model,
+            Arc::new(Host::default()),
+            AgentConfig {
+                max_turns: 1,
+                ..AgentConfig::default()
+            },
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let report = agent.run_with_events("hello", Some(tx)).await;
+        assert!(report.error.is_some());
+        assert_eq!(report.outcome.turns, 1);
+        assert_eq!(report.outcome.tool_calls, 1);
+        let mut saw_error = false;
+        while let Some(event) = rx.recv().await {
+            if let AgentEvent::Error {
+                tool_calls, turns, ..
+            } = event
+            {
+                assert_eq!(turns, 1);
+                assert_eq!(tool_calls, 1);
+                saw_error = true;
+            }
+        }
+        assert!(saw_error, "failure must be in the trace");
+    }
+
+    #[tokio::test]
+    async fn a_hung_model_times_out_as_a_failed_run() {
+        let mut model = Scripted::new(vec![reply(Some("late"), Vec::new())]);
+        model.delay = Duration::from_millis(50);
+        let agent = Agent::new(
+            Arc::new(model),
+            Arc::new(Host::default()),
+            AgentConfig {
+                model_timeout: Duration::from_millis(5),
+                ..AgentConfig::default()
+            },
+        );
+        let report = agent.run_with_events("hello", None).await;
+        assert!(report.error.is_some());
+        assert_eq!(report.outcome.turns, 1);
     }
 
     #[test]

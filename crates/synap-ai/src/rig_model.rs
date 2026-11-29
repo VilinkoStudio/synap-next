@@ -52,6 +52,8 @@ impl RigModel {
 #[async_trait]
 impl ChatModel for RigModel {
     async fn complete(&self, request: ModelRequest) -> Result<ModelReply, ModelError> {
+        // `new` seeds one user message; the whole conversation replaces it
+        // before the request is sent.
         let mut rig_request = CompletionRequest::new("synap");
         rig_request.chat_history = request
             .messages

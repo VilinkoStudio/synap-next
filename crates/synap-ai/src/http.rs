@@ -2,6 +2,8 @@
 //! `synap-agent` and the evaluation harness; the host's AI panel uses an
 //! in-process implementation of the same trait.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use reqwest::Url;
 use serde_json::Value;
@@ -17,13 +19,38 @@ pub struct HttpToolHost {
 impl HttpToolHost {
     /// Point at a running node, e.g. `http://127.0.0.1:8790`.
     pub fn new(base: impl Into<String>) -> Result<Self, ToolError> {
+        Self::with_timeout(base, Duration::from_secs(300))
+    }
+
+    /// Same, with a per-request deadline. The agent wraps every call in its
+    /// own timeout too; this bounds a host used directly.
+    pub fn with_timeout(base: impl Into<String>, timeout: Duration) -> Result<Self, ToolError> {
         let base = base.into();
         let parsed = Url::parse(&base)
             .map_err(|error| ToolError::new(format!("node url `{base}` is invalid: {error}")))?;
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|error| ToolError::new(format!("cannot build http client: {error}")))?;
         Ok(Self {
             base: parsed.as_str().trim_end_matches('/').to_owned(),
-            client: reqwest::Client::new(),
+            client,
         })
+    }
+
+    fn entity_url(&self, entity: &str, suffix: Option<&str>) -> Result<Url, ToolError> {
+        let mut url = Url::parse(&format!("{}/v1/entities", self.base))
+            .map_err(|error| ToolError::new(error.to_string()))?;
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| ToolError::new("node url cannot take path segments"))?;
+            segments.push(entity);
+            if let Some(suffix) = suffix {
+                segments.push(suffix);
+            }
+        }
+        Ok(url)
     }
 
     async fn get_json(&self, path: &str) -> Result<Value, ToolError> {
@@ -112,8 +139,15 @@ impl ToolHost for HttpToolHost {
             "method": args.method,
             "args": args.args,
         });
-        self.post_json(&format!("/v1/entities/{}/calls", args.entity), &body)
+        let url = self.entity_url(&args.entity, Some("calls"))?;
+        let response = self
+            .client
+            .post(url)
+            .json(&body)
+            .send()
             .await
+            .map_err(|error| ToolError::new(format!("cannot reach node: {error}")))?;
+        self.decode(response).await
     }
 
     async fn plugin(&self, args: PluginArgs) -> Result<Value, ToolError> {
