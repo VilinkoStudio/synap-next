@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
 use axum::http::StatusCode;
-use synap_core::{CanonicalValue, EntityId, TraitId};
+use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar, TraitId};
 use synap_http::{Library, LibraryError, VaultFacts};
 use synap_runtime::{Engine, VersionedName, STDLIB};
 use synap_store::{KeyWindow, ScanDir, Volume};
@@ -40,6 +40,7 @@ enum Job {
     },
     Rows {
         projection: String,
+        key: Option<Vec<KeyScalar>>,
         limit: usize,
         reply: mpsc::Sender<Result<Vec<serde_json::Value>, LibraryError>>,
     },
@@ -157,10 +158,11 @@ fn engine_thread(mut engine: Engine, rx: mpsc::Receiver<Job>, data_dir: &Path) {
             }
             Job::Rows {
                 projection,
+                key,
                 limit,
                 reply,
             } => {
-                let _ = reply.send(read_rows(&engine, &projection, limit));
+                let _ = reply.send(read_rows(&engine, &projection, key.as_deref(), limit));
             }
             Job::Describe(reply) => {
                 let _ = reply.send(engine.describe().map_err(engine_error));
@@ -192,6 +194,7 @@ fn engine_thread(mut engine: Engine, rx: mpsc::Receiver<Job>, data_dir: &Path) {
                     Ok(reopened) => {
                         engine = reopened;
                         report["installed"] = serde_json::json!(true);
+                        report["migration"] = engine.migration().clone();
                         let issues: Vec<_> = engine
                             .issues()
                             .into_iter()
@@ -295,6 +298,7 @@ fn call_entity(
 fn read_rows(
     engine: &Engine,
     projection: &str,
+    key: Option<&[KeyScalar]>,
     limit: usize,
 ) -> Result<Vec<serde_json::Value>, LibraryError> {
     let namespace = engine
@@ -303,11 +307,21 @@ fn read_rows(
             status: StatusCode::NOT_FOUND,
             message: format!("projection `{projection}` is unknown"),
         })?;
+    // 前缀是 `range` 的窗口；没有前缀就顺着整条索引走。
+    let window = match key {
+        Some(key) => KeyWindow::Prefix(
+            key.iter()
+                .cloned()
+                .map(KeyComponent::asc)
+                .collect::<Vec<_>>(),
+        ),
+        None => KeyWindow::All,
+    };
     let page = engine
         .volume()
         .snapshot()
         .and_then(|snapshot| {
-            snapshot.projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, limit)
+            snapshot.projection_range(&namespace, &window, ScanDir::Forward, None, limit)
         })
         .map_err(|err| LibraryError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -324,6 +338,40 @@ fn read_rows(
                 })
         })
         .collect()
+}
+
+/// 把 `["fact", -1800000000000]` 变成排序键前缀的标量。
+fn key_scalars(value: serde_json::Value) -> Result<Vec<KeyScalar>, LibraryError> {
+    let bad = |message: &str| LibraryError {
+        status: StatusCode::BAD_REQUEST,
+        message: message.to_owned(),
+    };
+    let serde_json::Value::Array(items) = value else {
+        return Err(bad("key must be a JSON array of scalars"));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.into_iter().enumerate() {
+        let scalar = match item {
+            serde_json::Value::Null => KeyScalar::Null,
+            serde_json::Value::Bool(value) => KeyScalar::Bool(value),
+            serde_json::Value::Number(value) => match value.as_i64() {
+                Some(value) => KeyScalar::Int(value),
+                None => return Err(bad(&format!("key[{index}] must be an integer"))),
+            },
+            serde_json::Value::String(value) => KeyScalar::Text(value),
+            serde_json::Value::Object(mut map) => {
+                let Some(serde_json::Value::String(entity)) = map.remove("ref") else {
+                    return Err(bad(&format!(
+                        "key[{index}] must be a scalar or {{\"ref\": \"<uuid>\"}}"
+                    )));
+                };
+                KeyScalar::Ref(parse_entity(&entity)?)
+            }
+            _ => return Err(bad(&format!("key[{index}] must be a scalar"))),
+        };
+        out.push(scalar);
+    }
+    Ok(out)
 }
 
 impl VaultFacts for EngineLibrary {
@@ -419,11 +467,18 @@ impl Library for EngineLibrary {
         )
     }
 
-    fn rows(&self, projection: &str, limit: usize) -> Result<Vec<serde_json::Value>, LibraryError> {
+    fn rows(
+        &self,
+        projection: &str,
+        key: Option<serde_json::Value>,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, LibraryError> {
+        let key = key.map(key_scalars).transpose()?;
         let (reply, rx) = mpsc::channel();
         self.ask(
             Job::Rows {
                 projection: projection.to_owned(),
+                key,
                 limit,
                 reply,
             },
@@ -623,7 +678,10 @@ mod tests {
                 serde_json::json!({ "title": "algebra", "score": 42, "credits": 3 }),
             )
             .expect("create after install");
-        assert_eq!(library.rows("me.course/failing", 10).unwrap().len(), 1);
+        assert_eq!(
+            library.rows("me.course/failing", None, 10).unwrap().len(),
+            1
+        );
         library
             .call_entity(
                 &id,
