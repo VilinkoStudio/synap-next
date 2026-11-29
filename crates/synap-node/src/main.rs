@@ -23,6 +23,7 @@
 mod client;
 mod config;
 mod library;
+mod sync;
 mod vault;
 
 use std::net::SocketAddr;
@@ -112,6 +113,15 @@ struct ServeArgs {
     /// AI-facing MCP listener. Separate from the App REST listener.
     #[arg(long, env = "SYNAP_NODE_MCP_LISTEN", default_value = "127.0.0.1:8791")]
     mcp_listen: SocketAddr,
+    /// relay 的 WS 地址，例如 `ws://127.0.0.1:8800/v1/sync/ws`。不给就不连。
+    #[arg(long, env = "SYNAP_NODE_RELAY")]
+    relay: Option<String>,
+    /// relay 的 API Key（relay 没设时不用填）。
+    #[arg(long, env = "SYNAP_NODE_RELAY_KEY")]
+    relay_key: Option<String>,
+    /// 本地新帧发现间隔（秒）。
+    #[arg(long, env = "SYNAP_NODE_SYNC_INTERVAL_SECS", default_value = "15")]
+    sync_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -336,6 +346,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         .to_str()
         .ok_or("data-dir is not valid UTF-8")?
         .to_owned();
+    let sync_library = session.library.clone();
     let state =
         Arc::new(NodeState::new(session.server_name, data_dir).with_library(session.library));
     let app_listener = tokio::net::TcpListener::bind(args.listen)
@@ -359,6 +370,18 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         let _ = tokio::signal::ctrl_c().await;
         let _ = stop_tx.send(());
     });
+    if let Some(relay_url) = args.relay.clone() {
+        let library = sync_library.clone();
+        let config = sync::SyncConfig {
+            relay_url,
+            api_key: args.relay_key.clone(),
+            poll_secs: args.sync_interval_secs,
+        };
+        let sync_stop = stop_rx.clone();
+        tokio::spawn(async move {
+            sync::run_sync(library, config, sync_stop).await;
+        });
+    }
     let app = axum::serve(app_listener, build_app_router(state.clone()))
         .with_graceful_shutdown(wait_stop(stop_rx.clone()));
     let mcp = axum::serve(mcp_listener, build_mcp_router(state))

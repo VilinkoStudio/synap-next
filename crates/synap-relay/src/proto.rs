@@ -142,8 +142,15 @@ impl FrameJson {
     }
 }
 
-// ---- WebSocket：对称双向，对端（设备/可信节点）跑同一套状态机 ----
-
+// ---- WebSocket：对称双向 + 长连接实时推送 ----
+//
+// 对账仍是一轮制（Hello→Diff→Offer→Want→Batch→Ack），幂等，可重放。
+// 实时是可选的第二层：客户端发 `Subscribe`，服务端回 `Subscribed`，
+// 之后连接保持打开；任何新帧入库（REST put 或任一 WS 的 Batch）
+// 都会以 unsolicited `Batch` 推给所有已订阅连接。客户端去重即可
+// （可能收到自己刚推的帧的回声）。`Done` 仍表示一轮结束，不强制挂断；
+// 发过 `Subscribe` 的连接在 `Done` 后继续收推送，直到 TCP 断开。
+// `Stale` 表示广播环形缓冲溢出：错过的帧下次 `Hello` 对账补齐。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum WsMsg {
@@ -161,12 +168,26 @@ pub enum WsMsg {
     WantReq { ids: Vec<String> },
     /// 这些 ID 你缺，拿去。
     Want { want: Vec<String> },
-    /// 帧批次（幂等，重复无害）。
+    /// 帧批次（幂等，重复无害；订阅后服务端可主动推送）。
     Batch { frames: Vec<FrameJson> },
     /// 收到一批。
     Ack { accepted: usize },
-    /// 一轮结束。
+    /// 一轮结束（不断开；已订阅连接继续收推送）。
     Done {},
+    /// 长连接订阅实时推送（幂等，可在 Hello 前后任意时刻发）。
+    Subscribe {},
+    /// 订阅确认。
+    Subscribed {},
+    /// 应用层心跳（NAT 保活 / 半开检测）。
+    Ping {},
+    /// 心跳回包。
+    Pong {},
+    /// 推送缓冲溢出：订阅端错过帧，发 Hello 重新对账。
+    Stale {},
+    /// 这些桶里的 ID 给我（取数发现，对账抓取方向用）。
+    IdsReq { buckets: Vec<u8> },
+    /// 桶内 ID 列表。
+    Ids { ids: Vec<String> },
 }
 
 #[cfg(test)]

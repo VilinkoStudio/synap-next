@@ -5,9 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
-use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar, TraitId};
+use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar, MerkleDigest, SyncId, TraitId};
 use synap_runtime::{Engine, VersionedName, STDLIB};
-use synap_store::{KeyWindow, ScanDir, Volume};
+use synap_store::{KeyWindow, ScanDir, StoreError, Volume};
 use synap_surface::{Library, LibraryError, VaultFacts};
 
 use crate::vault::{self, VaultError};
@@ -52,6 +52,19 @@ enum Job {
         source: String,
         install: bool,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
+    },
+    SyncDigest(mpsc::Sender<Result<MerkleDigest, LibraryError>>),
+    SyncIds {
+        buckets: Vec<u8>,
+        reply: mpsc::Sender<Result<Vec<SyncId>, LibraryError>>,
+    },
+    SyncFrames {
+        ids: Vec<SyncId>,
+        reply: mpsc::Sender<Result<Vec<(SyncId, Vec<u8>)>, LibraryError>>,
+    },
+    IngestFrames {
+        frames: Vec<(SyncId, Vec<u8>)>,
+        reply: mpsc::Sender<Result<usize, LibraryError>>,
     },
 }
 
@@ -211,6 +224,23 @@ fn engine_thread(mut engine: Engine, rx: mpsc::Receiver<Job>, data_dir: &Path) {
                         return;
                     }
                 }
+            }
+            Job::SyncDigest(reply) => {
+                let _ = reply.send(engine.volume().sync_digest().map_err(store_error));
+            }
+            Job::SyncIds { buckets, reply } => {
+                let _ = reply.send(
+                    engine
+                        .volume()
+                        .sync_ids_in_buckets(&buckets)
+                        .map_err(store_error),
+                );
+            }
+            Job::SyncFrames { ids, reply } => {
+                let _ = reply.send(engine.volume().sync_frames(&ids).map_err(store_error));
+            }
+            Job::IngestFrames { frames, reply } => {
+                let _ = reply.send(engine.volume().ingest_frames(&frames).map_err(store_error));
             }
         }
     }
@@ -388,6 +418,63 @@ impl VaultFacts for EngineLibrary {
             .send(Job::Custody(reply))
             .map_err(|_| "library thread stopped".to_owned())?;
         rx.recv().map_err(|_| "library thread stopped".to_owned())?
+    }
+}
+
+impl EngineLibrary {
+    /// 同步对账用：当前分桶摘要。跑在库线程上，不碰 Lua。
+    pub fn sync_digest(&self) -> Result<MerkleDigest, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::SyncDigest(reply), rx)
+    }
+
+    /// 这些桶里的全部身份。
+    pub fn sync_ids(&self, buckets: &[u8]) -> Result<Vec<SyncId>, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::SyncIds {
+                buckets: buckets.to_vec(),
+                reply,
+            },
+            rx,
+        )
+    }
+
+    /// 按身份取密文帧（relay 只见不透明字节）。
+    pub fn sync_frames(
+        &self,
+        ids: &[SyncId],
+    ) -> Result<Vec<(SyncId, Vec<u8>)>, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::SyncFrames {
+                ids: ids.to_vec(),
+                reply,
+            },
+            rx,
+        )
+    }
+
+    /// 存对端帧。解密→重算身份→自证，失败整批拒绝，由调用方按小批重试。
+    pub fn ingest_frames(
+        &self,
+        frames: &[(SyncId, Vec<u8>)],
+    ) -> Result<usize, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::IngestFrames {
+                frames: frames.to_vec(),
+                reply,
+            },
+            rx,
+        )
+    }
+}
+
+fn store_error(err: StoreError) -> LibraryError {
+    LibraryError {
+        status: 500,
+        message: err.to_string(),
     }
 }
 
