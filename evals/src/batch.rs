@@ -745,7 +745,7 @@ async fn collect_notes(host: &dyn ToolHost, attempt: &Attempt) -> Vec<CollectedN
             Err(_) => continue,
         };
         for row in rows {
-            let Some(id) = row.get("id").and_then(serde_json::Value::as_str) else {
+            let Some(id) = row_id(&row) else {
                 continue;
             };
             let title = row
@@ -792,7 +792,18 @@ async fn collect_notes(host: &dyn ToolHost, attempt: &Attempt) -> Vec<CollectedN
     notes
 }
 
-/// Full note body from a `get` entity view, trying the payload fields first.
+/// Entity id from a projection row: a plain string, or `{"ref": "<id>"}`.
+fn row_id(row: &serde_json::Value) -> Option<String> {
+    match row.get("id") {
+        Some(serde_json::Value::String(id)) => Some(id.clone()),
+        Some(serde_json::Value::Object(map)) => map
+            .get("ref")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
 fn note_text(entity: &serde_json::Value) -> Option<String> {
     if let Some(text) = entity
         .get("fields")
@@ -1106,6 +1117,15 @@ mod tests {
             tool_calls: 0,
             usage: synap_ai::model::Usage::default(),
         }
+    }
+    #[test]
+    fn row_id_accepts_both_shapes() {
+        let plain = serde_json::json!({"id": "abc", "title": "t"});
+        assert_eq!(row_id(&plain).as_deref(), Some("abc"));
+        let reference = serde_json::json!({"id": {"ref": "abc"}, "title": "t"});
+        assert_eq!(row_id(&reference).as_deref(), Some("abc"));
+        let missing = serde_json::json!({"title": "t"});
+        assert_eq!(row_id(&missing), None);
     }
 
     #[test]
