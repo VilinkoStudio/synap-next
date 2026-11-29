@@ -1,4 +1,4 @@
-//! 给界面用的三条资源。形状稳定，一次只做一件事。
+//! 给界面用的资源：读写三件套 + 元数据目录。形状稳定，一次只做一件事。
 
 use std::sync::Arc;
 
@@ -19,7 +19,17 @@ pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
         .route("/v1/entities/{id}/calls", post(call_entity))
         .route("/v1/rows", get(rows))
         .route("/v1/describe", get(describe))
+        .route("/v1/catalog", get(catalog))
+        .route("/v1/schemas", get(schema_info))
+        .route("/v1/traits", get(trait_info))
+        .route("/v1/projections", get(projection_info))
         .route("/v1/plugins", post(plugin))
+}
+
+/// 单项元数据查询：`?id=ns/name@major`（投影用名字）。
+#[derive(Debug, Deserialize)]
+struct InfoQuery {
+    id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,6 +115,38 @@ async fn describe(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let library = state.library.as_ref().ok_or_else(closed)?;
     library.describe().map(Json).map_err(fail)
+}
+
+/// UI 的启动目录：轻量清单，不带写作指南。
+async fn catalog(
+    State(state): State<Arc<NodeState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    library.catalog().map(Json).map_err(fail)
+}
+
+async fn schema_info(
+    State(state): State<Arc<NodeState>>,
+    Query(query): Query<InfoQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    library.schema_info(&query.id).map(Json).map_err(fail)
+}
+
+async fn trait_info(
+    State(state): State<Arc<NodeState>>,
+    Query(query): Query<InfoQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    library.trait_info(&query.id).map(Json).map_err(fail)
+}
+
+async fn projection_info(
+    State(state): State<Arc<NodeState>>,
+    Query(query): Query<InfoQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    library.projection_info(&query.id).map(Json).map_err(fail)
 }
 
 async fn get_entity(

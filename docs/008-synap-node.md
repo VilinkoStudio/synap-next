@@ -107,7 +107,7 @@ flowchart LR
 
 两套接口同进程、同一个库，但各有自己的 listener，因为受众和形状不同。
 
-* **`synap-http`（App）：** 直接依赖 `synap-runtime`，把窄腰契约映射成与 `SynapBackend` 一一对应的 HTTP / WebSocket 接口（见 007），供 Flutter Web 客户端、本地脚本、浏览器插件以及未来的 Markdown 文件夹双向桥接器使用。它与 `synap-bridge` 一样只做翻译，不扩展语义。
+* **`synap-http`（App）：** 直接依赖 `synap-runtime`，把窄腰契约映射成与 `SynapBackend` 一一对应的 HTTP / WebSocket 接口（见 007），供 Flutter Web 客户端、本地脚本、浏览器插件以及未来的 Markdown 文件夹双向桥接器使用。它与 `synap-bridge` 一样只做翻译，不扩展语义。元数据走 UI 自己的目录：`GET /v1/catalog` 启动清单，`GET /v1/schemas?id=`、`GET /v1/traits?id=`、`GET /v1/projections?id=` 按需取详情；AI 的 `describe` 不在这里给界面用。
 * **`synap-mcp`（AI）：** 面向外部 AI Agent，只有几个固定的通用工具（`describe`、`query`、`call`、`construct`、`plugin` 等），能力靠 `describe` 自省发现，不随插件增多而膨胀（见 006 §12）。它不镜像 App REST，也不共享路由形状；节点只把内核的完整上下文安全地暴露出去。
 * **`synap-cli`：** 独立的小二进制，把 stdio 上的 MCP JSON-RPC 转发到节点的 MCP listener，让只会 stdio 的 AI 客户端也能用。它不打开库，不成为第二个写入口。
 

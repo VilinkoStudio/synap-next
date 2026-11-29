@@ -37,8 +37,20 @@ pub trait Library: VaultFacts {
         limit: usize,
     ) -> Result<Vec<serde_json::Value>, LibraryError>;
 
-    /// 库里的全部定义、实体数、问题和写插件的说明。
+    /// 库里的全部定义、实体数、问题和写插件的说明。AI 的汇总入口。
     fn describe(&self) -> Result<serde_json::Value, LibraryError>;
+
+    /// UI 的启动目录：一行清单 + 问题 + 迁移状态，不带完整字段类型与写作指南。
+    fn catalog(&self) -> Result<serde_json::Value, LibraryError>;
+
+    /// 一个 Schema 的完整定义（`ns/name@major`）：组件组合、字段、`construct` 输入面、能力。
+    fn schema_info(&self, name: &str) -> Result<serde_json::Value, LibraryError>;
+
+    /// 一个 Trait 的完整定义（`ns/name@major`）：读取形状、写方法签名与文档。
+    fn trait_info(&self, name: &str) -> Result<serde_json::Value, LibraryError>;
+
+    /// 一个投影的静态位置：名字、所属插件、数据源 Trait。
+    fn projection_info(&self, name: &str) -> Result<serde_json::Value, LibraryError>;
 
     /// 一条实体的字段、能力值和版本历史。
     fn get_entity(&self, entity: &str) -> Result<serde_json::Value, LibraryError>;

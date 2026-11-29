@@ -1,5 +1,9 @@
-//! 给 AI 的自省：库里有什么类型、能力、方法、投影，各有多少条；
-//! 以及在不落盘的前提下试一个新插件（006 §6.2 的试运行）。
+//! 给 AI 的自省与给 UI 的元数据目录。
+//!
+//! `describe` 是 AI 的汇总入口：轻目录 + 问题 + 写插件指南，一次带回。
+//! `catalog` 是 UI 的启动目录：同样的清单，不带写作指南与完整字段类型，
+//! 详情按需用 `schema_info` / `trait_info` / `projection_info` 单取。
+//! 三个 surface（HTTP / MCP / FFI）都说这些形状，见 `synap-surface::Library`。
 
 use std::collections::BTreeMap;
 
@@ -134,6 +138,131 @@ impl Engine {
             "migration": self.migration(),
             "authoring_guide": AUTHORING_GUIDE,
         }))
+    }
+
+    /// UI 的启动目录：插件、Trait、Schema、投影的一行清单 + 问题 + 迁移状态。
+    /// 不带完整字段类型与写作指南；详情用下面的三个单取接口按需拿。
+    /// `describe` 是 AI 的汇总入口，形状保持不变。
+    pub fn catalog(&self) -> Result<Value, EngineError> {
+        let defs = self.registry().definitions_arc();
+        let counts = self.schema_counts()?;
+        let version_facts = self.version_facts()?;
+        let mut plugins = Vec::new();
+        for plugin in defs.plugins() {
+            plugins.push(json!({
+                "id": plugin.id(),
+                "version": self.plugin_version(plugin.id()).map(|hash| hash.to_string()),
+                "versions": version_facts
+                    .iter()
+                    .filter(|fact| fact["plugin"] == plugin.id())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            }));
+        }
+        let traits: Vec<Value> = defs
+            .traits()
+            .map(|(plugin, def)| {
+                json!({ "id": def.id.to_string(), "plugin": plugin.id(), "doc": def.doc })
+            })
+            .collect();
+        let schemas: Vec<Value> = defs
+            .schemas()
+            .map(|(plugin, def)| {
+                json!({
+                    "id": def.id.to_string(),
+                    "plugin": plugin.id(),
+                    "doc": def.doc,
+                    "traits": self.registry().schema_traits(&def.id)
+                        .into_iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+                    "entities": counts.get(&def.id.name.to_string()).copied().unwrap_or(0),
+                })
+            })
+            .collect();
+        let projections: Vec<Value> = self
+            .registry()
+            .projection_metas()
+            .into_iter()
+            .map(|meta| json!({ "name": meta.name, "plugin": meta.plugin_id, "from": meta.trait_id.to_string() }))
+            .collect();
+        Ok(json!({
+            "plugins": plugins,
+            "traits": traits,
+            "schemas": schemas,
+            "projections": projections,
+            "issues": self.issues_json(),
+            "migration": self.migration(),
+        }))
+    }
+
+    /// 一个 Schema 的完整定义：组件组合、自有字段、`construct` 输入面、能力。
+    /// `name` 形如 `mem/note@1`，必须带大版本。
+    pub fn schema_info(&self, name: &str) -> Result<Value, EngineError> {
+        let id = crate::types::VersionedName::parse(name)?;
+        let defs = self.registry().definitions_arc();
+        let counts = self.schema_counts()?;
+        for (plugin, def) in defs.schemas() {
+            if def.id == id {
+                return Ok(json!({
+                    "id": def.id.to_string(),
+                    "plugin": plugin.id(),
+                    "doc": def.doc,
+                    "components": def.compose.iter().map(|(alias, component)| {
+                        (alias.clone(), json!({
+                            "component": component.name.to_string(),
+                            "optional": component.optional,
+                        }))
+                    }).collect::<serde_json::Map<_, _>>(),
+                    "fields": types(&def.fields),
+                    "construct": def.construct_args.as_ref().map(|args| json!({
+                        "args": types(args),
+                        "returns": "flat record of component fields and own fields; required ones must be present",
+                    })),
+                    "traits": self.registry().schema_traits(&id)
+                        .into_iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+                    "entities": counts.get(&id.name.to_string()).copied().unwrap_or(0),
+                }));
+            }
+        }
+        Err(EngineError::UnknownSchema(name.to_owned()))
+    }
+
+    /// 一个 Trait 的完整定义：读取形状、写方法签名与文档。
+    /// `name` 形如 `std/Titled@1`，必须带大版本。
+    pub fn trait_info(&self, name: &str) -> Result<Value, EngineError> {
+        let id = crate::types::parse_trait(name)?;
+        let defs = self.registry().definitions_arc();
+        for (plugin, def) in defs.traits() {
+            if def.id == id {
+                return Ok(json!({
+                    "id": def.id.to_string(),
+                    "plugin": plugin.id(),
+                    "doc": def.doc,
+                    "read": types(&def.read),
+                    "write": def.write.iter().map(|(method_name, method)| {
+                        (method_name.clone(), json!({ "args": types(&method.args), "doc": method.doc }))
+                    }).collect::<serde_json::Map<_, _>>(),
+                }));
+            }
+        }
+        Err(crate::error::PluginError::manifest(format!("trait `{name}` is unknown")).into())
+    }
+
+    /// 一个投影的静态位置：名字、所属插件、数据源 Trait。
+    pub fn projection_info(&self, name: &str) -> Result<Value, EngineError> {
+        for meta in self.registry().projection_metas() {
+            if meta.name == name {
+                return Ok(json!({ "name": meta.name, "plugin": meta.plugin_id, "from": meta.trait_id.to_string() }));
+            }
+        }
+        Err(EngineError::UnknownProjection(name.to_owned()))
+    }
+
+    /// 问题清单：UI 的待处理/冲突中心与 AI 共用同一份。
+    fn issues_json(&self) -> Vec<Value> {
+        self.issues()
+            .into_iter()
+            .map(|issue| json!({ "subject": issue.subject, "message": issue.message }))
+            .collect()
     }
 
     /// 一个实体：Schema、平坦字段、当前具备的能力值、版本历史。
