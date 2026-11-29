@@ -7,6 +7,7 @@
 
 mod agent;
 mod check;
+mod meta;
 mod tasks;
 
 use clap::{Parser, Subcommand};
