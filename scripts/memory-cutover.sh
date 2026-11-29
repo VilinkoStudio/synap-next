@@ -9,7 +9,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DATA=${SYNAP_MEMORY_DIR:-$HOME/.local/share/synap/memory}
 SERVICE=synap-memory
 LIVE=http://127.0.0.1:8790
-SIDE_ADDR=127.0.0.1:8791
+SIDE_ADDR=127.0.0.1:8792
+SIDE_MCP_ADDR=127.0.0.1:8793
 SIDE=http://$SIDE_ADDR
 STAMP=$(date +%Y%m%d-%H%M%S)
 SNAP=$HOME/.local/share/synap/snapshots/$STAMP
@@ -139,6 +140,7 @@ synap-node import --data-dir "$NEXT" --from "$SNAP/text" | tee "$SNAP/import.out
 
 PHASE=side
 synap-node serve --data-dir "$NEXT" --server-name memory --listen "$SIDE_ADDR" \
+  --mcp-listen "$SIDE_MCP_ADDR" \
   >"$SNAP/side.log" 2>&1 &
 SIDE_PID=$!
 ready=0
