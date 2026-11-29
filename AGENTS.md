@@ -1,6 +1,6 @@
 # Agent 记忆库
 
-这个仓库的长期记忆跑在 Synap 自己的无头节点上：库在 `~/.local/share/synap/memory`，node 常驻 `127.0.0.1:8790`（HTTP 与 MCP 同端口，`/mcp`）。记忆不是文档的替代品：仓库里的 `docs/`、`README.md`、`CONTRIBUTING.md` 是项目事实的来源，这里只放跨会话有用、从代码里读不出来的东西。
+这个仓库的长期记忆跑在 Synap 自己的无头节点上：库在 `~/.local/share/synap/memory`，node 常驻 `127.0.0.1:8790`（App HTTP）与 `127.0.0.1:8791`（MCP）。记忆不是文档的替代品：仓库里的 `docs/`、`README.md`、`CONTRIBUTING.md` 是项目事实的来源，这里只放跨会话有用、从代码里读不出来的东西。
 
 ## 每次会话开始
 
@@ -9,7 +9,7 @@
 - **MCP（首选）**：`mcp__synap_describe`、`mcp__synap_query`、`mcp__synap_get`、`mcp__synap_construct`、`mcp__synap_call`、`mcp__synap_plugin`、`mcp__synap_status`。在 omp 里它们挂在 bash 里当普通命令用，不会出现在工具列表；`--help` 看参数。`mcp__synap_query` 的 `key` 参数就是下面 CLI 的 `--key`。
 - **CLI（MCP 没连上、或在脚本里时）**：`synap-node` 是同一个 node 的 HTTP 客户端，行为和 MCP 一一对应。
 
-MCP 配置在 `~/.omp/agent/mcp.json`（`http://127.0.0.1:8790/mcp`）。node 是 systemd user service `synap-memory`（`~/.config/systemd/user/synap-memory.service`，已 enable，Linger=yes，崩溃自动重启）；会话重启不需要再手动拉。node 没起来时 `mcp__synap_*` 会报 `ECONNREFUSED`，先 `systemctl --user start synap-memory`，再重试。
+MCP 配置在 `~/.omp/agent/mcp.json`（`http://127.0.0.1:8791/mcp`）。node 是 systemd user service `synap-memory`（`~/.config/systemd/user/synap-memory.service`，已 enable，Linger=yes，崩溃自动重启）；会话重启不需要再手动拉。node 没起来时 `mcp__synap_*` 会报 `ECONNREFUSED`，先 `systemctl --user start synap-memory`，再重试。改过 `mcp.json` 的端点后，已经在跑的 agent 会话要重开才会连新地址。
 
 先确认节点活着，再按需读：
 
@@ -18,6 +18,7 @@ systemctl --user is-active synap-memory || systemctl --user start synap-memory
 
 N=synap-node
 U=http://127.0.0.1:8790
+M=http://127.0.0.1:8791/mcp
 
 $N rows --url $U --projection mem/recent --limit 20          # 最近发生了什么
 $N rows --url $U --projection mem/by_kind --key '["fact"]'   # 稳定事实
@@ -103,14 +104,14 @@ $N plugin --url $U --file ~/.local/share/synap/memory/plugins/mem.lua --install
 
 装了 `just` 时同一条配方是 `just memory-cutover`。这台机器当前没有 `just`。
 
-脚本自己停 `synap-memory`。它先把每条记忆的字段存下来，再把当前库和当前 `synap-node` 复制到 `~/.local/share/synap/snapshots/<时间>/`。导出打在副本上，不打开正在使用的目录。然后 `cargo install` 工作区的 `crates/synap-node`，建空库，放上导出的插件（不放 `std.lua`，标准库在二进制里），`--dry-run` 通过后才写入。空库先在 `127.0.0.1:8791` 上对字段和投影行数，对上了才换到 `~/.local/share/synap/memory` 并拉起服务。
+脚本自己停 `synap-memory`。它先把每条记忆的字段存下来，再把当前库和当前 `synap-node` 复制到 `~/.local/share/synap/snapshots/<时间>/`。导出打在副本上，不打开正在使用的目录。然后 `cargo install` 工作区的 `crates/synap-node`，建空库，放上导出的插件（不放 `std.lua`，标准库在二进制里），`--dry-run` 通过后才写入。空库先在 `127.0.0.1:8792` 上对字段和投影行数（MCP 在 `8793`，避免和正式端口撞），对上了才换到 `~/.local/share/synap/memory` 并拉起服务。
 
 换目录之前失败，脚本把旧二进制放回去，重新打开原来的库。换上去的前一份库留在同一次快照的 `vault-previous`，不自动删。快照里的明文目录可以给人读、给 git 比较。日常只改插件时不要走这条，用上面的热装。
 
 ## 已知限制
 
 - 没有全文索引：召回靠 `rows` 的 `excerpt`、按 `subject`/`kind` 的前缀窗口、或导出后 grep。写正文时把关键词放进标题和标签。
-- `rows` 只有前缀窗口与条数上限（HTTP 200 / MCP 1000），没有游标翻页。
+- `rows` 只有前缀窗口与条数上限（HTTP 与 MCP 都是 1000），没有游标翻页。
 - 没有合并与冲突中心：多 Head 时读取取 Hlc 最新并记 issue；多端同步未启用。
 - 库内数据静态加密（embedded key），但记忆是明文语义——别往里写密钥、令牌、密码。
 
