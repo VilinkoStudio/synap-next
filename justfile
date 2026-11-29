@@ -21,3 +21,8 @@ gen:
 
 bridge-check:
     cargo check --manifest-path crates/synap-bridge/Cargo.toml
+
+# 引擎不兼容时切本机记忆库：用正在跑的二进制导出，装上工作区，导入空库。
+# 会停 synap-memory。失败时换库之前就停住，并拉起原来的库。
+memory-cutover:
+    ./scripts/memory-cutover.sh
