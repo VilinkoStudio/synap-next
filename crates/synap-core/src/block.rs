@@ -9,7 +9,7 @@ pub struct BlockHeader {
     pub parents: Vec<BlockHash>,
     /// 实体终身不变的名义身份。
     pub schema_id: SchemaId,
-    /// 定义该 Schema 的插件源码块哈希。全零表示创世约定，见 [`BlockHash::ZERO`]。
+    /// 这条 Schema 定义的内容哈希。全零表示创世约定，见 [`BlockHash::ZERO`]。
     pub schema_version: BlockHash,
     /// 跨端偏序。
     pub hlc: Hlc,

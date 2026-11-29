@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Number, Value};
 use synap_core::{BlobHash, Block, BlockHeader, CanonicalValue, EntityId, Hlc, LocalSeq};
 
-use crate::engine::{Engine, EngineError};
+use crate::engine::{is_runtime_block, Engine, EngineError};
 use crate::types::VersionedName;
 
 const TAGS: [&str; 6] = ["$ref", "$hlc", "$bytes", "$blob", "$float", "$map"];
@@ -196,7 +196,7 @@ impl Engine {
         for arrival in snapshot.since(LocalSeq::ZERO)? {
             let (_, hash) = arrival?;
             if let Some(block) = snapshot.block(&hash)? {
-                if block.header.schema_id.as_str() != "sys/plugin" {
+                if !is_runtime_block(&block.header.schema_id) {
                     entities.insert(block.header.entity_id);
                 }
             }
@@ -243,7 +243,7 @@ impl Engine {
                 continue;
             };
             let entity = block.header.entity_id;
-            if block.header.schema_id.as_str() == "sys/plugin"
+            if is_runtime_block(&block.header.schema_id)
                 || readable.contains_key(&entity)
                 || !seen.insert(entity)
             {
@@ -266,10 +266,13 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let version = self
             .registry()
-            .schema_plugin_id(schema)
-            .and_then(|owner| self.plugin_version(owner))
+            .schema_revision(schema)
             .ok_or_else(|| EngineError::UnknownSchema(schema.to_string()))?;
         let parent_hlcs: Vec<Hlc> = heads.iter().map(|block| block.header.hlc).collect();
+        let (payload, tombstone) = match payload {
+            Some(payload) => (self.registry().restamp(schema, &payload)?.encode(), false),
+            None => (Vec::new(), true),
+        };
         let block = Block {
             header: BlockHeader {
                 entity_id: entity,
@@ -277,9 +280,9 @@ impl Engine {
                 schema_id: schema.name.clone(),
                 schema_version: version,
                 hlc: self.next_hlc(&parent_hlcs),
-                is_tombstone: payload.is_none(),
+                is_tombstone: tombstone,
             },
-            payload: payload.map(|payload| payload.encode()).unwrap_or_default(),
+            payload,
         };
         self.volume().ingest(&block)?;
         Ok(())

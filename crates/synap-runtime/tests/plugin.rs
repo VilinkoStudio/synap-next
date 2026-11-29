@@ -15,10 +15,24 @@ schema "vilinko.todo/item" {
   },
   fields = { priority = "u8", status = "text" },
   merge = { priority = "lww", status = "lww" },
-  construct = function(args, base)
-    base.priority = args.priority or 0
-    base.status = args.status or "open"
-    return base
+  args = {
+    title = "text",
+    priority = "u8?",
+    status = "text?",
+    due = "time?",
+    note = "bool?",
+    text = "text?",
+  },
+  construct = function(args, ctx)
+    local record = {
+      title = args.title,
+      done = false,
+      priority = args.priority or 0,
+      status = args.status or "open",
+    }
+    if args.due then record.due = args.due end
+    if args.note then record.body = args.text end
+    return record
   end,
 }
 
@@ -441,7 +455,8 @@ fn the_sandbox_stops_runaway_plugins() {
     let source = r#"
 plugin "test.loop" { api = 1 }
 schema "test.loop/x" {
-  construct = function(args) while true do end end,
+  args = {},
+  construct = function(args, ctx) while true do end end,
 }
 "#;
     let registry = Registry::load([source.as_bytes()]).expect("load");
@@ -459,7 +474,8 @@ fn the_sandbox_has_no_ambient_io_or_time() {
     let source = r#"
 plugin "test.os" { api = 1 }
 schema "test.os/x" {
-  construct = function(args) return { t = os.time() } end,
+  args = {},
+  construct = function(args, ctx) return { t = os.time() } end,
 }
 "#;
     let registry = Registry::load([source.as_bytes()]).expect("load");
@@ -490,14 +506,14 @@ fn pairs_is_deterministic() {
 plugin "test.order" { api = 1 }
 schema "test.order/x" {
   fields = { order = "[string]" },
-  construct = function(args, base)
+  args = {},
+  construct = function(args, ctx)
     local keys = {}
     local source = { b = 1, a = 2, c = 3 }
     for key in pairs(source) do
       table.insert(keys, key)
     end
-    base.order = keys
-    return base
+    return { order = keys }
   end,
 }
 "#;
@@ -517,10 +533,10 @@ fn plugins_cannot_assign_globals() {
 plugin "test.globals" { api = 1 }
 schema "test.globals/x" {
   fields = { n = "int" },
-  construct = function(args, base)
+  args = {},
+  construct = function(args, ctx)
     counter = (counter or 0) + 1
-    base.n = counter
-    return base
+    return { n = counter }
   end,
 }
 "#;
@@ -630,9 +646,9 @@ fn runtime_helpers_stay_available_after_the_declaration_phase() {
 plugin "test.ref" { api = 1 }
 schema "test.ref/x" {
   fields = { target = "ref" },
-  construct = function(args, base)
-    base.target = synap.ref(args.id)
-    return base
+  args = { id = "text" },
+  construct = function(args, ctx)
+    return { target = synap.ref(args.id) }
   end,
 }
 "#;
@@ -656,10 +672,10 @@ fn standard_library_tables_are_read_only() {
 plugin "test.freeze" { api = 1 }
 schema "test.freeze/x" {
   fields = { n = "int" },
-  construct = function(args, base)
+  args = {},
+  construct = function(args, ctx)
     string.bad = "x"
-    base.n = 1
-    return base
+    return { n = 1 }
   end,
 }
 "#;
@@ -671,4 +687,182 @@ schema "test.freeze/x" {
         error.to_string().contains("read-only"),
         "unexpected error: {error}"
     );
+}
+
+const MEMO: &str = r#"
+plugin "test.memo" { api = 1 }
+trait "test.memo/Stamped@1" {
+  read = { at_ms = "i64" },
+  write = { stamp = { args = {} } },
+}
+schema "test.memo/note" {
+  compose = { title = "std/Title@1", body = "std/Text@1", check = "std/Check@1?" },
+  fields = { at_ms = "i64" },
+  args = { title = "text", text = "text", done = "bool?" },
+  construct = function(args, ctx)
+    local record = {
+      title = args.title,
+      body = args.text,
+      at_ms = ctx.now.physical_ms,
+    }
+    if args.done ~= nil then record.done = args.done end
+    return record
+  end,
+}
+impl("test.memo/Stamped@1", "test.memo/note@1", {
+  extract = function(r) return { at_ms = r.at_ms } end,
+  stamp = function(r, a, ctx) r.at_ms = ctx.now.physical_ms; return r end,
+})
+"#;
+
+fn clock(ms: u64) -> Hlc {
+    Hlc {
+        physical_ms: ms,
+        logical: 7,
+        node_id: 3,
+    }
+}
+
+#[test]
+fn constructor_args_are_the_whole_input_surface() {
+    let registry = registry(MEMO);
+    let note = name("test.memo/note@1");
+    let error = registry
+        .construct_at(
+            &note,
+            &map(&[
+                ("title", text("t")),
+                ("text", text("b")),
+                ("body", text("x")),
+            ]),
+            clock(1),
+        )
+        .expect_err("unknown argument");
+    assert!(
+        matches!(error, PluginError::UnknownArgument { .. }),
+        "{error:?}"
+    );
+
+    let error = registry
+        .construct_at(&note, &map(&[("text", text("b"))]), clock(1))
+        .expect_err("missing title");
+    assert!(
+        matches!(error, PluginError::MissingField { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn constructors_get_the_write_clock_and_own_derived_fields() {
+    let registry = registry(MEMO);
+    let note = name("test.memo/note@1");
+    let payload = registry
+        .construct_at(
+            &note,
+            &map(&[("title", text("t")), ("text", text("b"))]),
+            clock(1_700_000_000_123),
+        )
+        .expect("construct");
+    assert_eq!(
+        field(partition(&payload, SELF_PARTITION), "at_ms"),
+        &int(1_700_000_000_123)
+    );
+    assert!(
+        payload.get("check").is_none(),
+        "optional component stays absent"
+    );
+
+    let stamped = registry
+        .construct_at(
+            &note,
+            &map(&[
+                ("title", text("t")),
+                ("text", text("b")),
+                ("done", CanonicalValue::Bool(false)),
+            ]),
+            clock(5),
+        )
+        .expect("construct");
+    assert_eq!(
+        field(partition(&stamped, "check"), "done"),
+        &CanonicalValue::Bool(false)
+    );
+}
+
+#[test]
+fn incomplete_constructor_output_is_rejected() {
+    let source = r#"
+plugin "test.bare" { api = 1 }
+schema "test.bare/x" {
+  compose = { title = "std/Title@1" },
+  args = {},
+  construct = function(args, ctx)
+    return {}
+  end,
+}
+"#;
+    let registry = registry(source);
+    let error = registry
+        .construct_at(&name("test.bare/x@1"), &map(&[]), clock(1))
+        .expect_err("required component missing");
+    assert!(
+        matches!(error, PluginError::ComponentAbsent { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn write_methods_also_get_the_write_clock() {
+    let registry = registry(MEMO);
+    let note = name("test.memo/note@1");
+    let payload = registry
+        .construct_at(
+            &note,
+            &map(&[("title", text("t")), ("text", text("b"))]),
+            clock(1),
+        )
+        .expect("construct");
+    let stamped = registry
+        .call_at(
+            &note,
+            &trait_id("test.memo/Stamped@1"),
+            "stamp",
+            &payload,
+            &map(&[]),
+            clock(99),
+        )
+        .expect("stamp");
+    assert_eq!(
+        field(partition(&stamped, SELF_PARTITION), "at_ms"),
+        &int(99)
+    );
+}
+
+#[test]
+fn archived_plugins_without_a_constructor_signature_still_load() {
+    // 历史插件块只有 construct、没有 args。它们必须能加载，历史数据才读得出来；
+    // 但再用它构造会被明确拒绝。
+    let legacy = r#"
+plugin "test.legacy" { api = 1 }
+schema "test.legacy/x" {
+  fields = { n = "int" },
+  construct = function(args, base)
+    base.n = args.n or 0
+    return base
+  end,
+}
+"#;
+    let registry = registry(legacy);
+    let error = registry
+        .construct(&name("test.legacy/x@1"), &map(&[]))
+        .expect_err("old constructors cannot build new entities");
+    assert!(error.to_string().contains("args"), "{error}");
+}
+
+#[test]
+fn shipped_plugins_do_not_capture_file_locals() {
+    let mem = include_str!("../../../evals/plugins/mem.lua");
+    let eval = include_str!("../../../evals/plugins/eval.lua");
+    Registry::load([STDLIB.as_bytes(), mem.as_bytes(), eval.as_bytes()])
+        .expect("mem and eval load on their own");
 }

@@ -7,7 +7,7 @@ use crate::CoreError;
 pub struct BlockHash([u8; 32]);
 
 impl BlockHash {
-    /// 全零。仅作创世约定：`schema_version` 为此值且 `schema_id` 为 `sys/plugin` 时，payload 是插件源码。
+    /// 全零。创世约定：`schema_version` 为此值且 `schema_id` 为 `sys/definition` 时，payload 是一条定义的规范字节。
     pub const ZERO: Self = Self([0; 32]);
 
     /// 从已有摘要构造。不校验它是否真由某个块算出。

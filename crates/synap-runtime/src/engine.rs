@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde_json::json;
 use synap_core::{
     Block, BlockHash, BlockHeader, CanonicalValue, EntityId, Hlc, IndexKey, LocalSeq,
     ProjNamespace, SchemaId, TraitId,
@@ -19,12 +20,22 @@ use synap_core::{
 use synap_store::{NamespaceWrite, ProjChange, StoreError, Volume};
 
 use crate::error::PluginError;
-use crate::plugin::Plugin;
+use crate::plugin::{Plugin, HOST_API};
 use crate::pool::{Pool, PoolError};
 use crate::registry::{ProjectionMeta, Registry};
+use crate::revision::{self, DefKey, DefinitionRecord};
 use crate::types::VersionedName;
 
 type Row = (IndexKey, Vec<u8>);
+
+/// 一个等待升到当前版本的实体。
+struct MigrationJob {
+    entity: EntityId,
+    heads: Vec<BlockHash>,
+    head: Block,
+    schema: VersionedName,
+    target: BlockHash,
+}
 
 /// 记下来、但不阻断库运行的问题：停用的插件、投影里缺席的实体、未合并的分叉。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,15 +162,15 @@ fn now_ms() -> u64 {
 pub struct Engine {
     volume: Volume,
     registry: Registry,
-    /// 当前加载的每个插件用的源码块。
+    /// 当前加载的每个插件的定义指纹。不写进数据块。
     plugins: BTreeMap<String, BlockHash>,
-    /// 库里见过的所有插件块 → 插件 id。旧版本块写的数据用当前版本的代码读。
+    /// 见过的 Schema 修订 → 插件 id。旧修订上的数据用当前代码读。
     versions: BTreeMap<BlockHash, String>,
-    /// 所有已加载插件的定义合起来的哈希；任何插件变了，投影都换命名空间重建。
-    definitions_hash: [u8; 32],
     clock: Clock,
     pool: Pool,
     issues: Mutex<Vec<Issue>>,
+    /// 上一次打开时自动迁移的结果；没有迁移就是 null。
+    migration: serde_json::Value,
 }
 
 impl std::fmt::Debug for Engine {
@@ -195,14 +206,15 @@ impl Engine {
         let mut clock = Clock::new(node_id);
         let mut issues = Vec::new();
         let mut versions: BTreeMap<BlockHash, String> = BTreeMap::new();
-        let mut installed: BTreeMap<String, (BlockHash, Vec<u8>)> = BTreeMap::new();
-        // 插件第一次出现的顺序。冲突时先来的留下。
-        let mut first_seen: Vec<String> = Vec::new();
+        // 每个定义身份的最新一条，按本机到达顺序。磁盘上的源码再盖过来。
+        let mut stored: BTreeMap<DefKey, (LocalSeq, DefinitionRecord)> = BTreeMap::new();
+        let mut installed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        // 冲突时先到的留下。标准库在加入前被排到最前，其余保持这个顺序。
+        let mut order: Vec<String> = Vec::new();
 
-        // 1. 先发现库里已有的插件块。同一插件 id 取最后到达的那一份。顺带把时钟追到库里最新的块。
+        // 1. 定义块是真相。旧的 sys/plugin 块不再当版本。顺带把时钟追到库里最新的块。
         {
             let snapshot = volume.snapshot()?;
-            let mut latest: BTreeMap<String, (LocalSeq, BlockHash, Vec<u8>)> = BTreeMap::new();
             for arrival in snapshot.since(LocalSeq::ZERO)? {
                 let (seq, hash) = arrival?;
                 let Some(block) = snapshot.block(&hash)? else {
@@ -210,40 +222,60 @@ impl Engine {
                 };
                 clock.observe(block.header.hlc);
                 if block.header.is_tombstone
-                    || block.header.schema_id.as_str() != "sys/plugin"
+                    || block.header.schema_id.as_str() != "sys/definition"
                     || !block.header.schema_version.is_zero()
                 {
                     continue;
                 }
-                let plugin = match Plugin::load(&block.payload) {
-                    Ok(plugin) => plugin,
+                let record = match DefinitionRecord::decode(&block.payload) {
+                    Ok(record) => record,
                     Err(error) => {
                         issues.push(Issue {
-                            subject: format!("plugin block {hash}"),
+                            subject: format!("definition block {hash}"),
                             message: format!("cannot be loaded: {error}"),
                         });
                         continue;
                     }
                 };
-                let id = plugin.id().to_owned();
-                versions.insert(hash, id.clone());
-                if !first_seen.contains(&id) {
-                    first_seen.push(id.clone());
+                if let Some(name) = record.schema_name() {
+                    let _ = name;
+                    versions.insert(
+                        BlockHash::from_bytes(record.revision()),
+                        record.owner().to_owned(),
+                    );
                 }
-                if latest
-                    .get(&id)
-                    .is_none_or(|(previous, _, _)| seq > *previous)
-                {
-                    latest.insert(id, (seq, hash, block.payload.clone()));
+                let key = record.key().clone();
+                if stored.get(&key).is_none_or(|(previous, _)| seq > *previous) {
+                    stored.insert(key, (seq, record));
                 }
-            }
-            for (id, (_, hash, source)) in latest {
-                installed.insert(id, (hash, source));
             }
         }
+        let mut by_owner: BTreeMap<String, Vec<DefinitionRecord>> = BTreeMap::new();
+        for (_, record) in stored.values() {
+            by_owner
+                .entry(record.owner().to_owned())
+                .or_default()
+                .push(record.clone());
+        }
+        let mut owners: Vec<(LocalSeq, &String, &Vec<DefinitionRecord>)> = Vec::new();
+        for (owner, records) in &by_owner {
+            let seq = records
+                .iter()
+                .filter_map(|record| stored.get(record.key()).map(|(seq, _)| *seq))
+                .min()
+                .unwrap_or(LocalSeq::ZERO);
+            owners.push((seq, owner, records));
+        }
+        owners.sort_by_key(|(seq, owner, _)| (*seq, owner.as_str()));
+        for (_, owner, records) in owners {
+            installed.insert(
+                owner.clone(),
+                revision::synthesize(owner, HOST_API, records).into_bytes(),
+            );
+            order.push(owner.clone());
+        }
 
-        // 2. 本次提供的源码（随包发行的、用户目录里的）就是这个插件的当前版本。
-        //    内容和库里一致就复用；不一致就是升级：写一个新块，旧块写的数据由新代码读。
+        // 2. 本次提供的源码是安装包。拆成定义后，同号不兼容就留下库里的旧定义。
         for source in sources {
             let candidate = match Plugin::load(source) {
                 Ok(candidate) => candidate,
@@ -255,43 +287,36 @@ impl Engine {
                     continue;
                 }
             };
+            if let Some(message) = incompatible(&stored, &candidate) {
+                issues.push(Issue {
+                    subject: format!("plugin {}", candidate.id()),
+                    message,
+                });
+                continue;
+            }
             let id = candidate.id().to_owned();
-            if let Some((_, existing)) = installed.get(&id) {
-                if existing.as_slice() == *source {
-                    continue;
-                }
+            if !order.iter().any(|seen| seen == &id) {
+                order.push(id.clone());
             }
-            let block = Block {
-                header: BlockHeader {
-                    entity_id: EntityId::new(),
-                    parents: Vec::new(),
-                    schema_id: SchemaId::parse("sys/plugin").expect("constant"),
-                    schema_version: BlockHash::ZERO,
-                    hlc: clock.next(),
-                    is_tombstone: false,
-                },
-                payload: source.to_vec(),
-            };
-            let ingested = volume.ingest(&block)?;
-            versions.insert(ingested.hash, id.clone());
-            if !first_seen.contains(&id) {
-                first_seen.push(id.clone());
-            }
-            installed.insert(id, (ingested.hash, source.to_vec()));
+            installed.insert(id, source.to_vec());
         }
 
-        // 3. 逐个加入插件：标准库先来，其余按第一次出现的顺序。
-        //    和已加入的插件冲突的那个被停用，库照常打开。
-        let mut order: Vec<String> = first_seen
-            .into_iter()
-            .filter(|id| installed.contains_key(id))
-            .collect();
+        // 3. 逐个加入插件：标准库先来，其余按出现顺序。冲突的那个被停用，库照常打开。
         order.sort_by_key(|id| id != crate::plugin::STD_PLUGIN);
         let mut accepted: Vec<Plugin> = Vec::new();
         let mut plugins: BTreeMap<String, BlockHash> = BTreeMap::new();
         for id in order {
-            let (hash, source) = &installed[&id];
-            let plugin = Plugin::load(source)?;
+            let source = &installed[&id];
+            let plugin = match Plugin::load(source) {
+                Ok(plugin) => plugin,
+                Err(error) => {
+                    issues.push(Issue {
+                        subject: format!("plugin {id}"),
+                        message: format!("disabled: {error}"),
+                    });
+                    continue;
+                }
+            };
             let mut trial: Vec<Plugin> = accepted
                 .iter()
                 .map(|plugin| Plugin::load(plugin.source()))
@@ -299,8 +324,18 @@ impl Engine {
             trial.push(plugin);
             match crate::registry::Definitions::from_plugins(trial) {
                 Ok(_) => {
-                    accepted.push(Plugin::load(source)?);
-                    plugins.insert(id, *hash);
+                    let plugin = Plugin::load(source)?;
+                    for record in plugin.records() {
+                        volume.ingest(&revision::definition_block(record))?;
+                        if record.schema_name().is_some() {
+                            versions.insert(
+                                BlockHash::from_bytes(record.revision()),
+                                plugin.id().to_owned(),
+                            );
+                        }
+                    }
+                    plugins.insert(id, revision::fingerprint(plugin.records()));
+                    accepted.push(plugin);
                 }
                 Err(error) => issues.push(Issue {
                     subject: format!("plugin {id}"),
@@ -310,25 +345,18 @@ impl Engine {
         }
         let registry = Registry::from_plugins(accepted)?;
 
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"synap-definitions-v1");
-        for (id, hash) in &plugins {
-            hasher.update(id.as_bytes());
-            hasher.update(hash.as_bytes());
-        }
-        let definitions_hash = *hasher.finalize().as_bytes();
-
         let pool = Pool::new(registry.definitions_arc(), workers)?;
-        let engine = Self {
+        let mut engine = Self {
             volume,
             registry,
             plugins,
             versions,
-            definitions_hash,
             clock,
             pool,
             issues: Mutex::new(issues),
+            migration: serde_json::Value::Null,
         };
+        engine.migrate()?;
         engine.catch_up()?;
         Ok(engine)
     }
@@ -409,7 +437,7 @@ impl Engine {
             .into_iter()
             .find(|meta| meta.name == name)?;
         self.plugins.get(&meta.plugin_id)?;
-        Some(namespace_for(&meta, &self.definitions_hash))
+        Some(namespace_for(self.registry.definitions(), &meta))
     }
 
     /// 构造一条新实体并落盘，随后追平投影。
@@ -418,15 +446,12 @@ impl Engine {
         schema: &VersionedName,
         args: &CanonicalValue,
     ) -> Result<EntityId, EngineError> {
-        let payload = self.registry.construct(schema, args)?;
-        let owner = self
+        // 构造器只能从 `ctx.now` 读时间；它和块头用同一个戳。
+        let now = self.clock.next();
+        let payload = self.registry.construct_at(schema, args, now)?;
+        let version = self
             .registry
-            .schema_plugin_id(schema)
-            .ok_or_else(|| EngineError::UnknownSchema(schema.to_string()))?
-            .to_owned();
-        let version = *self
-            .plugins
-            .get(&owner)
+            .schema_revision(schema)
             .ok_or_else(|| EngineError::UnknownSchema(schema.to_string()))?;
         let entity = EntityId::new();
         let block = Block {
@@ -435,7 +460,7 @@ impl Engine {
                 parents: Vec::new(),
                 schema_id: schema.name.clone(),
                 schema_version: version,
-                hlc: self.clock.next(),
+                hlc: now,
                 is_tombstone: false,
             },
             payload: payload.encode(),
@@ -476,13 +501,13 @@ impl Engine {
             return Err(EngineError::EntityNotFound(entity));
         }
         let old = CanonicalValue::decode(&head.payload)?;
-        let new = self.registry.call(&schema, trait_id, method, &old, args)?;
-        // 新块用当前版本的插件写（读时已经由当前代码读过旧版本）。
+        let now = self.clock.after(&[head.header.hlc]);
+        let new = self
+            .registry
+            .call_at(&schema, trait_id, method, &old, args, now)?;
         let version = self
             .registry
-            .schema_plugin_id(&schema)
-            .and_then(|owner| self.plugins.get(owner))
-            .copied()
+            .schema_revision(&schema)
             .unwrap_or(head.header.schema_version);
         let block = Block {
             header: BlockHeader {
@@ -490,7 +515,7 @@ impl Engine {
                 parents: heads.clone(),
                 schema_id: head.header.schema_id.clone(),
                 schema_version: version,
-                hlc: self.clock.after(&[head.header.hlc]),
+                hlc: now,
                 is_tombstone: false,
             },
             payload: new.encode(),
@@ -516,7 +541,7 @@ impl Engine {
                 if !self.plugins.contains_key(&meta.plugin_id) {
                     continue;
                 }
-                let namespace = namespace_for(meta, &self.definitions_hash);
+                let namespace = namespace_for(self.registry.definitions(), meta);
                 let checkpoint = snapshot.projection_checkpoint(&namespace)?;
                 if checkpoint > tip {
                     return Err(EngineError::ProjectionAhead {
@@ -636,6 +661,264 @@ impl Engine {
         }
     }
 
+    /// 上一次打开时自动迁移的报告。
+    pub fn migration(&self) -> &serde_json::Value {
+        &self.migration
+    }
+
+    /// 找出所有需要升到当前插件版本的实体。只读，不写块。
+    fn migration_jobs(&self) -> Result<(Vec<MigrationJob>, Vec<serde_json::Value>), EngineError> {
+        let snapshot = self.volume.snapshot()?;
+        let mut jobs = Vec::new();
+        let mut failed = Vec::new();
+        for entity in snapshot.entities()? {
+            let heads = snapshot.heads(&entity)?;
+            if heads.is_empty() {
+                continue;
+            }
+            let mut fail = |reason: String| {
+                failed.push(json!({ "entity": entity.to_string(), "reason": reason }));
+            };
+            if heads.len() != 1 {
+                fail(format!(
+                    "{} heads; merging is not implemented yet",
+                    heads.len()
+                ));
+                continue;
+            }
+            let Some(head) = snapshot.block(&heads[0])? else {
+                continue;
+            };
+            if head.header.is_tombstone {
+                continue;
+            }
+            // 插件块与内核自己的实体没有业务 Schema 版本，不参与迁移。
+            if head.header.schema_version.is_zero()
+                || head.header.schema_id.as_str() == "sys/plugin"
+                || head.header.schema_id.as_str() == "sys/definition"
+            {
+                continue;
+            }
+            let schema =
+                match self.schema_for_block(&head.header.schema_id, head.header.schema_version)? {
+                    Some(schema) => schema,
+                    None => match self.single_schema(&head.header.schema_id) {
+                        Some(schema) => schema,
+                        None => {
+                            fail(format!(
+                                "schema version {} is unknown",
+                                head.header.schema_version
+                            ));
+                            continue;
+                        }
+                    },
+                };
+            if self.registry.schema_plugin_id(&schema).is_none() {
+                fail(format!("schema `{schema}` has no plugin"));
+                continue;
+            }
+            let Some(target) = self.registry.schema_revision(&schema) else {
+                fail(format!("schema `{schema}` has no revision"));
+                continue;
+            };
+            let header_current = head.header.schema_version == target;
+            let parts_current = CanonicalValue::decode(&head.payload)
+                .is_ok_and(|payload| self.registry.partitions_current(&schema, &payload));
+            if header_current && parts_current {
+                continue;
+            }
+            jobs.push(MigrationJob {
+                entity,
+                heads: heads.clone(),
+                head,
+                schema,
+                target,
+            });
+        }
+        Ok((jobs, failed))
+    }
+
+    /// 实体记录的类型标识唯一时，按名字找到当前版本的 Schema。版本块读不出来时的兜底。
+    fn single_schema(&self, id: &SchemaId) -> Option<VersionedName> {
+        let mut found: Option<VersionedName> = None;
+        for (_, def) in self.registry.schemas() {
+            if def.id.name != *id {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(def.id.clone());
+        }
+        found
+    }
+
+    /// 新插件装好之后，把所有停在旧版本上的实体一次升到当前版本。
+    ///
+    /// 迁移块只由父块与新版本决定：`hlc` 取父块的，不读本机时钟。失败或分叉的实体留在原地，
+    /// 进报告，不影响其它实体。
+    fn migrate(&mut self) -> Result<(), EngineError> {
+        let (jobs, mut failed) = self.migration_jobs()?;
+        if jobs.is_empty() && failed.is_empty() {
+            self.migration = serde_json::Value::Null;
+            return Ok(());
+        }
+        let mut migrated = 0u64;
+        let mut per_schema: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for job in jobs {
+            let entry = per_schema.entry(job.schema.to_string()).or_default();
+            let old = match CanonicalValue::decode(&job.head.payload) {
+                Ok(old) => old,
+                Err(error) => {
+                    entry.1 += 1;
+                    failed.push(json!({
+                        "entity": job.entity.to_string(),
+                        "reason": format!("payload does not decode: {error}"),
+                    }));
+                    continue;
+                }
+            };
+            let upgraded = match self.registry.upgrade(&job.schema, &old) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    entry.1 += 1;
+                    self.note(
+                        format!("entity {}", job.entity),
+                        format!("migration failed: {error}"),
+                    );
+                    failed.push(json!({
+                        "entity": job.entity.to_string(),
+                        "reason": error.to_string(),
+                    }));
+                    continue;
+                }
+            };
+            let block = Block {
+                header: BlockHeader {
+                    entity_id: job.entity,
+                    parents: job.heads.clone(),
+                    schema_id: job.head.header.schema_id.clone(),
+                    schema_version: job.target,
+                    hlc: job.head.header.hlc,
+                    is_tombstone: false,
+                },
+                payload: upgraded.encode(),
+            };
+            match self.volume.ingest(&block) {
+                Ok(_) => {
+                    entry.0 += 1;
+                    migrated += 1;
+                }
+                Err(error) => {
+                    entry.1 += 1;
+                    self.note(
+                        format!("entity {}", job.entity),
+                        format!("migration block rejected: {error}"),
+                    );
+                    failed.push(json!({
+                        "entity": job.entity.to_string(),
+                        "reason": error.to_string(),
+                    }));
+                }
+            }
+        }
+        self.settle();
+        let schemas = per_schema
+            .into_iter()
+            .map(|(schema, (ok, bad))| (schema, json!({ "migrated": ok, "failed": bad })))
+            .collect::<serde_json::Map<_, _>>();
+        self.migration = json!({
+            "migrated": migrated,
+            "failed": failed,
+            "schemas": schemas,
+        });
+        Ok(())
+    }
+
+    /// 不写块的迁移预演：装插件之前先看会发生什么。
+    pub fn plan_migration(&self) -> Result<serde_json::Value, EngineError> {
+        let (jobs, mut failed) = self.migration_jobs()?;
+        let mut planned = 0u64;
+        let mut per_schema: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for job in jobs {
+            let entry = per_schema.entry(job.schema.to_string()).or_default();
+            let old = match CanonicalValue::decode(&job.head.payload) {
+                Ok(old) => old,
+                Err(error) => {
+                    entry.1 += 1;
+                    failed.push(json!({
+                        "entity": job.entity.to_string(),
+                        "reason": format!("payload does not decode: {error}"),
+                    }));
+                    continue;
+                }
+            };
+            match self.registry.upgrade(&job.schema, &old) {
+                Ok(_) => {
+                    entry.0 += 1;
+                    planned += 1;
+                }
+                Err(error) => {
+                    entry.1 += 1;
+                    failed.push(json!({
+                        "entity": job.entity.to_string(),
+                        "reason": error.to_string(),
+                    }));
+                }
+            }
+        }
+        let schemas = per_schema
+            .into_iter()
+            .map(|(schema, (ok, bad))| (schema, json!({ "would_migrate": ok, "failed": bad })))
+            .collect::<serde_json::Map<_, _>>();
+        Ok(json!({
+            "would_migrate": planned,
+            "failed": failed,
+            "schemas": schemas,
+        }))
+    }
+
+    /// 每个插件版本的实体数：谁还是当前版本，谁只剩旧数据。
+    pub fn version_facts(&self) -> Result<Vec<serde_json::Value>, EngineError> {
+        let snapshot = self.volume.snapshot()?;
+        let mut counts: BTreeMap<(String, BlockHash, bool), u64> = BTreeMap::new();
+        for entity in snapshot.entities()? {
+            for head in snapshot.heads(&entity)? {
+                let Some(block) = snapshot.block(&head)? else {
+                    continue;
+                };
+                if block.header.schema_version.is_zero() {
+                    continue;
+                }
+                let Some(plugin) = self.versions.get(&block.header.schema_version) else {
+                    continue;
+                };
+                let Some(schema) =
+                    self.schema_for_block(&block.header.schema_id, block.header.schema_version)?
+                else {
+                    continue;
+                };
+                let current =
+                    self.registry.schema_revision(&schema) == Some(block.header.schema_version);
+                *counts
+                    .entry((plugin.clone(), block.header.schema_version, current))
+                    .or_default() += 1;
+            }
+        }
+        Ok(counts
+            .into_iter()
+            .map(|((plugin, version, current), entities)| {
+                json!({
+                    "plugin": plugin,
+                    "version": version.to_string(),
+                    "entities": entities,
+                    "current": current,
+                    "deprecated": !current && entities > 0,
+                })
+            })
+            .collect())
+    }
+
     fn schema_for_block(
         &self,
         schema_id: &SchemaId,
@@ -661,18 +944,36 @@ impl Engine {
     }
 }
 
-/// 投影命名空间覆盖全部已加载插件：Impl、组件、Schema 都可能改变投影的输入，
-/// 只哈希投影所在插件会在别的插件变化后留下旧行。原型期宁可多重建。
-fn namespace_for(meta: &ProjectionMeta, definitions_hash: &[u8; 32]) -> ProjNamespace {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"synap-projection-v2");
-    hasher.update(definitions_hash);
-    hasher.update(meta.name.as_bytes());
-    hasher.update(meta.trait_id.to_string().as_bytes());
+/// 投影命名空间只覆盖这条投影自己依赖的定义。
+fn namespace_for(defs: &crate::registry::Definitions, meta: &ProjectionMeta) -> ProjNamespace {
     ProjNamespace {
         proj_id: meta.name.clone(),
-        def_hash: *hasher.finalize().as_bytes(),
+        def_hash: defs.projection_hash(meta),
     }
+}
+
+/// `sys/plugin` 与 `sys/definition` 是运行时自己的块，不是业务实体。
+pub(crate) fn is_runtime_block(schema: &SchemaId) -> bool {
+    matches!(schema.as_str(), "sys/plugin" | "sys/definition")
+}
+
+/// 同号定义的结构被改坏时，拒绝这份源码，库里的旧定义继续用。
+fn incompatible(
+    stored: &BTreeMap<DefKey, (LocalSeq, DefinitionRecord)>,
+    candidate: &Plugin,
+) -> Option<String> {
+    for record in candidate.records() {
+        let Some((_, previous)) = stored.get(record.key()) else {
+            continue;
+        };
+        if previous.revision() == record.revision() {
+            continue;
+        }
+        if let Err(message) = previous.ensure_compatible(record) {
+            return Some(message);
+        }
+    }
+    None
 }
 
 fn diff(

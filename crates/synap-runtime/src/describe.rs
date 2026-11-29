@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 use synap_core::{Block, CanonicalValue, EntityId, LocalSeq};
 
-use crate::engine::{Engine, EngineError};
+use crate::engine::{is_runtime_block, Engine, EngineError};
 use crate::plugin::Plugin;
 use crate::registry::{Definitions, Registry};
 use crate::text::to_json;
@@ -14,18 +14,27 @@ use crate::types::TypeSpec;
 
 /// 写插件的最小说明，随 `describe` 一起给 AI。它本身就是一个能加载的插件（测试保证）。
 pub const AUTHORING_GUIDE: &str = r#"-- A plugin is one Lua file. Every function is a pure function of one record.
+-- The only injected value is `ctx.now`: the write's Hlc, passed to construct and write methods.
 plugin "me.course" { api = 1 }                       -- id; names you declare must not use std/ or sys/
 schema "me.course/grade" {                            -- entity type, default major @1
   compose = { title = "std/Title@1", tags = "std/Tags@1?" },  -- reuse std components; `?` = optional
-  fields  = { score = "float", credits = "float", note = "text?" },
+  fields  = { score = "float", credits = "float", note = "text?", scored_at = "i64?" },
+  args    = { title = "text", score = "float", credits = "float", tags = "[text]?", note = "text?" },
+  construct = function(args, ctx)                     -- a plain constructor: args in, flat record out
+    return {
+      title = args.title, tags = args.tags, note = args.note,
+      score = args.score, credits = args.credits,
+      scored_at = ctx.now.physical_ms,                -- callers cannot fill this in
+    }
+  end,
 }
--- Without `construct`, own fields come from args of the same name; required ones must be present.
--- Types: bool u8 u16 u32 u64 i8 i16 i32 i64 int float text bytes ref blob time(hlc) any, [T] list, T? optional.
--- Integers must stay within ±2^53. Construct args for components: title=..., text=..., tags=[...], due=...
+-- With `construct`, `args` is the whole input surface: unknown keys and missing required ones fail
+-- before Lua runs, and the returned record is checked for required components and fields.
+-- Without `construct`, required components are built from args by their own constructors (permissive).
 trait "me.course/Graded@1" { read = { score = "float" }, write = { rescore = { args = { score = "float" } } } }
 impl("me.course/Graded@1", "me.course/grade@1", {
-  extract = function(r) return { score = r.score } end,          -- r is the flat record
-  rescore = function(r, a) r.score = a.score; return r end,      -- return the record; r.x = nil clears x
+  extract = function(r) return { score = r.score } end,
+  rescore = function(r, a, ctx) r.score = a.score; return r end,   -- ctx may be ignored
 })
 projection "me.course/failing" {
   from("me.course/Graded@1")                                     -- source is a trait, never a schema
@@ -40,11 +49,17 @@ impl Engine {
     pub fn describe(&self) -> Result<Value, EngineError> {
         let defs = self.registry().definitions_arc();
         let counts = self.schema_counts()?;
+        let version_facts = self.version_facts()?;
         let mut plugins = Vec::new();
         for plugin in defs.plugins() {
             plugins.push(json!({
                 "id": plugin.id(),
                 "version": self.plugin_version(plugin.id()).map(|hash| hash.to_string()),
+                "versions": version_facts
+                    .iter()
+                    .filter(|fact| fact["plugin"] == plugin.id())
+                    .cloned()
+                    .collect::<Vec<_>>(),
             }));
         }
         let traits: Vec<Value> = defs
@@ -88,6 +103,10 @@ impl Engine {
                         }))
                     }).collect::<serde_json::Map<_, _>>(),
                     "fields": types(&def.fields),
+                    "construct": def.construct_args.as_ref().map(|args| json!({
+                        "args": types(args),
+                        "returns": "flat record of component fields and own fields; required ones must be present",
+                    })),
                     "traits": self.registry().schema_traits(&id)
                         .into_iter().map(|t| t.to_string()).collect::<Vec<_>>(),
                     "entities": counts.get(&id.name.to_string()).copied().unwrap_or(0),
@@ -112,6 +131,7 @@ impl Engine {
             "schemas": schemas,
             "projections": projections,
             "issues": issues,
+            "migration": self.migration(),
             "authoring_guide": AUTHORING_GUIDE,
         }))
     }
@@ -238,12 +258,55 @@ impl Engine {
                 }
             }
         }
+        for record in candidate.records() {
+            if let Some(previous) = self.registry().record(record.key()) {
+                if previous.revision() != record.revision() {
+                    if let Err(message) = previous.ensure_compatible(record) {
+                        return Ok(json!({ "ok": false, "plugin": id, "error": message }));
+                    }
+                }
+            }
+        }
+        // 试运行迁移：修订变了的实体才升，不落块。
+        let (mut planned, mut plan_failures) = (0usize, Vec::new());
+        for block in self.latest_blocks(&snapshot)? {
+            let Some(schema) = self.schema_of(&block)? else {
+                continue;
+            };
+            if self.registry().schema_plugin_id(&schema) != Some(id.as_str()) {
+                continue;
+            }
+            let Some(target) = registry.sole_schema(&schema.name) else {
+                continue;
+            };
+            let payload = CanonicalValue::decode(&block.payload)?;
+            let same = registry.schema_revision(&target) == Some(block.header.schema_version)
+                && registry.partitions_current(&target, &payload);
+            if same {
+                continue;
+            }
+            match registry.upgrade(&target, &payload) {
+                Ok(_) => planned += 1,
+                Err(error) => {
+                    if plan_failures.len() < 20 {
+                        plan_failures.push(json!({
+                            "entity": block.header.entity_id.to_string(),
+                            "error": error.to_string(),
+                        }));
+                    }
+                }
+            }
+        }
         let failed = failures.len();
         Ok(json!({
-            "ok": failed == 0,
+            "ok": failed == 0 && plan_failures.is_empty(),
             "plugin": id,
             "existing_entities_readable": readable,
             "existing_entities_failing": failures,
+            "migration": {
+                "would_migrate": planned,
+                "failed": plan_failures,
+            },
             "note": "projections are rebuilt in the background after install",
         }))
     }
@@ -253,7 +316,7 @@ impl Engine {
         for arrival in snapshot.since(LocalSeq::ZERO)? {
             let (_, hash) = arrival?;
             if let Some(block) = snapshot.block(&hash)? {
-                if block.header.schema_id.as_str() != "sys/plugin" {
+                if !is_runtime_block(&block.header.schema_id) {
                     entities.insert(block.header.entity_id);
                 }
             }

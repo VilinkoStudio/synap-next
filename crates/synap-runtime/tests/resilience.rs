@@ -47,7 +47,7 @@ fn text(value: &str) -> CanonicalValue {
 
 fn construct_err(body: &str) -> PluginError {
     let source = format!(
-        "plugin \"test.x\" {{ api = 1 }}\nschema \"test.x/x\" {{\n  construct = function(args)\n{body}\n  end,\n}}\n"
+        "plugin \"test.x\" {{ api = 1 }}\nschema \"test.x/x\" {{\n  args = {{}},\n  construct = function(args, ctx)\n{body}\n  end,\n}}\n"
     );
     let registry = Registry::load([source.as_bytes()]).expect("load");
     registry
@@ -74,7 +74,8 @@ fn cyclic_tables_are_an_error_not_a_crash() {
 plugin "test.cycle" { api = 1 }
 schema "test.cycle/x" {
   fields = { data = "any" },
-  construct = function(args)
+  args = {},
+  construct = function(args, ctx)
     local t = {}
     t.self = t
     return { data = t }
