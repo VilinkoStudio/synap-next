@@ -15,6 +15,7 @@ mod manifest;
 mod plugin;
 mod pool;
 mod registry;
+mod revision;
 mod task;
 mod text;
 mod types;

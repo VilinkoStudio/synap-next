@@ -105,8 +105,10 @@ pub struct SchemaDef {
     pub merge: BTreeMap<String, String>,
     /// `Trait -> 组件别名` 的消歧。
     pub delegates: BTreeMap<TraitId, String>,
-    /// 构造补充函数。
+    /// 构造函数。`None` 时按组件与自有字段从参数自动组合。
     pub construct: Option<FnId>,
+    /// 构造函数的输入签名。有 `construct` 就必须有它。
+    pub construct_args: Option<BTreeMap<String, TypeSpec>>,
     /// 私有动作。
     pub actions: BTreeMap<String, FnId>,
     /// 升级函数或迁移表。
@@ -166,11 +168,15 @@ pub struct Declarations {
 pub(crate) struct Parsed {
     pub(crate) declarations: Declarations,
     pub(crate) functions: BTreeMap<FnId, RegistryKey>,
+    /// 每个函数在源码里的原文。修订哈希用它，不哈希整份文件。
+    pub(crate) bodies: BTreeMap<FnId, String>,
 }
 
 struct Collected {
     declarations: Declarations,
     functions: BTreeMap<FnId, RegistryKey>,
+    lines: Vec<String>,
+    bodies: BTreeMap<FnId, String>,
 }
 
 type Sink = Rc<RefCell<Collected>>;
@@ -187,6 +193,8 @@ pub(crate) fn collect(lua: &Lua, env: Table, source: &str) -> Result<Parsed, Plu
             projections: Vec::new(),
         },
         functions: BTreeMap::new(),
+        lines: source.lines().map(str::to_owned).collect(),
+        bodies: BTreeMap::new(),
     }));
     install(lua, &sink)?;
     lua.load(source)
@@ -215,6 +223,7 @@ pub(crate) fn collect(lua: &Lua, env: Table, source: &str) -> Result<Parsed, Plu
     Ok(Parsed {
         declarations: collected.declarations,
         functions: collected.functions,
+        bodies: collected.bodies,
     })
 }
 
@@ -458,6 +467,23 @@ fn declare_schema(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), 
         "construct",
         FnId::SchemaConstruct { schema: index },
     )?;
+    let construct_args = match opt_value(spec, "args")? {
+        Some(Value::Table(table)) => Some(strings_to_types(&table)?),
+        Some(other) => {
+            return Err(PluginError::manifest(format!(
+                "schema `{id}`: `args` must be a table, got `{}`",
+                other.type_name()
+            )));
+        }
+        None => None,
+    };
+    // 旧的插件块可能只有 `construct` 没有 `args`。它们必须还能加载，
+    // 否则历史数据会读不出来；真正的校验发生在用它们构造的时候。
+    if construct.is_none() && construct_args.is_some() {
+        return Err(PluginError::manifest(format!(
+            "schema `{id}`: `args` only means something with `construct`"
+        )));
+    }
     let mut actions = BTreeMap::new();
     if let Some(value) = opt_value(spec, "actions")? {
         let Value::Table(table) = value else {
@@ -502,6 +528,7 @@ fn declare_schema(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), 
         merge,
         delegates,
         construct,
+        construct_args,
         actions,
         upgrade,
         on_delete_conflict,
@@ -619,7 +646,11 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
 
 fn register(lua: &Lua, sink: &Sink, id: FnId, value: Value) -> Result<(), PluginError> {
     let key = match value {
-        Value::Function(function) => lua.create_registry_value(function)?,
+        Value::Function(function) => {
+            let source = function_source(&function, &sink.borrow().lines)?;
+            sink.borrow_mut().bodies.insert(id.clone(), source);
+            lua.create_registry_value(function)?
+        }
         Value::Table(table) => lua.create_registry_value(table)?,
         other => {
             return Err(PluginError::manifest(format!(
@@ -632,6 +663,27 @@ fn register(lua: &Lua, sink: &Sink, id: FnId, value: Value) -> Result<(), Plugin
         return Err(PluginError::manifest("duplicate function id"));
     }
     Ok(())
+}
+
+/// 函数在文件里的原文。捕获了外层局部变量的函数拒绝：定义要能单独加载。
+fn function_source(function: &mlua::Function, lines: &[String]) -> Result<String, PluginError> {
+    let info = function.info();
+    if info.num_upvalues > 0 {
+        return Err(PluginError::manifest(
+            "function captures a local from outside its definition; move the helper inside the function",
+        ));
+    }
+    let start = info
+        .line_defined
+        .filter(|line| *line > 0)
+        .ok_or_else(|| PluginError::manifest("function has no source location"))?;
+    let end = info.last_line_defined.unwrap_or(start);
+    if end < start || end > lines.len() {
+        return Err(PluginError::manifest(
+            "function source span is outside the file",
+        ));
+    }
+    Ok(lines[start - 1..end].join("\n"))
 }
 
 fn required_registered(

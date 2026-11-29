@@ -1,0 +1,1119 @@
+//! 定义的修订。
+//!
+//! 修订是规范字节的 blake3，不含块的 `entity_id` 和 `hlc`。
+//! 数据块的 `schema_version` 写 Schema 的修订；组件修订写在自己的分区里。
+//! 定义块用修订派生身份，同一份定义在两台设备上是同一块。
+
+use std::collections::BTreeMap;
+
+use synap_core::{Block, BlockHash, BlockHeader, EntityId, Hlc, SchemaId, TraitId};
+
+use crate::error::PluginError;
+use crate::fnid::FnId;
+use crate::manifest::{ComponentDef, Declarations, ImplDef, ProjectionDef, SchemaDef, TraitDef};
+use crate::types::{TypeSpec, VersionedName};
+
+/// payload 分区里记下组件修订的键。字段名不能以 `$` 开头，所以不会和用户字段相撞。
+pub const PARTITION_REV: &str = "$rev";
+
+const MAGIC: &str = "synap-def-v1";
+
+/// 一条定义的身份。大版本算在里面：`note@1` 和 `note@2` 是两条定义。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DefKey {
+    /// Trait。
+    Trait(TraitId),
+    /// 组件。
+    Component(VersionedName),
+    /// Schema。
+    Schema(VersionedName),
+    /// 显式 Impl。
+    Impl(TraitId, VersionedName),
+    /// 投影。
+    Projection(String),
+}
+
+impl std::fmt::Display for DefKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Trait(id) => write!(f, "trait {id}"),
+            Self::Component(id) => write!(f, "component {id}"),
+            Self::Schema(id) => write!(f, "schema {id}"),
+            Self::Impl(trait_id, schema) => write!(f, "impl {trait_id} for {schema}"),
+            Self::Projection(name) => write!(f, "projection {name}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MethodShape {
+    args: BTreeMap<String, String>,
+    doc: String,
+}
+
+/// 参与兼容性比较的形状。函数体不在这里：改函数只是新修订。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Shape {
+    Trait {
+        id: TraitId,
+        doc: String,
+        read: BTreeMap<String, String>,
+        write: BTreeMap<String, MethodShape>,
+    },
+    Component {
+        id: VersionedName,
+        doc: String,
+        fields: BTreeMap<String, String>,
+        merge: Option<String>,
+        traits: Vec<String>,
+    },
+    Schema {
+        id: VersionedName,
+        doc: String,
+        compose: BTreeMap<String, (String, bool)>,
+        fields: BTreeMap<String, String>,
+        merge: BTreeMap<String, String>,
+        delegates: BTreeMap<String, String>,
+        args: Option<BTreeMap<String, String>>,
+        on_delete_conflict: Option<String>,
+    },
+    Impl {
+        trait_id: TraitId,
+        schema: VersionedName,
+        doc: String,
+    },
+    Projection {
+        name: String,
+        trait_id: TraitId,
+    },
+}
+
+/// 一条已规范化的定义。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionRecord {
+    key: DefKey,
+    owner: String,
+    shape: Shape,
+    functions: BTreeMap<String, String>,
+    canonical: Vec<u8>,
+    revision: [u8; 32],
+}
+
+impl DefinitionRecord {
+    /// 身份。
+    pub fn key(&self) -> &DefKey {
+        &self.key
+    }
+
+    /// 声明它的插件。
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// 规范字节的 blake3。
+    pub fn revision(&self) -> [u8; 32] {
+        self.revision
+    }
+
+    /// 进库的字节，就是参与哈希的那些。
+    pub fn canonical(&self) -> &[u8] {
+        &self.canonical
+    }
+
+    /// Schema 的名义身份。别的种类没有。
+    pub fn schema_name(&self) -> Option<&SchemaId> {
+        match &self.key {
+            DefKey::Schema(name) => Some(&name.name),
+            _ => None,
+        }
+    }
+
+    /// 从定义块的 payload 还原。
+    pub fn decode(bytes: &[u8]) -> Result<Self, PluginError> {
+        let (owner, shape, functions) = parse(bytes)?;
+        let key = shape.key();
+        let revision = *blake3::hash(bytes).as_bytes();
+        Ok(Self {
+            key,
+            owner,
+            shape,
+            functions,
+            canonical: bytes.to_vec(),
+            revision,
+        })
+    }
+
+    /// 同号下的结构变化。函数体和文档的变化不是破坏。
+    ///
+    /// 破坏时返回给人看的原因，调用方应拒绝安装。
+    pub fn ensure_compatible(&self, next: &Self) -> Result<(), String> {
+        if self.key != next.key {
+            return Ok(());
+        }
+        let breaks = shape_breaks(&self.shape, &next.shape);
+        if breaks.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "incompatible change to `{}`: {}; declare the next major and write upgrade",
+                self.key,
+                breaks.join("; ")
+            ))
+        }
+    }
+}
+
+/// 把一个插件的声明收成定义。函数源码按 [`FnId`] 取。
+pub fn from_declarations(
+    owner: &str,
+    declarations: &Declarations,
+    bodies: &BTreeMap<FnId, String>,
+) -> Result<Vec<DefinitionRecord>, PluginError> {
+    let mut records = Vec::new();
+    for def in &declarations.traits {
+        records.push(trait_record(owner, def)?);
+    }
+    for def in &declarations.components {
+        records.push(component_record(owner, def, bodies)?);
+    }
+    for def in &declarations.schemas {
+        records.push(schema_record(owner, def, bodies)?);
+    }
+    for def in &declarations.impls {
+        records.push(impl_record(owner, def, bodies)?);
+    }
+    for def in &declarations.projections {
+        records.push(projection_record(owner, def, bodies)?);
+    }
+    Ok(records)
+}
+
+/// 已装定义拼回一个可加载的 Lua 文件。每条定义各自一段，不共享局部变量。
+pub fn synthesize(owner: &str, api: u32, records: &[DefinitionRecord]) -> String {
+    let mut records = records.to_vec();
+    records.sort_by(|left, right| left.key.cmp(&right.key));
+    let mut out = format!("plugin {owner:?} {{ api = {api} }}\n");
+    for record in records {
+        out.push('\n');
+        out.push_str(&emit(&record));
+        out.push('\n');
+    }
+    out
+}
+
+/// 定义块。身份由修订派生，所以两端算出同一块。
+pub fn definition_block(record: &DefinitionRecord) -> Block {
+    let mut mixed = blake3::Hasher::new();
+    mixed.update(b"synap-definition-entity-v1");
+    mixed.update(&record.revision);
+    let mixed = *mixed.finalize().as_bytes();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&mixed[..16]);
+    id[6] = (id[6] & 0x0f) | 0x70;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    Block {
+        header: BlockHeader {
+            entity_id: EntityId::try_from_bytes(id).expect("version bits are set"),
+            parents: Vec::new(),
+            schema_id: SchemaId::parse("sys/definition").expect("constant"),
+            schema_version: BlockHash::ZERO,
+            hlc: Hlc {
+                physical_ms: u64::from_le_bytes(mixed[16..24].try_into().expect("8 bytes")),
+                logical: u16::from_le_bytes(mixed[24..26].try_into().expect("2 bytes")),
+                node_id: u32::from_le_bytes(mixed[28..32].try_into().expect("4 bytes")),
+            },
+            is_tombstone: false,
+        },
+        payload: record.canonical.clone(),
+    }
+}
+
+/// 一个插件当前全部定义的指纹。给 `plugin_version` 用，不写进数据块。
+pub fn fingerprint(records: &[DefinitionRecord]) -> BlockHash {
+    let mut records = records.to_vec();
+    records.sort_by(|left, right| left.key.cmp(&right.key));
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"synap-plugin-fingerprint-v1");
+    for record in records {
+        hasher.update(record.key.to_string().as_bytes());
+        hasher.update(&record.revision);
+    }
+    BlockHash::from_bytes(*hasher.finalize().as_bytes())
+}
+
+/// 修订的十六进制，写进分区。
+pub fn revision_hex(revision: &[u8; 32]) -> String {
+    revision.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn trait_record(owner: &str, def: &TraitDef) -> Result<DefinitionRecord, PluginError> {
+    let write = def
+        .write
+        .iter()
+        .map(|(name, method)| {
+            (
+                name.clone(),
+                MethodShape {
+                    args: types(&method.args),
+                    doc: method.doc.clone(),
+                },
+            )
+        })
+        .collect();
+    Ok(finish(
+        owner,
+        Shape::Trait {
+            id: def.id.clone(),
+            doc: def.doc.clone(),
+            read: types(&def.read),
+            write,
+        },
+        BTreeMap::new(),
+    ))
+}
+
+fn component_record(
+    owner: &str,
+    def: &ComponentDef,
+    bodies: &BTreeMap<FnId, String>,
+) -> Result<DefinitionRecord, PluginError> {
+    let mut functions = BTreeMap::new();
+    functions.insert("construct".to_owned(), body(bodies, &def.construct)?);
+    if let Some(upgrade) = &def.upgrade {
+        functions.insert("upgrade".to_owned(), body(bodies, upgrade)?);
+    }
+    let mut traits: Vec<String> = def.traits.iter().map(ToString::to_string).collect();
+    traits.sort();
+    Ok(finish(
+        owner,
+        Shape::Component {
+            id: def.id.clone(),
+            doc: def.doc.clone(),
+            fields: types(&def.fields),
+            merge: def.merge.clone(),
+            traits,
+        },
+        functions,
+    ))
+}
+
+fn schema_record(
+    owner: &str,
+    def: &SchemaDef,
+    bodies: &BTreeMap<FnId, String>,
+) -> Result<DefinitionRecord, PluginError> {
+    let mut functions = BTreeMap::new();
+    if let Some(construct) = &def.construct {
+        functions.insert("construct".to_owned(), body(bodies, construct)?);
+    }
+    if let Some(upgrade) = &def.upgrade {
+        functions.insert("upgrade".to_owned(), body(bodies, upgrade)?);
+    }
+    for (name, id) in &def.actions {
+        functions.insert(format!("action:{name}"), body(bodies, id)?);
+    }
+    let compose = def
+        .compose
+        .iter()
+        .map(|(alias, reference)| {
+            (
+                alias.clone(),
+                (reference.name.to_string(), reference.optional),
+            )
+        })
+        .collect();
+    Ok(finish(
+        owner,
+        Shape::Schema {
+            id: def.id.clone(),
+            doc: def.doc.clone(),
+            compose,
+            fields: types(&def.fields),
+            merge: def.merge.clone(),
+            delegates: def
+                .delegates
+                .iter()
+                .map(|(trait_id, alias)| (trait_id.to_string(), alias.clone()))
+                .collect(),
+            args: def.construct_args.as_ref().map(types),
+            on_delete_conflict: def.on_delete_conflict.clone(),
+        },
+        functions,
+    ))
+}
+
+fn impl_record(
+    owner: &str,
+    def: &ImplDef,
+    bodies: &BTreeMap<FnId, String>,
+) -> Result<DefinitionRecord, PluginError> {
+    let mut functions = BTreeMap::new();
+    functions.insert("extract".to_owned(), body(bodies, &def.extract)?);
+    for (name, id) in &def.methods {
+        functions.insert(format!("method:{name}"), body(bodies, id)?);
+    }
+    Ok(finish(
+        owner,
+        Shape::Impl {
+            trait_id: def.trait_id.clone(),
+            schema: def.schema.clone(),
+            doc: def.doc.clone(),
+        },
+        functions,
+    ))
+}
+
+fn projection_record(
+    owner: &str,
+    def: &ProjectionDef,
+    bodies: &BTreeMap<FnId, String>,
+) -> Result<DefinitionRecord, PluginError> {
+    let mut functions = BTreeMap::new();
+    if let Some(filter) = &def.filter {
+        functions.insert("filter".to_owned(), body(bodies, filter)?);
+    }
+    functions.insert("map".to_owned(), body(bodies, &def.map)?);
+    Ok(finish(
+        owner,
+        Shape::Projection {
+            name: def.name.clone(),
+            trait_id: def.trait_id.clone(),
+        },
+        functions,
+    ))
+}
+
+fn body(bodies: &BTreeMap<FnId, String>, id: &FnId) -> Result<String, PluginError> {
+    bodies
+        .get(id)
+        .cloned()
+        .ok_or_else(|| PluginError::manifest(format!("function `{id:?}` has no source span")))
+}
+
+fn types(fields: &BTreeMap<String, TypeSpec>) -> BTreeMap<String, String> {
+    fields
+        .iter()
+        .map(|(name, spec)| (name.clone(), spec.describe()))
+        .collect()
+}
+
+fn finish(owner: &str, shape: Shape, functions: BTreeMap<String, String>) -> DefinitionRecord {
+    let key = shape.key();
+    let canonical = encode(owner, &shape, &functions);
+    let revision = *blake3::hash(&canonical).as_bytes();
+    DefinitionRecord {
+        key,
+        owner: owner.to_owned(),
+        shape,
+        functions,
+        canonical,
+        revision,
+    }
+}
+
+impl Shape {
+    fn key(&self) -> DefKey {
+        match self {
+            Self::Trait { id, .. } => DefKey::Trait(id.clone()),
+            Self::Component { id, .. } => DefKey::Component(id.clone()),
+            Self::Schema { id, .. } => DefKey::Schema(id.clone()),
+            Self::Impl {
+                trait_id, schema, ..
+            } => DefKey::Impl(trait_id.clone(), schema.clone()),
+            Self::Projection { name, .. } => DefKey::Projection(name.clone()),
+        }
+    }
+}
+
+fn shape_breaks(old: &Shape, new: &Shape) -> Vec<String> {
+    match (old, new) {
+        (
+            Shape::Trait {
+                read: old_read,
+                write: old_write,
+                ..
+            },
+            Shape::Trait {
+                read: new_read,
+                write: new_write,
+                ..
+            },
+        ) => {
+            let mut breaks = field_breaks(old_read, new_read);
+            for (name, method) in old_write {
+                match new_write.get(name) {
+                    None => breaks.push(format!("removed method `{name}`")),
+                    Some(next) => breaks.extend(field_breaks(&method.args, &next.args)),
+                }
+            }
+            breaks
+        }
+        (
+            Shape::Component {
+                fields: old_fields,
+                merge: old_merge,
+                traits: old_traits,
+                ..
+            },
+            Shape::Component {
+                fields: new_fields,
+                merge: new_merge,
+                traits: new_traits,
+                ..
+            },
+        ) => {
+            let mut breaks = field_breaks(old_fields, new_fields);
+            if old_merge != new_merge {
+                breaks.push("merge strategy changed".to_owned());
+            }
+            for name in old_traits {
+                if !new_traits.contains(name) {
+                    breaks.push(format!("removed trait `{name}`"));
+                }
+            }
+            breaks
+        }
+        (
+            Shape::Schema {
+                compose: old_compose,
+                fields: old_fields,
+                merge: old_merge,
+                delegates: old_delegates,
+                args: old_args,
+                on_delete_conflict: old_policy,
+                ..
+            },
+            Shape::Schema {
+                compose: new_compose,
+                fields: new_fields,
+                merge: new_merge,
+                delegates: new_delegates,
+                args: new_args,
+                on_delete_conflict: new_policy,
+                ..
+            },
+        ) => {
+            let mut breaks = field_breaks(old_fields, new_fields);
+            breaks.extend(compose_breaks(old_compose, new_compose));
+            if old_merge != new_merge {
+                breaks.push("field merge changed".to_owned());
+            }
+            if old_delegates != new_delegates {
+                breaks.push("delegate changed".to_owned());
+            }
+            if old_policy != new_policy {
+                breaks.push("on_delete_conflict changed".to_owned());
+            }
+            match (old_args, new_args) {
+                (Some(old_args), Some(new_args)) => breaks.extend(field_breaks(old_args, new_args)),
+                (Some(_), None) | (None, Some(_)) => {
+                    breaks.push("construct args changed".to_owned());
+                }
+                (None, None) => {}
+            }
+            breaks
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn field_breaks(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Vec<String> {
+    let mut breaks = Vec::new();
+    for (name, old_ty) in old {
+        match new.get(name) {
+            None => breaks.push(format!("removed field `{name}`")),
+            Some(new_ty) if new_ty == old_ty || new_ty == &format!("{old_ty}?") => {}
+            Some(new_ty) => breaks.push(format!(
+                "field `{name}` changed from `{old_ty}` to `{new_ty}`"
+            )),
+        }
+    }
+    for (name, new_ty) in new {
+        if !old.contains_key(name) && !new_ty.ends_with('?') {
+            breaks.push(format!("added required field `{name}`"));
+        }
+    }
+    breaks
+}
+
+fn compose_breaks(
+    old: &BTreeMap<String, (String, bool)>,
+    new: &BTreeMap<String, (String, bool)>,
+) -> Vec<String> {
+    let mut breaks = Vec::new();
+    for (alias, (name, optional)) in old {
+        match new.get(alias) {
+            None => breaks.push(format!("removed component `{alias}`")),
+            Some((next, next_optional)) if next != name => {
+                breaks.push(format!(
+                    "component `{alias}` changed from `{name}` to `{next}`"
+                ));
+            }
+            Some((_, next_optional)) if *optional && !next_optional => {
+                breaks.push(format!("component `{alias}` became required"));
+            }
+            Some(_) => {}
+        }
+    }
+    for (alias, (_, optional)) in new {
+        if !old.contains_key(alias) && !optional {
+            breaks.push(format!("added required component `{alias}`"));
+        }
+    }
+    breaks
+}
+
+fn emit(record: &DefinitionRecord) -> String {
+    match &record.shape {
+        Shape::Trait {
+            id,
+            doc,
+            read,
+            write,
+            ..
+        } => {
+            let mut out = format!("trait \"{id}\" {{\n  read = {{ {} }},\n", map_types(read));
+            if !write.is_empty() {
+                out.push_str("  write = {\n");
+                for (name, method) in write {
+                    out.push_str(&format!(
+                        "    {name} = {{ args = {{ {} }}, doc = {} }},\n",
+                        map_types(&method.args),
+                        lua_string(&method.doc)
+                    ));
+                }
+                out.push_str("  },\n");
+            }
+            if !doc.is_empty() {
+                out.push_str(&format!("  doc = {},\n", lua_string(doc)));
+            }
+            out.push('}');
+            out
+        }
+        Shape::Component {
+            id,
+            doc,
+            fields,
+            merge,
+            traits,
+        } => {
+            let mut out = format!(
+                "component \"{id}\" {{\n  fields = {{ {} }},\n",
+                map_types(fields)
+            );
+            if let Some(merge) = merge {
+                out.push_str(&format!("  merge = {},\n", lua_string(merge)));
+            }
+            if !traits.is_empty() {
+                let list = traits
+                    .iter()
+                    .map(|name| format!("\"{name}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!("  impl = {{ {list} }},\n"));
+            }
+            out.push_str(&format!(
+                "  construct = {},\n",
+                record
+                    .functions
+                    .get("construct")
+                    .map(String::as_str)
+                    .unwrap_or("function() return {} end")
+            ));
+            if let Some(upgrade) = record.functions.get("upgrade") {
+                out.push_str(&format!("  upgrade = {upgrade},\n"));
+            }
+            if !doc.is_empty() {
+                out.push_str(&format!("  doc = {},\n", lua_string(doc)));
+            }
+            out.push('}');
+            out
+        }
+        Shape::Schema {
+            id,
+            doc,
+            compose,
+            fields,
+            merge,
+            delegates,
+            args,
+            on_delete_conflict,
+        } => {
+            let mut out = format!("schema \"{id}\" {{\n");
+            if !compose.is_empty() {
+                out.push_str("  compose = {\n");
+                for (alias, (name, optional)) in compose {
+                    let mark = if *optional { "?" } else { "" };
+                    out.push_str(&format!("    {alias} = \"{name}{mark}\",\n"));
+                }
+                out.push_str("  },\n");
+            }
+            if !fields.is_empty() {
+                out.push_str(&format!("  fields = {{ {} }},\n", map_types(fields)));
+            }
+            if !merge.is_empty() {
+                out.push_str(&format!("  merge = {{ {} }},\n", map_types(merge)));
+            }
+            if !delegates.is_empty() {
+                out.push_str(&format!("  delegate = {{ {} }},\n", map_strings(delegates)));
+            }
+            if let Some(args) = args {
+                out.push_str(&format!("  args = {{ {} }},\n", map_types(args)));
+            }
+            if let Some(construct) = record.functions.get("construct") {
+                out.push_str(&format!("  construct = {construct},\n"));
+            }
+            if let Some(upgrade) = record.functions.get("upgrade") {
+                out.push_str(&format!("  upgrade = {upgrade},\n"));
+            }
+            if record
+                .functions
+                .keys()
+                .any(|name| name.starts_with("action:"))
+            {
+                out.push_str("  actions = {\n");
+                for (name, source) in &record.functions {
+                    if let Some(action) = name.strip_prefix("action:") {
+                        out.push_str(&format!("    {action} = {source},\n"));
+                    }
+                }
+                out.push_str("  },\n");
+            }
+            if let Some(policy) = on_delete_conflict {
+                out.push_str(&format!("  on_delete_conflict = {},\n", lua_string(policy)));
+            }
+            if !doc.is_empty() {
+                out.push_str(&format!("  doc = {},\n", lua_string(doc)));
+            }
+            out.push('}');
+            out
+        }
+        Shape::Impl {
+            trait_id,
+            schema,
+            doc,
+        } => {
+            let mut out = format!("impl(\"{trait_id}\", \"{schema}\", {{\n");
+            if let Some(extract) = record.functions.get("extract") {
+                out.push_str(&format!("  extract = {extract},\n"));
+            }
+            for (name, source) in &record.functions {
+                if let Some(method) = name.strip_prefix("method:") {
+                    out.push_str(&format!("  {method} = {source},\n"));
+                }
+            }
+            if !doc.is_empty() {
+                out.push_str(&format!("  doc = {},\n", lua_string(doc)));
+            }
+            out.push_str("})");
+            out
+        }
+        Shape::Projection { name, trait_id } => {
+            let mut out = format!("projection \"{name}\" {{\n  from(\"{trait_id}\")\n");
+            if let Some(filter) = record.functions.get("filter") {
+                out.push_str(&format!("    :filter({filter})\n"));
+            }
+            if let Some(map) = record.functions.get("map") {
+                out.push_str(&format!("    :map({map})\n"));
+            }
+            out.push_str("    :index()\n}");
+            out
+        }
+    }
+}
+
+fn map_types(fields: &BTreeMap<String, String>) -> String {
+    fields
+        .iter()
+        .map(|(name, spec)| format!("{name} = \"{spec}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn map_strings(fields: &BTreeMap<String, String>) -> String {
+    fields
+        .iter()
+        .map(|(name, value)| format!("{name} = {}", lua_string(value)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn lua_string(text: &str) -> String {
+    if !text.contains("]=]") {
+        format!("[=[{text}]=]")
+    } else {
+        format!("[===[{text}]===]")
+    }
+}
+
+fn encode(owner: &str, shape: &Shape, functions: &BTreeMap<String, String>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    put_str(&mut buf, MAGIC);
+    put_str(&mut buf, owner);
+    match shape {
+        Shape::Trait {
+            id,
+            doc,
+            read,
+            write,
+            ..
+        } => {
+            put_str(&mut buf, "trait");
+            put_trait(&mut buf, id);
+            put_str(&mut buf, doc);
+            put_map(&mut buf, read);
+            put_u32(&mut buf, write.len() as u32);
+            for (name, method) in write {
+                put_str(&mut buf, name);
+                put_map(&mut buf, &method.args);
+                put_str(&mut buf, &method.doc);
+            }
+        }
+        Shape::Component {
+            id,
+            doc,
+            fields,
+            merge,
+            traits,
+        } => {
+            put_str(&mut buf, "component");
+            put_name(&mut buf, id);
+            put_str(&mut buf, doc);
+            put_map(&mut buf, fields);
+            put_opt_str(&mut buf, merge.as_deref());
+            put_u32(&mut buf, traits.len() as u32);
+            for name in traits {
+                put_str(&mut buf, name);
+            }
+        }
+        Shape::Schema {
+            id,
+            doc,
+            compose,
+            fields,
+            merge,
+            delegates,
+            args,
+            on_delete_conflict,
+        } => {
+            put_str(&mut buf, "schema");
+            put_name(&mut buf, id);
+            put_str(&mut buf, doc);
+            put_u32(&mut buf, compose.len() as u32);
+            for (alias, (name, optional)) in compose {
+                put_str(&mut buf, alias);
+                put_str(&mut buf, name);
+                buf.push(u8::from(*optional));
+            }
+            put_map(&mut buf, fields);
+            put_map(&mut buf, merge);
+            put_map(&mut buf, delegates);
+            match args {
+                None => buf.push(0),
+                Some(args) => {
+                    buf.push(1);
+                    put_map(&mut buf, args);
+                }
+            }
+            put_opt_str(&mut buf, on_delete_conflict.as_deref());
+        }
+        Shape::Impl {
+            trait_id,
+            schema,
+            doc,
+        } => {
+            put_str(&mut buf, "impl");
+            put_trait(&mut buf, trait_id);
+            put_name(&mut buf, schema);
+            put_str(&mut buf, doc);
+        }
+        Shape::Projection { name, trait_id } => {
+            put_str(&mut buf, "projection");
+            put_str(&mut buf, name);
+            put_trait(&mut buf, trait_id);
+        }
+    }
+    put_u32(&mut buf, functions.len() as u32);
+    for (name, source) in functions {
+        put_str(&mut buf, name);
+        put_str(&mut buf, source);
+    }
+    buf
+}
+
+fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), PluginError> {
+    let mut cur = bytes;
+    let magic = take_str(&mut cur)?;
+    if magic != MAGIC {
+        return Err(PluginError::manifest("definition block has a bad header"));
+    }
+    let owner = take_str(&mut cur)?;
+    let kind = take_str(&mut cur)?;
+    let shape = match kind.as_str() {
+        "trait" => {
+            let id = take_trait(&mut cur)?;
+            let doc = take_str(&mut cur)?;
+            let read = take_map(&mut cur)?;
+            let count = take_u32(&mut cur)?;
+            let mut write = BTreeMap::new();
+            for _ in 0..count {
+                let name = take_str(&mut cur)?;
+                let args = take_map(&mut cur)?;
+                let doc = take_str(&mut cur)?;
+                write.insert(name, MethodShape { args, doc });
+            }
+            Shape::Trait {
+                id,
+                doc,
+                read,
+                write,
+            }
+        }
+        "component" => {
+            let id = take_name(&mut cur)?;
+            let doc = take_str(&mut cur)?;
+            let fields = take_map(&mut cur)?;
+            let merge = take_opt_str(&mut cur)?;
+            let count = take_u32(&mut cur)?;
+            let mut traits = Vec::new();
+            for _ in 0..count {
+                traits.push(take_str(&mut cur)?);
+            }
+            Shape::Component {
+                id,
+                doc,
+                fields,
+                merge,
+                traits,
+            }
+        }
+        "schema" => {
+            let id = take_name(&mut cur)?;
+            let doc = take_str(&mut cur)?;
+            let count = take_u32(&mut cur)?;
+            let mut compose = BTreeMap::new();
+            for _ in 0..count {
+                let alias = take_str(&mut cur)?;
+                let name = take_str(&mut cur)?;
+                let optional = take_u8(&mut cur)? == 1;
+                compose.insert(alias, (name, optional));
+            }
+            let fields = take_map(&mut cur)?;
+            let merge = take_map(&mut cur)?;
+            let delegates = take_map(&mut cur)?;
+            let args = if take_u8(&mut cur)? == 1 {
+                Some(take_map(&mut cur)?)
+            } else {
+                None
+            };
+            let on_delete_conflict = take_opt_str(&mut cur)?;
+            Shape::Schema {
+                id,
+                doc,
+                compose,
+                fields,
+                merge,
+                delegates,
+                args,
+                on_delete_conflict,
+            }
+        }
+        "impl" => Shape::Impl {
+            trait_id: take_trait(&mut cur)?,
+            schema: take_name(&mut cur)?,
+            doc: take_str(&mut cur)?,
+        },
+        "projection" => Shape::Projection {
+            name: take_str(&mut cur)?,
+            trait_id: take_trait(&mut cur)?,
+        },
+        other => {
+            return Err(PluginError::manifest(format!(
+                "definition block has unknown kind `{other}`"
+            )));
+        }
+    };
+    let count = take_u32(&mut cur)?;
+    let mut functions = BTreeMap::new();
+    for _ in 0..count {
+        let name = take_str(&mut cur)?;
+        let source = take_str(&mut cur)?;
+        functions.insert(name, source);
+    }
+    if !cur.is_empty() {
+        return Err(PluginError::manifest("definition block has trailing bytes"));
+    }
+    Ok((owner, shape, functions))
+}
+
+fn put_str(buf: &mut Vec<u8>, text: &str) {
+    put_u32(buf, text.len() as u32);
+    buf.extend_from_slice(text.as_bytes());
+}
+
+fn put_opt_str(buf: &mut Vec<u8>, text: Option<&str>) {
+    match text {
+        None => buf.push(0),
+        Some(text) => {
+            buf.push(1);
+            put_str(buf, text);
+        }
+    }
+}
+
+fn put_u32(buf: &mut Vec<u8>, value: u32) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_map(buf: &mut Vec<u8>, map: &BTreeMap<String, String>) {
+    put_u32(buf, map.len() as u32);
+    for (key, value) in map {
+        put_str(buf, key);
+        put_str(buf, value);
+    }
+}
+
+fn put_trait(buf: &mut Vec<u8>, id: &TraitId) {
+    put_str(buf, id.name());
+    buf.extend_from_slice(&id.major().to_le_bytes());
+}
+
+fn put_name(buf: &mut Vec<u8>, name: &VersionedName) {
+    put_str(buf, name.name.as_str());
+    buf.extend_from_slice(&name.major.to_le_bytes());
+}
+
+fn take_str(cur: &mut &[u8]) -> Result<String, PluginError> {
+    let len = take_u32(cur)? as usize;
+    if cur.len() < len {
+        return Err(PluginError::manifest("definition block is truncated"));
+    }
+    let text = std::str::from_utf8(&cur[..len])
+        .map_err(|_| PluginError::manifest("definition block is not UTF-8"))?
+        .to_owned();
+    *cur = &cur[len..];
+    Ok(text)
+}
+
+fn take_opt_str(cur: &mut &[u8]) -> Result<Option<String>, PluginError> {
+    if take_u8(cur)? == 1 {
+        Ok(Some(take_str(cur)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn take_u32(cur: &mut &[u8]) -> Result<u32, PluginError> {
+    if cur.len() < 4 {
+        return Err(PluginError::manifest("definition block is truncated"));
+    }
+    let value = u32::from_le_bytes(cur[..4].try_into().expect("4 bytes"));
+    *cur = &cur[4..];
+    Ok(value)
+}
+
+fn take_u8(cur: &mut &[u8]) -> Result<u8, PluginError> {
+    let Some((first, rest)) = cur.split_first() else {
+        return Err(PluginError::manifest("definition block is truncated"));
+    };
+    *cur = rest;
+    Ok(*first)
+}
+
+fn take_map(cur: &mut &[u8]) -> Result<BTreeMap<String, String>, PluginError> {
+    let count = take_u32(cur)?;
+    let mut map = BTreeMap::new();
+    for _ in 0..count {
+        let key = take_str(cur)?;
+        let value = take_str(cur)?;
+        map.insert(key, value);
+    }
+    Ok(map)
+}
+
+fn take_trait(cur: &mut &[u8]) -> Result<TraitId, PluginError> {
+    let name = take_str(cur)?;
+    if cur.len() < 2 {
+        return Err(PluginError::manifest("definition block is truncated"));
+    }
+    let major = u16::from_le_bytes(cur[..2].try_into().expect("2 bytes"));
+    *cur = &cur[2..];
+    TraitId::parse(&name, major).map_err(|_| PluginError::manifest("definition trait id is bad"))
+}
+
+fn take_name(cur: &mut &[u8]) -> Result<VersionedName, PluginError> {
+    let name = take_str(cur)?;
+    if cur.len() < 2 {
+        return Err(PluginError::manifest("definition block is truncated"));
+    }
+    let major = u16::from_le_bytes(cur[..2].try_into().expect("2 bytes"));
+    *cur = &cur[2..];
+    let name =
+        SchemaId::parse(&name).map_err(|_| PluginError::manifest("definition schema id is bad"))?;
+    Ok(VersionedName { name, major })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(fields: &[(&str, &str)], functions: &[(&str, &str)]) -> DefinitionRecord {
+        let shape = Shape::Schema {
+            id: VersionedName::parse("test.memo/note@1").unwrap(),
+            doc: String::new(),
+            compose: BTreeMap::new(),
+            fields: fields
+                .iter()
+                .map(|(name, spec)| ((*name).to_owned(), (*spec).to_owned()))
+                .collect(),
+            merge: BTreeMap::new(),
+            delegates: BTreeMap::new(),
+            args: None,
+            on_delete_conflict: None,
+        };
+        finish(
+            "test.memo",
+            shape,
+            functions
+                .iter()
+                .map(|(name, source)| ((*name).to_owned(), (*source).to_owned()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn revision_is_the_canonical_bytes_and_the_block_is_stable() {
+        let record = note(&[("note", "text")], &[]);
+        let again = DefinitionRecord::decode(record.canonical()).unwrap();
+        assert_eq!(again.revision(), record.revision());
+        assert_eq!(
+            definition_block(&record).hash().unwrap(),
+            definition_block(&again).hash().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_function_body_changes_the_revision_without_breaking_the_major() {
+        let old = note(&[], &[("construct", "function() return {} end")]);
+        let new = note(&[], &[("construct", "function() return { n = 1 } end")]);
+        assert_ne!(old.revision(), new.revision());
+        assert!(old.ensure_compatible(&new).is_ok());
+    }
+
+    #[test]
+    fn removing_a_field_at_the_same_major_is_rejected() {
+        let old = note(&[("note", "text")], &[]);
+        let new = note(&[("title", "text")], &[]);
+        let error = old.ensure_compatible(&new).unwrap_err();
+        assert!(error.contains("removed field `note`"), "{error}");
+        assert!(error.contains("added required field `title`"), "{error}");
+    }
+
+    #[test]
+    fn an_optional_field_is_a_compatible_revision() {
+        let old = note(&[("note", "text")], &[]);
+        let new = note(&[("note", "text"), ("extra", "text?")], &[]);
+        assert_ne!(old.revision(), new.revision());
+        assert!(old.ensure_compatible(&new).is_ok());
+    }
+}

@@ -114,6 +114,14 @@ pub enum PluginError {
         /// 字段。
         field: String,
     },
+    /// 构造器不接受这个参数。
+    #[error("schema `{schema}` constructor does not take `{arg}`")]
+    UnknownArgument {
+        /// Schema。
+        schema: String,
+        /// 参数名。
+        arg: String,
+    },
     /// 可选组件当前不存在。
     #[error("schema `{schema}` has no component `{component}`")]
     ComponentAbsent {

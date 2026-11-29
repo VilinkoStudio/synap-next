@@ -14,6 +14,7 @@ use synap_core::{Block, CanonicalValue};
 
 use crate::error::PluginError;
 use crate::manifest::{self, Declarations, Parsed};
+use crate::revision::{self, DefinitionRecord};
 use crate::task::Budget;
 
 /// 本运行时实现的宿主 API 版本。
@@ -278,6 +279,7 @@ pub struct Plugin {
     api: u32,
     source: Vec<u8>,
     declarations: Declarations,
+    records: Vec<DefinitionRecord>,
 }
 
 impl std::fmt::Debug for Plugin {
@@ -310,11 +312,13 @@ impl Plugin {
                 host: HOST_API,
             });
         }
+        let records = revision::from_declarations(&id, &parsed.declarations, &parsed.bodies)?;
         let plugin = Self {
             id,
             api,
             source: source.to_vec(),
             declarations: parsed.declarations,
+            records,
         };
         plugin.validate_local()?;
         Ok(plugin)
@@ -348,6 +352,11 @@ impl Plugin {
 
     pub(crate) fn declarations(&self) -> &Declarations {
         &self.declarations
+    }
+
+    /// 这个文件拆开后的定义，每条有自己的修订。
+    pub(crate) fn records(&self) -> &[DefinitionRecord] {
+        &self.records
     }
 
     fn validate_local(&self) -> Result<(), PluginError> {

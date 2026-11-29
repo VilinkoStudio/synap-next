@@ -8,13 +8,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use mlua::Value;
-use synap_core::{CanonicalValue, EntityId, IndexKey, KeyComponent, KeyScalar, TraitId};
+use synap_core::{
+    BlockHash, CanonicalValue, EntityId, Hlc, IndexKey, KeyComponent, KeyScalar, TraitId,
+};
 
 use crate::error::PluginError;
 use crate::fnid::FnId;
 use crate::lua_value;
 use crate::manifest::{ComponentDef, ImplDef, SchemaDef, TraitDef};
 use crate::plugin::{push_args, Interpreter, Invoked, Plugin};
+use crate::revision::{self, DefKey, DefinitionRecord, PARTITION_REV};
 use crate::task::{Budget, Task, TaskOutcome};
 use crate::types::{TypeSpec, VersionedName};
 
@@ -63,12 +66,64 @@ struct FlatRecord {
 }
 
 /// 跨线程共享的纯元数据。
+struct Revisions {
+    records: BTreeMap<DefKey, DefinitionRecord>,
+    traits: BTreeMap<TraitId, [u8; 32]>,
+    components: BTreeMap<VersionedName, [u8; 32]>,
+    schemas: BTreeMap<VersionedName, [u8; 32]>,
+    impls: BTreeMap<(TraitId, VersionedName), [u8; 32]>,
+    projections: BTreeMap<String, [u8; 32]>,
+}
+
+impl Revisions {
+    fn from_plugins(plugins: &[Plugin]) -> Self {
+        let mut revisions = Self {
+            records: BTreeMap::new(),
+            traits: BTreeMap::new(),
+            components: BTreeMap::new(),
+            schemas: BTreeMap::new(),
+            impls: BTreeMap::new(),
+            projections: BTreeMap::new(),
+        };
+        for plugin in plugins {
+            for record in plugin.records() {
+                match record.key() {
+                    DefKey::Trait(id) => {
+                        revisions.traits.insert(id.clone(), record.revision());
+                    }
+                    DefKey::Component(id) => {
+                        revisions.components.insert(id.clone(), record.revision());
+                    }
+                    DefKey::Schema(id) => {
+                        revisions.schemas.insert(id.clone(), record.revision());
+                    }
+                    DefKey::Impl(trait_id, schema) => {
+                        revisions
+                            .impls
+                            .insert((trait_id.clone(), schema.clone()), record.revision());
+                    }
+                    DefKey::Projection(name) => {
+                        revisions
+                            .projections
+                            .insert(name.clone(), record.revision());
+                    }
+                }
+                revisions
+                    .records
+                    .insert(record.key().clone(), record.clone());
+            }
+        }
+        revisions
+    }
+}
+
 pub struct Definitions {
     plugins: Vec<Plugin>,
     traits: BTreeMap<TraitId, Site>,
     components: BTreeMap<VersionedName, Site>,
     schemas: BTreeMap<VersionedName, ResolvedSchema>,
     impls: BTreeMap<(TraitId, VersionedName), ImplSite>,
+    revisions: Revisions,
 }
 
 impl std::fmt::Debug for Definitions {
@@ -91,12 +146,14 @@ impl Definitions {
 
     /// 从已解析的插件构造定义。
     pub fn from_plugins(plugins: Vec<Plugin>) -> Result<Self, PluginError> {
+        let revisions = Revisions::from_plugins(&plugins);
         let mut definitions = Self {
             plugins,
             traits: BTreeMap::new(),
             components: BTreeMap::new(),
             schemas: BTreeMap::new(),
             impls: BTreeMap::new(),
+            revisions,
         };
         definitions.index()?;
         definitions.validate_impls()?;
@@ -173,6 +230,85 @@ impl Definitions {
     pub fn schema_plugin_id(&self, schema: &VersionedName) -> Option<&str> {
         let resolved = self.schemas.get(schema)?;
         Some(self.plugins[resolved.site.0].id())
+    }
+
+    /// 这条 Schema 当前的修订。写进数据块的 `schema_version`。
+    pub fn schema_revision(&self, schema: &VersionedName) -> Option<BlockHash> {
+        self.revisions
+            .schemas
+            .get(schema)
+            .copied()
+            .map(BlockHash::from_bytes)
+    }
+
+    /// 已装定义里，和 `key` 相同的那一条。安装时拿来做兼容性比较。
+    pub fn record(&self, key: &DefKey) -> Option<&DefinitionRecord> {
+        self.revisions.records.get(key)
+    }
+
+    /// 投影命名空间的定义哈希：这条投影、它的 Trait、相关 Impl 和组件。
+    pub fn projection_hash(&self, meta: &ProjectionMeta) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"synap-projection-v3");
+        hasher.update(meta.name.as_bytes());
+        if let Some(revision) = self.revisions.projections.get(&meta.name) {
+            hasher.update(revision);
+        }
+        hasher.update(meta.trait_id.to_string().as_bytes());
+        if let Some(revision) = self.revisions.traits.get(&meta.trait_id) {
+            hasher.update(revision);
+        }
+        for ((trait_id, schema), revision) in &self.revisions.impls {
+            if trait_id == &meta.trait_id {
+                hasher.update(schema.to_string().as_bytes());
+                hasher.update(revision);
+            }
+        }
+        let mut components: Vec<(&VersionedName, &[u8; 32])> = Vec::new();
+        for plugin in &self.plugins {
+            for component in &plugin.declarations().components {
+                if component.traits.iter().any(|id| id == &meta.trait_id) {
+                    if let Some(revision) = self.revisions.components.get(&component.id) {
+                        components.push((&component.id, revision));
+                    }
+                }
+            }
+        }
+        components.sort_by(|left, right| left.0.cmp(right.0));
+        for (name, revision) in components {
+            hasher.update(name.to_string().as_bytes());
+            hasher.update(revision);
+        }
+        hasher.update(&crate::plugin::HOST_API.to_le_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
+    /// 每个组件分区上的修订是不是当前这一条。缺了 `$rev` 也算旧。
+    pub fn partitions_current(&self, schema: &VersionedName, payload: &CanonicalValue) -> bool {
+        let Some(resolved) = self.schemas.get(schema) else {
+            return false;
+        };
+        let Some(parts) = payload.as_map() else {
+            return false;
+        };
+        for (alias, site) in &resolved.components {
+            let Some(part) = parts.get(alias) else {
+                continue;
+            };
+            let Some(fields) = part.as_map() else {
+                return false;
+            };
+            let component = &self.plugins[site.0].declarations().components[site.1];
+            let Some(expected) = self.revisions.components.get(&component.id) else {
+                return false;
+            };
+            match fields.get(PARTITION_REV) {
+                Some(CanonicalValue::String(text)) if text == &revision::revision_hex(expected) => {
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Schema 的构造函数与所属插件。测试与任务派发用。
@@ -558,6 +694,9 @@ impl Definitions {
             };
             let (_, component) = self.component(*site);
             for field in fields.keys() {
+                if field == PARTITION_REV {
+                    continue;
+                }
                 if !component.fields.contains_key(field) {
                     return Err(PluginError::UnknownField {
                         schema: schema.to_string(),
@@ -567,6 +706,9 @@ impl Definitions {
             }
             record.present.insert(partition.clone());
             for (field, value) in fields {
+                if field == PARTITION_REV {
+                    continue;
+                }
                 record.fields.insert(field.clone(), value.clone());
             }
         }
@@ -625,6 +767,12 @@ impl Definitions {
             }
             if optional && !present.contains(alias) && !touched {
                 continue;
+            }
+            if let Some(revision) = self.revisions.components.get(&component.id) {
+                fields.insert(
+                    PARTITION_REV.to_owned(),
+                    CanonicalValue::String(revision::revision_hex(revision)),
+                );
             }
             partitions.insert(alias.clone(), CanonicalValue::Map(fields));
         }
@@ -722,6 +870,58 @@ impl Registry {
         self.defs.schema_plugin_id(schema)
     }
 
+    /// 这个名义身份当前加载的 Schema。有两个大版本时不选。
+    pub fn sole_schema(&self, id: &synap_core::SchemaId) -> Option<VersionedName> {
+        let mut found = None;
+        for (_, def) in self.defs.schemas() {
+            if def.id.name != *id {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(def.id.clone());
+        }
+        found
+    }
+
+    /// 这条 Schema 当前的修订。
+    pub fn schema_revision(&self, schema: &VersionedName) -> Option<BlockHash> {
+        self.defs.schema_revision(schema)
+    }
+
+    /// 已装的同名定义，安装前做兼容性比较。
+    pub fn record(&self, key: &DefKey) -> Option<&DefinitionRecord> {
+        self.defs.record(key)
+    }
+
+    /// 组件分区是不是都停在当前修订上。
+    pub fn partitions_current(&self, schema: &VersionedName, payload: &CanonicalValue) -> bool {
+        self.defs.partitions_current(schema, payload)
+    }
+
+    /// 投影命名空间用的依赖哈希。
+    pub fn projection_hash(&self, meta: &ProjectionMeta) -> [u8; 32] {
+        self.defs.projection_hash(meta)
+    }
+
+    /// 用当前组件修订重写分区里的 `$rev`。明文导入走这里。
+    pub fn restamp(
+        &self,
+        schema: &VersionedName,
+        payload: &CanonicalValue,
+    ) -> Result<CanonicalValue, PluginError> {
+        let resolved = self.defs.schema(schema)?;
+        let record = self.defs.decode(schema, resolved, payload)?;
+        self.defs.encode(
+            schema,
+            resolved,
+            &record.fields,
+            &record.extras,
+            &record.present,
+        )
+    }
+
     /// Schema 构造函数，任务派发用。
     pub fn schema_construct(&self, schema: &VersionedName) -> Option<(String, FnId)> {
         self.defs.schema_construct(schema)
@@ -736,13 +936,33 @@ impl Registry {
         self.defs.fields(schema, payload)
     }
 
-    /// 按 `Construct` 契约构造一条新记录。
+    /// 按 Schema 的构造器造一条新记录。没有构造器时按组件与自有字段自动组合。
+    ///
+    /// 不关心时间的调用方（测试、试运行）用它；库里走 [`Registry::construct_at`]。
     pub fn construct(
         &self,
         schema: &VersionedName,
         args: &CanonicalValue,
     ) -> Result<CanonicalValue, PluginError> {
-        self.construct_with_budget(schema, args, Budget::default())
+        self.construct_at(
+            schema,
+            args,
+            Hlc {
+                physical_ms: 0,
+                logical: 0,
+                node_id: 0,
+            },
+        )
+    }
+
+    /// 带写入时刻的构造。构造器只能从 `ctx.now` 读时间，读不到墙钟。
+    pub fn construct_at(
+        &self,
+        schema: &VersionedName,
+        args: &CanonicalValue,
+        now: Hlc,
+    ) -> Result<CanonicalValue, PluginError> {
+        self.construct_with_budget(schema, args, now, Budget::default())
     }
 
     /// 带预算的构造。
@@ -750,12 +970,84 @@ impl Registry {
         &self,
         schema: &VersionedName,
         args: &CanonicalValue,
+        now: Hlc,
         budget: Budget,
     ) -> Result<CanonicalValue, PluginError> {
         let resolved = self.defs.schema(schema)?;
         let (_, def) = self.defs.schema_def(resolved);
         let args = normalize_args(args)?;
 
+        if let Some(function) = &def.construct {
+            let signature = def.construct_args.as_ref().ok_or_else(|| {
+                PluginError::manifest(format!(
+                    "schema `{schema}`: `construct` has no `args` signature"
+                ))
+            })?;
+            for name in args.keys() {
+                if !signature.contains_key(name) {
+                    return Err(PluginError::UnknownArgument {
+                        schema: schema.to_string(),
+                        arg: name.clone(),
+                    });
+                }
+            }
+            let index = resolved.site.0;
+            let lua = self.interpreters[index].lua();
+            let args_table = lua.create_table()?;
+            for (name, spec) in signature {
+                match args.get(name) {
+                    Some(value) if !matches!(value, CanonicalValue::Null) => {
+                        let value = coerce(value.clone(), spec);
+                        lua_value::check(&value, spec, &format!("{schema}.construct.{name}"))?;
+                        args_table.raw_set(name.as_str(), lua_value::push(lua, &value)?)?;
+                    }
+                    _ => {
+                        if !matches!(spec, TypeSpec::Optional(_) | TypeSpec::Any) {
+                            return Err(PluginError::MissingField {
+                                schema: schema.to_string(),
+                                field: name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            let ctx = lua.create_table()?;
+            ctx.raw_set("now", lua_value::push(lua, &CanonicalValue::Hlc(now))?)?;
+            let value = self.invoke(index, function, (args_table, ctx), budget)?;
+            let Value::Table(table) = value else {
+                return Err(PluginError::NotATable {
+                    where_: format!("schema `{schema}` construct"),
+                });
+            };
+            let mut flat = BTreeMap::new();
+            let mut present = BTreeSet::new();
+            for pair in table.pairs::<String, Value>() {
+                let (field, value) = pair?;
+                let Some(owner) = resolved.owners.get(&field) else {
+                    return Err(PluginError::UnknownField {
+                        schema: schema.to_string(),
+                        field,
+                    });
+                };
+                let spec = self.defs.field_spec(resolved, &field, owner);
+                let canonical = if matches!(value, Value::Nil) {
+                    CanonicalValue::Null
+                } else {
+                    lua_value::take(value, spec, &format!("{schema}.{field}"))?
+                };
+                if let Owner::Component(alias) = owner {
+                    present.insert(alias.clone());
+                }
+                flat.insert(field, canonical);
+            }
+            self.require_complete(schema, resolved, def, &flat, &present)?;
+            return self
+                .defs
+                .encode(schema, resolved, &flat, &BTreeMap::new(), &present);
+        }
+
+        // 没写构造器：按声明从参数自动组合。组件读自己的参数名，所以这里不校验
+        // 未知参数；要严格签名就写构造器。
         let mut flat = BTreeMap::new();
         let mut present = BTreeSet::new();
         for alias in resolved.components.keys() {
@@ -788,59 +1080,76 @@ impl Registry {
             present.insert(alias.clone());
         }
 
-        if def.construct.is_none() {
-            // 没写 construct 时，自有字段直接从同名参数里取，按声明的类型校验。
-            // 必填字段缺了要报错，不能悄悄写成空。
-            for (field, spec) in &def.fields {
-                match args.get(field) {
-                    Some(value) if !matches!(value, CanonicalValue::Null) => {
-                        let value = coerce(value.clone(), spec);
-                        lua_value::check(&value, spec, &format!("{schema}.{field}"))?;
-                        flat.insert(field.clone(), value);
-                    }
-                    _ => {
-                        if !matches!(spec, TypeSpec::Optional(_) | TypeSpec::Any) {
-                            return Err(PluginError::MissingField {
-                                schema: schema.to_string(),
-                                field: field.clone(),
-                            });
-                        }
-                        flat.insert(field.clone(), CanonicalValue::Null);
-                    }
+        // 自有字段直接从同名参数里取，按声明的类型校验。必填字段缺了要报错。
+        for (field, spec) in &def.fields {
+            match args.get(field) {
+                Some(value) if !matches!(value, CanonicalValue::Null) => {
+                    let value = coerce(value.clone(), spec);
+                    lua_value::check(&value, spec, &format!("{schema}.{field}"))?;
+                    flat.insert(field.clone(), value);
                 }
-            }
-        }
-        if let Some(function) = &def.construct {
-            let index = resolved.site.0;
-            let lua = self.interpreters[index].lua();
-            let args_table = push_args(lua, &CanonicalValue::Map(args.clone()))?;
-            let base_table = push_args(lua, &CanonicalValue::Map(flat.clone()))?;
-            let value = self.invoke(index, function, (args_table, base_table), budget)?;
-            let Value::Table(table) = value else {
-                return Err(PluginError::NotATable {
-                    where_: format!("schema `{schema}` construct"),
-                });
-            };
-            for pair in table.pairs::<String, Value>() {
-                let (field, value) = pair?;
-                let Some(owner) = resolved.owners.get(&field) else {
-                    return Err(PluginError::UnknownField {
-                        schema: schema.to_string(),
-                        field,
-                    });
-                };
-                let spec = self.defs.field_spec(resolved, &field, owner);
-                let canonical = if matches!(value, Value::Nil) {
-                    CanonicalValue::Null
-                } else {
-                    lua_value::take(value, spec, &format!("{schema}.{field}"))?
-                };
-                flat.insert(field, canonical);
+                _ => {
+                    if !matches!(spec, TypeSpec::Optional(_) | TypeSpec::Any) {
+                        return Err(PluginError::MissingField {
+                            schema: schema.to_string(),
+                            field: field.clone(),
+                        });
+                    }
+                    flat.insert(field.clone(), CanonicalValue::Null);
+                }
             }
         }
 
         self.defs
             .encode(schema, resolved, &flat, &BTreeMap::new(), &present)
+    }
+
+    /// 构造器返回的记录必须带齐必需组件与必填字段。
+    fn require_complete(
+        &self,
+        schema: &VersionedName,
+        resolved: &ResolvedSchema,
+        def: &SchemaDef,
+        flat: &BTreeMap<String, CanonicalValue>,
+        present: &BTreeSet<String>,
+    ) -> Result<(), PluginError> {
+        fn required(spec: &TypeSpec) -> bool {
+            !matches!(spec, TypeSpec::Optional(_) | TypeSpec::Any)
+        }
+        let missing = |field: &str| PluginError::MissingField {
+            schema: schema.to_string(),
+            field: field.to_owned(),
+        };
+        for (alias, reference) in &def.compose {
+            if reference.optional && !present.contains(alias) {
+                continue;
+            }
+            if !reference.optional && !present.contains(alias) {
+                return Err(PluginError::ComponentAbsent {
+                    schema: schema.to_string(),
+                    component: alias.clone(),
+                });
+            }
+            let (_, component) = self.defs.component(resolved.components[alias]);
+            for (field, spec) in &component.fields {
+                if !required(spec) {
+                    continue;
+                }
+                if !matches!(flat.get(field), Some(value) if !matches!(value, CanonicalValue::Null))
+                {
+                    return Err(missing(field));
+                }
+            }
+        }
+        for (field, spec) in &def.fields {
+            if !required(spec) {
+                continue;
+            }
+            if !matches!(flat.get(field), Some(value) if !matches!(value, CanonicalValue::Null)) {
+                return Err(missing(field));
+            }
+        }
+        Ok(())
     }
 
     /// 取一个实体当前具备的 Trait 值。`None` 表示此刻不具备。
@@ -930,7 +1239,142 @@ impl Registry {
         }
     }
 
-    /// 调用 Trait 写方法，返回新的 payload。
+    /// 把旧版本的 payload 升到当前 Schema。
+    ///
+    /// 先跑组件的 `upgrade`（只改自己的分区），再跑 Schema 的 `upgrade`（整条记录）。
+    /// 迁移是纯函数：不注入时间，同一份输入必须得到同一份输出。
+    pub fn upgrade(
+        &self,
+        schema: &VersionedName,
+        payload: &CanonicalValue,
+    ) -> Result<CanonicalValue, PluginError> {
+        let resolved = self.defs.schema(schema)?;
+        let (_, def) = self.defs.schema_def(resolved);
+        let Some(partitions) = payload.as_map().cloned() else {
+            return Err(PluginError::manifest(format!(
+                "schema `{schema}`: payload is not a map"
+            )));
+        };
+        let mut partitions = partitions;
+
+        for (alias, site) in &resolved.components {
+            let (_, component) = self.defs.component(*site);
+            let Some(function) = &component.upgrade else {
+                continue;
+            };
+            let Some(mut fields) = partitions
+                .get(alias)
+                .and_then(CanonicalValue::as_map)
+                .cloned()
+            else {
+                continue;
+            };
+            fields.remove(PARTITION_REV);
+            let lua = self.interpreters[site.0].lua();
+            let table = push_args(lua, &CanonicalValue::Map(fields))?;
+            let value = self.invoke(site.0, function, (table,), Budget::default())?;
+            let Value::Table(returned) = value else {
+                return Err(PluginError::NotATable {
+                    where_: format!("component `{}` upgrade", component.id),
+                });
+            };
+            let mut upgraded = BTreeMap::new();
+            for pair in returned.pairs::<String, Value>() {
+                let (field, value) = pair?;
+                let Some(spec) = component.fields.get(&field) else {
+                    return Err(PluginError::UnknownField {
+                        schema: schema.to_string(),
+                        field,
+                    });
+                };
+                let canonical = if matches!(value, Value::Nil) {
+                    CanonicalValue::Null
+                } else {
+                    lua_value::take(value, spec, &format!("{}.{field} upgrade", component.id))?
+                };
+                upgraded.insert(field, canonical);
+            }
+            partitions.insert(alias.clone(), CanonicalValue::Map(upgraded));
+        }
+
+        let mut flat = BTreeMap::new();
+        let mut present = BTreeSet::new();
+        for (alias, site) in &resolved.components {
+            let (_, component) = self.defs.component(*site);
+            let Some(fields) = partitions.get(alias).and_then(CanonicalValue::as_map) else {
+                continue;
+            };
+            present.insert(alias.clone());
+            for field in component.fields.keys() {
+                if let Some(value) = fields.get(field) {
+                    flat.insert(field.clone(), value.clone());
+                }
+            }
+        }
+        if let Some(fields) = partitions
+            .get(SELF_PARTITION)
+            .and_then(CanonicalValue::as_map)
+        {
+            for (field, value) in fields {
+                flat.insert(field.clone(), value.clone());
+            }
+        }
+        let mut extras = BTreeMap::new();
+        for (name, value) in &partitions {
+            if name == SELF_PARTITION || resolved.components.contains_key(name) {
+                continue;
+            }
+            extras.insert(name.clone(), value.clone());
+        }
+
+        match &def.upgrade {
+            Some(function) => {
+                let index = resolved.site.0;
+                let lua = self.interpreters[index].lua();
+                let table = push_args(lua, &CanonicalValue::Map(flat))?;
+                let value = self.invoke(index, function, (table,), Budget::default())?;
+                let Value::Table(returned) = value else {
+                    return Err(PluginError::NotATable {
+                        where_: format!("schema `{schema}` upgrade"),
+                    });
+                };
+                let mut upgraded = BTreeMap::new();
+                for pair in returned.pairs::<String, Value>() {
+                    let (field, value) = pair?;
+                    let Some(owner) = resolved.owners.get(&field) else {
+                        return Err(PluginError::UnknownField {
+                            schema: schema.to_string(),
+                            field,
+                        });
+                    };
+                    let spec = self.defs.field_spec(resolved, &field, owner);
+                    let canonical = if matches!(value, Value::Nil) {
+                        CanonicalValue::Null
+                    } else {
+                        lua_value::take(value, spec, &format!("{schema}.{field} upgrade"))?
+                    };
+                    upgraded.insert(field, canonical);
+                }
+                flat = upgraded;
+            }
+            None => {
+                // 没有 upgrade：只接受"加东西"的变化，旧字段必须仍被当前 Schema 认识。
+                for field in flat.keys() {
+                    if !resolved.owners.contains_key(field) {
+                        return Err(PluginError::UnknownField {
+                            schema: schema.to_string(),
+                            field: field.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        self.require_complete(schema, resolved, def, &flat, &present)?;
+        self.defs.encode(schema, resolved, &flat, &extras, &present)
+    }
+
+    /// 调用 Trait 写方法，返回新的 payload。测试用；库里走 [`Registry::call_at`]。
     pub fn call(
         &self,
         schema: &VersionedName,
@@ -939,10 +1383,46 @@ impl Registry {
         payload: &CanonicalValue,
         args: &CanonicalValue,
     ) -> Result<CanonicalValue, PluginError> {
-        self.call_with_budget(schema, trait_id, method, payload, args, Budget::default())
+        self.call_at(
+            schema,
+            trait_id,
+            method,
+            payload,
+            args,
+            Hlc {
+                physical_ms: 0,
+                logical: 0,
+                node_id: 0,
+            },
+        )
+    }
+
+    /// 带写入时刻的写方法调用。写方法只能从 `ctx.now` 读时间。
+    pub fn call_at(
+        &self,
+        schema: &VersionedName,
+        trait_id: &TraitId,
+        method: &str,
+        payload: &CanonicalValue,
+        args: &CanonicalValue,
+        now: Hlc,
+    ) -> Result<CanonicalValue, PluginError> {
+        self.call_with_budget(
+            schema,
+            trait_id,
+            method,
+            payload,
+            args,
+            now,
+            Budget::default(),
+        )
     }
 
     /// 带预算的写方法调用。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "写方法要同时带上旧记录、参数、写入时刻和预算"
+    )]
     pub fn call_with_budget(
         &self,
         schema: &VersionedName,
@@ -950,6 +1430,7 @@ impl Registry {
         method: &str,
         payload: &CanonicalValue,
         args: &CanonicalValue,
+        now: Hlc,
         budget: Budget,
     ) -> Result<CanonicalValue, PluginError> {
         let resolved = self.defs.schema(schema)?;
@@ -999,7 +1480,10 @@ impl Registry {
                 let lua = self.interpreters[site.0].lua();
                 let record_table = push_args(lua, &CanonicalValue::Map(flat.clone()))?;
                 let args_table = push_args(lua, &CanonicalValue::Map(args))?;
-                let value = self.invoke(site.0, function, (record_table, args_table), budget)?;
+                let ctx = lua.create_table()?;
+                ctx.raw_set("now", lua_value::push(lua, &CanonicalValue::Hlc(now))?)?;
+                let value =
+                    self.invoke(site.0, function, (record_table, args_table, ctx), budget)?;
                 let Value::Table(table) = value else {
                     return Err(PluginError::NotATable {
                         where_: format!("{trait_id}.{method}"),

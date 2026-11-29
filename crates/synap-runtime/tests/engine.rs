@@ -17,10 +17,24 @@ schema "vilinko.todo/item" {
   },
   fields = { priority = "u8", status = "text" },
   merge = { priority = "lww", status = "lww" },
-  construct = function(args, base)
-    base.priority = args.priority or 0
-    base.status = args.status or "open"
-    return base
+  args = {
+    title = "text",
+    priority = "u8?",
+    status = "text?",
+    due = "time?",
+    note = "bool?",
+    text = "text?",
+  },
+  construct = function(args, ctx)
+    local record = {
+      title = args.title,
+      done = false,
+      priority = args.priority or 0,
+      status = args.status or "open",
+    }
+    if args.due then record.due = args.due end
+    if args.note then record.body = args.text end
+    return record
   end,
 }
 
@@ -302,4 +316,307 @@ fn projection_rows_run_on_the_worker_pool() {
         titles,
         vec![&text("T1"), &text("T3"), &text("T2"), &text("T0")]
     );
+}
+
+const MEMO_V1: &str = r#"
+plugin "test.memo" { api = 1 }
+schema "test.memo/note" {
+  fields = { note = "text" },
+}
+"#;
+
+const MEMO_V2: &str = r#"
+plugin "test.memo" { api = 1 }
+schema "test.memo/note@2" {
+  fields = { title = "text", body = "text?" },
+  upgrade = function(r)
+    if r.note == "skip" then return nil end
+    return { title = r.note, body = "upgraded" }
+  end,
+}
+"#;
+
+#[test]
+fn a_new_plugin_version_migrates_every_entity_and_keeps_failures_in_place() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), MEMO_V1.as_bytes()], 7).expect("open v1");
+    let note = name("test.memo/note@1");
+    let good = v1
+        .create(&note, &map(&[("note", text("hello"))]))
+        .expect("create good");
+    let bad = v1
+        .create(&note, &map(&[("note", text("skip"))]))
+        .expect("create bad");
+
+    // 装之前先预演：一个能升，一个会失败。
+    let checked = v1.check_plugin(MEMO_V2.as_bytes()).expect("check");
+    assert_eq!(checked["migration"]["would_migrate"], 1, "{checked}");
+    assert_eq!(checked["migration"]["failed"].as_array().unwrap().len(), 1);
+    drop(v1);
+
+    let volume = Volume::open(&file.path, None).expect("reopen volume");
+    let v2 = Engine::open(volume, &[STDLIB.as_bytes(), MEMO_V2.as_bytes()], 7).expect("open v2");
+    assert_eq!(v2.migration()["migrated"], 1, "{}", v2.migration());
+    assert_eq!(v2.migration()["failed"].as_array().unwrap().len(), 1);
+
+    let upgraded = v2.get_entity(good).expect("get good");
+    assert_eq!(upgraded["fields"]["title"], "hello");
+    assert_eq!(upgraded["fields"]["body"], "upgraded");
+    assert!(upgraded["fields"].get("note").is_none());
+
+    // 迁移失败的实体留在旧版本上。当前代码读不了它的旧字段，
+    // 这是已知缺口（docs 006 §6.6 要求退回原始字段展示）。
+    let error = v2
+        .get_entity(bad)
+        .expect_err("old payload is not readable as new schema");
+    assert!(error.to_string().contains("note"), "{error}");
+
+    let facts = v2.version_facts().expect("version facts");
+    let current = facts
+        .iter()
+        .find(|fact| fact["current"] == true)
+        .expect("current version");
+    assert_eq!(current["entities"], 1);
+    let deprecated = facts
+        .iter()
+        .find(|fact| fact["deprecated"] == true)
+        .expect("deprecated version");
+    assert_eq!(deprecated["entities"], 1);
+}
+
+#[test]
+fn an_additive_change_moves_heads_to_the_new_version_without_touching_payload() {
+    let additive = r#"
+plugin "test.memo" { api = 1 }
+schema "test.memo/note" {
+  fields = { note = "text", extra = "text?" },
+}
+"#;
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), MEMO_V1.as_bytes()], 7).expect("open v1");
+    let id = v1
+        .create(&name("test.memo/note@1"), &map(&[("note", text("hello"))]))
+        .expect("create");
+    drop(v1);
+
+    let volume = Volume::open(&file.path, None).expect("reopen volume");
+    let v2 =
+        Engine::open(volume, &[STDLIB.as_bytes(), additive.as_bytes()], 7).expect("open additive");
+    assert_eq!(v2.migration()["migrated"], 1, "{}", v2.migration());
+    let entity = v2.get_entity(id).expect("get");
+    assert_eq!(entity["fields"]["note"], "hello");
+    let facts = v2.version_facts().expect("facts");
+    assert!(facts.iter().all(|fact| fact["deprecated"] != true));
+}
+
+const BOARD_V1: &str = r#"
+plugin "test.board" { api = 1 }
+schema "test.board/card" {
+  compose = { title = "std/Title@1" },
+  fields = { lane = "text" },
+  args = { title = "text", lane = "text" },
+  construct = function(args) return { title = args.title, lane = args.lane } end,
+}
+projection "test.board/by_title" {
+  from("std/Titled@1")
+    :map(function(t) return { t.Titled.title }, { id = t.id } end)
+    :index()
+}
+projection "test.board/by_lane" {
+  from("std/Titled@1")
+    :map(function(t) return { t.Titled.title }, { id = t.id, lane = "a" } end)
+    :index()
+}
+"#;
+
+const BOARD_V2: &str = r#"
+plugin "test.board" { api = 1 }
+schema "test.board/card" {
+  compose = { title = "std/Title@1" },
+  fields = { lane = "text" },
+  args = { title = "text", lane = "text" },
+  construct = function(args) return { title = args.title, lane = args.lane } end,
+}
+projection "test.board/by_title" {
+  from("std/Titled@1")
+    :map(function(t) return { t.Titled.title }, { id = t.id } end)
+    :index()
+}
+projection "test.board/by_lane" {
+  from("std/Titled@1")
+    :map(function(t) return { t.Titled.title }, { id = t.id, lane = "b" } end)
+    :index()
+}
+"#;
+
+#[test]
+fn a_projection_edit_leaves_entities_and_other_projections_alone() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), BOARD_V1.as_bytes()], 7).expect("open");
+    let card = name("test.board/card@1");
+    let id = v1
+        .create(&card, &map(&[("title", text("一")), ("lane", text("now"))]))
+        .expect("create");
+    let title_ns = v1
+        .projection_namespace("test.board/by_title")
+        .expect("title");
+    let lane_ns = v1.projection_namespace("test.board/by_lane").expect("lane");
+    let before = head_block(&v1, id);
+    drop(v1);
+
+    let volume = Volume::open(&file.path, None).expect("reopen");
+    let v2 = Engine::open(volume, &[STDLIB.as_bytes(), BOARD_V2.as_bytes()], 7).expect("open");
+    assert!(v2.migration().is_null(), "{}", v2.migration());
+    let after = head_block(&v2, id);
+    assert_eq!(after.hash().unwrap(), before.hash().unwrap());
+    assert_eq!(
+        v2.projection_namespace("test.board/by_title")
+            .expect("title"),
+        title_ns
+    );
+    assert_ne!(
+        v2.projection_namespace("test.board/by_lane").expect("lane"),
+        lane_ns
+    );
+}
+
+const PAIR_V1: &str = r#"
+plugin "test.pair" { api = 1 }
+schema "test.pair/left" {
+  fields = { name = "text" },
+  args = { name = "text" },
+  construct = function(args) return { name = args.name } end,
+}
+schema "test.pair/right" {
+  fields = { name = "text" },
+  args = { name = "text" },
+  construct = function(args) return { name = args.name } end,
+}
+"#;
+
+const PAIR_V2: &str = r#"
+plugin "test.pair" { api = 1 }
+schema "test.pair/left" {
+  fields = { name = "text" },
+  args = { name = "text" },
+  construct = function(args) return { name = args.name .. "!" } end,
+}
+schema "test.pair/right" {
+  fields = { name = "text" },
+  args = { name = "text" },
+  construct = function(args) return { name = args.name } end,
+}
+"#;
+
+#[test]
+fn editing_one_schema_migrates_only_that_schema() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), PAIR_V1.as_bytes()], 7).expect("open");
+    let left = v1
+        .create(&name("test.pair/left@1"), &map(&[("name", text("L"))]))
+        .expect("left");
+    let right = v1
+        .create(&name("test.pair/right@1"), &map(&[("name", text("R"))]))
+        .expect("right");
+    let right_head = head_block(&v1, right);
+    drop(v1);
+
+    let volume = Volume::open(&file.path, None).expect("reopen");
+    let v2 = Engine::open(volume, &[STDLIB.as_bytes(), PAIR_V2.as_bytes()], 7).expect("open");
+    assert_eq!(v2.migration()["migrated"], 1, "{}", v2.migration());
+    assert_ne!(
+        head_block(&v2, left).header.schema_version,
+        right_head.header.schema_version
+    );
+    assert_eq!(
+        head_block(&v2, right).hash().unwrap(),
+        right_head.hash().unwrap()
+    );
+}
+
+#[test]
+fn two_clocks_write_the_same_migration_block() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), MEMO_V1.as_bytes()], 7).expect("open");
+    let id = v1
+        .create(&name("test.memo/note@1"), &map(&[("note", text("hello"))]))
+        .expect("create");
+    let parent = head_block(&v1, id);
+    drop(v1);
+
+    let additive = r#"
+plugin "test.memo" { api = 1 }
+schema "test.memo/note" {
+  fields = { note = "text", extra = "text?" },
+}
+"#;
+    let left = migrate_copy(&parent, additive, 1);
+    let right = migrate_copy(&parent, additive, 99);
+    assert_eq!(left.header.schema_version, right.header.schema_version);
+    assert_ne!(left.header.schema_version, parent.header.schema_version);
+    assert_eq!(left.hash().unwrap(), right.hash().unwrap());
+}
+
+#[test]
+fn an_incompatible_edit_at_the_same_major_is_refused() {
+    let broken = r#"
+plugin "test.memo" { api = 1 }
+schema "test.memo/note" {
+  fields = { title = "text" },
+}
+"#;
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), MEMO_V1.as_bytes()], 7).expect("open");
+    let id = v1
+        .create(&name("test.memo/note@1"), &map(&[("note", text("hello"))]))
+        .expect("create");
+    let checked = v1.check_plugin(broken.as_bytes()).expect("check");
+    assert_eq!(checked["ok"], false, "{checked}");
+    drop(v1);
+
+    let volume = Volume::open(&file.path, None).expect("reopen");
+    let v2 = Engine::open(volume, &[STDLIB.as_bytes(), broken.as_bytes()], 7).expect("open");
+    assert!(v2.migration().is_null(), "{}", v2.migration());
+    assert!(
+        v2.issues()
+            .iter()
+            .any(|issue| issue.message.contains("incompatible")),
+        "{:?}",
+        v2.issues()
+    );
+    let entity = v2.get_entity(id).expect("still readable");
+    assert_eq!(entity["fields"]["note"], "hello");
+}
+
+fn head_block(engine: &Engine, entity: synap_core::EntityId) -> synap_core::Block {
+    let snapshot = engine.volume().snapshot().expect("snapshot");
+    let heads = snapshot.heads(&entity).expect("heads");
+    assert_eq!(heads.len(), 1, "{heads:?}");
+    snapshot.block(&heads[0]).expect("block").expect("present")
+}
+
+fn migrate_copy(parent: &synap_core::Block, source: &str, node: u32) -> synap_core::Block {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    created.volume.ingest(parent).expect("copy parent");
+    let engine = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), source.as_bytes()],
+        node,
+    )
+    .expect("open");
+    assert_eq!(engine.migration()["migrated"], 1, "{}", engine.migration());
+    head_block(&engine, parent.header.entity_id)
 }
