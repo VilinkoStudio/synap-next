@@ -28,7 +28,7 @@
 | `relay` | `crates/synap-relay`：中继 |
 | `http` | `crates/synap-http`：HTTP/MCP 网关 |
 | `bridge` | `crates/synap-bridge`：Flutter Rust Bridge 边界 |
-| `ai` | `crates/synap-ai`、`synap-tools`、`synap-agent`：工具契约、模型接口与 agent 运行时 |
+| `ai` | `crates/synap-ai`、`crates/synap-tools`、`evals`：工具契约、模型接口、评测运行器与检查器 |
 | `app` | `app/`：Flutter 应用 |
 | `repo` | 工作区配置、`justfile`、脚本 |
 | `ci` | `.github/` |

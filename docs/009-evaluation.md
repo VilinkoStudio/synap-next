@@ -45,7 +45,7 @@ flowchart LR
 
 ## 四、任务从哪里来
 
-一个任务是一个文件：一段给 agent 的目标描述，一份初始库，一个检查器。检查器用一条 Lua 投影或一个小脚本查库的状态，只判结果，不管过程。
+一个任务是一个文件：一段给 agent 的目标描述，一份初始库，一个检查器。检查器用一条 Lua 投影或一个小的 Rust 函数查库的状态，只判结果，不管过程。
 
 第一批任务就用自用中已经遇到过的场景：
 
@@ -68,7 +68,7 @@ flowchart LR
 
 ## 六、第一版：用手上已有的东西搭
 
-回路里的每一环，现在的 Synap 基本都有了，缺的只是把它们串起来的一个小 harness。骨架在仓库的 `evals/` 目录：给 agent 的协议、两个插件、任务和检查器。
+回路里的每一环，现在的 Synap 基本都有了，缺的只是把它们串起来的一个小 harness。骨架在仓库的 `evals/` 目录：一个 Rust crate 装着 agent 运行器与检查器，加上给 agent 的协议、两个插件和任务。
 
 **感想就写进它自己的库。** agent 在容器里做任务的同时，把摩擦记成 `mem/note`：现象、期望、代价，一条一个实体，和自用时是同一个插件、同一种格式（`evals/agent.md`）。这样评测里的摩擦和日常自用的摩擦能放在一起看，不用两套格式来回换算。
 
@@ -82,7 +82,7 @@ flowchart LR
     AGENT[agent] -->|MCP| NODE[synap-node<br/>全新的库]
     AGENT -.摩擦 · 日志.-> NODE
   end
-  NODE -->|check.py| VERDICT[结果]
+  NODE -->|synap-eval check| VERDICT[结果]
   NODE -->|export| TEXT[明文导出]
   VERDICT --> HUB[汇总库<br/>eval/run]
   TEXT -->|import mem/note| HUB

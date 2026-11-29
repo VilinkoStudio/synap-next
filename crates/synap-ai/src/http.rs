@@ -1,5 +1,5 @@
 //! `ToolHost` over the node's HTTP API. This is the reference transport for
-//! `synap-agent` and the evaluation harness; the host's AI panel uses an
+//! `synap-eval`; the host's AI panel uses an
 //! in-process implementation of the same trait.
 
 use std::time::Duration;

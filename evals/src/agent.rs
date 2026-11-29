@@ -1,22 +1,21 @@
-//! Reference Synap agent.
+//! Evaluation agent.
 //!
 //! Runs a prompt against a node through the same tool surface an external
-//! agent sees. Used by the evaluation harness and for manual checks; the
-//! host's AI panel links `synap-ai` directly instead of spawning this binary.
+//! agent sees. This is the only agent runner: the host's AI panel links
+//! `synap-ai` directly instead of spawning a binary.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
-use clap::Parser;
+use clap::Args;
 use synap_ai::{agent::AgentEvent, trace::Trace, Agent, AgentConfig, HttpToolHost, RigModel};
 use synap_tools::ToolHost;
 use tokio::sync::mpsc;
 
-#[derive(Debug, Parser)]
-#[command(name = "synap-agent", about = "Run a prompt against a Synap node")]
-struct Cli {
+#[derive(Debug, Args)]
+pub struct AgentArgs {
     /// Node base URL.
     #[arg(long, env = "SYNAP_NODE_URL", default_value = "http://127.0.0.1:8790")]
     url: String,
@@ -61,9 +60,7 @@ struct Cli {
     check: bool,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+pub async fn run(cli: AgentArgs) -> anyhow::Result<()> {
     let host = HttpToolHost::with_timeout(
         cli.url.clone(),
         Duration::from_secs(cli.tool_timeout_s.max(1)),
