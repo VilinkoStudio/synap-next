@@ -6,14 +6,14 @@
 //! line and exits non-zero when a check fails, matching the old checker
 //! contract so a harness can treat both the same way.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{anyhow, Context};
 use clap::Args;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use synap_ai::HttpToolHost;
 
-use crate::tasks;
+use crate::{meta, tasks};
 
 #[derive(Debug, Args)]
 pub struct CheckArgs {
@@ -27,11 +27,6 @@ pub struct CheckArgs {
     pub tasks_dir: PathBuf,
 }
 
-#[derive(Debug, Deserialize)]
-struct TaskMeta {
-    id: String,
-}
-
 #[derive(Debug, Serialize)]
 struct Report {
     passed: bool,
@@ -41,12 +36,18 @@ struct Report {
 pub async fn run(args: CheckArgs) -> anyhow::Result<()> {
     let dir = args.tasks_dir.join(&args.task);
     let meta =
-        read_meta(&dir).with_context(|| format!("read task metadata in {}", dir.display()))?;
+        meta::load(&dir).with_context(|| format!("read task metadata in {}", dir.display()))?;
     if meta.id != args.task {
         return Err(anyhow!(
             "task directory `{}` declares id `{}`",
             args.task,
             meta.id
+        ));
+    }
+    if !meta.checker {
+        return Err(anyhow!(
+            "task `{}` is open-ended (`checker = false`): no Rust checker is registered, refusing to pass",
+            args.task
         ));
     }
 
@@ -64,11 +65,4 @@ pub async fn run(args: CheckArgs) -> anyhow::Result<()> {
         std::process::exit(1);
     }
     Ok(())
-}
-
-fn read_meta(dir: &Path) -> anyhow::Result<TaskMeta> {
-    let path = dir.join("task.toml");
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
 }

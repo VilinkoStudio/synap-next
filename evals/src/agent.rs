@@ -14,20 +14,16 @@ use synap_ai::{agent::AgentEvent, trace::Trace, Agent, AgentConfig, HttpToolHost
 use synap_tools::ToolHost;
 use tokio::sync::mpsc;
 
+use crate::model::ModelArgs;
+
 #[derive(Debug, Args)]
 pub struct AgentArgs {
     /// Node base URL.
     #[arg(long, env = "SYNAP_NODE_URL", default_value = "http://127.0.0.1:8790")]
     url: String,
-    /// Model id, e.g. `gpt-4.1` or a gateway's model name.
-    #[arg(long, env = "SYNAP_AI_MODEL")]
-    model: Option<String>,
-    /// OpenAI-compatible base URL. Defaults to the provider default.
-    #[arg(long, env = "SYNAP_AI_BASE_URL")]
-    base_url: Option<String>,
-    /// API key. Prefer `SYNAP_AI_API_KEY` or `OPENAI_API_KEY`.
-    #[arg(long, env = "SYNAP_AI_API_KEY", hide_env_values = true)]
-    api_key: Option<String>,
+    /// Model, credentials and sampling. See `ModelArgs`.
+    #[command(flatten)]
+    model_opts: ModelArgs,
     /// System prompt file. Defaults to the built-in one.
     #[arg(long)]
     system_prompt_file: Option<PathBuf>,
@@ -46,9 +42,6 @@ pub struct AgentArgs {
     /// Deadline for one tool call, in seconds.
     #[arg(long, default_value_t = 300)]
     tool_timeout_s: u64,
-    /// Sampling temperature.
-    #[arg(long)]
-    temperature: Option<f64>,
     /// Write the JSONL event trace here.
     #[arg(long)]
     trace: Option<PathBuf>,
@@ -86,15 +79,13 @@ pub async fn run(cli: AgentArgs) -> anyhow::Result<()> {
     }
 
     let model_id = cli
+        .model_opts
         .model
         .clone()
         .ok_or_else(|| anyhow!("no model: pass --model or set SYNAP_AI_MODEL"))?;
-    let api_key = cli
-        .api_key
-        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-        .ok_or_else(|| {
-            anyhow!("no API key: pass --api-key or set SYNAP_AI_API_KEY/OPENAI_API_KEY")
-        })?;
+    let api_key = cli.model_opts.resolve_api_key().ok_or_else(|| {
+        anyhow!("no API key: pass --api-key or set SYNAP_AI_API_KEY/OPENAI_API_KEY")
+    })?;
     let prompt = match cli.prompt {
         Some(prompt) => prompt,
         None => {
@@ -114,7 +105,7 @@ pub async fn run(cli: AgentArgs) -> anyhow::Result<()> {
 
     let model = Arc::new(RigModel::openai_compatible(
         api_key,
-        cli.base_url.clone(),
+        cli.model_opts.base_url.clone(),
         model_id,
     ));
     let agent = Agent::new(
@@ -125,7 +116,7 @@ pub async fn run(cli: AgentArgs) -> anyhow::Result<()> {
             max_turns: cli.max_turns,
             max_tool_calls: cli.max_tool_calls,
             max_tool_output_bytes: 32 * 1024,
-            temperature: cli.temperature,
+            temperature: cli.model_opts.temperature,
             model_timeout: Duration::from_secs(cli.model_timeout_s.max(1)),
             tool_timeout: Duration::from_secs(cli.tool_timeout_s.max(1)),
         },
