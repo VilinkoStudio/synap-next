@@ -58,10 +58,7 @@ fn task_table(report: &mut String, outputs: &[AttemptOutput]) {
         report,
         "| 场景 | 次数 | 通过 | 崩溃 | 重开失败 | 有 issue | 平均调用 | 平均报错 |"
     );
-    let _ = writeln!(
-        report,
-        "| --- | --- | --- | --- | --- | --- | --- | --- |"
-    );
+    let _ = writeln!(report, "| --- | --- | --- | --- | --- | --- | --- | --- |");
     let mut by_task: BTreeMap<&str, Vec<&AttemptOutput>> = BTreeMap::new();
     for output in outputs {
         by_task
@@ -97,7 +94,10 @@ fn anomaly_section(report: &mut String, anomalies: &[Anomaly]) {
     let _ = writeln!(report, "## 异常");
     let _ = writeln!(report);
     if anomalies.is_empty() {
-        let _ = writeln!(report, "无：没有崩溃、重开失败、导出失败、issue 或起节点失败。");
+        let _ = writeln!(
+            report,
+            "无：没有崩溃、重开失败、导出失败、issue 或起节点失败。"
+        );
         let _ = writeln!(report);
         return;
     }
@@ -145,11 +145,7 @@ fn friction_section(report: &mut String, outputs: &[AttemptOutput]) {
         let _ = writeln!(report);
         for (_, note) in notes {
             let tags = note.entry.tags.join(", ");
-            let _ = writeln!(
-                report,
-                "- {}（{}，{}）",
-                note.entry.title, tags, note.dir,
-            );
+            let _ = writeln!(report, "- {}（{}，{}）", note.entry.title, tags, note.dir,);
             for line in note.entry.text.lines() {
                 let _ = writeln!(report, "  {line}");
             }
@@ -171,11 +167,7 @@ fn error_section(report: &mut String, outputs: &[AttemptOutput]) {
         let _ = writeln!(report);
         for segment in &output.segments {
             let first: String = segment.first_error.chars().take(200).collect();
-            let _ = writeln!(
-                report,
-                "- `{}` ×{}：{first}",
-                segment.tool, segment.count,
-            );
+            let _ = writeln!(report, "- `{}` ×{}：{first}", segment.tool, segment.count,);
         }
         let _ = writeln!(report);
     }
