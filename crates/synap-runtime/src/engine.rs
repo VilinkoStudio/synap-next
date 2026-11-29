@@ -220,9 +220,13 @@ impl Engine {
                 let Some(block) = snapshot.block(&hash)? else {
                     continue;
                 };
-                clock.observe(block.header.hlc);
+                // 定义块不在时间轴上（旧库里的还带着哈希派生的时间戳），不能推时钟。
+                let is_definition = block.header.schema_id.as_str() == "sys/definition";
+                if !is_definition {
+                    clock.observe(block.header.hlc);
+                }
                 if block.header.is_tombstone
-                    || block.header.schema_id.as_str() != "sys/definition"
+                    || !is_definition
                     || !block.header.schema_version.is_zero()
                 {
                     continue;
@@ -419,7 +423,7 @@ impl Engine {
         &self.registry
     }
 
-    /// 某个插件当前使用的源码块哈希。
+    /// 某个插件当前定义的指纹。全部修订的哈希，不写进数据块。
     pub fn plugin_version(&self, plugin_id: &str) -> Option<BlockHash> {
         self.plugins.get(plugin_id).copied()
     }

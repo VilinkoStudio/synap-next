@@ -217,10 +217,12 @@ pub fn definition_block(record: &DefinitionRecord) -> Block {
             parents: Vec::new(),
             schema_id: SchemaId::parse("sys/definition").expect("constant"),
             schema_version: BlockHash::ZERO,
+            // 定义块不在时间轴上：身份和内容都由修订决定，时间戳取零。
+            // 不能从哈希派生，否则开库时时钟会被追到一个随机的远期值上。
             hlc: Hlc {
-                physical_ms: u64::from_le_bytes(mixed[16..24].try_into().expect("8 bytes")),
-                logical: u16::from_le_bytes(mixed[24..26].try_into().expect("2 bytes")),
-                node_id: u32::from_le_bytes(mixed[28..32].try_into().expect("4 bytes")),
+                physical_ms: 0,
+                logical: 0,
+                node_id: 0,
             },
             is_tombstone: false,
         },

@@ -407,8 +407,8 @@ mod tests {
         }
         let body = body.expect("status");
         assert_eq!(body["server_name"], "n1");
-        // 标准库作为插件块写入，空库打开后 tip 是 1。
-        assert_eq!(body["tip"], 1);
+        // 标准库按定义逐条写成定义块，空库打开后 tip 就不是 0；具体条数随标准库变。
+        assert!(body["tip"].as_u64().is_some_and(|tip| tip > 0), "{body}");
         assert_eq!(body["custody"], "embedded");
         let version_url = url.clone();
         let version =
