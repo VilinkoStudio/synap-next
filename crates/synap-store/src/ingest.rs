@@ -110,6 +110,18 @@ impl Snapshot {
         heads_from(owned.as_deref())
     }
 
+    /// 库里所有实体的标识，按字节序。迁移与统计用。
+    pub fn entities(&self) -> Result<Vec<EntityId>, StoreError> {
+        let table = self.txn.open_table(ENTITY_HEADS)?;
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            let (key, _) = entry?;
+            let bytes = key.value();
+            out.push(EntityId::try_from_bytes(bytes).map_err(|_| StoreError::CorruptValue)?);
+        }
+        Ok(out)
+    }
+
     /// 到达日志目前的最大序号。库里还没有块时是 [`LocalSeq::ZERO`]。
     pub fn tip(&self) -> Result<LocalSeq, StoreError> {
         let table = self.txn.open_table(LOCAL_SEQ)?;
