@@ -2,7 +2,7 @@
 
 从旧 Synap 的 `CONTRIBUTING.md` 留下还能用的部分。平台 tag、分端发版、`core → ffi → 各端` 的提交顺序都绑在旧 monorepo 上，不搬过来。旧仓库的 ADR、桌面设计稿、构建说明留在 [旧 Synap 仓库](https://github.com/VilinkoStudio/Synap)。
 
-`main` 的提交历史就是发布说明：GitHub Release 的正文由 `main` 上的提交生成，每条是一个功能级提交。日常开发在 `dev` 上随意提交，要进 `main` 时再挑出来、整理成这样的提交。下面的提交格式管的是进 `main` 的那些；`dev` 上能照着写更好，写不到也不要紧。
+`main` 的提交历史就是发布说明：GitHub Release 的正文由 `main` 上的提交生成，每条是一个功能级提交。日常开发在各自的开发线上随意提交，要进 `main` 时再挑出来、整理成这样的提交。下面的提交格式管的是进 `main` 的那些；开发线上能照着写更好，写不到也不要紧。
 
 ## 提交
 
@@ -53,26 +53,25 @@ feat(core): 帧格式改为按 SyncId 分片
 
 | 分支 | 用途 | 规则 |
 |---|---|---|
-| `dev` | 日常开发 | 怎么提交都行：粗粒度、WIP、修修补补都可以，也可以留 merge commit |
-| `dev/<名字>` | 多人时每人自己的开发线 | 同 `dev`；一个人开发时直接用 `dev` |
+| `main` | 默认分支、发布线 | 只通过 PR 前进，每个 PR squash 成一条功能级提交；tag 打在这里 |
+| 开发线（`dev/<名字>`，或自己 fork 里的任意分支） | 每人自己的日常开发 | 怎么提交都行：粗粒度、WIP、修修补补、merge commit 都可以 |
 | `pick/*` | 往 `main` 送一件事 | 从 `main` 开，cherry-pick 整理好之后开 PR，合并后删掉 |
-| `main` | 发布 | 只通过 PR 前进，每个 PR squash 成一条功能级提交；tag 打在这里 |
 | `release/x.y` | 旧版本维护 | 需要同时支持两条已发布版本线时才建 |
 
-`dev` 上的历史不进发布说明，所以不用为它整理；`main` 的历史一条直线，每条都会出现在发布说明里，不往 `main` 直接推提交。
+没有公用的 `dev`：每件事都从 `main` 直接送进去，不需要先汇到一条集成分支上再整理。开发线只属于它的主人，别人不往上面推，它的历史也不进发布说明，所以不用为它整理。`main` 的历史是一条直线，每条都会出现在发布说明里，不往 `main` 直接推提交。
 
 ## 开发
 
-在 `dev` 上开发，推之前在本地跑一遍 CI 会跑的检查：
+从 `main` 开自己的开发线，在上面开发，推之前在本地跑一遍 CI 会跑的检查：
 
 ```bash
-git switch dev && git pull --rebase
+git switch -c dev/alice origin/main          # 第一次
 # 改动、提交……
 cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
-git push origin dev
+git push origin dev/alice
 ```
 
-CI 在推到 `dev`/`main` 和每个到 `main` 的 PR 上跑：
+CI 在推到 `main`、开发线和每个到 `main` 的 PR 上跑：
 
 - `cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`（`Cargo.toml` 存在时）；
 - `flutter analyze`、`flutter test`（`app/pubspec.yaml` 存在时）。
@@ -81,12 +80,12 @@ CI 在推到 `dev`/`main` 和每个到 `main` 的 PR 上跑：
 
 ## 送进 main
 
-一件事做完了，就从 `main` 开一个 `pick/*` 分支，把 `dev` 上属于它的提交挑过来，开 PR 到 `main`：
+一件事做完了，就从 `main` 开一个 `pick/*` 分支，把开发线上属于它的提交挑过来，开 PR 到 `main`：
 
 ```bash
 git fetch origin
 git switch -c pick/store-syncid-index origin/main
-git cherry-pick <shaA> <shaB>             # dev 上属于这件事的提交
+git cherry-pick <shaA> <shaB>             # 开发线上属于这件事的提交
 cargo test --workspace                    # 只带这几条，main 上也要能构建
 git push -u origin HEAD
 gh pr create --base main --title "feat(store): 块表加 SyncId 索引"
@@ -98,12 +97,12 @@ PR 标题和正文就是 squash 之后 `main` 上的提交，也是发布说明�
 gh pr merge --squash --delete-branch
 ```
 
-一个 PR 只送一件事。`dev` 上一条提交混了几件事时，用 `git cherry-pick -n` 只暂存改动，再按事分开提交，或者干脆手工整理；分不开的（改一处必须连带另一处）就作为一件事送，标题写主功能。
+一个 PR 只送一件事。开发线上一条提交混了几件事时，用 `git cherry-pick -n` 只暂存改动，再按事分开提交，或者干脆手工整理；分不开的（改一处必须连带另一处）就作为一件事送，标题写主功能。
 
-`main` 上的提交是挑出来再压缩的，sha 和 `dev` 上的不一样，`dev` 上不会自动认出哪些已经送过了。送完以后把 `main` 合回 `dev`，保持两边内容一致，下一次 cherry-pick 也不会冲突：
+`main` 上的提交是挑出来再压缩的，sha 和开发线上的不一样，开发线不会自动认出哪些已经送过了。送完以后把 `main` 合回自己的开发线，保持两边内容一致，下一次 cherry-pick 也不会冲突；别人送进 `main` 的改动也是这样拿到的：
 
 ```bash
-git switch dev && git merge origin/main
+git switch dev/alice && git fetch origin && git merge origin/main
 ```
 
 ## 发布
