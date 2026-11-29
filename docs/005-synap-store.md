@@ -7,7 +7,7 @@
 CoW，只增不减，只有 CR 没有 UD：
 
 * **逻辑层：** 接收 `synap-core` 的 `Block`，落盘前校验或计算 `BlockHash = BLAKE3(canonical(Block))`。v1 约定 `payload` 为**自包含逻辑快照**（读任一 Head 即得完整状态，无需回溯祖先）；大二进制走独立 `Blob`，`payload` 里只存 `BlobHash`。
-* **创世约定：** `schema_version == [0; 32]`（且 `schema_id == sys/plugin`）表示该块 `payload` 是原生 UTF-8 Lua 插件源码，其 `BlockHash` 即后续数据块引用的 `schema_version`，天然寻址，无需额外注册表。
+* **创世约定：** `schema_version == [0; 32]` 且 `schema_id == sys/definition` 表示该块 `payload` 是一条定义的规范字节。数据块的 `schema_version` 是这条 Schema 定义的内容哈希，不是定义块的 `BlockHash`。定义块的 `entity_id` 与 `hlc` 由修订派生，两端安装同一份定义得到同一块。`sys/plugin` 是更早的约定，新代码不再写入。
 * **Schema 身份校验：** 落盘时校验新块的 `schema_id` 与其 `parents` 一致。一个实体的 `schema_id` 终身不变，这是 store 唯一读取的“语义”头部字段，不需要解读 payload。
 * **物理帧管道（Codec）：** 落盘和网络导出前，统一经过 Rust 原生管道：`Block -> 压缩(Zstd/LZ4) -> 加密(AEAD: ChaCha20-Poly1305 / AES-GCM, 随机 Nonce) -> 物理帧(codec_flags + nonce + ciphertext)`。读取时逆向解包并校验 AEAD tag。全过程对 Lua 插件透明。
 

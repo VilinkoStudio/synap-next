@@ -1,0 +1,7 @@
+# 任务元数据。harness 读它决定怎么跑；agent 看不到这个文件。
+id = "grades-basic"
+tags = ["plugin", "construct", "projection"]
+runs = 3            # 每个版本跑几次，看方差
+timeout_s = 600
+holdout = false     # true = 平时不跑，只在大版本验收时跑
+seed = ""           # 初始库的明文导出目录；空 = 空库（只有 std 与 mem）
