@@ -1,7 +1,7 @@
 //! The tool surface Synap exposes to agents.
 //!
 //! One catalog serves every caller: the node's MCP endpoint, the host's AI
-//! panel (through FFI), and the reference agent in `synap-agent`. The catalog
+//! panel (through FFI), and the evaluation agent in `synap-eval`. The catalog
 //! is deliberately small and fixed; capabilities are discovered through
 //! `describe`, not by adding tools.
 //!
@@ -25,7 +25,7 @@ pub mod names {
 }
 
 /// Tool descriptions. One copy, used by the catalog and by the node's MCP
-/// endpoint so external agents and `synap-agent` see the same wording.
+/// endpoint so external agents and `synap-eval` see the same wording.
 pub mod descriptions {
     /// `describe`.
     pub const DESCRIBE: &str = "Start here. Everything the vault knows: plugins, schemas (fields, components, traits, entity counts), traits (read shape, write methods), projections, current issues, and a short guide to writing plugins.";

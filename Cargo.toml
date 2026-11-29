@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "evals"]
 # FFI 给客户端用。当前先做 node，不让它进工作区编译。
 exclude = ["crates/synap-bridge"]
 resolver = "2"
