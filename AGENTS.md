@@ -1,0 +1,118 @@
+# Agent 记忆库
+
+这个仓库的长期记忆跑在 Synap 自己的无头节点上：库在 `~/.local/share/synap/memory`，node 常驻 `127.0.0.1:8790`（HTTP 与 MCP 同端口，`/mcp`）。记忆不是文档的替代品：仓库里的 `docs/`、`README.md`、`CONTRIBUTING.md` 是项目事实的来源，这里只放跨会话有用、从代码里读不出来的东西。
+
+## 每次会话开始
+
+这个库可以通过两条路访问，语义完全一样：
+
+- **MCP（首选）**：`mcp__synap_describe`、`mcp__synap_query`、`mcp__synap_get`、`mcp__synap_construct`、`mcp__synap_call`、`mcp__synap_plugin`、`mcp__synap_status`。在 omp 里它们挂在 bash 里当普通命令用，不会出现在工具列表；`--help` 看参数。`mcp__synap_query` 的 `key` 参数就是下面 CLI 的 `--key`。
+- **CLI（MCP 没连上、或在脚本里时）**：`synap-node` 是同一个 node 的 HTTP 客户端，行为和 MCP 一一对应。
+
+MCP 配置在 `~/.omp/agent/mcp.json`（`http://127.0.0.1:8790/mcp`）。node 是 systemd user service `synap-memory`（`~/.config/systemd/user/synap-memory.service`，已 enable，Linger=yes，崩溃自动重启）；会话重启不需要再手动拉。node 没起来时 `mcp__synap_*` 会报 `ECONNREFUSED`，先 `systemctl --user start synap-memory`，再重试。
+
+先确认节点活着，再按需读：
+
+```bash
+systemctl --user is-active synap-memory || systemctl --user start synap-memory
+
+N=synap-node
+U=http://127.0.0.1:8790
+
+$N rows --url $U --projection mem/recent --limit 20          # 最近发生了什么
+$N rows --url $U --projection mem/by_kind --key '["fact"]'   # 稳定事实
+$N rows --url $U --projection mem/open                       # 还开着的线
+```
+
+按项目挑：`--projection mem/by_subject --key '["synap-next"]'`。行里只有摘要；要全文就 `$N get --url $U <id>`。节点起不来时先看 `~/.local/share/synap/memory/vault.json` 是否存在，别去动别的数据目录。
+
+## 一条记忆是什么
+
+`mem/note` = 标题 + 正文 + 可选标签 + 可选勾选 + `kind` / `at_ms` / `subject`。`kind` 只有这几种语义：
+
+| kind | 放什么 |
+| --- | --- |
+| `fact` | 稳定事实：环境、命令、架构、代码里能查到但值得省一次搜索的东西 |
+| `decision` | 做过的选择与理由，尤其是"当时为什么不选另一条" |
+| `pref` | 用户偏好与纠正（"别这样改"也算） |
+| `log` | 这次会话做了什么，一段就够 |
+| `friction` | 自用中不趁手、反直觉、试了多次才成功的地方。每条写清现象、期望、代价，用来驱动迭代 |
+| `todo` | 还开着的线，做完勾掉 |
+
+**摩擦一条一个实体，不要攒成一段。** 当场建一条 `mem/note`：`kind=friction`，标题写现象一句话，正文写现象 / 期望 / 代价（带命令或报错原文），`tags` 放模块名。构造函数会给 `friction` 自动挂上未完成的勾选；解决后用 `std/Checkable@1 / set_done` 勾掉，`mem/open` 就是"还没消失的使用体验"总账。`01a22187-0c9c-7342-b19d-8dc8958eeecc` 是第一次自用的汇总（10 条），留作对照，新的按条记。
+
+## 开发时怎么用
+
+这个库同时是开发记忆，但**不复刻 `docs/`**：文档与代码是规格和实现的权威，记忆只放跨会话有用、从代码读不出来的东西。
+
+| 场景 | 记成 |
+| --- | --- |
+| 做了一个选择、否了一条路 | `decision`，写理由，尤其"当时为什么不选另一条" |
+| 自用卡住、多试一次、反直觉 | `friction`，一条一实体，勾掉即修好 |
+| 还开着的线、下一步 | `todo`；`mem/open` 就是当前待办 |
+| 每会话做了什么 | `log`，一段，含下一步 |
+| 环境、命令、坑 | `fact` |
+| 用户的偏好或纠正 | `pref` |
+
+不写：docs 已有的规格、代码能直接读出的实现、密钥令牌、会过期的短期状态。判断标准：下次会话没有它，会不会多花一次搜索或多犯一次同样的错。
+
+写之前先搜一遍 `mem/recent` / `mem/by_kind`，同一条事实更新旧条目（`set_body`、`set_title`、`set_tags`），别重复写。正文写具体：文件路径、命令、符号名。
+
+## 写
+
+```bash
+$N create --url $U --schema mem/note@1 --args '{
+  "kind": "fact",
+  "subject": "synap-next",
+  "title": "一句话结论",
+  "text": "细节与出处",
+  "tags": ["build"]
+}'
+```
+
+- `construct` 是普通构造函数：只收 `title` / `text` / `kind` / `subject` / `tags`；多给一个键会被拒绝（`constructor does not take …`）。
+- `at_ms` 由写入时钟注入，调用方不填；`todo` 与 `friction` 会自动带上未完成的勾选，其他 kind 没有勾选，也不能事后补挂。
+- `subject` 是粗粒度主题：`synap-next`、`agent-memory`，或别的项目名。
+- 改记忆：`$N call --url $U <id> --trait std/Titled@1 --method set_title --args '{"title":"…"}'`，正文用 `std/HasText@1 / set_body`，标签用 `std/Tagged@1 / set_tags`，主题用 `mem/Recall@1 / set_subject`。
+
+## 插件与备份
+
+记忆插件源码在库目录的 `plugins/mem.lua`（`mem/Recall@1`、`mem/note`、投影 `mem/recent`、`mem/by_kind`、`mem/by_subject`、`mem/open`）。仓库副本是 `evals/plugins/mem.lua`，改一处就同步另一处。定义不能捕获文件顶层的 `local`，辅助函数写在被注册的函数里面。
+
+正在跑的二进制已经认识这份源码时，编辑后热装，节点会重开库并重建投影：
+
+```bash
+$N plugin --url $U --file ~/.local/share/synap/memory/plugins/mem.lua --install
+```
+
+写插件前先 `$N describe --url $U`。不落盘的试跑是 `plugin --file <src>` 不加 `--install`，或者 `POST /v1/plugins {"source": "...", "install": false}`。报告里的 `migration.would_migrate` 是试出来的，`migration` 才是装进去的结果。
+
+- 需要新语法的插件不要先放进 `plugins/` 再拿旧二进制去开：旧引擎会用旧语义跑它，或者直接拒绝。
+- `describe` 的 `plugins[].versions` 给出每个版本的 `current` / `entities` / `deprecated`。迁移失败的实体留在旧版本，当前 `get` 读不出旧字段，先看 `describe.migration.failed`。
+- 投影重建没跑完时读到空列表，先看 `describe.issues`。
+- 验收：`status`、`describe` 的 issues、`mem/recent` 行数。
+
+## 开发期切库
+
+引擎有不兼容改动时，旧进程读不回新块。原型期不做库格式迁移：用正在跑的二进制把库导出成明文，装上工作区里的二进制，再导入一个空库（006 §6.7）。这条路写在 `scripts/memory-cutover.sh`，从仓库根目录跑：
+
+```bash
+./scripts/memory-cutover.sh
+```
+
+装了 `just` 时同一条配方是 `just memory-cutover`。这台机器当前没有 `just`。
+
+脚本自己停 `synap-memory`。它先把每条记忆的字段存下来，再把当前库和当前 `synap-node` 复制到 `~/.local/share/synap/snapshots/<时间>/`。导出打在副本上，不打开正在使用的目录。然后 `cargo install` 工作区的 `crates/synap-node`，建空库，放上导出的插件（不放 `std.lua`，标准库在二进制里），`--dry-run` 通过后才写入。空库先在 `127.0.0.1:8791` 上对字段和投影行数，对上了才换到 `~/.local/share/synap/memory` 并拉起服务。
+
+换目录之前失败，脚本把旧二进制放回去，重新打开原来的库。换上去的前一份库留在同一次快照的 `vault-previous`，不自动删。快照里的明文目录可以给人读、给 git 比较。日常只改插件时不要走这条，用上面的热装。
+
+## 已知限制
+
+- 没有全文索引：召回靠 `rows` 的 `excerpt`、按 `subject`/`kind` 的前缀窗口、或导出后 grep。写正文时把关键词放进标题和标签。
+- `rows` 只有前缀窗口与条数上限（HTTP 200 / MCP 1000），没有游标翻页。
+- 没有合并与冲突中心：多 Head 时读取取 Hlc 最新并记 issue；多端同步未启用。
+- 库内数据静态加密（embedded key），但记忆是明文语义——别往里写密钥、令牌、密码。
+
+## 什么时候更新这份文件
+
+记忆协议本身变了（新 schema、新投影、换端口、换库路径）就改这里；它是下一次会话的入口，比任何一次对话都活得久。
