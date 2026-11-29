@@ -1,13 +1,17 @@
 //! `synap-eval`: the evaluation side of Synap, in Rust.
 //!
-//! Two commands share one binary: `agent` runs a prompt against a node through
-//! the same tool surface an external agent sees, and `check` judges a finished
-//! run by looking at the vault. Task-specific checks are Rust functions under
-//! `src/tasks/`, so a run needs no interpreter beyond this binary.
+//! `agent` runs a prompt against a node through the same tool surface an
+//! external agent sees, `check` judges a finished run by looking at the
+//! vault, and `batch` runs a set of scenarios, several attempts each, into
+//! one directory. Task-specific checks are Rust functions under `src/tasks/`,
+//! so a run needs no interpreter beyond this binary.
 
 mod agent;
+mod batch;
 mod check;
 mod meta;
+mod model;
+mod report;
 mod tasks;
 
 use clap::{Parser, Subcommand};
@@ -29,6 +33,8 @@ enum Command {
     Agent(agent::AgentArgs),
     /// Check a finished run's vault against a task's checker.
     Check(check::CheckArgs),
+    /// Run scenarios, several attempts each, into one output directory.
+    Batch(batch::BatchArgs),
 }
 
 #[tokio::main]
@@ -36,5 +42,6 @@ async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Agent(args) => agent::run(args).await,
         Command::Check(args) => check::run(args).await,
+        Command::Batch(args) => batch::run(args).await,
     }
 }
