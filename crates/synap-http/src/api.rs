@@ -26,8 +26,13 @@ pub trait Library: VaultFacts {
         args: serde_json::Value,
     ) -> Result<(), LibraryError>;
 
-    /// 按投影名字读一页覆盖值。
-    fn rows(&self, projection: &str, limit: usize) -> Result<Vec<serde_json::Value>, LibraryError>;
+    /// 按投影名字读一页覆盖值。`key` 给排序键前缀（JSON 标量数组），只读这一段。
+    fn rows(
+        &self,
+        projection: &str,
+        key: Option<serde_json::Value>,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, LibraryError>;
 
     /// 库里的全部定义、实体数、问题和写插件的说明。
     fn describe(&self) -> Result<serde_json::Value, LibraryError>;
@@ -51,8 +56,11 @@ pub struct LibraryError {
 pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route("/v1/entities", post(create_entity))
+        .route("/v1/entities/{id}", get(get_entity))
         .route("/v1/entities/{id}/calls", post(call_entity))
         .route("/v1/rows", get(rows))
+        .route("/v1/describe", get(describe))
+        .route("/v1/plugins", post(plugin))
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +83,15 @@ struct CallBody {
 struct RowsQuery {
     projection: String,
     limit: Option<usize>,
+    /// 排序键前缀，JSON 标量数组，例如 `["fact"]`。
+    key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginBody {
+    source: String,
+    #[serde(default)]
+    install: bool,
 }
 
 async fn create_entity(
@@ -111,9 +128,43 @@ async fn rows(
             "limit must be at most 200".to_owned(),
         ));
     }
+    let key = match query.key {
+        Some(text) if !text.trim().is_empty() => {
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|err| (StatusCode::BAD_REQUEST, format!("key is not JSON: {err}")))?;
+            Some(value)
+        }
+        _ => None,
+    };
     let library = state.library.as_ref().ok_or_else(closed)?;
-    let rows = library.rows(&query.projection, limit).map_err(fail)?;
+    let rows = library.rows(&query.projection, key, limit).map_err(fail)?;
     Ok(Json(serde_json::json!({ "rows": rows })))
+}
+
+async fn describe(
+    State(state): State<Arc<NodeState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    library.describe().map(Json).map_err(fail)
+}
+
+async fn get_entity(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    library.get_entity(&id).map(Json).map_err(fail)
+}
+
+async fn plugin(
+    State(state): State<Arc<NodeState>>,
+    Json(body): Json<PluginBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    library
+        .plugin(&body.source, body.install)
+        .map(Json)
+        .map_err(fail)
 }
 
 fn closed() -> (StatusCode, String) {

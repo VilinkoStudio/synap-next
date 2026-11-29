@@ -47,6 +47,9 @@ struct QueryArgs {
     projection: String,
     /// Max rows, default 50, at most 1000.
     limit: Option<usize>,
+    /// Optional sort-key prefix: a JSON array of scalars, e.g. ["fact"].
+    #[serde(default)]
+    key: Option<serde_json::Value>,
 }
 
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -128,10 +131,14 @@ impl NodeMcp {
     )]
     async fn query(
         &self,
-        Parameters(QueryArgs { projection, limit }): Parameters<QueryArgs>,
+        Parameters(QueryArgs {
+            projection,
+            limit,
+            key,
+        }): Parameters<QueryArgs>,
     ) -> Result<String, String> {
         let limit = limit.unwrap_or(50).clamp(1, 1000);
-        self.with_library(move |library| library.rows(&projection, limit))
+        self.with_library(move |library| library.rows(&projection, key, limit))
             .await
     }
 

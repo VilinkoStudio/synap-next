@@ -3,9 +3,12 @@
 //! ```text
 //! synap-node init   --data-dir <dir>
 //! synap-node serve  --data-dir <dir>
+//! synap-node describe                          # 库里的定义、实体数与写插件说明
+//! synap-node get    <id>                       # 一条实体
+//! synap-node plugin --file <path> [--install]  # 试插件；装上后重开
 //! synap-node create --schema <name@major> --args <json>
 //! synap-node call   <id> --trait <name@major> --method <name> --args <json>
-//! synap-node rows   --projection <name>
+//! synap-node rows   --projection <name> [--key '["prefix"]'] [--limit N]
 //! synap-node status
 //! synap-node version
 //! synap-node export --data-dir <dir> --out <dir>      # 节点停着时用
@@ -43,6 +46,12 @@ enum Commands {
     Status(RemoteArgs),
     /// 向正在跑的节点要版本。
     Version(RemoteArgs),
+    /// 库里的定义、实体数、问题与写插件说明。
+    Describe(RemoteArgs),
+    /// 读一条实体：字段、能力值和历史。
+    Get(GetArgs),
+    /// 试一个插件源码；`--install` 时试过就装进库并重开。
+    Plugin(PluginArgs),
     /// 让节点新建一条实体。
     Create(CreateArgs),
     /// 让节点调用一个 Trait 写方法。
@@ -98,6 +107,26 @@ struct ServeArgs {
 }
 
 #[derive(Debug, Clone, clap::Args)]
+struct GetArgs {
+    #[clap(flatten)]
+    remote: RemoteArgs,
+    /// 实体 id。
+    id: String,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct PluginArgs {
+    #[clap(flatten)]
+    remote: RemoteArgs,
+    /// 一个插件的完整 Lua 源码文件。
+    #[arg(long)]
+    file: PathBuf,
+    /// 试过没问题就装进库并重开。
+    #[arg(long)]
+    install: bool,
+}
+
+#[derive(Debug, Clone, clap::Args)]
 struct CreateArgs {
     #[clap(flatten)]
     remote: RemoteArgs,
@@ -130,6 +159,9 @@ struct RowsArgs {
     remote: RemoteArgs,
     #[arg(long)]
     projection: String,
+    /// 排序键前缀，JSON 标量数组，例如 `["fact"]`。
+    #[arg(long)]
+    key: Option<String>,
     #[arg(long, default_value_t = 50)]
     limit: usize,
 }
@@ -171,6 +203,27 @@ async fn main() -> anyhow::Result<()> {
             println!("synap-node {version} ({name})");
             Ok(())
         }
+        Commands::Describe(args) => {
+            let body = client::get_json(&args.url, "/v1/describe")?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+            Ok(())
+        }
+        Commands::Get(args) => {
+            let path = format!("/v1/entities/{}", encode_query(&args.id));
+            let body = client::get_json(&args.remote.url, &path)?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+            Ok(())
+        }
+        Commands::Plugin(args) => {
+            let source = std::fs::read_to_string(&args.file)?;
+            let payload = serde_json::json!({
+                "source": source,
+                "install": args.install,
+            });
+            let body = client::send_json(&args.remote.url, "POST", "/v1/plugins", Some(&payload))?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+            Ok(())
+        }
         Commands::Create(args) => {
             let payload = serde_json::json!({
                 "schema": args.schema,
@@ -192,11 +245,14 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Rows(args) => {
-            let path = format!(
+            let mut path = format!(
                 "/v1/rows?projection={}&limit={}",
                 encode_query(&args.projection),
                 args.limit
             );
+            if let Some(key) = &args.key {
+                path.push_str(&format!("&key={}", encode_query(key)));
+            }
             let body = client::get_json(&args.remote.url, &path)?;
             println!("{}", serde_json::to_string_pretty(&body["rows"])?);
             Ok(())
@@ -376,10 +432,24 @@ schema "vilinko.todo/item" {
   },
   fields = { priority = "u8", status = "text" },
   merge = { priority = "lww", status = "lww" },
-  construct = function(args, base)
-    base.priority = args.priority or 0
-    base.status = args.status or "open"
-    return base
+  args = {
+    title = "text",
+    priority = "u8?",
+    status = "text?",
+    due = "time?",
+    note = "bool?",
+    text = "text?",
+  },
+  construct = function(args, ctx)
+    local record = {
+      title = args.title,
+      done = false,
+      priority = args.priority or 0,
+      status = args.status or "open",
+    }
+    if args.due then record.due = args.due end
+    if args.note then record.body = args.text end
+    return record
   end,
 }
 
@@ -450,6 +520,31 @@ projection "vilinko.todo/open_by_due" {
         .unwrap();
         assert_eq!(page["rows"].as_array().unwrap().len(), 1);
         assert_eq!(page["rows"][0]["title"], "写投影");
+
+        // 排序键前缀就是 range 的窗口：due 为空时 key 是 [0, title]。
+        let window_url = url.clone();
+        let matched = tokio::task::spawn_blocking(move || {
+            client::get_json(
+                &window_url,
+                "/v1/rows?projection=vilinko.todo/open_by_due&limit=50&key=%5B0%5D",
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(matched["rows"].as_array().unwrap().len(), 1);
+
+        let window_url = url.clone();
+        let missed = tokio::task::spawn_blocking(move || {
+            client::get_json(
+                &window_url,
+                "/v1/rows?projection=vilinko.todo/open_by_due&limit=50&key=%5B1%5D",
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(missed["rows"].as_array().unwrap().len(), 0);
 
         let call_url = url.clone();
         let call_id = id.clone();
