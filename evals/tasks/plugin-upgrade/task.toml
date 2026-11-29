@@ -1,0 +1,8 @@
+# 任务元数据。harness 读它决定怎么跑；agent 看不到这个文件。
+id = "plugin-upgrade"
+tags = ["plugin", "upgrade", "migration"]
+runs = 3
+timeout_s = 600
+holdout = false
+seed = ""
+checker = false       # 开放场景：没有 Rust 检查器，只收轨迹、摩擦与 issue
