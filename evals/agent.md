@@ -31,6 +31,8 @@
 
 `tags` 写相关的部分：`plugin`、`construct`、`call`、`projection`、`describe`、`error`、`docs`。
 
+只写现象，不用提方案。“建议加一个 X”可以写在正文最后一行，但标题必须是现象。
+
 ## 结束前
 
 写一条 `kind = "log"` 的 `mem/note`：做成了什么、没做成什么、最卡的一步是哪一步。然后正常结束，不要删除任何东西。

@@ -37,7 +37,6 @@ pub async fn check(host: &dyn ToolHost) -> Result<Vec<String>, String> {
     Ok(evaluate(&describe, rows.as_deref()))
 }
 
-
 fn evaluate(describe: &Value, rows: Option<&[Value]>) -> Vec<String> {
     let mut failed = Vec::new();
 
