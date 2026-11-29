@@ -1,7 +1,7 @@
 name: release
 
 # 发布身份是 annotated tag，不是分支 HEAD。
-# dev → main（--ff-only）→ git tag -a vX.Y.Z → push tag，这里才会跑。
+# dev 上开发 → cherry-pick 成 PR squash 进 main → 在 main 上 git tag -a vX.Y.Z → push tag，这里才会跑。
 
 on:
   push:

@@ -21,9 +21,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # PR 标题 = squash 后的提交标题 = release note 的一行，所以在这里挡住不合规的
+  # 到 main 的 PR 标题 = squash 后的提交标题 = release note 的一行，所以在这里挡住不合规的。
+  # dev 上的提交不进发布说明，不校验。
   pr-title:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
     runs-on: ubuntu-latest
     steps:
       - name: 校验 PR 标题
