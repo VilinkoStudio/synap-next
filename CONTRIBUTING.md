@@ -2,7 +2,7 @@
 
 从旧 Synap 的 `CONTRIBUTING.md` 留下还能用的部分。平台 tag、分端发版、`core → ffi → 各端` 的提交顺序都绑在旧 monorepo 上，不搬过来。旧仓库的 ADR、桌面设计稿、构建说明留在 [旧 Synap 仓库](https://github.com/VilinkoStudio/Synap)。
 
-这个仓库的提交历史就是发布说明：`dev` 上每个 PR 压缩成一条功能级提交，GitHub Release 的正文由这些提交生成。所以提交信息按「将来会出现在发布说明里」的标准写。
+`main` 的提交历史就是发布说明：GitHub Release 的正文由 `main` 上的提交生成，每条是一个功能级提交。日常开发在各自的开发线上随意提交，要进 `main` 时再挑出来、整理成这样的提交。下面的提交格式管的是进 `main` 的那些；开发线上能照着写更好，写不到也不要紧。
 
 ## 提交
 
@@ -28,6 +28,7 @@
 | `relay` | `crates/synap-relay`：中继 |
 | `http` | `crates/synap-http`：HTTP/MCP 网关 |
 | `bridge` | `crates/synap-bridge`：Flutter Rust Bridge 边界 |
+| `ai` | `crates/synap-ai`、`synap-tools`、`synap-agent`：工具契约、模型接口与 agent 运行时 |
 | `app` | `app/`：Flutter 应用 |
 | `repo` | 工作区配置、`justfile`、脚本 |
 | `ci` | `.github/` |
@@ -47,85 +48,76 @@ feat(core): 帧格式改为按 SyncId 分片
 
 `summary` 写具体做了什么，不要写「更新文档」「修了一些问题」。破坏性变更加 `!`（`feat(core)!: …`）或在正文写 `BREAKING CHANGE:`，发布说明会单独标出来。
 
-一个 PR 做一件事；确实带了多个功能时，在合并时按「合并 PR」一节拆开。文档和无关代码不要捆在一起。
+进 `main` 的一条提交做一件事，文档和无关代码不要捆在一起。
 
 ## 分支
 
 | 分支 | 用途 | 规则 |
 |---|---|---|
-| `feat/*`、`fix/*`、`spike/*` | 个人开发 | 怎么提交都行，这些提交不会进 `dev` 的历史 |
-| `dev` | 集成 | 只通过合并 PR 前进；每个 PR 压成一条提交 |
-| `main` | 发布 | 通过整理过的 PR 前进，tag 打在这里 |
+| `main` | 默认分支、发布线 | 只通过 PR 前进，每个 PR squash 成一条功能级提交；tag 打在这里 |
+| 开发线（`dev/<名字>`，或自己 fork 里的任意分支） | 每人自己的日常开发 | 怎么提交都行：粗粒度、WIP、修修补补、merge commit 都可以 |
+| `pick/*` | 往 `main` 送一件事 | 从 `main` 开，cherry-pick 整理好之后开 PR，合并后删掉 |
 | `release/x.y` | 旧版本维护 | 需要同时支持两条已发布版本线时才建 |
 
-`dev` 和 `main` 都只走 GitHub PR，不直接提交，也不用 merge commit，历史保持一条直线。要改即将合入的内容，直接改在这个 PR 的分支上。如果 `main` 先走了一步（比如先合入了文档），先把 `dev` rebase 到 `main` 上，再让 `main` 快进跟上。
+没有公用的 `dev`：每件事都从 `main` 直接送进去，不需要先汇到一条集成分支上再整理。开发线只属于它的主人，别人不往上面推，它的历史也不进发布说明，所以不用为它整理。`main` 的历史是一条直线，每条都会出现在发布说明里，不往 `main` 直接推提交。
 
 ## 开发
 
-从 `dev` 开分支：
+从 `main` 开自己的开发线，在上面开发，推之前在本地跑一遍 CI 会跑的检查：
 
 ```bash
-git switch dev && git pull
-git switch -c feat/store-syncid-index
+git switch -c dev/alice origin/main          # 第一次
+# 改动、提交……
+cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+git push origin dev/alice
 ```
 
-按上面的格式提交。分支上的提交不用整理——合并时会压成一条，原样保留的只有 PR 标题和正文。
-
-推送并开 PR 到 `dev`：
-
-```bash
-git push -u origin HEAD
-gh pr create --base dev
-```
-
-PR 标题必须符合提交格式，因为 squash 后它就是 `dev` 上的提交标题，也是发布说明的一行。标题不合规、scope 不在词表里，`pr-title` 检查会直接失败；改了标题会自动重跑。
-
-CI 另外跑：
+CI 在推到 `main`、开发线和每个到 `main` 的 PR 上跑：
 
 - `cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`（`Cargo.toml` 存在时）；
 - `flutter analyze`、`flutter test`（`app/pubspec.yaml` 存在时）。
 
-纯文档改动不跑构建。
+纯文档改动不跑构建。依赖真实 redis 的 relay 集成测试默认跳过，设了 `SYNAP_RELAY_TEST_REDIS` 才跑。
 
-## 合并 PR
+## 送进 main
 
-维护者操作。标题、正文或提交还要改的话，直接改在这个 PR 的分支上。一个 PR 对应一件事时，在 GitHub 上 squash，标题和正文就是最终提交。标题里带上 `(#12)`，发布说明就会把这条链到对应的 PR：
-
-```bash
-gh pr merge 12 --squash -t "feat(store): 块表加 SyncId 索引 (#12)" -b "块表新增 SyncId 索引，读取路径改走索引。"
-```
-
-一个 PR 里有多个能分开的功能时，在本地分组，一条功能一条提交（GitHub 不能只 squash 其中一部分）：
+一件事做完了，就从 `main` 开一个 `pick/*` 分支，把开发线上属于它的提交挑过来，开 PR 到 `main`：
 
 ```bash
-git fetch origin pull/12/head:pr-12
-git switch -c merge/12 dev
-
-git cherry-pick -n <shaA> <shaB>          # 同一功能的若干提交，只暂存改动
-git commit -m "feat(store): 块表加 SyncId 索引" -m "Refs #12"
-
-# 其余功能重复上面两步
-git switch dev && git merge --ff-only merge/12 && git push origin dev
-gh pr close 12 --comment "已按功能拆成 <sha…> 合入 dev"
+git fetch origin
+git switch -c pick/store-syncid-index origin/main
+git cherry-pick <shaA> <shaB>             # 开发线上属于这件事的提交
+cargo test --workspace                    # 只带这几条，main 上也要能构建
+git push -u origin HEAD
+gh pr create --base main --title "feat(store): 块表加 SyncId 索引"
 ```
 
-拆不开的多提交（改一处必须连带另一处）就整个 PR squash 成一条，标题写主功能。
+PR 标题和正文就是 squash 之后 `main` 上的提交，也是发布说明的一行，所以标题必须符合上面的提交格式；不合规、scope 不在词表里，`pr-title` 检查会直接失败，改了标题会自动重跑。squash 时 GitHub 会在标题后面加上 PR 号，比如 `feat(store): 块表加 SyncId 索引 (#12)`；`cliff.toml` 的 postprocessor 会把发布说明里的这一整行变成指向 PR #12 的链接（不调 GitHub API，本地预览也一样），点进去就是讨论和原始提交。CI 通过后 squash 合并，然后删掉这个分支：
 
-`cherry-pick` 会产生新的 sha，作者原分支的提交不会出现在 `dev` 上。合并后让作者 `git fetch` 并从 `dev` 重开分支，旧分支不要再继续用。
+```bash
+gh pr merge --squash --delete-branch
+```
+
+一个 PR 只送一件事。开发线上一条提交混了几件事时，用 `git cherry-pick -n` 只暂存改动，再按事分开提交，或者干脆手工整理；分不开的（改一处必须连带另一处）就作为一件事送，标题写主功能。
+
+`main` 上的提交是挑出来再压缩的，sha 和开发线上的不一样，开发线不会自动认出哪些已经送过了。送完以后把 `main` 合回自己的开发线，保持两边内容一致，下一次 cherry-pick 也不会冲突；别人送进 `main` 的改动也是这样拿到的：
+
+```bash
+git switch dev/alice && git fetch origin && git merge origin/main
+```
 
 ## 发布
 
 发布由 annotated tag 定义：tag 打在 `main` 上，推送后 `release` workflow 负责构建和发布。
 
-先定版本。`app/pubspec.yaml` 的 `version` 是应用版本的唯一来源（Flutter 构建读它），在 `dev` 上改好并合入。`0.x` 阶段加功能提 minor、修问题提 patch，不兼容变更也走 minor 并在提交里标 `!`；预发布用 `v0.2.0-rc.1`。
+先定版本。`app/pubspec.yaml` 的 `version` 是应用版本的唯一来源（Flutter 构建读它），改版本号也作为一件事送进 `main`（`chore(app): 版本 0.2.0`）。`0.x` 阶段加功能提 minor、修问题提 patch，不兼容变更也走 minor 并在提交里标 `!`；预发布用 `v0.2.0-rc.1`。
 
-然后发布。发布前确认 `dev` 已经包含 `main` 上的提交；如果落后了，先把 `dev` rebase 到 `main` 上，再快进：
+然后在 `main` 上打 tag：
 
 ```bash
-git switch main && git pull
-git merge --ff-only dev
-git tag -a v0.2.0 -m "v0.2.0"
-git push origin main v0.2.0
+git fetch origin
+git tag -a v0.2.0 -m "v0.2.0" origin/main
+git push origin v0.2.0
 ```
 
 workflow 先校验三件事，任一不满足直接失败：
