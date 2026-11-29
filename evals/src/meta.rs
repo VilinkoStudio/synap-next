@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use anyhow::{anyhow, Context};
 use serde::Deserialize;
 
 /// How many times a scenario runs, how long one run may take, and whether it
@@ -99,6 +99,17 @@ pub fn discover(tasks_dir: &Path) -> anyhow::Result<Vec<(TaskMeta, PathBuf)>> {
             continue;
         }
         let meta = load(&dir)?;
+        let name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if meta.id != name {
+            return Err(anyhow!(
+                "task directory `{}` declares id `{}`",
+                dir.display(),
+                meta.id
+            ));
+        }
         scenarios.push((meta, dir));
     }
     scenarios.sort_by(|a, b| a.0.id.cmp(&b.0.id));

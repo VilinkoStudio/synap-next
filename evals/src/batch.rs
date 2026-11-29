@@ -237,8 +237,7 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
         let api_key = args.model_opts.resolve_api_key().ok_or_else(|| {
             anyhow!("no API key: pass --api-key or set SYNAP_AI_API_KEY/OPENAI_API_KEY")
         })?;
-        let rig =
-            RigModel::openai_compatible(api_key, args.model_opts.base_url.clone(), &model_id);
+        let rig = RigModel::openai_compatible(api_key, args.model_opts.base_url.clone(), &model_id);
         (Some(Arc::new(rig)), Some(model_id))
     };
 
@@ -272,10 +271,7 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
         }
         .to_owned(),
         model: model_name.clone(),
-        scenarios: scenarios
-            .iter()
-            .map(|(meta, _)| meta.id.clone())
-            .collect(),
+        scenarios: scenarios.iter().map(|(meta, _)| meta.id.clone()).collect(),
         out_dir: out.display().to_string(),
         elapsed_ms: 0,
     };
@@ -618,11 +614,8 @@ async fn run_agent(
         }
         collected
     });
-    let outcome = tokio::time::timeout(
-        timeout,
-        agent.run_with_events(prompt, Some(events_tx)),
-    )
-    .await;
+    let outcome =
+        tokio::time::timeout(timeout, agent.run_with_events(prompt, Some(events_tx))).await;
     let collected = collector.await.unwrap_or_default();
     events.extend(collected);
     match outcome {
@@ -684,7 +677,7 @@ impl Metrics {
         let mut segments = Vec::new();
         let mut streak: Option<(String, usize, String)> = None;
         let flush = |streak: &mut Option<(String, usize, String)>,
-                         segments: &mut Vec<ErrorSegment>| {
+                     segments: &mut Vec<ErrorSegment>| {
             if let Some((tool, count, first_error)) = streak.take() {
                 if count >= 2 {
                     segments.push(ErrorSegment {
@@ -696,7 +689,10 @@ impl Metrics {
             }
         };
         for event in events {
-            if let AgentEvent::ToolResult { name, ok, output, .. } = event {
+            if let AgentEvent::ToolResult {
+                name, ok, output, ..
+            } = event
+            {
                 if *ok {
                     flush(&mut streak, &mut segments);
                 } else {
@@ -772,7 +768,12 @@ async fn collect_notes(host: &dyn ToolHost, attempt: &Attempt) -> Vec<CollectedN
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let text = match host.get(GetArgs { entity: id.to_owned() }).await {
+            let text = match host
+                .get(GetArgs {
+                    entity: id.to_owned(),
+                })
+                .await
+            {
                 Ok(entity) => note_text(&entity).unwrap_or(excerpt),
                 Err(_) => excerpt,
             };
@@ -804,11 +805,9 @@ fn note_text(entity: &serde_json::Value) -> Option<String> {
         .get("traits")
         .and_then(serde_json::Value::as_object)
         .and_then(|traits| {
-            traits.values().find_map(|component| {
-                component
-                    .get("body")
-                    .and_then(serde_json::Value::as_str)
-            })
+            traits
+                .values()
+                .find_map(|component| component.get("body").and_then(serde_json::Value::as_str))
         })
         .map(str::to_owned)
 }
@@ -824,7 +823,10 @@ async fn import_seed(node_bin: &Path, vault: &Path, seed: &Path) -> anyhow::Resu
         .await
         .with_context(|| format!("run {} import", node_bin.display()))?;
     if !output.status.success() {
-        return Err(anyhow!("{}", String::from_utf8_lossy(&output.stderr).trim()));
+        return Err(anyhow!(
+            "{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
     Ok(())
 }
@@ -896,10 +898,8 @@ async fn reopen(node_bin: &Path, vault: &Path, http_port: u16, mcp_port: u16) ->
             return false;
         }
     };
-    let ok = match HttpToolHost::with_timeout(
-        format!("http://127.0.0.1:{http_port}"),
-        HOST_TIMEOUT,
-    ) {
+    let ok = match HttpToolHost::with_timeout(format!("http://127.0.0.1:{http_port}"), HOST_TIMEOUT)
+    {
         Ok(host) => host.status().await.is_ok() && host.describe().await.is_ok(),
         Err(_) => false,
     };
@@ -919,7 +919,10 @@ async fn export(node_bin: &Path, vault: &Path, out: &Path) -> anyhow::Result<()>
         .await
         .with_context(|| format!("run {} export", node_bin.display()))?;
     if !output.status.success() {
-        return Err(anyhow!("{}", String::from_utf8_lossy(&output.stderr).trim()));
+        return Err(anyhow!(
+            "{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
     Ok(())
 }
