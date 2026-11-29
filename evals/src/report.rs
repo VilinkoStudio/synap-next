@@ -144,8 +144,12 @@ fn friction_section(report: &mut String, outputs: &[AttemptOutput]) {
         let _ = writeln!(report, "### {task}");
         let _ = writeln!(report);
         for (_, note) in notes {
-            let tags = note.entry.tags.join(", ");
-            let _ = writeln!(report, "- {}（{}，{}）", note.entry.title, tags, note.dir,);
+            if note.entry.tags.is_empty() {
+                let _ = writeln!(report, "- {}（{}）", note.entry.title, note.dir);
+            } else {
+                let tags = note.entry.tags.join(", ");
+                let _ = writeln!(report, "- {}（{}，{}）", note.entry.title, tags, note.dir);
+            }
             for line in note.entry.text.lines() {
                 let _ = writeln!(report, "  {line}");
             }

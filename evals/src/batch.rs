@@ -205,6 +205,15 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
     }
     let mut attempts: Vec<(TaskMeta, PathBuf, usize)> = Vec::new();
     for (meta, dir) in &scenarios {
+        // Every mode needs the prompt (dry-agent included): fail here, not
+        // halfway through the batch.
+        if !dir.join("task.md").is_file() {
+            return Err(anyhow!(
+                "scenario `{}` has no task.md in {}",
+                meta.id,
+                dir.display()
+            ));
+        }
         let runs = args.runs.unwrap_or(meta.runs);
         if runs < 1 {
             return Err(anyhow!("scenario `{}` requests {runs} runs", meta.id));
@@ -447,7 +456,7 @@ async fn run_attempt(ctx: &Ctx, attempt: &Attempt) -> AttemptOutput {
         let error = run.error.as_ref().map(ToString::to_string);
         (run.outcome, error)
     };
-    let metrics = Metrics::from_events(&events, &outcome);
+    let metrics = Metrics::from_events(&events);
 
     // Teardown. Each step records its result but never stops the rest.
     let (checked, passed, failed) = if attempt.meta.checker {
@@ -492,13 +501,28 @@ async fn run_attempt(ctx: &Ctx, attempt: &Attempt) -> AttemptOutput {
     let node_crashed = matches!(node.try_wait(), Ok(Some(_)));
     stop_node(&mut node).await;
 
-    let reopen_ok = reopen(&ctx.node_bin, &vault, attempt.http_port, attempt.mcp_port).await;
-    let export_ok = export(&ctx.node_bin, &vault, &attempt.dir.join("export"))
-        .await
-        .is_ok();
+    let reopen_ok = reopen(
+        &ctx.node_bin,
+        &vault,
+        attempt.http_port,
+        attempt.mcp_port,
+        &attempt.dir.join("reopen.log"),
+    )
+    .await;
+    // A failed export keeps its stderr in `export.log`; the report's anomaly
+    // section points at the run directory, the reason stays next to it.
+    let export_ok = match export(&ctx.node_bin, &vault, &attempt.dir.join("export")).await {
+        Ok(()) => true,
+        Err(error) => {
+            let _ = std::fs::write(attempt.dir.join("export.log"), format!("{error}\n"));
+            false
+        }
+    };
 
     let outcome_name = match &agent_error {
-        Some(message) if message.contains("timed out") => "timeout",
+        // Only the harness's own `timeout_s` message carries this suffix; a
+        // model-level "timed out after Ns" stays `agent_error`.
+        Some(message) if message.contains("(timeout_s)") => "timeout",
         Some(_) => "agent_error",
         None => "done",
     };
@@ -623,19 +647,38 @@ async fn run_agent(
             let error = run.error.as_ref().map(ToString::to_string);
             (run.outcome, error)
         }
-        Err(_) => (
-            AgentOutcome {
-                text: String::new(),
-                turns: 0,
-                tool_calls: 0,
-                usage: synap_ai::model::Usage::default(),
-            },
-            Some(format!(
-                "run timed out after {}s (timeout_s)",
-                timeout.as_secs()
-            )),
-        ),
+        Err(_) => {
+            // The trace survived the timeout: count what actually happened
+            // instead of reporting zeros that contradict `trace.jsonl`.
+            let (turns, tool_calls) = count_progress(events);
+            (
+                AgentOutcome {
+                    text: String::new(),
+                    turns,
+                    tool_calls,
+                    usage: synap_ai::model::Usage::default(),
+                },
+                Some(format!(
+                    "run timed out after {}s (timeout_s)",
+                    timeout.as_secs()
+                )),
+            )
+        }
     }
+}
+
+/// Turns and tool calls visible in the trace so far. Used when a timeout
+/// drops the run before `AgentOutcome` exists.
+fn count_progress(events: &[AgentEvent]) -> (usize, usize) {
+    let turns = events
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::Turn { .. }))
+        .count();
+    let tool_calls = events
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::ToolCall { .. }))
+        .count();
+    (turns, tool_calls)
 }
 
 /// The `--dry-agent` stand-in: one friction note, no model.
@@ -671,8 +714,7 @@ struct Metrics {
 }
 
 impl Metrics {
-    fn from_events(events: &[AgentEvent], outcome: &AgentOutcome) -> Self {
-        let _ = outcome;
+    fn from_events(events: &[AgentEvent]) -> Self {
         let mut tool_errors = 0;
         let mut segments = Vec::new();
         let mut streak: Option<(String, usize, String)> = None;
@@ -894,18 +936,27 @@ async fn start_node(
 }
 
 async fn stop_node(child: &mut tokio::process::Child) {
+    // SIGKILL, not SIGINT: the vault is crash-safe per write, and `reopen`
+    // below proves it. A graceful signal would need a platform dependency
+    // for one shutdown that behaves the same.
     let _ = child.start_kill();
     let _ = tokio::time::timeout(STOP_TIMEOUT, child.wait()).await;
 }
 
 /// Restart the same vault, check `status` and `describe` once. `true` only
-/// when the vault reopens cleanly.
-async fn reopen(node_bin: &Path, vault: &Path, http_port: u16, mcp_port: u16) -> bool {
-    let log_path = vault.join("../reopen.log");
-    let mut node = match start_node(node_bin, vault, http_port, mcp_port, &log_path).await {
+/// when the vault reopens cleanly. A failed reopen keeps `reopen.log` so the
+/// reason stays in the run directory next to `node.log`.
+async fn reopen(
+    node_bin: &Path,
+    vault: &Path,
+    http_port: u16,
+    mcp_port: u16,
+    log_path: &Path,
+) -> bool {
+    let mut node = match start_node(node_bin, vault, http_port, mcp_port, log_path).await {
         Ok(node) => node,
         Err(error) => {
-            eprintln!("reopen failed to start: {error}");
+            let _ = std::fs::write(log_path, format!("reopen failed to start: {error}\n"));
             return false;
         }
     };
@@ -915,7 +966,9 @@ async fn reopen(node_bin: &Path, vault: &Path, http_port: u16, mcp_port: u16) ->
         Err(_) => false,
     };
     stop_node(&mut node).await;
-    let _ = std::fs::remove_file(log_path);
+    if ok {
+        let _ = std::fs::remove_file(log_path);
+    }
     ok
 }
 
@@ -992,9 +1045,10 @@ fn allocate_ports(base: u16, attempts: usize) -> anyhow::Result<Vec<(u16, u16)>>
 }
 
 fn check_port(base: u16, offset: usize) -> anyhow::Result<u16> {
-    let port = base
-        .checked_add(offset as u16)
-        .ok_or_else(|| anyhow!("port range overflows u16 from base {base}"))?;
+    let port = (base as usize)
+        .checked_add(offset)
+        .filter(|port| *port <= u16::MAX as usize)
+        .ok_or_else(|| anyhow!("port range overflows u16 from base {base}"))? as u16;
     if (FORBIDDEN_PORT_LO..=FORBIDDEN_PORT_HI).contains(&port) {
         return Err(anyhow!(
             "port {port} is reserved for the dev memory node (8790-8793); pick another --port-base"
@@ -1110,14 +1164,6 @@ mod tests {
         }
     }
 
-    fn empty_outcome() -> AgentOutcome {
-        AgentOutcome {
-            text: String::new(),
-            turns: 0,
-            tool_calls: 0,
-            usage: synap_ai::model::Usage::default(),
-        }
-    }
     #[test]
     fn row_id_accepts_both_shapes() {
         let plain = serde_json::json!({"id": "abc", "title": "t"});
@@ -1126,6 +1172,22 @@ mod tests {
         assert_eq!(row_id(&reference).as_deref(), Some("abc"));
         let missing = serde_json::json!({"title": "t"});
         assert_eq!(row_id(&missing), None);
+    }
+
+    #[test]
+    fn timeout_counts_progress_from_trace() {
+        let events = vec![
+            AgentEvent::Turn { turn: 1 },
+            AgentEvent::ToolCall {
+                id: "call".to_owned(),
+                name: "plugin".to_owned(),
+                arguments: serde_json::json!({}),
+            },
+            tool_result("plugin", false, "boom"),
+            AgentEvent::Turn { turn: 2 },
+        ];
+        assert_eq!(count_progress(&events), (2, 1));
+        assert_eq!(count_progress(&[]), (0, 0));
     }
 
     #[test]
@@ -1139,7 +1201,7 @@ mod tests {
             tool_result("call", false, "b"),
             tool_result("call", false, "c"),
         ];
-        let metrics = Metrics::from_events(&events, &empty_outcome());
+        let metrics = Metrics::from_events(&events);
         assert_eq!(metrics.tool_errors, 6);
         assert_eq!(metrics.segments.len(), 2);
         assert_eq!(metrics.segments[0].tool, "plugin");
@@ -1156,7 +1218,7 @@ mod tests {
             tool_result("plugin", true, "ok"),
             tool_result("plugin", false, "y"),
         ];
-        let metrics = Metrics::from_events(&events, &empty_outcome());
+        let metrics = Metrics::from_events(&events);
         assert_eq!(metrics.tool_errors, 2);
         assert!(metrics.segments.is_empty());
     }
@@ -1167,7 +1229,7 @@ mod tests {
             tool_result("plugin", false, "x"),
             tool_result("query", false, "y"),
         ];
-        let metrics = Metrics::from_events(&events, &empty_outcome());
+        let metrics = Metrics::from_events(&events);
         assert!(metrics.segments.is_empty());
     }
 
