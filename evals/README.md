@@ -28,7 +28,7 @@ evals/
                         是否有检查器（checker）、覆盖轮数（max_turns、
                         max_tool_calls）
     seed/               可选：初始库的明文导出
-  runs/                 运行产物，不进仓
+  runs/                 手动跑的产物；batch 默认写到仓库根 runs/，不进仓
 ```
 
 ## 手动跑一次
@@ -99,7 +99,7 @@ cargo run -p synap-eval -- batch --node-bin target/release/synap-node
 5. 记 `describe` 的 issues，读 `mem/by_kind` 的 friction 与 log，检查节点是否还活着，停节点后用同一目录重开验证，`synap-node export` 到 `<run>/export/`。
 6. 往 `results.jsonl` 追加一行，整批结束写 `report.md`。
 
-## 汇总库里怎么看
+## 汇总库里怎么看（汇总库还没建；以下是建好以后的样子）
 
 ```bash
 synap-node rows --projection eval/by_version --key '["<commit>"]'   # 一轮的全部结果
