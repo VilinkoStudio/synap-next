@@ -9,13 +9,6 @@ synap-ai      本轮循环：ChatModel trait、Rig 适配、prompt、事件、�
 synap-agent   参考二进制：对着节点跑一个 prompt（评测与手工调试用）
 ```
 
-## 前置
-
-`HttpToolHost` 走节点已有的 `/v1/describe`、`/v1/entities/{id}`、`/v1/plugins`
-与 `rows --key`。这组路由目前还在工作区的未提交改动里，不在本分支基线上；
-合并顺序是先合节点改动，再合本分支。本分支只新增 `crates/` 下的三个包与
-`Cargo.lock`，不改现有源码。
-
 ## 边界
 
 * **不碰内核。** 工具经 `synap_tools::ToolHost` 调用；`HttpToolHost` 走节点 HTTP，
@@ -71,8 +64,6 @@ cargo run -p synap-agent -- \
 ## 还没做
 
 * 宿主的 FFI 接入与 AI 面板（`synap-bridge` 里加 `ai_*` 流式接口）。
-* `synap-http` 的 MCP 还没有改用 `synap-tools` 的工具目录；等分支变基到带
-  `/v1/describe`、`/v1/entities/{id}`、`rows --key` 的节点改动后统一。
 * 变更集：`apply` / 撤销 / 审阅；现在 agent 直接调用 `call` / `construct`。
 * `:ask` 与 `jobs.claim/submit/fail`。
 * 节点侧 `--trace`（与用哪个 agent 无关的调用指标）。

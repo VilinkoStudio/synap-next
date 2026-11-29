@@ -2658,9 +2658,9 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "rmcp",
- "schemars",
  "serde",
  "serde_json",
+ "synap-tools",
  "thiserror",
  "tokio",
  "tokio-util",
