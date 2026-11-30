@@ -295,7 +295,7 @@ fn decode_terminated(input: &[u8], direction: Direction) -> Result<(Vec<u8>, usi
     Err(CoreError::InvalidKey)
 }
 
-fn split_namespace(bytes: &[u8]) -> Result<(ProjNamespace, &[u8]), CoreError> {
+pub fn split_namespace(bytes: &[u8]) -> Result<(ProjNamespace, &[u8]), CoreError> {
     let (proj_bytes, used) = decode_terminated(bytes, Direction::Ascending)?;
     let proj_id = String::from_utf8(proj_bytes).map_err(|_| CoreError::InvalidKey)?;
     if proj_id.is_empty() {
