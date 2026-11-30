@@ -9,8 +9,8 @@ use std::time::SystemTime;
 
 /// 已经打开的库，给控制面看一眼。具体读写仍由节点进程持有。
 pub trait VaultFacts: Send + Sync {
-    /// 本机到达序号的末端。还没有块时是 0。
-    fn tip(&self) -> Result<u64, String>;
+    /// 主根的哈希（hex）。还没有提交过时是 `None`。
+    fn root(&self) -> Result<Option<String>, String>;
     /// 主密钥放在哪：`embedded` 或 `external`。
     fn custody(&self) -> Result<String, String>;
 }
@@ -40,6 +40,9 @@ pub trait Library: VaultFacts {
     /// 库里的全部定义、实体数、问题和写插件的说明。AI 的汇总入口。
     fn describe(&self) -> Result<serde_json::Value, LibraryError>;
 
+    /// 同一份汇总，读的是 `draft` 那份根。空就是 main。
+    fn describe_in(&self, draft: Option<&str>) -> Result<serde_json::Value, LibraryError>;
+
     /// UI 的启动目录：一行清单 + 问题 + 迁移状态，不带完整字段类型与写作指南。
     fn catalog(&self) -> Result<serde_json::Value, LibraryError>;
 
@@ -55,8 +58,54 @@ pub trait Library: VaultFacts {
     /// 一条实体的字段、能力值和版本历史。
     fn get_entity(&self, entity: &str) -> Result<serde_json::Value, LibraryError>;
 
-    /// 试一个插件源码；`install` 为真且试过了就装进库里并重开。
+    /// 试一个插件源码。不带 `install` 时装进临时草稿，返回变更集后丢掉。
+    /// 带 `install` 时开草稿、装上、应用。失败则 main 不变。
     fn plugin(&self, source: &str, install: bool) -> Result<serde_json::Value, LibraryError>;
+
+    /// 在草稿里造实体。`draft` 为空就是 main。
+    fn create_in(
+        &self,
+        schema: &str,
+        args: serde_json::Value,
+        draft: Option<&str>,
+    ) -> Result<String, LibraryError>;
+
+    /// 在草稿里调写方法。
+    fn call_in(
+        &self,
+        entity: &str,
+        trait_name: &str,
+        method: &str,
+        args: serde_json::Value,
+        draft: Option<&str>,
+    ) -> Result<(), LibraryError>;
+    /// 一份查询、整组快照读（`POST /v1/read` 与 `WS /v1/watch` 共用）。
+    /// `queries` 是请求体里的 `queries` 对象；返回含 `snapshot` 与 `results` 的整组结果。
+    fn read_group(
+        &self,
+        queries: serde_json::Value,
+    ) -> Result<serde_json::Value, LibraryError>;
+    /// 读投影。`draft` 指向那份草稿的根。
+    fn rows_in(
+        &self,
+        projection: &str,
+        key: Option<serde_json::Value>,
+        limit: usize,
+        draft: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, LibraryError>;
+
+    /// 读一条实体。
+    fn get_in(&self, entity: &str, draft: Option<&str>) -> Result<serde_json::Value, LibraryError>;
+
+    /// 草稿操作：`open` / `changeset` / `undo` / `apply` / `discard` / `list`。
+    fn draft(
+        &self,
+        action: &str,
+        id: Option<&str>,
+        n: Option<u32>,
+        rebase: bool,
+        limit: usize,
+    ) -> Result<serde_json::Value, LibraryError>;
 }
 
 /// 库拒绝了这次调用。`status` 是 surface 要回给客户端的 HTTP 状态码。
@@ -66,6 +115,18 @@ pub struct LibraryError {
     pub status: u16,
     /// 给人看的原因。
     pub message: String,
+}
+
+/// 状态码到 `{"error":{"code"}}` 的唯一映射。HTTP 与 WS 共用这一张表，
+/// 不在各 surface 里各写一套；未列出的状态一律为 `internal`。
+pub fn error_code(status: u16) -> &'static str {
+    match status {
+        400 => "invalid_query",
+        404 => "unknown_projection",
+        409 => "stale_cursor",
+        413 => "query_too_large",
+        _ => "internal",
+    }
 }
 
 /// 节点运行态。库在 `serve` 里打开，挂到这里给 App HTTP 和 MCP 共用。
