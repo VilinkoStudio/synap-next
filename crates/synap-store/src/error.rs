@@ -1,8 +1,8 @@
 use thiserror::Error;
 
 use crate::crypto::CryptoError;
+use crate::roots::RootHash;
 
-/// 卷和页后端的失败。密码错误仍用 [`CryptoError`] 表达。
 #[derive(Debug, Error)]
 pub enum StoreError {
     /// 解头部、页槽或帧失败。
@@ -18,9 +18,9 @@ pub enum StoreError {
     #[error("corrupt volume")]
     CorruptVolume,
     /// 卷文件上的锁被污染。
-    #[error("volume lock poisoned")]
+    #[error("volume lock poison")]
     Poison,
-    /// 规范块编解码失败。
+    /// 规范块解码失败。
     #[error(transparent)]
     Core(#[from] synap_core::CoreError),
     /// 父块还没入库。
@@ -32,44 +32,62 @@ pub enum StoreError {
     /// 父块的 `schema_id` 和这块不一样。
     #[error("parent schema does not match")]
     SchemaMismatch,
-    /// 帧解开了，但不是一块规范块。
+    /// 帧解开之后不是规范块，或者节点解开之后不是合法编码。
     #[error("frame is not a canonical block")]
     BadFrame,
-    /// 导出目录里的清单或块文件不对。
+    /// 导出目录里的清单或块文件有误。
     #[error("export file: {0}")]
     Export(String),
-    /// 表里的头列表或序号对不上格式。
+    /// 表里的值对不上格式，或引用了不存在的节点。
     #[error("stored value is corrupt")]
     CorruptValue,
-    /// `local_seq` 已经到 `u64::MAX`。
-    #[error("local sequence exhausted")]
-    SeqExhausted,
-    /// 库里记下的投影水位不是这次提交声明的起点。
-    #[error("projection checkpoint is {stored}, expected {expected}")]
-    CheckpointMismatch {
-        /// 已经落盘的水位。
-        stored: synap_core::LocalSeq,
-        /// 调用方认为的起点。
-        expected: synap_core::LocalSeq,
-    },
-    /// 新水位比起点小。
-    #[error("projection checkpoint moved backwards")]
-    CheckpointRewind,
-    /// 行有变化，水位却停在原地。
-    #[error("projection rows changed without a new checkpoint")]
-    CheckpointStalled,
-    /// 序号区间不在到达日志里。
-    #[error("sequence range is outside the arrival log")]
-    SeqRange,
-    /// 追平还没结束，驱动又调用了摄入或追平。
-    #[error("projection driver re-entered ingest")]
+    /// 引用的块不在这个根里：`defs` 指向的定义块，或者对端要的块。
+    #[error("block is not in this root")]
+    MissingBlock,
+    /// 内容密钥只能装在还没有块的卷上。
+    #[error("content key can only be installed on an empty volume")]
+    NotEmpty,
+    /// 引用的树节点不存在（删引用先于删节点之前不会出现，出现即库已损坏）。
+    #[error("tree node missing: {0}")]
+    MissingNode(String),
+    /// 提交还没结束，驱动又调用了提交（同一线程重入会把 redb 写事务卡死）。
+    #[error("commit re-entered while a commit is open")]
     Reentrant,
-    /// 一轮里同一个投影写了两次。
-    #[error("a catch-up round writes the same projection twice")]
+    /// 一次提交里同一个投影出现了两次。
+    #[error("a commit writes the same projection twice")]
     DuplicateNamespace,
     /// 帧解开之后的内容和声称的同步身份对不上。
     #[error("frame does not match the claimed sync id")]
     SyncMismatch,
+    /// 库的布局版本不是本引擎认识的：用明文导出/导入搬运（006 §6.7），不要直接打开。
+    #[error("unsupported layout version: {0}")]
+    LayoutMismatch(u32),
+    /// 投影 worker 失败：提交回滚，下次提交重试。
+    #[error("projection worker: {0}")]
+    Worker(String),
+    /// 提交时期望的根已经不是当前根：先读到新根再试。
+    #[error("expected root {expected:?} is not the current root {actual:?}")]
+    ExpectedRootMismatch {
+        /// 调用方看到的根。
+        expected: RootHash,
+        /// 提交时库里实际的根；库是空的就没有。
+        actual: Option<RootHash>,
+    },
+    /// 这个 id 没有打开的草稿。
+    #[error("draft `{0}` is not open")]
+    DraftMissing(String),
+    /// 同时打开的草稿到了上限。
+    #[error("too many open drafts")]
+    TooManyDrafts,
+    /// 日志没有这么多步可退。
+    #[error("cannot undo {asked} steps from a log of {have}")]
+    DraftUndo { asked: u32, have: u32 },
+    /// 打开之后 main 的根变了，拒绝直接快进。
+    #[error("main moved since this draft was opened")]
+    DraftStale,
+    /// 日志里有失败的一步，应用前要先退掉。
+    #[error("draft has a failed step")]
+    DraftFailedStep,
 }
 
 impl From<redb::DatabaseError> for StoreError {
@@ -99,5 +117,13 @@ impl From<redb::TableError> for StoreError {
 impl From<redb::StorageError> for StoreError {
     fn from(err: redb::StorageError) -> Self {
         Self::Database(err.into())
+    }
+}
+impl From<synap_core::TreeError> for StoreError {
+    fn from(err: synap_core::TreeError) -> Self {
+        match err {
+            synap_core::TreeError::Missing(hash) => Self::MissingNode(format!("{hash:?}")),
+            synap_core::TreeError::BadNode(_) => Self::CorruptValue,
+        }
     }
 }

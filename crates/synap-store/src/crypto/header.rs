@@ -230,6 +230,11 @@ impl Session {
         self.content.sync_key()
     }
 
+    /// 树节点带密钥哈希的密钥。由内容密钥派生，不随本机主密钥变化。
+    pub(crate) fn node_key(&self) -> [u8; 32] {
+        self.content.node_key()
+    }
+
     #[cfg(test)]
     fn device_seed(&self) -> &[u8; 32] {
         self.device.seed_bytes()

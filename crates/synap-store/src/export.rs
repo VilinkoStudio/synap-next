@@ -1,11 +1,10 @@
 //! 明文导出与导入：原型期引擎升级的逃生口（005 §5）。
 //!
-//! 只导真相（`blocks`），派生表（`local_seq`、`entity_heads`、`projections`、
-//! `meta`）不导——导入时 `ingest` 自己重建。到出的是解密后的规范字节，
-//! 不是加密帧，所以目录本身是明文，保管责任在调用方。
+//! 只导 main 里的块。`heads`、`blockset`、`sync_ids`、投影是从块算出来的，导入时
+//! 一次提交重建；`defs`（哪些定义生效）是本机的决定，由导入方的运行时按自己装的
+//! 插件重新决定。文件按父块在前排列。
+//! 导出的是解密后的规范字节，不是加密帧，所以目录本身是明文，保管责任在调用方。
 //!
-//! 布局：`manifest.json` + 按到达序号排好序的 `{seq}.block` 文件。
-//! 序号顺序保证父块永远排在子块前面，导入时 `verify_parents` 直接通过。
 //! 同一内容哈希入库即去重，所以**导出后原样导入不写任何块**，
 //! 这条由下面的 golden 测试守住。
 //!
@@ -14,20 +13,26 @@
 
 use std::path::Path;
 
+use redb::ReadableTable;
 use serde::{Deserialize, Serialize};
-use synap_core::{Block, LocalSeq};
+use synap_core::{Block, BlockHash};
 
+use crate::commit::{parents_first, CommitBatch};
+use crate::nodes::{ReadNodes, Sealing};
+use crate::roots::MAIN_ROOT;
+use crate::tables::SYNC_IDS;
+use crate::view::everything;
 use crate::volume::Volume;
 use crate::StoreError;
 
-/// 导出目录的清单。原型期 `format` 固定为 0，可以做破坏性修改。
+/// 导出目录的清单。`format` 为 0 是旧的按序号布局，不再读取。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Manifest {
     format: u32,
     count: u64,
 }
 
-const EXPORT_FORMAT: u32 = 0;
+const EXPORT_FORMAT: u32 = 1;
 const MANIFEST_FILE: &str = "manifest.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,36 +49,36 @@ pub struct ImportStats {
     pub skipped: u64,
 }
 
-/// 把库里所有块按到达顺序导出到目录。目录必须不存在或为空。
+/// 把 main 里的所有块导出到目录，文件按父块在前排列。目录必须不存在或为空。
 pub fn export_blocks(volume: &Volume, dir: &Path) -> Result<ExportStats, StoreError> {
     std::fs::create_dir_all(dir)?;
-    if std::fs::read_dir(dir)
-        .map_err(StoreError::from)?
-        .next()
-        .is_some()
-    {
-        return Err(StoreError::Export(format!(
-            "{} is not empty",
-            dir.display()
-        )));
+    if std::fs::read_dir(dir)?.next().is_some() {
+        return Err(StoreError::Export(format!("{} is not empty", dir.display())));
     }
-    let snapshot = volume.snapshot()?;
-    let mut stats = ExportStats {
-        blocks: 0,
-        bytes: 0,
-    };
-    for item in snapshot.since(LocalSeq::ZERO)? {
-        let (seq, hash) = item?;
-        let Some(block) = snapshot.block(&hash)? else {
-            return Err(StoreError::CorruptValue);
-        };
+    let view = volume.view(MAIN_ROOT)?;
+    let ids = everything(&ReadNodes::new(&view.txn, Sealing::Plain), view.record.blockset)?;
+    let sync_ids = view.txn.open_table(SYNC_IDS)?;
+    let mut blocks = Vec::with_capacity(ids.len());
+    for (id, _) in ids {
+        let id: [u8; 32] = id.as_slice().try_into().map_err(|_| StoreError::CorruptValue)?;
+        let hash = sync_ids.get(&id)?.ok_or(StoreError::CorruptValue)?.value();
+        let hash = BlockHash::from_bytes(hash);
+        // 导出即自证：`View::block` 按规范字节重算过哈希。
+        let block = view.block(&hash)?.ok_or(StoreError::CorruptValue)?;
+        blocks.push((hash, block));
+    }
+    // main 里每个块的父块都在 main 里，排不下去就是库断了链。
+    let ordered = parents_first(blocks, |_| Ok(false)).map_err(|err| match err {
+        StoreError::MissingParent => StoreError::CorruptValue,
+        other => other,
+    })?;
+    drop(sync_ids);
+    drop(view);
+    let mut stats = ExportStats { blocks: 0, bytes: 0 };
+    for (index, (_, block)) in ordered.iter().enumerate() {
         let canonical = block.canonical_bytes()?;
-        // 导出即自证：写盘的是哈希过的同一份字节。
-        if block.hash()? != hash {
-            return Err(StoreError::BadFrame);
-        }
         stats.bytes += canonical.len() as u64;
-        std::fs::write(dir.join(file_name(seq)), &canonical)?;
+        std::fs::write(dir.join(file_name(index)), &canonical)?;
         stats.blocks += 1;
     }
     let manifest = Manifest {
@@ -86,7 +91,7 @@ pub fn export_blocks(volume: &Volume, dir: &Path) -> Result<ExportStats, StoreEr
     Ok(stats)
 }
 
-/// 把导出目录导回库里。内容寻址去重：已有的块只计数，不推进序号。
+/// 把导出目录导回库里：一次提交，内容寻址去重。已有的块只计数，不写新根。
 pub fn import_blocks(volume: &Volume, dir: &Path) -> Result<ImportStats, StoreError> {
     let text = std::fs::read_to_string(dir.join(MANIFEST_FILE))
         .map_err(|_| StoreError::Export(format!("missing {}", MANIFEST_FILE)))?;
@@ -106,179 +111,109 @@ pub fn import_blocks(volume: &Volume, dir: &Path) -> Result<ImportStats, StoreEr
             names.push(name);
         }
     }
-    // 文件名即序号顺序，父块先入库。
+    // 文件名即拓扑顺序，父块先入库（提交里还有一遍拓扑排序兜底）。
     names.sort();
-    let mut stats = ImportStats {
-        new_blocks: 0,
-        skipped: 0,
-    };
+    let mut blocks = Vec::with_capacity(names.len());
     for name in &names {
         let bytes = std::fs::read(dir.join(name))?;
         let block = Block::from_canonical_bytes(&bytes)?;
         // 进库前自证：文件名不参与信任，只认内容哈希。
         block.hash()?;
-        let ingested = volume.ingest(&block)?;
-        if ingested.seq.is_some() {
-            stats.new_blocks += 1;
-        } else {
-            stats.skipped += 1;
-        }
+        blocks.push(block);
     }
-    if stats.new_blocks + stats.skipped != manifest.count {
+    if blocks.len() as u64 != manifest.count {
         return Err(StoreError::Export(format!(
             "manifest says {}, found {}",
             manifest.count,
-            stats.new_blocks + stats.skipped
+            blocks.len()
         )));
     }
-    Ok(stats)
+    let batch = CommitBatch {
+        blocks,
+        ..CommitBatch::default()
+    };
+    let report = volume.commit(MAIN_ROOT, None, batch)?;
+    Ok(ImportStats {
+        new_blocks: report.accepted as u64,
+        skipped: report.skipped as u64,
+    })
 }
 
-fn file_name(seq: LocalSeq) -> String {
-    format!("{:020}.block", seq.get())
+/// 文件名即拓扑顺序：零填充保证字符串排序等于数字排序。
+fn file_name(index: usize) -> String {
+    format!("{index:08}.block")
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use synap_core::{BlockHash, BlockHeader, EntityId, Hlc, SchemaId};
-
     use super::*;
-    use crate::crypto::MasterCustody;
+    use crate::testing::{block, eid, TempDir};
 
-    struct TempDir {
-        path: std::path::PathBuf,
+    fn heads_of(volume: &Volume, entity: &synap_core::EntityId) -> Vec<BlockHash> {
+        let mut hashes = volume.view(MAIN_ROOT).unwrap().heads(entity).unwrap();
+        hashes.sort();
+        hashes
     }
 
-    impl TempDir {
-        fn fresh(prefix: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let mut path = std::env::temp_dir();
-            path.push(format!(
-                "synap-export-{}-{}-{}",
-                prefix,
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            Self { path }
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-
-    fn block(
-        entity: EntityId,
-        parents: Vec<BlockHash>,
-        schema: &str,
-        payload: &[u8],
-        tombstone: bool,
-    ) -> Block {
-        Block {
-            header: BlockHeader {
-                entity_id: entity,
-                parents,
-                schema_id: SchemaId::parse(schema).unwrap(),
-                schema_version: BlockHash::ZERO,
-                hlc: Hlc {
-                    physical_ms: 1,
-                    logical: 0,
-                    node_id: 1,
-                },
-                is_tombstone: tombstone,
-            },
-            payload: payload.to_vec(),
-        }
-    }
-
-    fn open() -> (TempDir, Volume) {
-        let dir = TempDir::fresh("vault");
-        std::fs::create_dir_all(&dir.path).unwrap();
-        let created = Volume::create(&dir.path.join("v.redb"), MasterCustody::Embedded).unwrap();
-        (dir, created.volume)
-    }
-
-    fn seed(volume: &Volume) -> Vec<(EntityId, BlockHash)> {
-        let a = EntityId::new();
-        let b = EntityId::new();
-        let ra = volume
-            .ingest(&block(a, vec![], "n/i", b"a1", false))
-            .unwrap();
-        let rb = volume
-            .ingest(&block(b, vec![], "n/i", b"b1", false))
-            .unwrap();
-        // a 再走一块 + b 删掉：覆盖“多版本 + tombstone 也要原样搬走”。
-        let ra2 = volume
-            .ingest(&block(a, vec![ra.hash], "n/i", b"a2", false))
-            .unwrap();
-        let rb2 = volume
-            .ingest(&block(b, vec![rb.hash], "n/i", b"b2", true))
-            .unwrap();
-        vec![(a, ra2.hash), (b, rb2.hash)]
-    }
-
-    fn heads_of(volume: &Volume, entities: &[(EntityId, BlockHash)]) {
-        let snap = volume.snapshot().unwrap();
-        for (entity, head) in entities {
-            assert_eq!(snap.heads(entity).unwrap(), vec![*head]);
+    fn batch(blocks: Vec<Block>) -> CommitBatch {
+        CommitBatch {
+            blocks,
+            ..CommitBatch::default()
         }
     }
 
     #[test]
-    fn export_then_reimport_writes_nothing() {
-        let (_vault, volume) = open();
-        let entities = seed(&volume);
-        let tip_before = volume.snapshot().unwrap().tip().unwrap();
+    fn export_import_round_trip() {
+        let vault_a = TempDir::new("export");
+        let a = vault_a.volume();
+        let out = TempDir::new("export-out");
+        let (e1, e2) = (eid(1), eid(2));
+        let first = a
+            .commit(MAIN_ROOT, None, batch(vec![block(e1, vec![], b"a1"), block(e2, vec![], b"b1")]))
+            .unwrap();
+        let a1 = a.view(MAIN_ROOT).unwrap().heads(&e1).unwrap().pop().unwrap();
+        a.commit(MAIN_ROOT, Some(first.root), batch(vec![block(e1, vec![a1], b"a2")]))
+            .unwrap();
+        // 草稿里的块不导出。
+        a.commit("draft/x", None, batch(vec![block(eid(9), vec![], b"draft")])).unwrap();
 
-        let dir = TempDir::fresh("export");
-        let stats = export_blocks(&volume, &dir.path).unwrap();
-        assert_eq!(stats.blocks, 4);
+        let stats = export_blocks(&a, &out.path).unwrap();
+        assert_eq!(stats.blocks, 3);
 
-        // golden：原样导回，一个块都不写。
-        let stats = import_blocks(&volume, &dir.path).unwrap();
-        assert_eq!(
-            stats,
-            ImportStats {
-                new_blocks: 0,
-                skipped: 4
-            }
-        );
-        assert_eq!(volume.snapshot().unwrap().tip().unwrap(), tip_before);
-        heads_of(&volume, &entities);
+        // 导进一个空库：头块对上。两个库密钥不同，同步身份一定不同，只比个数。
+        let vault_b = TempDir::new("export");
+        let b = vault_b.volume();
+        let imported = import_blocks(&b, &out.path).unwrap();
+        assert_eq!(imported, ImportStats { new_blocks: 3, skipped: 0 });
+        assert_eq!(a.blockset_ids().unwrap().len(), 3);
+        assert_eq!(b.blockset_ids().unwrap().len(), 3);
+        for entity in [e1, e2] {
+            assert_eq!(heads_of(&a, &entity), heads_of(&b, &entity));
+        }
     }
 
     #[test]
-    fn import_into_fresh_vault_restores_everything() {
-        let (_vault, volume) = open();
-        let entities = seed(&volume);
+    fn import_is_idempotent_golden() {
+        let vault = TempDir::new("export");
+        let volume = vault.volume();
+        let out = TempDir::new("export-out");
+        volume.commit(MAIN_ROOT, None, batch(vec![block(eid(1), vec![], b"a1")])).unwrap();
+        export_blocks(&volume, &out.path).unwrap();
+        let before = volume.root(MAIN_ROOT).unwrap();
+        // 导出后原样导入：不写任何块，根不变。
+        let stats = import_blocks(&volume, &out.path).unwrap();
+        assert_eq!(stats, ImportStats { new_blocks: 0, skipped: 1 });
+        assert_eq!(volume.root(MAIN_ROOT).unwrap(), before);
+    }
 
-        let dir = TempDir::fresh("export");
-        export_blocks(&volume, &dir.path).unwrap();
-
-        let (_vault2, fresh) = open();
-        let stats = import_blocks(&fresh, &dir.path).unwrap();
-        assert_eq!(
-            stats,
-            ImportStats {
-                new_blocks: 4,
-                skipped: 0
-            }
-        );
-        heads_of(&fresh, &entities);
-        // 逐块内容一致。
-        let (old_snap, new_snap) = (volume.snapshot().unwrap(), fresh.snapshot().unwrap());
-        for (_, hash) in &entities {
-            // heads 只是抽查；全量一致由 local_seq 长度保证。
-            let _ = (
-                old_snap.block(hash).unwrap().unwrap(),
-                new_snap.block(hash).unwrap().unwrap(),
-            );
-        }
-        assert_eq!(new_snap.tip().unwrap(), old_snap.tip().unwrap());
+    #[test]
+    fn import_rejects_unknown_format() {
+        let vault = TempDir::new("export");
+        let volume = vault.volume();
+        let out = TempDir::new("export-out");
+        std::fs::create_dir_all(&out.path).unwrap();
+        std::fs::write(out.path.join(MANIFEST_FILE), r#"{"format":0,"count":0}"#).unwrap();
+        let err = import_blocks(&volume, &out.path).unwrap_err();
+        assert!(matches!(err, StoreError::Export(_)));
     }
 }
