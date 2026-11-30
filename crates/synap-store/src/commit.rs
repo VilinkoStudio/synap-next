@@ -1,0 +1,543 @@
+//! 写：一次提交就是一个 redb 写事务。新块、新节点、`roots` 里那一项的新值一起落盘，
+//! 中途任何一步失败，根保持原样。
+//!
+//! 块表是所有根共用的（内容寻址，存一份）；一个块**在不在某个根里**，
+//! 只看那个根的 `blockset` 树。所以去重、找父块都按根来判断，不按块表。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use redb::ReadableTable;
+use synap_core::{tree, Block, BlockHash, EntityId, NodeHash, NodeSource, SyncId};
+
+use crate::crypto::FrameKind;
+use crate::draft::{append_step_in_txn, hex as hex_bytes, DraftStepCommit};
+use crate::error::StoreError;
+use crate::heads::{decode_heads, encode_heads};
+use crate::nodes::{Sealing, WriteNodes};
+use crate::projection;
+use crate::roots::{load_root, store_root, RootHash, RootRecord, MAIN_ROOT};
+use crate::round::{self, EntityState, EntityUnit, ProjectionDriver, World};
+use crate::tables::{BLOCKS, ROOTS, SYNC_IDS};
+use crate::view::{entity_key, everything, open_block};
+use crate::volume::Volume;
+
+/// 一次提交带进来的东西。投影行不在这里：由登记的驱动在提交里根据新旧根算出来。
+#[derive(Debug, Default)]
+pub struct CommitBatch {
+    /// 要放进这个根的块。顺序无关，同批的父子关系提交时自己排；已经在根里的跳过。
+    pub blocks: Vec<Block>,
+    /// 生效定义的变化：`Some(定义块哈希)` 设为生效，`None` 撤下。
+    /// 定义块必须已经在这个根里（之前提交的，或者就在本批）。键由运行时编码。
+    pub defs: Vec<(Vec<u8>, Option<BlockHash>)>,
+}
+
+impl CommitBatch {
+    /// 只带块的一批。
+    pub fn of_blocks(blocks: Vec<Block>) -> Self {
+        Self {
+            blocks,
+            defs: Vec::new(),
+        }
+    }
+}
+
+/// 一次提交的结果。
+#[derive(Debug)]
+pub struct CommitReport {
+    /// 提交后的根。什么都没变时就是提交前的根。
+    pub root: RootHash,
+    /// 新进这个根的块数。
+    pub accepted: usize,
+    /// 已经在这个根里、跳过的块数。
+    pub skipped: usize,
+}
+
+impl Volume {
+    /// 把一批块提交到一个根：落块，更新 `heads`、`blockset`、`defs`，
+    /// 跑登记的投影驱动，写出新根——全在同一个事务里。
+    ///
+    /// `expected` 是调用方以为的当前根，`None` 表示不核对。和库里的不一致就拒绝，
+    /// 调用方重读再试。驱动报错时整个提交回滚。
+    pub fn commit(
+        &self,
+        root_name: &str,
+        expected: Option<RootHash>,
+        batch: CommitBatch,
+    ) -> Result<CommitReport, StoreError> {
+        let driver = self.coord.driver()?;
+        self.commit_impl(root_name, expected, batch, driver.as_deref(), None)
+    }
+
+    /// Commit using this root's candidate registry, without replacing the default driver.
+    pub fn commit_with_driver(
+        &self,
+        root_name: &str,
+        expected: Option<RootHash>,
+        batch: CommitBatch,
+        driver: &dyn ProjectionDriver,
+    ) -> Result<CommitReport, StoreError> {
+        self.commit_impl(root_name, expected, batch, Some(driver), None)
+    }
+
+    /// 提交到 `draft/<id>`，并在同一个写事务里把这一步追加进日志。
+    ///
+    /// 成功的一步只有两种落盘结果：新根和 `root_after` 一起在，或者都不在。
+    /// 失败的一步由调用方另记（`root_after` 为空，根不动）。
+    pub fn commit_draft_step(
+        &self,
+        expected: Option<RootHash>,
+        batch: CommitBatch,
+        step: DraftStepCommit,
+    ) -> Result<CommitReport, StoreError> {
+        let driver = self.coord.driver()?;
+        self.commit_draft_step_with_driver(expected, batch, driver.as_deref(), step)
+    }
+
+    /// 同 [`Volume::commit_draft_step`]，但用调用方给的定义表算投影，不动登记的驱动。
+    pub fn commit_draft_step_with_driver(
+        &self,
+        expected: Option<RootHash>,
+        batch: CommitBatch,
+        driver: Option<&dyn ProjectionDriver>,
+        step: DraftStepCommit,
+    ) -> Result<CommitReport, StoreError> {
+        let root_name = crate::draft::draft_root_name(&step.draft);
+        self.commit_impl(&root_name, expected, batch, driver, Some(step))
+    }
+
+    fn commit_impl(
+        &self,
+        root_name: &str,
+        expected: Option<RootHash>,
+        batch: CommitBatch,
+        driver: Option<&dyn ProjectionDriver>,
+        step: Option<DraftStepCommit>,
+    ) -> Result<CommitReport, StoreError> {
+        let _guard = self.coord.begin()?;
+        let txn = self.database().begin_write()?;
+        let current = load_root(&txn.open_table(ROOTS)?, root_name)?;
+        if let Some(want) = expected {
+            let actual = current.as_ref().map(|(_, hash)| *hash);
+            if actual != Some(want) {
+                return Err(StoreError::ExpectedRootMismatch {
+                    expected: want,
+                    actual,
+                });
+            }
+        }
+        let (old, old_hash) = match current {
+            Some((record, hash)) => (record, Some(hash)),
+            None => (RootRecord::empty(), None),
+        };
+
+        let codec = self.frame_codec();
+        let sync_key = self.sync_key();
+        let mut plain = WriteNodes::new(&txn, Sealing::Plain);
+        let mut sealed = WriteNodes::new(&txn, self.sealing());
+        let in_root = |plain: &WriteNodes<'_>, hash: &BlockHash| -> Result<bool, StoreError> {
+            let id = SyncId::derive(hash, &sync_key);
+            Ok(tree::get(plain, old.blockset, id.as_bytes())?.is_some())
+        };
+
+        // 1. 挑出这个根里还没有的块，父块排在子块前面。
+        let mut fresh = Vec::new();
+        let mut skipped = 0;
+        let mut in_batch = BTreeSet::new();
+        for block in batch.blocks {
+            let hash = block.hash()?;
+            if !in_batch.insert(hash) || in_root(&plain, &hash)? {
+                skipped += 1;
+                continue;
+            }
+            fresh.push((hash, block));
+        }
+        let fresh = parents_first(fresh, |parent| in_root(&plain, parent))?;
+
+        // 2. 块帧落盘（别的根已经写过的不重写），再核对父块的实体和 Schema。
+        {
+            let mut blocks = txn.open_table(BLOCKS)?;
+            for (hash, block) in &fresh {
+                if blocks.get(hash.as_bytes())?.is_none() {
+                    let frame = codec.seal(FrameKind::Block, &block.canonical_bytes()?)?;
+                    blocks.insert(hash.as_bytes(), frame.as_slice())?;
+                }
+            }
+            for (_, block) in &fresh {
+                for parent in block.sorted_parents() {
+                    let guard = blocks
+                        .get(parent.as_bytes())?
+                        .ok_or(StoreError::MissingParent)?;
+                    let parent = open_block(&codec, guard.value())?;
+                    if parent.header.entity_id != block.header.entity_id {
+                        return Err(StoreError::ParentEntity);
+                    }
+                    if parent.header.schema_id != block.header.schema_id {
+                        return Err(StoreError::SchemaMismatch);
+                    }
+                }
+            }
+        }
+
+        // 3. heads：每个块顶替它的父块。
+        let mut heads_root = old.heads;
+        let mut touched: BTreeMap<EntityId, Vec<BlockHash>> = BTreeMap::new();
+        for (hash, block) in &fresh {
+            let entity = block.header.entity_id;
+            let heads = match touched.entry(entity) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let stored = tree::get(&sealed, old.heads, entity.as_bytes())?;
+                    entry.insert(stored.as_deref().map_or(Ok(Vec::new()), decode_heads)?)
+                }
+            };
+            let parents = block.sorted_parents();
+            heads.retain(|head| !parents.contains(head));
+            heads.push(*hash);
+            heads.sort_unstable();
+            heads.dedup();
+        }
+        for (entity, heads) in &touched {
+            let value = encode_heads(heads)?;
+            heads_root =
+                tree::insert(&mut sealed, heads_root, entity.as_bytes().to_vec(), value)?.root;
+        }
+
+        // 4. blockset 只含同步身份，和盲中继上的树完全相同。
+        //    `sync_ids` 只在 main 上记：进过 main 的块永远不删，草稿里的块不在这张表里。
+        let mut blockset_root = old.blockset;
+        {
+            let mut sync_ids = txn.open_table(SYNC_IDS)?;
+            for (hash, _) in &fresh {
+                let id = SyncId::derive(hash, &sync_key);
+                blockset_root = tree::insert(
+                    &mut plain,
+                    blockset_root,
+                    id.as_bytes().to_vec(),
+                    Vec::new(),
+                )?
+                .root;
+                if root_name == MAIN_ROOT {
+                    sync_ids.insert(id.as_bytes(), hash.as_bytes())?;
+                }
+            }
+        }
+
+        // 5. defs。指向的定义块必须在新的 blockset 里。
+        let mut defs_root = old.defs;
+        for (key, change) in batch.defs {
+            defs_root = match change {
+                Some(hash) => {
+                    let id = SyncId::derive(&hash, &sync_key);
+                    if tree::get(&plain, blockset_root, id.as_bytes())?.is_none() {
+                        return Err(StoreError::MissingBlock);
+                    }
+                    tree::insert(&mut sealed, defs_root, key, hash.as_bytes().to_vec())?.root
+                }
+                None => tree::remove(&mut sealed, defs_root, &key)?.root,
+            };
+        }
+
+        // 6. 投影：驱动看新旧两个 heads 树的差异，算出各命名空间的行；
+        //    映射里驱动不再维护的命名空间（定义变了、插件停了）在这次提交里摘掉。
+        let mut projections_root = old.projections;
+        let mut writes = Vec::new();
+        if let Some(driver) = driver {
+            let existing = projection::namespaces(&sealed, old.projections)?;
+            let fetch = |hash: &BlockHash| -> Result<Block, StoreError> {
+                let blocks = txn.open_table(BLOCKS)?;
+                let guard = blocks
+                    .get(hash.as_bytes())?
+                    .ok_or(StoreError::CorruptValue)?;
+                open_block(&codec, guard.value())
+            };
+            let changed = changed_entities(&sealed, old.heads, heads_root, &fetch)?;
+            let all = || current_entities(&sealed, heads_root, &fetch);
+            let world = World::new(changed, &existing, &all);
+            writes = driver.plan(&world)?;
+            let live = driver.namespaces();
+            for namespace in existing.difference(&live) {
+                projections_root = projection::detach(&mut sealed, projections_root, namespace)?;
+            }
+            let mut seen = BTreeSet::new();
+            for write in &writes {
+                if !seen.insert(&write.namespace) {
+                    return Err(StoreError::DuplicateNamespace);
+                }
+                projections_root =
+                    projection::apply(&mut sealed, projections_root, &write.namespace, &write.ops)?;
+            }
+        }
+
+        // 7. 新根。内容没变就是空转：根不变，`prev` 链也不断。
+        //    库里还没有这个根时（空库上的空提交），把空记录写下去。
+        let new = RootRecord {
+            heads: heads_root,
+            blockset: blockset_root,
+            defs: defs_root,
+            projections: projections_root,
+            prev: old_hash,
+        };
+        let unchanged = RootRecord {
+            prev: old.prev,
+            ..new.clone()
+        } == old;
+        if let Some(old_hash) = old_hash.filter(|_| unchanged) {
+            // 没有根要写，但这一步仍要落进日志（`root_after` 就是现在的根）。
+            match step {
+                Some(step) => {
+                    append_step_in_txn(&txn, step, hex_bytes(&old.encode()))?;
+                    txn.commit()?;
+                }
+                None => txn.abort()?,
+            }
+            return Ok(CommitReport {
+                root: old_hash,
+                accepted: 0,
+                skipped,
+            });
+        }
+        let root = store_root(&txn, root_name, &new)?;
+        if root_name == MAIN_ROOT {
+            crate::roots::remember(&txn, &new)?;
+        }
+        if let Some(step) = step {
+            append_step_in_txn(&txn, step, hex_bytes(&new.encode()))?;
+        }
+        txn.commit()?;
+        // 监听者看的是库本身；草稿上的提交不惊动它们。
+        if root_name == MAIN_ROOT {
+            round::notify(&self.coord, &writes)?;
+        }
+        Ok(CommitReport {
+            root,
+            accepted: fresh.len(),
+            skipped,
+        })
+    }
+}
+
+/// 把块排成父块在前。`present` 回答一个父块是不是本来就有（不在这一批里）。
+/// 有父块既不在批里、也不在 `present` 里时报 [`StoreError::MissingParent`]。
+pub(crate) fn parents_first(
+    mut pending: Vec<(BlockHash, Block)>,
+    mut present: impl FnMut(&BlockHash) -> Result<bool, StoreError>,
+) -> Result<Vec<(BlockHash, Block)>, StoreError> {
+    let mut placed = BTreeSet::new();
+    let mut ordered = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        let waiting = pending.len();
+        let mut rest = Vec::new();
+        for (hash, block) in pending {
+            let mut ready = true;
+            for parent in block.sorted_parents() {
+                if !placed.contains(&parent) && !present(&parent)? {
+                    ready = false;
+                    break;
+                }
+            }
+            if ready {
+                placed.insert(hash);
+                ordered.push((hash, block));
+            } else {
+                rest.push((hash, block));
+            }
+        }
+        if rest.len() == waiting {
+            return Err(StoreError::MissingParent);
+        }
+        pending = rest;
+    }
+    Ok(ordered)
+}
+
+/// 从 heads 找出根拥有的块。`visit` 返回 false 表示该块和它的祖先已处理。
+pub(crate) fn walk_blocks(
+    nodes: &impl NodeSource,
+    heads: Option<NodeHash>,
+    blocks: &impl ReadableTable<[u8; 32], &'static [u8]>,
+    codec: &crate::crypto::FrameCodec,
+    mut visit: impl FnMut(BlockHash) -> Result<bool, StoreError>,
+) -> Result<(), StoreError> {
+    let mut pending = Vec::new();
+    for (_, value) in everything(nodes, heads)? {
+        pending.extend(decode_heads(&value)?);
+    }
+    while let Some(hash) = pending.pop() {
+        if !visit(hash)? {
+            continue;
+        }
+        let frame = blocks
+            .get(hash.as_bytes())?
+            .ok_or(StoreError::CorruptValue)?;
+        let block = open_block(codec, frame.value())?;
+        pending.extend(block.header.parents);
+    }
+    Ok(())
+}
+
+/// 两个 heads 树之间变了的实体，带上新旧两边的头块。
+fn changed_entities(
+    nodes: &impl NodeSource,
+    before: Option<NodeHash>,
+    after: Option<NodeHash>,
+    fetch: &impl Fn(&BlockHash) -> Result<Block, StoreError>,
+) -> Result<Vec<EntityUnit>, StoreError> {
+    let blocks = |value: Option<Vec<u8>>| -> Result<Vec<Block>, StoreError> {
+        let Some(value) = value else {
+            return Ok(Vec::new());
+        };
+        decode_heads(&value)?.iter().map(fetch).collect()
+    };
+    tree::diff(nodes, before, after)?
+        .into_iter()
+        .map(|change| {
+            Ok(EntityUnit {
+                entity: entity_key(&change.key)?,
+                before: blocks(change.before)?,
+                after: blocks(change.after)?,
+            })
+        })
+        .collect()
+}
+
+/// 一个 heads 树上的全部实体和它们的头块。只在驱动要全量重建时才读。
+fn current_entities(
+    nodes: &impl NodeSource,
+    heads: Option<NodeHash>,
+    fetch: &impl Fn(&BlockHash) -> Result<Block, StoreError>,
+) -> Result<Vec<EntityState>, StoreError> {
+    everything(nodes, heads)?
+        .into_iter()
+        .map(|(key, value)| {
+            Ok(EntityState {
+                entity: entity_key(&key)?,
+                blocks: decode_heads(&value)?
+                    .iter()
+                    .map(fetch)
+                    .collect::<Result<_, _>>()?,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{block, eid, TempDir};
+
+    fn batch(blocks: Vec<Block>) -> CommitBatch {
+        CommitBatch {
+            blocks,
+            ..CommitBatch::default()
+        }
+    }
+
+    #[test]
+    fn a_block_belongs_to_a_root_not_to_the_block_table() {
+        let dir = TempDir::new("commit");
+        let volume = dir.volume();
+        let a = eid(1);
+        let first = block(a, vec![], b"a1");
+        let first_hash = first.hash().unwrap();
+
+        // 先在草稿里写过：块表里有了，main 里还没有。
+        volume
+            .commit("draft/x", None, batch(vec![first.clone()]))
+            .unwrap();
+        assert!(volume
+            .view(MAIN_ROOT)
+            .unwrap()
+            .heads(&a)
+            .unwrap()
+            .is_empty());
+
+        // 草稿里的块不能当 main 的父块。
+        let child = block(a, vec![first_hash], b"a2");
+        let err = volume
+            .commit(MAIN_ROOT, None, batch(vec![child.clone()]))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::MissingParent));
+
+        // 同一个块再提交到 main：算新进 main，不当成重复跳过。
+        let report = volume.commit(MAIN_ROOT, None, batch(vec![first])).unwrap();
+        assert_eq!((report.accepted, report.skipped), (1, 0));
+        assert_eq!(
+            volume.view(MAIN_ROOT).unwrap().heads(&a).unwrap(),
+            vec![first_hash]
+        );
+
+        // 再来一次才是重复。
+        let again = volume
+            .commit(MAIN_ROOT, None, batch(vec![child.clone(), child]))
+            .unwrap();
+        assert_eq!((again.accepted, again.skipped), (1, 1));
+    }
+
+    #[test]
+    fn children_may_come_before_parents_in_one_batch() {
+        let dir = TempDir::new("commit");
+        let volume = dir.volume();
+        let a = eid(1);
+        let parent = block(a, vec![], b"a1");
+        let child = block(a, vec![parent.hash().unwrap()], b"a2");
+        let child_hash = child.hash().unwrap();
+        volume
+            .commit(MAIN_ROOT, None, batch(vec![child, parent]))
+            .unwrap();
+        assert_eq!(
+            volume.view(MAIN_ROOT).unwrap().heads(&a).unwrap(),
+            vec![child_hash]
+        );
+    }
+
+    #[test]
+    fn defs_point_at_blocks_in_the_root() {
+        let dir = TempDir::new("commit");
+        let volume = dir.volume();
+        let definition = block(eid(1), vec![], b"def");
+        let hash = definition.hash().unwrap();
+        let key = b"schema notes/item@1".to_vec();
+
+        // 指向不在根里的块：拒绝。
+        let err = volume
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch {
+                    defs: vec![(key.clone(), Some(hash))],
+                    ..CommitBatch::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::MissingBlock));
+
+        // 和定义块同批：生效。
+        volume
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch {
+                    blocks: vec![definition],
+                    defs: vec![(key.clone(), Some(hash))],
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            volume.view(MAIN_ROOT).unwrap().defs().unwrap(),
+            vec![(key.clone(), hash)]
+        );
+
+        // 撤下。
+        volume
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch {
+                    defs: vec![(key, None)],
+                    ..CommitBatch::default()
+                },
+            )
+            .unwrap();
+        assert!(volume.view(MAIN_ROOT).unwrap().defs().unwrap().is_empty());
+    }
+}

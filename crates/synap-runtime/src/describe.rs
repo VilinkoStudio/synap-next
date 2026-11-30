@@ -8,11 +8,9 @@
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
-use synap_core::{Block, CanonicalValue, EntityId, LocalSeq};
+use synap_core::{Block, CanonicalValue, EntityId};
 
 use crate::engine::{is_runtime_block, Engine, EngineError};
-use crate::plugin::Plugin;
-use crate::registry::{Definitions, Registry};
 use crate::text::to_json;
 use crate::types::TypeSpec;
 
@@ -135,8 +133,44 @@ impl Engine {
             "schemas": schemas,
             "projections": projections,
             "issues": issues,
-            "migration": self.migration(),
             "authoring_guide": AUTHORING_GUIDE,
+        }))
+    }
+
+    /// 读一份草稿的定义。`root` 为 main 时和 [`describe`](Self::describe) 相同。
+    pub fn describe_at(&self, root: &str) -> Result<Value, EngineError> {
+        if root == synap_store::MAIN_ROOT {
+            return self.describe();
+        }
+        let registry = self.registry_at(root)?;
+        let defs = registry.definitions();
+        let plugins: Vec<Value> = defs
+            .plugins()
+            .iter()
+            .map(|plugin| json!({ "id": plugin.id() }))
+            .collect();
+        let schemas: Vec<Value> = defs
+            .schemas()
+            .map(|(plugin, def)| {
+                json!({
+                    "id": def.id.to_string(),
+                    "plugin": plugin.id(),
+                    "doc": def.doc,
+                    "fields": types(&def.fields),
+                })
+            })
+            .collect();
+        let issues: Vec<Value> = self
+            .issues()
+            .into_iter()
+            .map(|issue| json!({ "subject": issue.subject, "message": issue.message }))
+            .collect();
+        Ok(json!({
+            "plugins": plugins,
+            "schemas": schemas,
+            "issues": issues,
+            "authoring_guide": AUTHORING_GUIDE,
+            "root": root,
         }))
     }
 
@@ -190,7 +224,6 @@ impl Engine {
             "schemas": schemas,
             "projections": projections,
             "issues": self.issues_json(),
-            "migration": self.migration(),
         }))
     }
 
@@ -267,10 +300,21 @@ impl Engine {
 
     /// 一个实体：Schema、平坦字段、当前具备的能力值、版本历史。
     pub fn get_entity(&self, entity: EntityId) -> Result<Value, EngineError> {
-        let snapshot = self.volume().snapshot()?;
+        self.get_entity_at(synap_store::MAIN_ROOT, entity)
+    }
+
+    pub fn get_entity_at(&self, root: &str, entity: EntityId) -> Result<Value, EngineError> {
+        let draft_registry;
+        let registry = if root == synap_store::MAIN_ROOT {
+            self.registry()
+        } else {
+            draft_registry = self.registry_at(root)?;
+            &draft_registry
+        };
+        let view = self.volume().view(root)?;
         let mut heads = Vec::new();
-        for hash in snapshot.heads(&entity)? {
-            if let Some(block) = snapshot.block(&hash)? {
+        for hash in view.heads(&entity)? {
+            if let Some(block) = view.block(&hash)? {
                 heads.push(block);
             }
         }
@@ -291,10 +335,14 @@ impl Engine {
                 "deleted": block.header.is_tombstone,
             }));
             if let Some(parent) = block.header.parents.first() {
-                cursor = snapshot.block(parent)?;
+                cursor = view.block(parent)?;
             }
         }
-        let schema = self.schema_of(&latest)?;
+        let schema = if root == synap_store::MAIN_ROOT {
+            self.schema_of(&latest)?
+        } else {
+            registry.sole_schema(&latest.header.schema_id)
+        };
         let mut out = json!({
             "id": entity.to_string(),
             "schema_id": latest.header.schema_id.to_string(),
@@ -311,11 +359,11 @@ impl Engine {
         };
         out["schema"] = json!(schema.to_string());
         let payload = CanonicalValue::decode(&latest.payload)?;
-        let fields = self.registry().fields(&schema, &payload)?;
+        let fields = registry.fields(&schema, &payload)?;
         out["fields"] = to_json(&CanonicalValue::Map(fields));
         let mut traits = serde_json::Map::new();
-        for trait_id in self.registry().schema_traits(&schema) {
-            match self.registry().extract(&schema, &trait_id, &payload) {
+        for trait_id in registry.schema_traits(&schema) {
+            match registry.extract(&schema, &trait_id, &payload) {
                 Ok(Some(value)) => {
                     traits.insert(trait_id.to_string(), to_json(&value));
                 }
@@ -329,138 +377,24 @@ impl Engine {
         Ok(out)
     }
 
-    /// 不落盘地试一个插件源码：能不能和现有插件一起加载，现有数据用它还读不读得出来。
-    pub fn check_plugin(&self, source: &[u8]) -> Result<Value, EngineError> {
-        let candidate = match Plugin::load(source) {
-            Ok(plugin) => plugin,
-            Err(error) => return Ok(json!({ "ok": false, "error": error.to_string() })),
-        };
-        let id = candidate.id().to_owned();
-        let mut sources: Vec<Vec<u8>> = self
-            .registry()
-            .definitions_arc()
-            .plugins()
-            .iter()
-            .filter(|plugin| plugin.id() != id)
-            .map(|plugin| plugin.source().to_vec())
-            .collect();
-        sources.push(source.to_vec());
-        let plugins = sources
-            .iter()
-            .map(|source| Plugin::load(source))
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Err(error) = Definitions::from_plugins(plugins) {
-            return Ok(json!({ "ok": false, "plugin": id, "error": error.to_string() }));
-        }
-        let registry = match Registry::load(sources.iter().map(Vec::as_slice)) {
-            Ok(registry) => registry,
-            Err(error) => {
-                return Ok(json!({ "ok": false, "plugin": id, "error": error.to_string() }))
-            }
-        };
-        // 用新定义重读这个插件名下已有的实体。
-        let snapshot = self.volume().snapshot()?;
-        let (mut readable, mut failures) = (0usize, Vec::new());
-        for block in self.latest_blocks(&snapshot)? {
-            let Some(schema) = self.schema_of(&block)? else {
-                continue;
-            };
-            if self.registry().schema_plugin_id(&schema) != Some(id.as_str()) {
-                continue;
-            }
-            let payload = CanonicalValue::decode(&block.payload)?;
-            let result = registry.fields(&schema, &payload).and_then(|_| {
-                for trait_id in registry.schema_traits(&schema) {
-                    registry.extract(&schema, &trait_id, &payload)?;
-                }
-                Ok(())
-            });
-            match result {
-                Ok(()) => readable += 1,
-                Err(error) => {
-                    if failures.len() < 20 {
-                        failures.push(json!({
-                            "entity": block.header.entity_id.to_string(),
-                            "error": error.to_string(),
-                        }));
-                    }
-                }
-            }
-        }
-        for record in candidate.records() {
-            if let Some(previous) = self.registry().record(record.key()) {
-                if previous.revision() != record.revision() {
-                    if let Err(message) = previous.ensure_compatible(record) {
-                        return Ok(json!({ "ok": false, "plugin": id, "error": message }));
-                    }
-                }
-            }
-        }
-        // 试运行迁移：修订变了的实体才升，不落块。
-        let (mut planned, mut plan_failures) = (0usize, Vec::new());
-        for block in self.latest_blocks(&snapshot)? {
-            let Some(schema) = self.schema_of(&block)? else {
-                continue;
-            };
-            if self.registry().schema_plugin_id(&schema) != Some(id.as_str()) {
-                continue;
-            }
-            let Some(target) = registry.sole_schema(&schema.name) else {
-                continue;
-            };
-            let payload = CanonicalValue::decode(&block.payload)?;
-            let same = registry.schema_revision(&target) == Some(block.header.schema_version)
-                && registry.partitions_current(&target, &payload);
-            if same {
-                continue;
-            }
-            match registry.upgrade(&target, &payload) {
-                Ok(_) => planned += 1,
-                Err(error) => {
-                    if plan_failures.len() < 20 {
-                        plan_failures.push(json!({
-                            "entity": block.header.entity_id.to_string(),
-                            "error": error.to_string(),
-                        }));
-                    }
-                }
-            }
-        }
-        let failed = failures.len();
-        Ok(json!({
-            "ok": failed == 0 && plan_failures.is_empty(),
-            "plugin": id,
-            "existing_entities_readable": readable,
-            "existing_entities_failing": failures,
-            "migration": {
-                "would_migrate": planned,
-                "failed": plan_failures,
-            },
-            "note": "projections are rebuilt in the background after install",
-        }))
-    }
 
-    fn latest_blocks(&self, snapshot: &synap_store::Snapshot) -> Result<Vec<Block>, EngineError> {
-        let mut entities = std::collections::BTreeSet::new();
-        for arrival in snapshot.since(LocalSeq::ZERO)? {
-            let (_, hash) = arrival?;
-            if let Some(block) = snapshot.block(&hash)? {
-                if !is_runtime_block(&block.header.schema_id) {
-                    entities.insert(block.header.entity_id);
-                }
-            }
-        }
+    fn latest_blocks(&self, view: &synap_store::View) -> Result<Vec<Block>, EngineError> {
+        // 各实体的头里 Hlc 最大的那个；删掉的不算。
         let mut out = Vec::new();
-        for entity in entities {
+        for entity in view.entities()? {
             let mut latest: Option<Block> = None;
-            for hash in snapshot.heads(&entity)? {
-                if let Some(block) = snapshot.block(&hash)? {
-                    if latest
-                        .as_ref()
-                        .is_none_or(|current| block.header.hlc > current.header.hlc)
-                    {
-                        latest = Some(block);
-                    }
+            for hash in view.heads(&entity)? {
+                let Some(block) = view.block(&hash)? else {
+                    continue;
+                };
+                if is_runtime_block(&block.header.schema_id) {
+                    continue;
+                }
+                if latest
+                    .as_ref()
+                    .is_none_or(|current: &Block| block.header.hlc > current.header.hlc)
+                {
+                    latest = Some(block);
                 }
             }
             if let Some(block) = latest.filter(|block| !block.header.is_tombstone) {
@@ -471,9 +405,9 @@ impl Engine {
     }
 
     fn schema_counts(&self) -> Result<BTreeMap<String, usize>, EngineError> {
-        let snapshot = self.volume().snapshot()?;
+        let view = self.volume().view(synap_store::MAIN_ROOT)?;
         let mut counts = BTreeMap::new();
-        for block in self.latest_blocks(&snapshot)? {
+        for block in self.latest_blocks(&view)? {
             *counts
                 .entry(block.header.schema_id.to_string())
                 .or_insert(0) += 1;

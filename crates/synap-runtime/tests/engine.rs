@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use synap_core::{CanonicalValue, Hlc, LocalSeq, TraitId};
+use synap_core::{CanonicalValue, Hlc, TraitId};
 use synap_runtime::{Engine, VersionedName, STDLIB};
-use synap_store::{KeyWindow, MasterCustody, ProjChange, ScanDir, Volume};
+use synap_store::{KeyWindow, MasterCustody, ProjChange, ScanDir, Volume, MAIN_ROOT};
 
 const TODO: &str = r#"
 plugin "vilinko.todo" { api = 1 }
@@ -133,9 +133,8 @@ fn args(title: &str, due_ms: u64, status: &str) -> CanonicalValue {
 }
 
 fn rows(engine: &Engine, namespace: &synap_core::ProjNamespace) -> Vec<CanonicalValue> {
-    let snapshot = engine.volume().snapshot().expect("snapshot");
-    snapshot
-        .projection_range(namespace, &KeyWindow::All, ScanDir::Forward, None, 16)
+    let view = engine.volume().view(MAIN_ROOT).expect("view");
+    view.projection_range(namespace, &KeyWindow::All, ScanDir::Forward, None, 16)
         .expect("range")
         .rows
         .into_iter()
@@ -152,12 +151,22 @@ fn drain(watch: &synap_store::Watch) -> Vec<ProjChange> {
 }
 
 fn block_count(volume: &Volume) -> usize {
-    volume
-        .snapshot()
-        .expect("snapshot")
-        .since(LocalSeq::ZERO)
-        .expect("since")
-        .count()
+    // 从各实体的头出发，沿父块走完全部可达块。
+    let view = volume.view(MAIN_ROOT).expect("view");
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = Vec::new();
+    for entity in view.entities().expect("entities") {
+        stack.extend(view.heads(&entity).expect("heads"));
+    }
+    while let Some(hash) = stack.pop() {
+        if !seen.insert(hash) {
+            continue;
+        }
+        if let Some(block) = view.block(&hash).expect("block") {
+            stack.extend(block.header.parents);
+        }
+    }
+    seen.len()
 }
 
 #[test]
@@ -350,16 +359,17 @@ fn a_new_plugin_version_migrates_every_entity_and_keeps_failures_in_place() {
         .create(&note, &map(&[("note", text("skip"))]))
         .expect("create bad");
 
-    // 装之前先预演：一个能升，一个会失败。
-    let checked = v1.check_plugin(MEMO_V2.as_bytes()).expect("check");
-    assert_eq!(checked["migration"]["would_migrate"], 1, "{checked}");
-    assert_eq!(checked["migration"]["failed"].as_array().unwrap().len(), 1);
+    // 装之前先在临时草稿里试：一个能升，一个会失败，main 不动。
+    let checked = v1
+        .plugin_via_draft(MEMO_V2.as_bytes(), false)
+        .expect("check");
+    let migration = &checked["steps"][0]["migration"];
+    assert_eq!(migration["migrated"], 1, "{checked}");
+    assert_eq!(migration["failed"].as_array().unwrap().len(), 1);
     drop(v1);
 
     let volume = Volume::open(&file.path, None).expect("reopen volume");
     let v2 = Engine::open(volume, &[STDLIB.as_bytes(), MEMO_V2.as_bytes()], 7).expect("open v2");
-    assert_eq!(v2.migration()["migrated"], 1, "{}", v2.migration());
-    assert_eq!(v2.migration()["failed"].as_array().unwrap().len(), 1);
 
     let upgraded = v2.get_entity(good).expect("get good");
     assert_eq!(upgraded["fields"]["title"], "hello");
@@ -406,7 +416,6 @@ schema "test.memo/note" {
     let volume = Volume::open(&file.path, None).expect("reopen volume");
     let v2 =
         Engine::open(volume, &[STDLIB.as_bytes(), additive.as_bytes()], 7).expect("open additive");
-    assert_eq!(v2.migration()["migrated"], 1, "{}", v2.migration());
     let entity = v2.get_entity(id).expect("get");
     assert_eq!(entity["fields"]["note"], "hello");
     let facts = v2.version_facts().expect("facts");
@@ -472,7 +481,6 @@ fn a_projection_edit_leaves_entities_and_other_projections_alone() {
 
     let volume = Volume::open(&file.path, None).expect("reopen");
     let v2 = Engine::open(volume, &[STDLIB.as_bytes(), BOARD_V2.as_bytes()], 7).expect("open");
-    assert!(v2.migration().is_null(), "{}", v2.migration());
     let after = head_block(&v2, id);
     assert_eq!(after.hash().unwrap(), before.hash().unwrap());
     assert_eq!(
@@ -531,7 +539,6 @@ fn editing_one_schema_migrates_only_that_schema() {
 
     let volume = Volume::open(&file.path, None).expect("reopen");
     let v2 = Engine::open(volume, &[STDLIB.as_bytes(), PAIR_V2.as_bytes()], 7).expect("open");
-    assert_eq!(v2.migration()["migrated"], 1, "{}", v2.migration());
     assert_ne!(
         head_block(&v2, left).header.schema_version,
         right_head.header.schema_version
@@ -582,13 +589,12 @@ schema "test.memo/note" {
     let id = v1
         .create(&name("test.memo/note@1"), &map(&[("note", text("hello"))]))
         .expect("create");
-    let checked = v1.check_plugin(broken.as_bytes()).expect("check");
-    assert_eq!(checked["ok"], false, "{checked}");
+    let refused = v1.plugin_via_draft(broken.as_bytes(), false);
+    assert!(refused.is_err(), "{refused:?}");
     drop(v1);
 
     let volume = Volume::open(&file.path, None).expect("reopen");
     let v2 = Engine::open(volume, &[STDLIB.as_bytes(), broken.as_bytes()], 7).expect("open");
-    assert!(v2.migration().is_null(), "{}", v2.migration());
     assert!(
         v2.issues()
             .iter()
@@ -601,31 +607,30 @@ schema "test.memo/note" {
 }
 
 fn head_block(engine: &Engine, entity: synap_core::EntityId) -> synap_core::Block {
-    let snapshot = engine.volume().snapshot().expect("snapshot");
-    let heads = snapshot.heads(&entity).expect("heads");
+    let view = engine.volume().view(MAIN_ROOT).expect("view");
+    let heads = view.heads(&entity).expect("heads");
     assert_eq!(heads.len(), 1, "{heads:?}");
-    snapshot.block(&heads[0]).expect("block").expect("present")
+    view.block(&heads[0]).expect("block").expect("present")
 }
 
 fn migrate_copy(parent: &synap_core::Block, source: &str, node: u32) -> synap_core::Block {
     let file = TempFile::new();
     let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
-    created.volume.ingest(parent).expect("copy parent");
+    created.volume.commit(MAIN_ROOT, None, synap_store::CommitBatch::of_blocks(vec![parent.clone()])).expect("copy parent");
     let engine = Engine::open(
         created.volume,
         &[STDLIB.as_bytes(), source.as_bytes()],
         node,
     )
     .expect("open");
-    assert_eq!(engine.migration()["migrated"], 1, "{}", engine.migration());
     head_block(&engine, parent.header.entity_id)
 }
 
 /// 实体最新块的物理时间。
 fn head_ms(engine: &Engine, entity: synap_core::EntityId) -> u64 {
-    let snapshot = engine.volume().snapshot().expect("snapshot");
-    let heads = snapshot.heads(&entity).expect("heads");
-    let block = snapshot
+    let view = engine.volume().view(MAIN_ROOT).expect("view");
+    let heads = view.heads(&entity).expect("heads");
+    let block = view
         .block(&heads[0])
         .expect("read block")
         .expect("head block exists");
@@ -679,4 +684,454 @@ fn definition_blocks_do_not_push_the_write_clock_into_the_future() {
         .len(),
         2
     );
+}
+
+const LISTED_V1: &str = r#"
+plugin "test.listed" { api = 1 }
+trait "test.listed/Named@1" {
+  read = { name = "text" },
+}
+schema "test.listed/item" {
+  fields = { name = "text" },
+  args = { name = "text" },
+  construct = function(args) return { name = args.name } end,
+}
+impl("test.listed/Named@1", "test.listed/item@1", {
+  extract = function(t) return { name = t.name } end,
+})
+projection "test.listed/by_name" {
+  from("test.listed/Named@1")
+    :map(function(t) return { t.name }, { name = t.name } end)
+    :index()
+}
+"#;
+
+const LISTED_V2: &str = r#"
+plugin "test.listed" { api = 1 }
+schema "test.listed/item" {
+  fields = { name = "text" },
+  args = { name = "text" },
+  construct = function(args) return { name = args.name } end,
+}
+"#;
+
+fn reopen(path: &Path, sources: &[&str]) -> Engine {
+    let volume = Volume::open(path, None).expect("reopen volume");
+    let sources: Vec<&[u8]> = sources.iter().map(|source| source.as_bytes()).collect();
+    Engine::open(volume, &sources, 7).expect("reopen engine")
+}
+
+/// 生效的是根上 `defs` 记的那一版，和块的到达顺序、实体 id 的大小都无关。
+#[test]
+fn the_installed_revision_survives_reopening_without_its_source() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let v1 = Engine::open(created.volume, &[STDLIB.as_bytes(), PAIR_V1.as_bytes()], 7)
+        .expect("open");
+    let first = v1.plugin_version("test.pair").expect("v1");
+    drop(v1);
+    let v2 = reopen(&file.path, &[STDLIB, PAIR_V2]);
+    let second = v2.plugin_version("test.pair").expect("v2");
+    assert_ne!(first, second);
+    drop(v2);
+
+    // 不带插件源码重开：库里两个修订的定义块都在，生效的必须是后装的那个。
+    for _ in 0..3 {
+        let mut engine = reopen(&file.path, &[STDLIB]);
+        assert_eq!(engine.plugin_version("test.pair"), Some(second), "{:?}", engine.issues());
+        let id = engine
+            .create(&name("test.pair/left@1"), &map(&[("name", text("L"))]))
+            .expect("create");
+        let view = engine.volume().view(MAIN_ROOT).expect("view");
+        let head = view.block(&view.heads(&id).expect("heads")[0]).expect("block").expect("head");
+        let payload = CanonicalValue::decode(&head.payload).expect("payload");
+        assert!(format!("{payload:?}").contains("L!"), "{payload:?}");
+    }
+}
+
+/// 新版本不再声明的定义从 `defs` 撤下：不带源码重开时不会被合成回来。
+#[test]
+fn a_definition_the_new_version_drops_stays_dropped() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let v1 = Engine::open(created.volume, &[STDLIB.as_bytes(), LISTED_V1.as_bytes()], 7)
+        .expect("open");
+    assert!(v1.projection_namespace("test.listed/by_name").is_some(), "{:?}", v1.issues());
+    drop(v1);
+    let v2 = reopen(&file.path, &[STDLIB, LISTED_V2]);
+    assert!(v2.projection_namespace("test.listed/by_name").is_none());
+    drop(v2);
+    let bare = reopen(&file.path, &[STDLIB]);
+    assert!(bare.plugin_version("test.listed").is_some());
+    assert!(bare.projection_namespace("test.listed/by_name").is_none());
+}
+
+#[test]
+fn draft_stays_off_main_until_apply_and_replays_when_main_moves() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let todo = name("vilinko.todo/item@1");
+    let existing = engine.create(&todo, &args("原来的", 1, "open")).unwrap();
+
+    let draft = engine.open_draft().unwrap();
+    let created = engine
+        .create_in_draft(&draft, &todo, &args("草稿里的", 2, "open"))
+        .unwrap();
+    assert!(engine.volume().view(MAIN_ROOT).unwrap().heads(&created).unwrap().is_empty());
+    let draft_root = synap_store::Volume::draft_root_name(&draft);
+    assert_eq!(
+        engine.volume().view(&draft_root).unwrap().heads(&created).unwrap().len(),
+        1
+    );
+
+    engine.undo_draft(&draft, 1).unwrap();
+    assert!(engine.volume().view(&draft_root).unwrap().heads(&created).unwrap().is_empty());
+
+    let created = engine
+        .create_in_draft(&draft, &todo, &args("草稿里的", 2, "open"))
+        .unwrap();
+    // main 在草稿开着时新建了别的实体：重放应当干净，id 不变。
+    let other = engine.create(&todo, &args("旁边的", 3, "open")).unwrap();
+    assert!(matches!(engine.apply_draft(&draft, true).unwrap(), synap_runtime::DraftApply::Applied));
+    assert_eq!(engine.volume().view(MAIN_ROOT).unwrap().heads(&created).unwrap().len(), 1);
+    assert_eq!(engine.volume().view(MAIN_ROOT).unwrap().heads(&other).unwrap().len(), 1);
+
+    let draft = engine.open_draft().unwrap();
+    engine
+        .write_in_draft(&draft, existing, &trait_id("std/Checkable@1"), "set_done", &map(&[("done", CanonicalValue::Bool(true))]))
+        .unwrap();
+    engine
+        .write(existing, &trait_id("std/Checkable@1"), "set_done", &map(&[("done", CanonicalValue::Bool(true))]))
+        .unwrap();
+    match engine.apply_draft(&draft, true).unwrap() {
+        synap_runtime::DraftApply::Warning { entities } => {
+            assert_eq!(entities, vec![existing.to_string()]);
+        }
+        synap_runtime::DraftApply::Applied => panic!("should warn"),
+    }
+    assert_eq!(engine.list_drafts().unwrap(), vec![draft]);
+}
+
+#[test]
+fn undo_then_read_sees_that_step() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let draft = engine.open_draft().unwrap();
+    let id = engine
+        .create_in_draft(&draft, &name("vilinko.todo/item@1"), &args("草稿", 1, "open"))
+        .unwrap();
+    engine
+        .write_in_draft(
+            &draft,
+            id,
+            &trait_id("std/Checkable@1"),
+            "set_done",
+            &map(&[("done", CanonicalValue::Bool(true))]),
+        )
+        .unwrap();
+    engine.undo_draft(&draft, 1).unwrap();
+    let root = synap_store::Volume::draft_root_name(&draft);
+    let doc = engine.get_entity_at(&root, id).unwrap();
+    assert_eq!(doc["fields"]["status"], "open", "{doc}");
+}
+
+#[test]
+fn a_draft_write_stays_out_of_the_main_blockset() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let before = engine.volume().blockset_root().unwrap();
+    let draft = engine.open_draft().unwrap();
+    let id = engine
+        .create_in_draft(&draft, &name("vilinko.todo/item@1"), &args("只在草稿", 1, "open"))
+        .unwrap();
+    assert_eq!(engine.volume().blockset_root().unwrap(), before);
+    assert!(engine.volume().view(MAIN_ROOT).unwrap().heads(&id).unwrap().is_empty());
+    let report = engine.changeset(&draft, 5).unwrap();
+    let projections = report["projections"].as_array().unwrap();
+    assert!(
+        projections.iter().any(|row| {
+            row["name"] == "vilinko.todo/open_by_due" && row["added"].as_u64().unwrap_or(0) >= 1
+        }),
+        "{report}"
+    );
+    assert!(report["definitions"].is_array());
+    assert_eq!(report["migration"]["migrated"], 0);
+}
+
+#[test]
+fn replay_errors_when_main_deletes_the_entity_and_keeps_the_draft() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let id = engine
+        .create(&name("vilinko.todo/item@1"), &args("会被删", 1, "open"))
+        .unwrap();
+    let draft = engine.open_draft().unwrap();
+    engine
+        .write_in_draft(
+            &draft,
+            id,
+            &trait_id("std/Checkable@1"),
+            "set_done",
+            &map(&[("done", CanonicalValue::Bool(true))]),
+        )
+        .unwrap();
+    tombstone(&engine, id);
+    let err = engine.apply_draft(&draft, true);
+    assert!(err.is_err(), "{err:?}");
+    assert_eq!(engine.list_drafts().unwrap(), vec![draft.clone()]);
+    let root = synap_store::Volume::draft_root_name(&draft);
+    let doc = engine.get_entity_at(&root, id).unwrap();
+    assert_eq!(doc["fields"]["status"], "done", "{doc}");
+}
+
+#[test]
+fn a_queried_projection_that_main_changes_is_a_warning() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let id = engine
+        .create(&name("vilinko.todo/item@1"), &args("还开着", 1, "open"))
+        .unwrap();
+    let draft = engine.open_draft().unwrap();
+    engine.note_query(&draft, "vilinko.todo/open_by_due").unwrap();
+    engine
+        .write(
+            id,
+            &trait_id("std/Checkable@1"),
+            "set_done",
+            &map(&[("done", CanonicalValue::Bool(true))]),
+        )
+        .unwrap();
+    match engine.apply_draft(&draft, true).unwrap() {
+        synap_runtime::DraftApply::Warning { entities } => {
+            assert_eq!(entities, vec!["projection:vilinko.todo/open_by_due".to_owned()]);
+        }
+        synap_runtime::DraftApply::Applied => panic!("a changed projection must warn"),
+    }
+}
+
+#[test]
+fn every_ok_step_logs_the_root_committed_with_it() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let draft = engine.open_draft().unwrap();
+    let id = engine
+        .create_in_draft(&draft, &name("vilinko.todo/item@1"), &args("日志", 1, "open"))
+        .unwrap();
+    assert_last_step_root(&engine, &draft);
+    engine
+        .write_in_draft(
+            &draft,
+            id,
+            &trait_id("std/Checkable@1"),
+            "set_done",
+            &map(&[("done", CanonicalValue::Bool(true))]),
+        )
+        .unwrap();
+    assert_last_step_root(&engine, &draft);
+    let source = TODO.replace(
+        "priority = args.priority or 0",
+        "priority = args.priority or 1",
+    );
+    engine.stage_plugin(&draft, source.as_bytes()).unwrap();
+    assert_last_step_root(&engine, &draft);
+
+    // 失败的一步只进日志：`root_after` 为空，草稿根不动。
+    let before = engine.volume().draft_root_hex(&draft).unwrap();
+    let missing = synap_core::EntityId::new();
+    let err = engine.write_in_draft(
+        &draft,
+        missing,
+        &trait_id("std/Checkable@1"),
+        "set_done",
+        &map(&[("done", CanonicalValue::Bool(true))]),
+    );
+    assert!(err.is_err(), "{err:?}");
+    let steps = engine.volume().draft_steps(&draft).unwrap();
+    let last = steps.last().expect("a logged step");
+    assert!(!last.ok);
+    assert_eq!(last.root_after, None);
+    assert_eq!(engine.volume().draft_root_hex(&draft).unwrap(), before);
+}
+
+fn assert_last_step_root(engine: &Engine, draft: &str) {
+    let steps = engine.volume().draft_steps(draft).unwrap();
+    let last = steps.last().expect("a logged step");
+    assert!(last.ok, "{last:?}");
+    let root = engine.volume().draft_root_hex(draft).unwrap();
+    assert_eq!(last.root_after.as_deref(), Some(root.as_str()), "{last:?}");
+}
+
+#[test]
+fn apply_without_rebase_refuses_a_stale_draft_and_keeps_it() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let todo = name("vilinko.todo/item@1");
+    let draft = engine.open_draft().unwrap();
+    engine
+        .create_in_draft(&draft, &todo, &args("草稿", 1, "open"))
+        .unwrap();
+    engine.create(&todo, &args("main 动了", 2, "open")).unwrap();
+    let err = engine.apply_draft(&draft, false).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            synap_runtime::EngineError::Store(synap_store::StoreError::DraftStale)
+        ),
+        "{err:?}"
+    );
+    assert_eq!(engine.list_drafts().unwrap(), vec![draft.clone()]);
+    assert_eq!(engine.volume().draft_steps(&draft).unwrap().len(), 1);
+    assert_last_step_root(&engine, &draft);
+}
+
+#[test]
+fn a_function_body_change_shows_up_as_a_definition() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let source = TODO.replace(
+        "priority = args.priority or 0",
+        "priority = args.priority or 1",
+    );
+    let draft = engine.open_draft().unwrap();
+    engine.stage_plugin(&draft, source.as_bytes()).unwrap();
+    let report = engine.changeset(&draft, 5).unwrap();
+    let definitions = report["definitions"].as_array().unwrap();
+    assert!(
+        definitions.iter().any(|row| row["kind"] == "revision"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_failing_install_leaves_the_draft_untouched() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let draft = engine.open_draft().unwrap();
+    let id = engine
+        .create_in_draft(&draft, &name("vilinko.todo/item@1"), &args("先存着", 1, "open"))
+        .unwrap();
+    let root = Volume::draft_root_name(&draft);
+    let before = engine.volume().draft_record(&draft).unwrap();
+    let defs_before = engine.volume().view(&root).unwrap().defs().unwrap();
+
+    // 加载得动，但引用了一个不存在的 Schema：注册表建不起来。
+    let broken = r#"
+plugin "test.broken" { api = 1 }
+trait "test.broken/Broken@1" { read = { name = "text" } }
+impl("test.broken/Broken@1", "test.broken/missing@1", {
+  extract = function(r) return { name = r.name } end,
+})
+"#;
+    let error = engine
+        .stage_plugin(&draft, broken.as_bytes())
+        .expect_err("the install must fail");
+    assert!(error.to_string().contains("missing"), "{error}");
+
+    let after = engine.volume().draft_record(&draft).unwrap();
+    assert_eq!(before, after, "a failed install must not move the draft root");
+    let view = engine.volume().view(&root).unwrap();
+    assert_eq!(defs_before, view.defs().unwrap(), "definitions must not change");
+    assert_eq!(view.heads(&id).unwrap().len(), 1);
+}
+
+#[test]
+fn a_plugin_installed_only_in_a_draft_is_readable_there() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let draft = engine.open_draft().unwrap();
+    let source = r#"
+plugin "test.draftonly" { api = 1 }
+
+schema "test.draftonly/note" {
+  compose = { title = "std/Title@1" },
+  fields = { body = "text" },
+  args = { title = "text", body = "text" },
+  construct = function(args, ctx)
+    return { title = args.title, body = args.body }
+  end,
+}
+
+projection "test.draftonly/by_title" {
+  from("std/Titled@1")
+    :map(function(t) return { t.Titled.title }, { id = t.id, title = t.Titled.title } end)
+    :index()
+}
+"#;
+    engine.stage_plugin(&draft, source.as_bytes()).unwrap();
+    let id = engine
+        .create_in_draft(
+            &draft,
+            &name("test.draftonly/note@1"),
+            &map(&[("title", text("草稿里的笔记")), ("body", text("只有草稿能看到"))]),
+        )
+        .unwrap();
+    let root = Volume::draft_root_name(&draft);
+
+    let got = engine.get_entity_at(&root, id).unwrap();
+    assert_eq!(got["schema"], "test.draftonly/note@1", "{got}");
+    assert_eq!(got["fields"]["body"], "只有草稿能看到", "{got}");
+
+    let namespace = engine
+        .projection_namespace_at(&root, "test.draftonly/by_title")
+        .expect("draft namespace");
+    let page = engine
+        .volume()
+        .view(&root)
+        .unwrap()
+        .projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, 16)
+        .unwrap();
+    assert_eq!(page.rows.len(), 1);
+
+    let read = synap_runtime::read_group_at(
+        &engine,
+        &serde_json::json!({
+            "queries": { "by_title": { "projection": "test.draftonly/by_title" } }
+        }),
+        &root,
+    )
+    .expect("draft query");
+    assert_eq!(
+        read["results"]["by_title"]["rows"].as_array().unwrap().len(),
+        1,
+        "{read}"
+    );
+
+    // main 上既没有这个定义，也没有这棵树。
+    assert!(engine.projection_namespace("test.draftonly/by_title").is_none());
+    let described = engine.describe().unwrap();
+    assert!(
+        !described["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|schema| schema["id"] == "test.draftonly/note@1"),
+        "{described}"
+    );
+}
+
+
+fn tombstone(engine: &Engine, entity: synap_core::EntityId) {
+    let view = engine.volume().view(MAIN_ROOT).unwrap();
+    let hash = view.heads(&entity).unwrap()[0];
+    let block = view.block(&hash).unwrap().unwrap();
+    let dead = synap_core::Block {
+        header: synap_core::BlockHeader {
+            entity_id: entity,
+            parents: vec![hash],
+            schema_id: block.header.schema_id.clone(),
+            schema_version: block.header.schema_version,
+            hlc: synap_core::Hlc {
+                physical_ms: block.header.hlc.physical_ms.saturating_add(1),
+                logical: 0,
+                node_id: 7,
+            },
+            is_tombstone: true,
+        },
+        payload: Vec::new(),
+    };
+    drop(view);
+    engine
+        .volume()
+        .commit(MAIN_ROOT, None, synap_store::CommitBatch::of_blocks(vec![dead]))
+        .unwrap();
 }

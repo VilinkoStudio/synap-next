@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use synap_core::CanonicalValue;
 use synap_runtime::{Engine, PluginError, Registry, VersionedName, STDLIB};
-use synap_store::{KeyWindow, MasterCustody, ScanDir, Volume};
+use synap_store::{KeyWindow, MasterCustody, ScanDir, Volume, MAIN_ROOT};
 
 struct TempFile(PathBuf);
 
@@ -179,9 +179,8 @@ fn titles(engine: &Engine) -> Vec<CanonicalValue> {
     let namespace = engine
         .projection_namespace("test.notes/titles")
         .expect("namespace");
-    let snapshot = engine.volume().snapshot().expect("snapshot");
-    snapshot
-        .projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, 100)
+    let view = engine.volume().view(MAIN_ROOT).expect("view");
+    view.projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, 100)
         .expect("range")
         .rows
         .into_iter()
@@ -310,8 +309,22 @@ fn temp_dir() -> PathBuf {
     path
 }
 
-fn block_count(engine: &Engine) -> u64 {
-    engine.volume().snapshot().unwrap().tip().unwrap().get()
+fn block_count(engine: &Engine) -> usize {
+    let view = engine.volume().view(MAIN_ROOT).expect("view");
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = Vec::new();
+    for entity in view.entities().expect("entities") {
+        stack.extend(view.heads(&entity).expect("heads"));
+    }
+    while let Some(hash) = stack.pop() {
+        if !seen.insert(hash) {
+            continue;
+        }
+        if let Some(block) = view.block(&hash).expect("block") {
+            stack.extend(block.header.parents);
+        }
+    }
+    seen.len()
 }
 
 #[test]
@@ -369,17 +382,19 @@ fn export_then_import_writes_nothing_and_edits_become_new_blocks() {
         .unwrap();
     std::fs::remove_file(other).unwrap();
 
+    let draft = engine.open_draft().expect("draft");
     let dry = engine
         .import_text(
             &dir,
             ImportOptions {
                 delete_missing: true,
-                dry_run: true,
+                root: Some(synap_store::Volume::draft_root_name(&draft)),
             },
         )
-        .expect("dry run");
+        .expect("import into a draft");
     assert_eq!((dry.updated, dry.deleted), (1, 1));
-    assert_eq!(block_count(&engine), before, "dry run writes nothing");
+    assert_eq!(block_count(&engine), before, "a draft import leaves main alone");
+    engine.discard_draft(&draft).expect("discard");
 
     let report = engine
         .import_text(&dir, ImportOptions::default())
@@ -394,7 +409,7 @@ fn export_then_import_writes_nothing_and_edits_become_new_blocks() {
             &dir,
             ImportOptions {
                 delete_missing: true,
-                dry_run: false,
+                root: None,
             },
         )
         .expect("import");
@@ -404,10 +419,10 @@ fn export_then_import_writes_nothing_and_edits_become_new_blocks() {
     let fields = engine
         .registry()
         .fields(&entry, &{
-            let snapshot = engine.volume().snapshot().unwrap();
-            let heads = snapshot.heads(&first).unwrap();
+            let view = engine.volume().view(MAIN_ROOT).unwrap();
+            let heads = view.heads(&first).unwrap();
             assert_eq!(heads.len(), 1, "the edit continues the history");
-            CanonicalValue::decode(&snapshot.block(&heads[0]).unwrap().unwrap().payload).unwrap()
+            CanonicalValue::decode(&view.block(&heads[0]).unwrap().unwrap().payload).unwrap()
         })
         .expect("fields");
     assert_eq!(fields["body"], text("傍晚\n多行\n"));
@@ -515,7 +530,7 @@ fn the_authoring_guide_example_loads_and_works() {
             .expect("ns");
         engine
             .volume()
-            .snapshot()
+            .view(MAIN_ROOT)
             .unwrap()
             .projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, 10)
             .unwrap()
@@ -577,32 +592,206 @@ fn checking_a_plugin_reports_entities_it_can_no_longer_read() {
         .expect("create");
 
     let fine = engine
-        .check_plugin(
+        .plugin_via_draft(
             example
                 .replace("note = \"text?\"", "note = \"text?\", room = \"text?\"")
                 .as_bytes(),
+            false,
         )
         .unwrap();
-    assert_eq!(fine["ok"], true, "{fine}");
-    assert_eq!(fine["existing_entities_readable"], 1);
+    assert_eq!(fine["steps"][0]["ok"], true, "{fine}");
+    assert!(
+        fine["steps"][0]["migration"]["failed"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{fine}"
+    );
 
     let broken = example.replace(
         "return { score = r.score }",
         "return { score = r.missing.score }",
     );
-    let report = engine.check_plugin(broken.as_bytes()).unwrap();
-    assert_eq!(report["ok"], false, "{report}");
+    let report = engine.plugin_via_draft(broken.as_bytes(), false).unwrap();
     assert_eq!(
-        report["existing_entities_failing"]
+        report["steps"][0]["migration"]["failed"]
             .as_array()
             .unwrap()
             .len(),
-        1
+        1,
+        "{report}"
     );
 
-    let syntax = engine
-        .check_plugin(b"plugin \"me.course\" { api = 1 ")
-        .unwrap();
-    assert_eq!(syntax["ok"], false);
-    assert!(syntax["error"].is_string());
+    let syntax = engine.plugin_via_draft(b"plugin \"me.course\" { api = 1 ", false);
+    assert!(syntax.is_err(), "{syntax:?}");
+}
+
+#[test]
+fn a_bad_plugin_file_leaves_the_vault_open_and_defs_unchanged() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
+    let engine = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), b"this is not a plugin"],
+        1,
+    )
+    .expect("vault opens");
+    assert!(engine.plugin_version("std").is_some());
+    assert!(
+        engine
+            .issues()
+            .iter()
+            .any(|issue| issue.message.contains("cannot be loaded")),
+        "{:?}",
+        engine.issues()
+    );
+}
+
+#[test]
+fn two_majors_in_one_file_fail_in_the_draft_and_leave_main() {
+    let both = r#"
+plugin "test.memo" { api = 1 }
+schema "test.memo/note" { fields = { note = "text" } }
+schema "test.memo/note@2" { fields = { title = "text" } }
+"#;
+    let file = TempFile::new();
+    let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
+    let memo = r#"
+plugin "test.memo" { api = 1 }
+schema "test.memo/note" { fields = { note = "text" } }
+"#;
+    let mut engine =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), memo.as_bytes()], 1).expect("open");
+    let id = engine
+        .create(&name("test.memo/note@1"), &map(&[("note", text("hello"))]))
+        .expect("create");
+    let version = engine.plugin_version("test.memo");
+    let err = engine.plugin_via_draft(both.as_bytes(), true);
+    assert!(err.is_err(), "{err:?}");
+    assert_eq!(engine.plugin_version("test.memo"), version);
+    let entity = engine.get_entity(id).expect("still the old note");
+    assert_eq!(entity["fields"]["note"], "hello");
+}
+
+#[test]
+fn a_draft_import_replays_together_with_a_later_main_write() {
+    use synap_runtime::ImportOptions;
+    let file = TempFile::new();
+    let dir = temp_dir();
+    let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
+    let mut engine =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), DIARY.as_bytes()], 1).expect("open");
+    let entry = name("test.diary/entry@1");
+    let first = engine
+        .create(
+            &entry,
+            &map(&[("title", text("浅草")), ("text", text("早晨"))]),
+        )
+        .expect("create");
+    engine.export_text(&dir).expect("export");
+    let path = dir
+        .join("test.diary")
+        .join("entry")
+        .join(format!("{first}.md"));
+    let written = std::fs::read_to_string(&path).expect("file");
+    std::fs::write(&path, written.replace("早晨", "傍晚")).expect("edit");
+
+    let draft = engine.open_draft().expect("draft");
+    let report = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: false,
+                root: Some(synap_store::Volume::draft_root_name(&draft)),
+            },
+        )
+        .expect("import into the draft");
+    assert_eq!(report.updated, 1, "{report:?}");
+    let steps = engine.volume().draft_steps(&draft).expect("steps");
+    assert_eq!(steps.len(), 1, "import is one replayable step");
+    assert_eq!(steps[0].tool, "import");
+
+    // main 在草稿打开后写了一个不相关的实体。
+    let other = engine
+        .create(
+            &entry,
+            &map(&[("title", text("旁边")), ("text", text("正文"))]),
+        )
+        .expect("unrelated main write");
+
+    match engine.apply_draft(&draft, true).expect("apply") {
+        synap_runtime::DraftApply::Applied => {}
+        other => panic!("import must replay cleanly: {other:?}"),
+    }
+    let view = engine.volume().view(MAIN_ROOT).expect("view");
+    assert_eq!(
+        view.heads(&other).expect("heads").len(),
+        1,
+        "the unrelated main write survives"
+    );
+    let heads = view.heads(&first).expect("heads");
+    assert_eq!(heads.len(), 1, "the import continues the history");
+    let block = view.block(&heads[0]).expect("block").expect("head");
+    let payload = CanonicalValue::decode(&block.payload).expect("payload");
+    assert!(format!("{payload:?}").contains("傍晚"), "{payload:?}");
+    drop(view);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synced_incompatible_definitions_are_rejected_without_partial_defs() {
+    let left_file = TempFile::new();
+    let right_file = TempFile::new();
+    let left_created = Volume::create(&left_file.0, MasterCustody::Embedded).expect("create left");
+    let mut right_created =
+        Volume::create(&right_file.0, MasterCustody::Embedded).expect("create right");
+    let exported = left_created
+        .volume
+        .export_content_key(&right_created.volume.device_id())
+        .expect("export key");
+    right_created
+        .volume
+        .install_content_key(
+            &right_created.master,
+            &left_created.volume.device_id(),
+            &exported,
+        )
+        .expect("install key");
+
+    let memo = r#"
+plugin "test.memo" { api = 1 }
+schema "test.memo/note" { fields = { note = "text" } }
+"#;
+    let broken = r#"
+plugin "test.memo" { api = 1 }
+schema "test.memo/note" { fields = { title = "text" } }
+"#;
+    let mut left = Engine::open(left_created.volume, &[STDLIB.as_bytes(), memo.as_bytes()], 1)
+        .expect("open left");
+    let id = left
+        .create(&name("test.memo/note@1"), &map(&[("note", text("hello"))]))
+        .expect("create");
+    let version = left.plugin_version("test.memo");
+    let root = left.volume().root(MAIN_ROOT).expect("root");
+
+    // 右端空库先装下这份定义（没有旧定义，同号结构变化不会被拒），再作为对端发帧。
+    let right = Engine::open(
+        right_created.volume,
+        &[STDLIB.as_bytes(), broken.as_bytes()],
+        2,
+    )
+    .expect("open right");
+    let ids = right.volume().blockset_ids().expect("ids");
+    let frames = right.volume().sync_frames(&ids).expect("frames");
+    assert!(!frames.is_empty());
+
+    let error = left
+        .ingest_sync_frames(&frames)
+        .expect_err("incompatible definitions are rejected");
+    assert!(error.to_string().contains("incompatible"), "{error}");
+    // 整批拒绝：main 的根、定义和已有数据都不动。
+    assert_eq!(left.volume().root(MAIN_ROOT).expect("root"), root);
+    assert_eq!(left.plugin_version("test.memo"), version);
+    let entity = left.get_entity(id).expect("still readable");
+    assert_eq!(entity["fields"]["note"], "hello");
 }
