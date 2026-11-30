@@ -17,6 +17,7 @@ synap-mcp = { path = "../synap-mcp" }
 synap-surface = { path = "../synap-surface" }
 synap-runtime.workspace = true
 synap-store.workspace = true
+synap-sync = { path = "../synap-sync" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

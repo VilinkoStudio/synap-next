@@ -22,6 +22,7 @@ pub mod names {
     pub const CONSTRUCT: &str = "construct";
     pub const CALL: &str = "call";
     pub const PLUGIN: &str = "plugin";
+    pub const DRAFT: &str = "draft";
 }
 
 /// Tool descriptions. One copy, used by the catalog and by the node's MCP
@@ -40,7 +41,9 @@ pub mod descriptions {
     pub const CALL: &str =
         "Change an entity through a trait's write method. The only way to edit data.";
     /// `plugin`.
-    pub const PLUGIN: &str = "Check a plugin's Lua source against the vault, and install it when it passes. Installing triggers migrations and projection rebuilds.";
+    pub const PLUGIN: &str = "Install a plugin by opening a draft. Without install, return the changeset and discard the draft. With install, apply it; main is unchanged if that fails.";
+    /// `draft`.
+    pub const DRAFT: &str = "Open a draft, read its changeset, undo steps, apply (fast-forward, replay when main moved), discard, or list open drafts.";
     /// `status`.
     pub const STATUS: &str = "Node status: server name, version, data dir, uptime, open vault.";
 }
@@ -79,7 +82,11 @@ pub struct StatusArgs {}
 
 /// Arguments of `describe`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-pub struct DescribeArgs {}
+pub struct DescribeArgs {
+    /// Read this draft instead of main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+}
 
 /// Arguments of `query`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -92,6 +99,9 @@ pub struct QueryArgs {
     /// Optional sort-key prefix: a JSON array of scalars, e.g. `["fact"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<Value>,
+    /// Operate on this draft instead of main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
 }
 
 /// Arguments of `get`.
@@ -99,6 +109,9 @@ pub struct QueryArgs {
 pub struct GetArgs {
     /// Entity id (UUIDv7).
     pub entity: String,
+    /// Operate on this draft instead of main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
 }
 
 fn empty_object() -> Value {
@@ -113,6 +126,9 @@ pub struct ConstructArgs {
     /// Constructor arguments, validated by the schema's `args` declaration.
     #[serde(default = "empty_object")]
     pub args: Value,
+    /// Operate on this draft instead of main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
 }
 
 /// Arguments of `call`.
@@ -128,6 +144,9 @@ pub struct CallArgs {
     /// Method arguments.
     #[serde(default = "empty_object")]
     pub args: Value,
+    /// Operate on this draft instead of main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
 }
 
 /// Arguments of `plugin`.
@@ -138,6 +157,33 @@ pub struct PluginArgs {
     /// `false` only checks the source; `true` installs it when the check passes.
     #[serde(default)]
     pub install: bool,
+    /// Operate on this draft instead of main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+}
+
+
+/// Arguments of `draft`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DraftArgs {
+    /// `open`, `changeset`, `undo`, `apply`, `discard`, or `list`.
+    pub action: String,
+    /// Draft id. Not used by `open` and `list`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Steps to undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    /// When main moved, replay if true. False refuses.
+    #[serde(default = "default_rebase")]
+    pub rebase: bool,
+    /// How many entity samples the changeset includes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+fn default_rebase() -> bool {
+    true
 }
 
 /// One tool as the model sees it.
@@ -170,6 +216,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec::<ConstructArgs>(names::CONSTRUCT, descriptions::CONSTRUCT),
         spec::<CallArgs>(names::CALL, descriptions::CALL),
         spec::<PluginArgs>(names::PLUGIN, descriptions::PLUGIN),
+        spec::<DraftArgs>(names::DRAFT, descriptions::DRAFT),
     ]
 }
 
@@ -191,6 +238,11 @@ pub trait ToolHost: Send + Sync {
     async fn call(&self, args: CallArgs) -> Result<Value, ToolError>;
     /// Check or install a plugin.
     async fn plugin(&self, args: PluginArgs) -> Result<Value, ToolError>;
+    /// Draft lifecycle.
+    async fn draft(&self, args: DraftArgs) -> Result<Value, ToolError> {
+        let _ = args;
+        Err(ToolError::new("this host has no draft tool"))
+    }
 
     /// Parse `args` for `name` and run it. Unknown names and bad arguments are
     /// reported as tool errors so the model can correct itself.
@@ -232,6 +284,7 @@ pub trait ToolHost: Send + Sync {
             names::CONSTRUCT => self.construct(parse(args, name)?).await,
             names::CALL => self.call(parse(args, name)?).await,
             names::PLUGIN => self.plugin(parse(args, name)?).await,
+            names::DRAFT => self.draft(parse(args, name)?).await,
             other => Err(ToolError::new(format!("unknown tool `{other}`"))),
         }
     }
@@ -260,6 +313,7 @@ mod tests {
                 names::CONSTRUCT,
                 names::CALL,
                 names::PLUGIN,
+                names::DRAFT,
             ]
         );
         for spec in &specs {

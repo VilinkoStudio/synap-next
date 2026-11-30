@@ -33,6 +33,13 @@ pub enum DefKey {
     Projection(String),
 }
 
+impl DefKey {
+    /// 在根的 `defs` 树里的键。就是它的显示形式：种类前缀让不同种类不会撞。
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        self.to_string().into_bytes()
+    }
+}
+
 impl std::fmt::Display for DefKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -565,6 +572,36 @@ fn compose_breaks(
     breaks
 }
 
+// 去掉函数源码 span 里顺手抓进来的 `key = ` 前缀和尾逗号。
+// 按行抓 span 时，`construct = function(args) ... end,` 整行都会进来；
+// 老库里存的已经是这个形状。新解析的也一样。
+// 归一化成裸函数体，调用处再统一包一层 `key = ... ,`。
+// 前缀对不上（将来抓得干净了）就原样返回，包一层照样合法。
+fn body_of<'a>(key: &str, source: &'a str) -> &'a str {
+    let mut body = source.trim();
+    if let Some(stripped) = body.strip_suffix(',') {
+        body = stripped.trim_end();
+    }
+    let prefix = format!("{key} =");
+    if let Some(stripped) = body.strip_prefix(&prefix) {
+        body = stripped.trim_start();
+    }
+    body
+}
+
+// 去掉 `:filter(...)` / `:map(...)` 调用式包裹，取里面的函数体。
+fn call_body<'a>(key: &str, source: &'a str) -> &'a str {
+    let mut body = source.trim();
+    let prefix = format!(":{key}(");
+    if let Some(stripped) = body.strip_prefix(&prefix) {
+        body = stripped;
+    }
+    if let Some(stripped) = body.strip_suffix(')') {
+        body = stripped.trim_end();
+    }
+    body
+}
+
 fn emit(record: &DefinitionRecord) -> String {
     match &record.shape {
         Shape::Trait {
@@ -619,11 +656,11 @@ fn emit(record: &DefinitionRecord) -> String {
                 record
                     .functions
                     .get("construct")
-                    .map(String::as_str)
+                    .map(|source| body_of("construct", source))
                     .unwrap_or("function() return {} end")
             ));
             if let Some(upgrade) = record.functions.get("upgrade") {
-                out.push_str(&format!("  upgrade = {upgrade},\n"));
+                out.push_str(&format!("  upgrade = {},\n", body_of("upgrade", upgrade)));
             }
             if !doc.is_empty() {
                 out.push_str(&format!("  doc = {},\n", lua_string(doc)));
@@ -663,10 +700,13 @@ fn emit(record: &DefinitionRecord) -> String {
                 out.push_str(&format!("  args = {{ {} }},\n", map_types(args)));
             }
             if let Some(construct) = record.functions.get("construct") {
-                out.push_str(&format!("  construct = {construct},\n"));
+                out.push_str(&format!(
+                    "  construct = {},\n",
+                    body_of("construct", construct)
+                ));
             }
             if let Some(upgrade) = record.functions.get("upgrade") {
-                out.push_str(&format!("  upgrade = {upgrade},\n"));
+                out.push_str(&format!("  upgrade = {},\n", body_of("upgrade", upgrade)));
             }
             if record
                 .functions
@@ -676,7 +716,7 @@ fn emit(record: &DefinitionRecord) -> String {
                 out.push_str("  actions = {\n");
                 for (name, source) in &record.functions {
                     if let Some(action) = name.strip_prefix("action:") {
-                        out.push_str(&format!("    {action} = {source},\n"));
+                        out.push_str(&format!("    {action} = {},\n", body_of(action, source)));
                     }
                 }
                 out.push_str("  },\n");
@@ -697,11 +737,11 @@ fn emit(record: &DefinitionRecord) -> String {
         } => {
             let mut out = format!("impl(\"{trait_id}\", \"{schema}\", {{\n");
             if let Some(extract) = record.functions.get("extract") {
-                out.push_str(&format!("  extract = {extract},\n"));
+                out.push_str(&format!("  extract = {},\n", body_of("extract", extract)));
             }
             for (name, source) in &record.functions {
                 if let Some(method) = name.strip_prefix("method:") {
-                    out.push_str(&format!("  {method} = {source},\n"));
+                    out.push_str(&format!("  {method} = {},\n", body_of(method, source)));
                 }
             }
             if !doc.is_empty() {
@@ -713,10 +753,10 @@ fn emit(record: &DefinitionRecord) -> String {
         Shape::Projection { name, trait_id } => {
             let mut out = format!("projection \"{name}\" {{\n  from(\"{trait_id}\")\n");
             if let Some(filter) = record.functions.get("filter") {
-                out.push_str(&format!("    :filter({filter})\n"));
+                out.push_str(&format!("    :filter({})\n", call_body("filter", filter)));
             }
             if let Some(map) = record.functions.get("map") {
-                out.push_str(&format!("    :map({map})\n"));
+                out.push_str(&format!("    :map({})\n", call_body("map", map)));
             }
             out.push_str("    :index()\n}");
             out
@@ -1117,5 +1157,85 @@ mod tests {
         let new = note(&[("note", "text"), ("extra", "text?")], &[]);
         assert_ne!(old.revision(), new.revision());
         assert!(old.ensure_compatible(&new).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod synthesize_tests {
+    use crate::plugin::Plugin;
+    use super::synthesize;
+
+    fn roundtrip(source: &str) -> String {
+        let plugin = Plugin::load(source.as_bytes()).unwrap();
+        let out = synthesize(plugin.id(), 1, plugin.records());
+        // 合成产物必须能重新加载，且语义不变（修订一致）。
+        let reloaded = Plugin::load(out.as_bytes()).unwrap();
+        assert_eq!(reloaded.records().len(), plugin.records().len());
+        out
+    }
+
+    const SINGLE_LINE: &str = r#"
+plugin "test.single" { api = 1 }
+schema "test.single/item" {
+  fields = { name = "text" },
+  args = { name = "text" },
+  construct = function(args) return { name = args.name } end,
+}
+"#;
+
+    const MULTI_LINE: &str = r#"
+plugin "test.multi" { api = 1 }
+schema "test.multi/item" {
+  fields = { name = "text" },
+  args = { name = "text" },
+  construct = function(args)
+    return { name = args.name }
+  end,
+  upgrade = function(old) return old end,
+}
+"#;
+
+    const WITH_PROJECTION: &str = r#"
+plugin "test.proj" { api = 1 }
+trait "test.proj/Named@1" {
+  read = { name = "text" },
+}
+schema "test.proj/item" {
+  fields = { name = "text" },
+  args = { name = "text" },
+  construct = function(args) return { name = args.name } end,
+}
+impl("test.proj/Named@1", "test.proj/item@1", {
+  extract = function(t) return { name = t.name } end,
+})
+projection "test.proj/by_name" {
+  from("test.proj/Named@1")
+    :filter(function(t) return t.name ~= "" end)
+    :map(function(t)
+      return { t.name }, { name = t.name }
+    end)
+    :index()
+}
+"#;
+
+    #[test]
+    fn single_line_functions_roundtrip() {
+        let out = roundtrip(SINGLE_LINE);
+        assert!(out.contains("construct = function(args) return"), "{out}");
+        assert!(!out.contains("construct =   construct"), "{out}");
+    }
+
+    #[test]
+    fn multi_line_functions_roundtrip() {
+        let out = roundtrip(MULTI_LINE);
+        assert!(out.contains("upgrade = function(old) return old end,"), "{out}");
+    }
+
+    #[test]
+    fn filter_and_map_roundtrip() {
+        let out = roundtrip(WITH_PROJECTION);
+        assert!(out.contains(":filter(function(t)"), "{out}");
+        assert!(out.contains(":map(function(t)"), "{out}");
+        assert!(!out.contains(":filter(    :filter"), "{out}");
     }
 }

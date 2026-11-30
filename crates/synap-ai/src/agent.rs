@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(*host.calls.lock().unwrap(), vec!["describe"]);
         let requests = model.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].tools.len(), 7);
+        assert_eq!(requests[0].tools.len(), 8);
         assert!(matches!(
             requests[1].messages.last(),
             Some(ChatMessage::Tool {

@@ -38,6 +38,7 @@ async fn mcp_status_tool_round_trip() {
         "construct",
         "call",
         "plugin",
+        "draft",
     ] {
         assert!(
             tools.tools.iter().any(|t| t.name == name),
