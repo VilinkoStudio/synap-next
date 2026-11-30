@@ -2,8 +2,8 @@
 //!
 //! 同步批量建议客户端按 ≤200 帧分片（默认 2MB body 上限），丢了下次补上。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use axum::{
@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::auth::{self, RelayAuth};
 use crate::mailbox::MailboxStore;
 use crate::proto::*;
-use crate::store::{self, RelayBackend, RelayStore};
+use crate::store::{RelayBackend, RelayStore};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -194,10 +194,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/status", get(status))
-        .route("/v1/sync/digest", get(sync_digest))
-        .route("/v1/sync/diff", post(sync_diff))
-        .route("/v1/sync/offer", post(sync_offer))
-        .route("/v1/sync/ids", post(sync_ids))
+        .route("/v1/sync/root", get(sync_root))
+        .route("/v1/sync/nodes", post(sync_nodes))
         .route("/v1/sync/put", post(sync_put))
         .route("/v1/sync/fetch", post(sync_fetch))
         .route("/v1/sync/ws", get(sync_ws))
@@ -295,45 +293,30 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
 
 // ---- 同步 REST ----
 
-async fn sync_digest(State(state): State<AppState>) -> Json<DigestResponse> {
+async fn sync_root(State(state): State<AppState>) -> Json<RootResponse> {
     let relay = state.inner.relay.read().await;
-    let d = store::local_digest(&*relay).await;
-    Json(DigestResponse::from(&d))
+    let count = relay.ids().await.len() as u64;
+    let root = relay.root().await.map(|hash| hex::encode(hash.as_bytes()));
+    Json(RootResponse { root, count })
 }
 
-async fn sync_diff(
+async fn sync_nodes(
     State(state): State<AppState>,
-    Json(body): Json<DigestBody>,
-) -> Result<Json<DiffResponse>, AppError> {
-    let remote = body
-        .to_digest()
-        .map_err(|e| AppError::bad_request("bad_digest", e))?;
+    Json(body): Json<NodesBody>,
+) -> Result<Json<NodesResponse>, AppError> {
     let relay = state.inner.relay.read().await;
-    let buckets = relay.sync_ids().await.digest().diff_buckets(&remote);
-    Ok(Json(DiffResponse { buckets }))
-}
-
-async fn sync_offer(
-    State(state): State<AppState>,
-    Json(body): Json<OfferBody>,
-) -> Result<Json<WantResponse>, AppError> {
-    let mut offered = Vec::with_capacity(body.ids.len());
-    for s in &body.ids {
-        offered.push(id_from_hex(s).map_err(|e| AppError::bad_request("bad_id", e))?);
+    let mut nodes = Vec::new();
+    for text in &body.hashes {
+        let raw = hash_from_hex(text).map_err(|err| AppError::bad_request("bad_hash", err))?;
+        let hash = synap_sync::NodeHash::from_bytes(raw);
+        if let Some(body) = relay.node(&hash).await {
+            nodes.push(NodeJson {
+                hash: text.clone(),
+                body: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body),
+            });
+        }
     }
-    let relay = state.inner.relay.read().await;
-    let want = store::missing_from_offer(&*relay, &offered).await;
-    Ok(Json(WantResponse {
-        want: want.iter().map(id_to_hex).collect(),
-    }))
-}
-
-async fn sync_ids(State(state): State<AppState>, Json(body): Json<IdsBody>) -> Json<IdsResponse> {
-    let relay = state.inner.relay.read().await;
-    let ids = store::ids_in_buckets(&*relay, &body.buckets).await;
-    Json(IdsResponse {
-        ids: ids.iter().map(id_to_hex).collect(),
-    })
+    Ok(Json(NodesResponse { nodes }))
 }
 
 async fn sync_put(
@@ -375,7 +358,7 @@ async fn sync_fetch(
 
 // ---- 双向对账 WS：对称状态机 + 可选长连接实时推送 ----
 //
-// 一轮制对账（Hello→Diff→Offer→Want→Batch→Ack）语义不变；
+// 一轮：Hello → Root → NodesReq → Nodes，帧仍走 Batch / WantReq。
 // 发过 `Subscribe` 的连接升级为长连接：之后任何入库帧（REST put
 // 或任一 WS 的 Batch）都以 unsolicited `Batch` 推送。`Done` 不挂断。
 async fn sync_ws(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> impl IntoResponse {
@@ -398,47 +381,33 @@ async fn ws_loop(state: AppState, mut socket: WebSocket) {
                     Err(_) => continue,
                 };
                 let reply: Option<WsMsg> = match incoming {
-                    WsMsg::Hello {
-                        count,
-                        root,
-                        buckets,
-                    } => {
-                        let remote = DigestBody {
-                            count,
-                            root,
-                            buckets,
-                        }
-                        .to_digest();
-                        match remote {
-                            Ok(d) => {
-                                let relay = state.inner.relay.read().await;
-                                let buckets = relay.sync_ids().await.digest().diff_buckets(&d);
-                                Some(WsMsg::Diff { buckets })
-                            }
-                            Err(_) => None,
-                        }
+                    WsMsg::Hello { .. } => {
+                        let relay = state.inner.relay.read().await;
+                        let root = relay
+                            .root()
+                            .await
+                            .map(|hash| hex::encode(hash.as_bytes()));
+                        Some(WsMsg::Root { root })
                     }
-                    WsMsg::Offer { ids } => {
-                        let mut offered = Vec::with_capacity(ids.len());
-                        let mut ok = true;
-                        for s in &ids {
-                            match id_from_hex(s) {
-                                Ok(id) => offered.push(id),
-                                Err(_) => {
-                                    ok = false;
-                                    break;
-                                }
+                    WsMsg::NodesReq { hashes } => {
+                        let relay = state.inner.relay.read().await;
+                        let mut nodes = Vec::new();
+                        for text in hashes {
+                            let Ok(raw) = hash_from_hex(&text) else {
+                                continue;
+                            };
+                            let hash = synap_sync::NodeHash::from_bytes(raw);
+                            if let Some(body) = relay.node(&hash).await {
+                                nodes.push(NodeJson {
+                                    hash: text,
+                                    body: base64::Engine::encode(
+                                        &base64::engine::general_purpose::STANDARD,
+                                        body,
+                                    ),
+                                });
                             }
                         }
-                        if !ok {
-                            None
-                        } else {
-                            let relay = state.inner.relay.read().await;
-                            let want = store::missing_from_offer(&*relay, &offered).await;
-                            Some(WsMsg::Want {
-                                want: want.iter().map(id_to_hex).collect(),
-                            })
-                        }
+                        Some(WsMsg::Nodes { nodes })
                     }
                     WsMsg::WantReq { ids } => {
                         let mut wanted = Vec::with_capacity(ids.len());
@@ -462,15 +431,8 @@ async fn ws_loop(state: AppState, mut socket: WebSocket) {
                                 .iter()
                                 .map(|(id, raw)| FrameJson::encode(id, raw))
                                 .collect();
-                            Some(WsMsg::Batch { frames })
+                            Some(WsMsg::Frames { frames })
                         }
-                    }
-                    WsMsg::IdsReq { buckets } => {
-                        let relay = state.inner.relay.read().await;
-                        let ids = store::ids_in_buckets(&*relay, &buckets).await;
-                        Some(WsMsg::Ids {
-                            ids: ids.iter().map(id_to_hex).collect(),
-                        })
                     }
                     WsMsg::Batch { frames } => {
                         let mut relay = state.inner.relay.write().await;
@@ -496,14 +458,14 @@ async fn ws_loop(state: AppState, mut socket: WebSocket) {
                         Some(WsMsg::Subscribed {})
                     }
                     WsMsg::Ping {} => Some(WsMsg::Pong {}),
-                    WsMsg::Want { .. }
-                    | WsMsg::Diff { .. }
+                    WsMsg::Root { .. }
+                    | WsMsg::Nodes { .. }
+                    | WsMsg::Frames { .. }
                     | WsMsg::Ack { .. }
                     | WsMsg::Done {}
                     | WsMsg::Subscribed {}
                     | WsMsg::Pong {}
-                    | WsMsg::Stale {}
-                    | WsMsg::Ids { .. } => None,
+                    | WsMsg::Stale {} => None,
                 };
                 if let Some(reply) = reply {
                     let text = serde_json::to_string(&reply).unwrap_or_default();
@@ -512,10 +474,8 @@ async fn ws_loop(state: AppState, mut socket: WebSocket) {
                     }
                 }
             }
-            frames = live_rx.recv() => {
-                if !live {
-                    continue;
-                }
+            // Retain writes between Hello and Subscribe so initial sync has no gap.
+            frames = live_rx.recv(), if live => {
                 let push = match frames {
                     Ok(frames) => WsMsg::Batch { frames },
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => WsMsg::Stale {},

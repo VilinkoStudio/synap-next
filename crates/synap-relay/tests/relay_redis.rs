@@ -45,7 +45,8 @@ async fn redis_put_get_digest_round_trip() {
     s.put(id(11), b"redframe".to_vec()).await; // 幂等
     assert_eq!(s.get(&id(11)).await, Some(b"redframe".to_vec()));
     assert_eq!(s.get(&id(12)).await, None);
-    assert!(s.sync_ids().await.contains(&id(11)));
+    assert!(s.ids().await.contains(&id(11)));
+    assert!(s.root().await.is_some());
     assert!(s.total_bytes().await >= 8);
 }
 
@@ -61,7 +62,7 @@ async fn redis_batch_and_overwrite_accounting() {
     assert_eq!(got.len(), 2);
     assert_eq!(s.total_bytes().await, 8);
     // 覆盖后摘要仍一致可算。
-    assert_eq!(s.sync_ids().await.len(), 2);
+    assert_eq!(s.ids().await.len(), 2);
 }
 
 #[tokio::test]

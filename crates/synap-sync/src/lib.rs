@@ -1,12 +1,11 @@
 //! synap-sync：同步的一轮对账。
 //!
-//! 卷里保存分桶摘要。这里向两边要摘要、算出差集、交换帧。
-//! 不绑定 tokio。盲中继仍然只用 [`SyncIdSet`]，不打开卷。
+//! 两边比较 main 的 `blockset` 树。根相同就已经一致；不同就从上往下要节点，
+//! 只进入本地没有的子树，最后交换缺的帧。不绑定 tokio。
 
 mod exchange;
-mod merkle;
-mod session;
+mod walk;
 
-pub use exchange::{sync_with, SyncEndpoint, SyncReport, VolumeEndpoint};
-pub use merkle::{MerkleDigest, SyncId, SyncIdSet};
-pub use session::{SyncError, SyncSession, WantList};
+pub use exchange::{sync_with, SyncEndpoint, SyncError, SyncReport, VolumeEndpoint};
+pub use synap_core::{open_node, NodeHash, OpenedNode, SyncId};
+pub use walk::{remote_ids, unresolved, MemoryNodes};
