@@ -1,0 +1,1437 @@
+//! Merkle Search Tree：形状只由内容决定（004 §3.4，005 §2）。
+//!
+//! * 键按字节序排列；
+//! * 键的层级只看键自身：`BLAKE3(key)` 的尾零数（不带密钥，中继也能算）。
+//!   尾零数够第 L 层阈值的键是第 L 层的边界，该层节点在它之后结束；
+//!   阈值逐层递增，所以边界嵌套（第 L 层的边界也是更低各层的边界），
+//!   整棵树就是一张按键哈希分层的跳表；
+//! * 节点哈希带不带密钥由调用方选：`blockset` 不带（中继要比较），其余带；
+//! * Sans-IO：节点存取经 [`NodeSource`] / [`NodeSink`]，本 crate 不碰存储。
+//!
+//! 推论（下面的测试逐条锁定）：
+//!
+//! * 同一组条目，无论什么顺序写入、中间删过什么，根都与 [`build`] 相同；
+//! * 改一个非边界键，只重写从叶子到根路径上的节点，每层恰好一个；
+//!   插入/删除层级为 t 的边界键，只在第 0..=t 层多切一刀/与右邻合并一次；
+//! * 删除后再插回，根回到原值（操作都是内容的纯函数）。
+use std::ops::Bound;
+
+/// 内容寻址的树节点哈希。除 `blockset` 树外，用库密钥派生的带密钥哈希计算。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeHash([u8; 32]);
+
+impl NodeHash {
+    /// 从已有的 32 字节还原。
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// 原始 32 字节。
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for NodeHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NodeHash(")?;
+        for byte in &self.0[..4] {
+            write!(f, "{byte:02x}")?;
+        }
+        write!(f, "…)")?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TreeError {
+    /// 引用的节点不在源里。
+    #[error("missing node {0:?}")]
+    Missing(NodeHash),
+    /// 节点字节对不上编码。
+    #[error("bad node: {0}")]
+    BadNode(String),
+}
+
+/// 只读的节点源：读、比较、范围、差异。
+pub trait NodeSource {
+    /// 按哈希取节点编码。
+    fn load(&self, hash: &NodeHash) -> Result<Vec<u8>, TreeError>;
+}
+
+/// 可写的节点池：更新、批量构建。写入是内容寻址的，重复存无害。
+pub trait NodeSink: NodeSource {
+    /// 存入节点编码。
+    fn store(&mut self, hash: &NodeHash, node: Vec<u8>) -> Result<(), TreeError>;
+}
+
+/// 叶子层阈值：尾零数 `>= 7` 的键是叶子边界（平均每叶约 128 条）。
+const LEAF_BITS: u32 = 7;
+
+/// 往上每层阈值再加 6 位（平均扇出约 64）。
+const INNER_BITS: u32 = 6;
+
+/// 键的层级：`BLAKE3(key)` 的尾零数（上限 255）。键的分布再偏，哈希都是均匀的。
+fn key_height(key: &[u8]) -> u32 {
+    let digest = blake3::hash(key);
+    let mut height = 0u32;
+    for byte in digest.as_bytes() {
+        if *byte == 0 {
+            height += 8;
+        } else {
+            height += byte.trailing_zeros();
+            break;
+        }
+    }
+    height.min(255)
+}
+
+/// 该键是不是第 `level` 层的边界（0 是叶子层）：第 `level` 层的节点在边界键
+/// **之后**结束。阈值随层单调递增，所以边界嵌套：第 L 层的边界一定也是
+/// 第 L-1 层的边界。第 42 层起阈值超过 255，再没有边界，根收拢一定终止。
+fn is_boundary(key: &[u8], level: u8) -> bool {
+    key_height(key) >= LEAF_BITS + INNER_BITS * level as u32
+}
+
+/// 节点哈希。`key` 为 `None` 时不带密钥（`blockset` 树，中继可比）；`Some`
+/// 时用库密钥派生的 32 字节做带密钥哈希。
+pub fn hash_node(encoding: &[u8], key: Option<&[u8; 32]>) -> NodeHash {
+    match key {
+        None => NodeHash(blake3::hash(encoding).into()),
+        Some(k) => NodeHash(blake3::keyed_hash(k, encoding).into()),
+    }
+}
+
+enum Node {
+    Leaf { entries: Vec<(Vec<u8>, Vec<u8>)> },
+    Internal { level: u8, children: Vec<(Vec<u8>, NodeHash)> },
+}
+
+impl Node {
+    fn level(&self) -> u8 {
+        match self {
+            Node::Leaf { .. } => 0,
+            Node::Internal { level, .. } => *level,
+        }
+    }
+}
+
+/// `level:u8 | count:u32 BE | 条目…`
+/// 叶子条目 = `klen:u32 BE key vlen:u32 BE value`；
+/// 内节点条目 = `klen:u32 BE first_key child:32`。`level == 0` 即叶子。
+fn encode(node: &Node) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(node.level());
+    let (count, is_leaf) = match node {
+        Node::Leaf { entries } => (entries.len(), true),
+        Node::Internal { children, .. } => (children.len(), false),
+    };
+    out.extend_from_slice(&(count as u32).to_be_bytes());
+    if is_leaf {
+        let Node::Leaf { entries } = node else {
+            unreachable!();
+        };
+        for (key, value) in entries {
+            out.extend_from_slice(&(key.len() as u32).to_be_bytes());
+            out.extend_from_slice(key);
+            out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            out.extend_from_slice(value);
+        }
+    } else {
+        let Node::Internal { children, .. } = node else {
+            unreachable!();
+        };
+        for (first, child) in children {
+            out.extend_from_slice(&(first.len() as u32).to_be_bytes());
+            out.extend_from_slice(first);
+            out.extend_from_slice(child.as_bytes());
+        }
+    }
+    out
+}
+
+fn decode(bytes: &[u8]) -> Result<Node, TreeError> {
+    let bad = |what: &str| TreeError::BadNode(what.to_owned());
+    let (level, mut rest) = bytes.split_first().ok_or_else(|| bad("empty"))?;
+    let level = *level;
+    if rest.len() < 4 {
+        return Err(bad("no count"));
+    }
+    let count = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+    rest = &rest[4..];
+    if level == 0 {
+        let mut entries = Vec::with_capacity(count.min(1 << 20));
+        for _ in 0..count {
+            let (key, value, tail) = split_kv(rest).ok_or_else(|| bad("leaf item"))?;
+            entries.push((key, value));
+            rest = tail;
+        }
+        if !rest.is_empty() {
+            return Err(bad("trailing bytes"));
+        }
+        Ok(Node::Leaf { entries })
+    } else {
+        let mut children = Vec::with_capacity(count.min(1 << 20));
+        for _ in 0..count {
+            let (first, tail) = split_key(rest).ok_or_else(|| bad("child key"))?;
+            if tail.len() < 32 {
+                return Err(bad("child hash"));
+            }
+            let mut raw = [0u8; 32];
+            raw.copy_from_slice(&tail[..32]);
+            children.push((first, NodeHash::from_bytes(raw)));
+            rest = &tail[32..];
+        }
+        if !rest.is_empty() {
+            return Err(bad("trailing bytes"));
+        }
+        Ok(Node::Internal {
+            level,
+            children,
+        })
+    }
+}
+
+fn split_len(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if bytes.len() < 4 + len {
+        return None;
+    }
+    Some((len, &bytes[4..]))
+}
+
+fn split_key(bytes: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    let (len, rest) = split_len(bytes)?;
+    Some((rest[..len].to_vec(), &rest[len..]))
+}
+
+fn split_kv(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, &[u8])> {
+    let (key, rest) = split_key(bytes)?;
+    let (len, rest2) = split_len(rest)?;
+    Some((key, rest2[..len].to_vec(), &rest2[len..]))
+}
+
+fn load_node(source: &impl NodeSource, hash: &NodeHash) -> Result<Node, TreeError> {
+    let bytes = source.load(hash)?;
+    decode(&bytes)
+}
+
+/// 存节点；同哈希已存在就跳过（内容寻址天然去重）。返回是否新写。
+fn store_new(
+    sink: &mut impl NodeSink,
+    node: &Node,
+    key: Option<&[u8; 32]>,
+    stored: &mut usize,
+) -> Result<NodeHash, TreeError> {
+    let encoding = encode(node);
+    let hash = hash_node(&encoding, key);
+    match sink.load(&hash) {
+        Ok(_) => Ok(hash),
+        Err(TreeError::Missing(_)) => {
+            sink.store(&hash, encoding)?;
+            *stored += 1;
+            Ok(hash)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// 更新过程中流动的“一段”：某层的一个节点，连同它的首键和末键。
+///
+/// `last == None` 表示末键没变、也没去读：它仍是规范树里这个节点的末键，
+/// 所以既不会让上层多切一刀，也不需要和右邻合并。只有变过的段才带
+/// `Some(末键)`，由上层据此决定切分与合并。
+///
+/// 新节点先挂在 `Body::Pending`，等被父节点引用（或成为根）才落盘：
+/// 删除时缩短的节点往往马上要和右邻合并，提前存就白写一次。
+struct Piece {
+    first: Vec<u8>,
+    last: Option<Vec<u8>>,
+    body: Body,
+}
+
+enum Body {
+    Stored(NodeHash),
+    Pending(Node),
+}
+
+impl Piece {
+    fn unchanged((first, hash): (Vec<u8>, NodeHash)) -> Self {
+        Piece {
+            first,
+            last: None,
+            body: Body::Stored(hash),
+        }
+    }
+
+    /// 落盘并返回父节点里的孩子条目。
+    fn seal(
+        self,
+        sink: &mut impl NodeSink,
+        hash_key: Option<&[u8; 32]>,
+        stored: &mut usize,
+    ) -> Result<(Vec<u8>, NodeHash), TreeError> {
+        let hash = match self.body {
+            Body::Stored(hash) => hash,
+            Body::Pending(node) => store_new(sink, &node, hash_key, stored)?,
+        };
+        Ok((self.first, hash))
+    }
+
+    /// 取出节点内容：未落盘的直接拿，已落盘的读出来。
+    fn open(self, source: &impl NodeSource) -> Result<Node, TreeError> {
+        match self.body {
+            Body::Stored(hash) => load_node(source, &hash),
+            Body::Pending(node) => Ok(node),
+        }
+    }
+}
+
+/// 叶子段（未落盘）。`entries` 非空。
+fn leaf_piece(entries: Vec<(Vec<u8>, Vec<u8>)>) -> Piece {
+    let first = entries.first().expect("nonempty leaf").0.clone();
+    let last = entries.last().expect("nonempty leaf").0.clone();
+    Piece {
+        first,
+        last: Some(last),
+        body: Body::Pending(Node::Leaf { entries }),
+    }
+}
+
+/// 内节点段（自身未落盘，孩子落盘）：末键沿用最后一个孩子的。`items` 非空。
+fn internal_piece(
+    sink: &mut impl NodeSink,
+    level: u8,
+    mut items: Vec<Piece>,
+    hash_key: Option<&[u8; 32]>,
+    stored: &mut usize,
+) -> Result<Piece, TreeError> {
+    let first = items.first().expect("nonempty internal").first.clone();
+    let last = items.last_mut().expect("nonempty internal").last.take();
+    let children = items
+        .into_iter()
+        .map(|item| item.seal(sink, hash_key, stored))
+        .collect::<Result<_, _>>()?;
+    Ok(Piece {
+        first,
+        last,
+        body: Body::Pending(Node::Internal { level, children }),
+    })
+}
+
+/// 有序条目切成叶子：在每个叶子边界键之后切一刀，末尾总是收口。
+fn cut_leaves(entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut current = Vec::new();
+    let mut iter = entries.into_iter().peekable();
+    while let Some(entry) = iter.next() {
+        let cut = is_boundary(&entry.0, 0);
+        current.push(entry);
+        if cut || iter.peek().is_none() {
+            out.push(leaf_piece(std::mem::take(&mut current)));
+        }
+    }
+    out
+}
+
+/// 第 `level - 1` 层的段切成第 `level` 层的节点：末键是第 `level` 层边界的段
+/// 之后切一刀，末尾总是收口。末键未知（`None`）的段按规范树不切。
+fn cut_pieces(
+    sink: &mut impl NodeSink,
+    items: Vec<Piece>,
+    level: u8,
+    hash_key: Option<&[u8; 32]>,
+    stored: &mut usize,
+) -> Result<Vec<Piece>, TreeError> {
+    debug_assert!(level >= 1);
+    let mut out = Vec::new();
+    let mut current = Vec::new();
+    let mut iter = items.into_iter().peekable();
+    while let Some(item) = iter.next() {
+        let cut = item.last.as_deref().is_some_and(|key| is_boundary(key, level));
+        current.push(item);
+        if cut || iter.peek().is_none() {
+            out.push(internal_piece(sink, level, std::mem::take(&mut current), hash_key, stored)?);
+        }
+    }
+    Ok(out)
+}
+
+/// 段收成根：单孩子内节点一路塌缩（规范的根是第一个只剩一个节点的层），
+/// 塌掉的外壳不落盘。
+fn seal_root(
+    sink: &mut impl NodeSink,
+    top: Piece,
+    hash_key: Option<&[u8; 32]>,
+    stored: &mut usize,
+) -> Result<NodeHash, TreeError> {
+    let mut hash = match top.body {
+        Body::Pending(Node::Internal { mut children, .. }) if children.len() == 1 => {
+            children.pop().expect("one").1
+        }
+        body => {
+            Piece {
+                first: top.first,
+                last: None,
+                body,
+            }
+            .seal(sink, hash_key, stored)?
+            .1
+        }
+    };
+    loop {
+        match load_node(sink, &hash)? {
+            Node::Internal { children, .. } if children.len() == 1 => {
+                hash = children.into_iter().next().expect("one").1;
+            }
+            _ => return Ok(hash),
+        }
+    }
+}
+
+/// 点查。`root` 为 `None` 即空树。
+pub fn get(
+    source: &impl NodeSource,
+    root: Option<NodeHash>,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, TreeError> {
+    let mut hash = match root {
+        None => return Ok(None),
+        Some(hash) => hash,
+    };
+    loop {
+        match load_node(source, &hash)? {
+            Node::Leaf { entries } => {
+                return Ok(entries
+                    .iter()
+                    .find(|(k, _)| k.as_slice() == key)
+                    .map(|(_, v)| v.clone()));
+            }
+            Node::Internal { children, .. } => {
+                hash = descend(&children, key)?;
+            }
+        }
+    }
+}
+
+/// 范围扫描。`to` 为 `Unbounded` 即扫到头；`reverse` 时按降序返回。
+/// `limit == 0` 即空。子树区间与查询区间无交集即整棵跳过。
+pub fn range(
+    source: &impl NodeSource,
+    root: Option<NodeHash>,
+    from: Bound<&[u8]>,
+    to: Bound<&[u8]>,
+    reverse: bool,
+    limit: usize,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, TreeError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if let Some(hash) = root {
+        walk_range(source, &hash, &from, &to, &mut out, limit, reverse)?;
+    }
+    Ok(out)
+}
+
+fn in_range(key: &[u8], from: &Bound<&[u8]>, to: &Bound<&[u8]>) -> bool {
+    let low = match from {
+        Bound::Unbounded => true,
+        Bound::Included(start) => key >= *start,
+        Bound::Excluded(start) => key > *start,
+    };
+    let high = match to {
+        Bound::Unbounded => true,
+        Bound::Included(end) => key <= *end,
+        Bound::Excluded(end) => key < *end,
+    };
+    low && high
+}
+
+/// 子树区间 `[first, next_first)`（末孩子到 `+inf`）整体落在 `from` 之下即跳过。
+fn child_below_from(next_first: Option<&[u8]>, from: &Bound<&[u8]>) -> bool {
+    match (next_first, from) {
+        (Some(next), Bound::Included(start) | Bound::Excluded(start)) => next <= *start,
+        _ => false,
+    }
+}
+
+/// 子树整体落在 `to` 之上即跳过（降序时后面的更小，可直接停）。
+fn child_above_to(first: &[u8], to: &Bound<&[u8]>) -> bool {
+    match to {
+        Bound::Unbounded => false,
+        Bound::Included(end) => first > *end,
+        Bound::Excluded(end) => first >= *end,
+    }
+}
+
+fn walk_range(
+    source: &impl NodeSource,
+    hash: &NodeHash,
+    from: &Bound<&[u8]>,
+    to: &Bound<&[u8]>,
+    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    limit: usize,
+    reverse: bool,
+) -> Result<(), TreeError> {
+    if out.len() >= limit {
+        return Ok(());
+    }
+    match load_node(source, hash)? {
+        Node::Leaf { entries } => {
+            if reverse {
+                for (key, value) in entries.iter().rev() {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    if in_range(key, from, to) {
+                        out.push((key.clone(), value.clone()));
+                    }
+                }
+            } else {
+                for (key, value) in &entries {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    if in_range(key, from, to) {
+                        out.push((key.clone(), value.clone()));
+                    }
+                }
+            }
+        }
+        Node::Internal { children, .. } => {
+            if reverse {
+                for (index, (first, child)) in children.iter().enumerate().rev() {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let next_first = children.get(index + 1).map(|(k, _)| k.as_slice());
+                    if child_above_to(first, to) {
+                        continue;
+                    }
+                    if child_below_from(next_first, from) {
+                        break;
+                    }
+                    walk_range(source, child, from, to, out, limit, reverse)?;
+                }
+            } else {
+                for (index, (first, child)) in children.iter().enumerate() {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let next_first = children.get(index + 1).map(|(k, _)| k.as_slice());
+                    if child_below_from(next_first, from) {
+                        continue;
+                    }
+                    if child_above_to(first, to) {
+                        break;
+                    }
+                    walk_range(source, child, from, to, out, limit, reverse)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 有序的变化流：按 key 升序。`before`/`after` 为 `None` 即新增/删除。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub key: Vec<u8>,
+    pub before: Option<Vec<u8>>,
+    pub after: Option<Vec<u8>>,
+}
+
+/// 比较两棵树。两边各是一条按键升序、惰性展开的游标；两边游标头是同一个
+/// 节点哈希时整棵跳过（规范树里同哈希即同内容、同区间），否则展开起点更靠前
+/// 的那边（同起点就展开层数更高的，同层两边都展开），直到落到条目上逐条归并。
+pub fn diff(
+    source: &impl NodeSource,
+    before: Option<NodeHash>,
+    after: Option<NodeHash>,
+) -> Result<Vec<Change>, TreeError> {
+    let mut left = Cursor::new(source, before)?;
+    let mut right = Cursor::new(source, after)?;
+    let mut out = Vec::new();
+    loop {
+        match (left.peek(), right.peek()) {
+            (None, None) => return Ok(out),
+            (Some(_), None) => {
+                let (key, value) = left.next_entry(source)?;
+                out.push(Change {
+                    key,
+                    before: Some(value),
+                    after: None,
+                });
+            }
+            (None, Some(_)) => {
+                let (key, value) = right.next_entry(source)?;
+                out.push(Change {
+                    key,
+                    before: None,
+                    after: Some(value),
+                });
+            }
+            (Some(a), Some(b)) => match (a, b) {
+                (Item::Node { hash: ha, .. }, Item::Node { hash: hb, .. }) if ha == hb => {
+                    left.stack.pop();
+                    right.stack.pop();
+                }
+                (Item::Entry(ka, _), Item::Entry(kb, _)) => match ka.cmp(kb) {
+                    std::cmp::Ordering::Less => {
+                        let (key, value) = left.next_entry(source)?;
+                        out.push(Change {
+                            key,
+                            before: Some(value),
+                            after: None,
+                        });
+                    }
+                    std::cmp::Ordering::Greater => {
+                        let (key, value) = right.next_entry(source)?;
+                        out.push(Change {
+                            key,
+                            before: None,
+                            after: Some(value),
+                        });
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let (key, old) = left.next_entry(source)?;
+                        let (_, new) = right.next_entry(source)?;
+                        if old != new {
+                            out.push(Change {
+                                key,
+                                before: Some(old),
+                                after: Some(new),
+                            });
+                        }
+                    }
+                },
+                // 一边是条目、且严格领先另一边的节点首键：对端剩下的键都不小于
+                // 那个首键，这个键在对端一定不存在，直接按单边变化输出。
+                // （条目展不开，不先处理就会原地空转。）
+                (Item::Entry(ka, _), b) if ka.as_slice() < b.first() => {
+                    let (key, value) = left.next_entry(source)?;
+                    out.push(Change {
+                        key,
+                        before: Some(value),
+                        after: None,
+                    });
+                }
+                (a, Item::Entry(kb, _)) if kb.as_slice() < a.first() => {
+                    let (key, value) = right.next_entry(source)?;
+                    out.push(Change {
+                        key,
+                        before: None,
+                        after: Some(value),
+                    });
+                }
+                // 剩下的情况里，要展开的一边一定是节点：首键更小，或首键相同但
+                // 层数不低于对端（条目算 -1 层，不会被选中展开），游标必前进。
+                _ => {
+                    let (fa, la) = (a.first(), a.level());
+                    let (fb, lb) = (b.first(), b.level());
+                    let expand_left = fa < fb || (fa == fb && la >= lb);
+                    let expand_right = fb < fa || (fa == fb && lb >= la);
+                    if expand_left {
+                        left.expand(source)?;
+                    }
+                    if expand_right {
+                        right.expand(source)?;
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// 游标里待处理的一项：还没展开的子树，或已经落到的条目。
+enum Item {
+    Node {
+        level: u8,
+        first: Vec<u8>,
+        hash: NodeHash,
+    },
+    Entry(Vec<u8>, Vec<u8>),
+}
+
+impl Item {
+    fn first(&self) -> &[u8] {
+        match self {
+            Item::Node { first, .. } => first,
+            Item::Entry(key, _) => key,
+        }
+    }
+
+    /// 条目算 -1 层，用 `i16` 免得和叶子（0 层）混淆。
+    fn level(&self) -> i16 {
+        match self {
+            Item::Node { level, .. } => *level as i16,
+            Item::Entry(..) => -1,
+        }
+    }
+}
+
+/// 升序游标：栈顶是下一项。
+struct Cursor {
+    stack: Vec<Item>,
+}
+
+impl Cursor {
+    fn new(source: &impl NodeSource, root: Option<NodeHash>) -> Result<Self, TreeError> {
+        let mut stack = Vec::new();
+        if let Some(hash) = root {
+            let node = load_node(source, &hash)?;
+            stack.push(Item::Node {
+                level: node.level(),
+                first: node_first(&node),
+                hash,
+            });
+        }
+        Ok(Cursor { stack })
+    }
+
+    fn peek(&self) -> Option<&Item> {
+        self.stack.last()
+    }
+
+    /// 栈顶若是子树，换成它的孩子（或条目）。
+    fn expand(&mut self, source: &impl NodeSource) -> Result<(), TreeError> {
+        let Some(Item::Node { hash, .. }) = self.stack.last() else {
+            return Ok(());
+        };
+        let hash = *hash;
+        self.stack.pop();
+        match load_node(source, &hash)? {
+            Node::Leaf { entries } => {
+                self.stack
+                    .extend(entries.into_iter().rev().map(|(k, v)| Item::Entry(k, v)));
+            }
+            Node::Internal { level, children } => {
+                self.stack.extend(children.into_iter().rev().map(|(first, hash)| Item::Node {
+                    level: level - 1,
+                    first,
+                    hash,
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    /// 展开到条目并取出它。调用前栈非空。
+    fn next_entry(&mut self, source: &impl NodeSource) -> Result<(Vec<u8>, Vec<u8>), TreeError> {
+        loop {
+            match self.stack.pop() {
+                Some(Item::Entry(key, value)) => return Ok((key, value)),
+                Some(node) => {
+                    self.stack.push(node);
+                    self.expand(source)?;
+                }
+                None => return Err(TreeError::BadNode("cursor exhausted".to_owned())),
+            }
+        }
+    }
+}
+
+fn node_first(node: &Node) -> Vec<u8> {
+    match node {
+        Node::Leaf { entries } => entries.first().map(|(k, _)| k.clone()).unwrap_or_default(),
+        Node::Internal { children, .. } => {
+            children.first().map(|(k, _)| k.clone()).unwrap_or_default()
+        }
+    }
+}
+
+/// 插入。`stored` 是本轮新写的节点数（内容寻址，去重后只计新的）。
+pub fn insert(
+    sink: &mut impl NodeSink,
+    root: Option<NodeHash>,
+    key: Vec<u8>,
+    value: Vec<u8>,
+    hash_key: Option<&[u8; 32]>,
+) -> Result<InsertReport, TreeError> {
+    let mut stored = 0;
+    let (new_root, old) = apply(sink, root, &key, Op::Put(value), hash_key, &mut stored)?;
+    Ok(InsertReport {
+        root: new_root,
+        stored,
+        levels: levels(sink, &new_root)?,
+        old,
+    })
+}
+
+/// 删除。不存在即空操作（`stored == 0`，根不变）。
+pub fn remove(
+    sink: &mut impl NodeSink,
+    root: Option<NodeHash>,
+    key: &[u8],
+    hash_key: Option<&[u8; 32]>,
+) -> Result<RemoveReport, TreeError> {
+    let mut stored = 0;
+    let (new_root, old) = apply(sink, root, key, Op::Delete, hash_key, &mut stored)?;
+    Ok(RemoveReport {
+        root: new_root,
+        stored,
+        levels: levels(sink, &new_root)?,
+        old,
+    })
+}
+
+pub struct InsertReport {
+    pub root: Option<NodeHash>,
+    /// 本轮新写的节点数。
+    pub stored: usize,
+    /// 新根的层数（空树为 0）。
+    pub levels: usize,
+    /// 被覆盖的旧值。
+    pub old: Option<Vec<u8>>,
+}
+
+pub struct RemoveReport {
+    pub root: Option<NodeHash>,
+    pub stored: usize,
+    pub levels: usize,
+    pub old: Option<Vec<u8>>,
+}
+
+enum Op {
+    Put(Vec<u8>),
+    Delete,
+}
+
+/// 对整棵树做一次更新，返回新根与旧值。
+///
+/// 规范树是条目集合的纯函数：第 L 层的节点恰好在第 L 层边界键之后结束
+/// （或在全局末尾结束），根是第一个只剩一个节点的层。更新只沿编辑路径
+/// 重建，结果与 [`build`] 逐字节一致：
+///
+/// * 插入层级为 t 的键，只在第 0..=t 层多出一个边界，各切一刀；
+/// * 删除层级为 t 的键，只在第 0..=t 层少一个边界，各与右邻合并一次；
+/// * 根：多段就往上收拢，单孩子内节点一路塌缩。
+fn apply(
+    sink: &mut impl NodeSink,
+    root: Option<NodeHash>,
+    key: &[u8],
+    op: Op,
+    hash_key: Option<&[u8; 32]>,
+    stored: &mut usize,
+) -> Result<(Option<NodeHash>, Option<Vec<u8>>), TreeError> {
+    let mut level = root_level(sink, &root)?;
+    let (pieces, old) = update(sink, root, key, op, hash_key, stored)?;
+    let Some(mut pieces) = pieces else {
+        return Ok((root, old));
+    };
+    // 根层的段之间本身就切在根层边界上；往上逐层按更高的边界收拢。
+    while pieces.len() > 1 {
+        level = level
+            .checked_add(1)
+            .ok_or_else(|| TreeError::BadNode("tree too deep".to_owned()))?;
+        pieces = cut_pieces(sink, pieces, level, hash_key, stored)?;
+    }
+    match pieces.pop() {
+        None => Ok((None, old)),
+        // 删除可能让根只剩一个孩子，`seal_root` 负责塌缩。
+        Some(top) => Ok((Some(seal_root(sink, top, hash_key, stored)?), old)),
+    }
+}
+
+/// 更新某棵子树，返回替换它的同层段（插入可能多段，删空则为空）与旧值。
+/// `None` 表示毫无变化。
+fn update(
+    sink: &mut impl NodeSink,
+    hash: Option<NodeHash>,
+    key: &[u8],
+    op: Op,
+    hash_key: Option<&[u8; 32]>,
+    stored: &mut usize,
+) -> Result<(Option<Vec<Piece>>, Option<Vec<u8>>), TreeError> {
+    let node = match hash {
+        None => Node::Leaf {
+            entries: Vec::new(),
+        },
+        Some(hash) => load_node(sink, &hash)?,
+    };
+    match node {
+        Node::Leaf { mut entries } => {
+            let position = entries.binary_search_by(|(k, _)| k.as_slice().cmp(key));
+            let old = match (op, position) {
+                (Op::Put(value), Ok(index)) => {
+                    if entries[index].1 == value {
+                        // 值没变：什么都不写。
+                        return Ok((None, Some(value)));
+                    }
+                    Some(std::mem::replace(&mut entries[index].1, value))
+                }
+                (Op::Put(value), Err(index)) => {
+                    entries.insert(index, (key.to_vec(), value));
+                    None
+                }
+                (Op::Delete, Ok(index)) => Some(entries.remove(index).1),
+                (Op::Delete, Err(_)) => return Ok((None, None)),
+            };
+            Ok((Some(cut_leaves(entries)), old))
+        }
+        Node::Internal { level, children } => {
+            if children.is_empty() {
+                return Err(TreeError::BadNode("empty internal node".to_owned()));
+            }
+            let mut target = match children.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
+                Ok(index) => index,
+                Err(0) => 0,
+                Err(index) => index - 1,
+            };
+            // 节点在末键处结束，所以落在两个孩子缝隙里的新键属于右边那个
+            // （成为它的新首键）。已有的键一定不超过所在孩子的最大键。
+            if matches!(op, Op::Put(_)) && target + 1 < children.len() {
+                if let Some(max) = subtree_max(sink, &children[target].1)? {
+                    if key > max.as_slice() {
+                        target += 1;
+                    }
+                }
+            }
+            let was_final = target + 1 == children.len();
+            let (replacement, old) =
+                update(sink, Some(children[target].1), key, op, hash_key, stored)?;
+            let Some(replacement) = replacement else {
+                return Ok((None, old));
+            };
+            let removed = replacement.is_empty();
+            let mut items: Vec<Piece> = Vec::with_capacity(children.len() + replacement.len());
+            let mut rest = children.into_iter();
+            items.extend(rest.by_ref().take(target).map(Piece::unchanged));
+            rest.next();
+            items.extend(replacement);
+            items.extend(rest.map(Piece::unchanged));
+            if items.is_empty() {
+                return Ok((Some(Vec::new()), old));
+            }
+            // 末孩子被删空：本节点的末键换成了前一个孩子的末键，要读出来，
+            // 上层据此判断本节点是否还以边界收口。
+            if removed && was_final {
+                let tail = items.last_mut().expect("nonempty");
+                if let Body::Stored(hash) = &tail.body {
+                    tail.last = subtree_max(sink, hash)?;
+                }
+            }
+            // 非末尾的孩子必须以本层孩子的边界收口；删掉了边界键的段
+            // 与右邻合并（右邻一定没变过，合并后末键沿用它的）。
+            let child_level = level - 1;
+            let mut index = 0;
+            while index + 1 < items.len() {
+                let open = items[index]
+                    .last
+                    .as_deref()
+                    .is_some_and(|last| !is_boundary(last, child_level));
+                if open {
+                    let right = items.remove(index + 1);
+                    let left = items.remove(index);
+                    let merged = merge(sink, left, right, child_level, hash_key, stored)?;
+                    items.insert(index, merged);
+                } else {
+                    index += 1;
+                }
+            }
+            Ok((Some(cut_pieces(sink, items, level, hash_key, stored)?), old))
+        }
+    }
+}
+
+/// 合并同在第 `level` 层、相邻的两个节点：`left` 的末键不再是本层边界
+/// （删掉了），两者之间没有切点，合成一个节点。`left` 的末孩子若也失去了
+/// 下一层的边界，就递归合并它和 `right` 的首孩子。每层只写一个新节点。
+fn merge(
+    sink: &mut impl NodeSink,
+    mut left: Piece,
+    right: Piece,
+    level: u8,
+    hash_key: Option<&[u8; 32]>,
+    stored: &mut usize,
+) -> Result<Piece, TreeError> {
+    let left_last = left
+        .last
+        .take()
+        .ok_or_else(|| TreeError::BadNode("merge without left end".to_owned()))?;
+    let right_last = right.last.clone();
+    match (left.open(sink)?, right.open(sink)?) {
+        (Node::Leaf { mut entries }, Node::Leaf { entries: tail }) => {
+            entries.extend(tail);
+            Ok(leaf_piece(entries))
+        }
+        (
+            Node::Internal { children: lc, .. },
+            Node::Internal { children: rc, .. },
+        ) if level >= 1 && !lc.is_empty() && !rc.is_empty() => {
+            let mut items: Vec<Piece> = lc.into_iter().map(Piece::unchanged).collect();
+            let mut tail = rc.into_iter().map(Piece::unchanged);
+            if is_boundary(&left_last, level - 1) {
+                items.extend(tail);
+            } else {
+                let mut inner_left = items.pop().expect("nonempty");
+                inner_left.last = Some(left_last);
+                let inner_right = tail.next().expect("nonempty");
+                items.push(merge(sink, inner_left, inner_right, level - 1, hash_key, stored)?);
+                items.extend(tail);
+            }
+            // 末键沿用 right 的：right 没变过，规范树里它就以该键收口。
+            items.last_mut().expect("nonempty").last = right_last;
+            internal_piece(sink, level, items, hash_key, stored)
+        }
+        _ => Err(TreeError::BadNode("merge across levels".to_owned())),
+    }
+}
+
+fn root_level(sink: &impl NodeSink, root: &Option<NodeHash>) -> Result<u8, TreeError> {
+    match root {
+        None => Ok(0),
+        Some(hash) => Ok(load_node(sink, hash)?.level()),
+    }
+}
+
+/// 批量构建：导入和重建时用。先排序，再自底向上切分，与逐条插入结果一致。
+/// 去重留首个（排序稳定，确定）。
+pub fn build(
+    sink: &mut impl NodeSink,
+    mut entries: Vec<(Vec<u8>, Vec<u8>)>,
+    hash_key: Option<&[u8; 32]>,
+) -> Result<Option<NodeHash>, TreeError> {
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|later, earlier| later.0 == earlier.0);
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut stored = 0;
+    let mut pieces = cut_leaves(entries);
+    let mut level: u8 = 0;
+    while pieces.len() > 1 {
+        level = level
+            .checked_add(1)
+            .ok_or_else(|| TreeError::BadNode("tree too deep".to_owned()))?;
+        pieces = cut_pieces(sink, pieces, level, hash_key, &mut stored)?;
+    }
+    pieces
+        .pop()
+        .map(|top| seal_root(sink, top, hash_key, &mut stored))
+        .transpose()
+}
+
+fn levels(sink: &impl NodeSink, root: &Option<NodeHash>) -> Result<usize, TreeError> {
+    match root {
+        None => Ok(0),
+        Some(hash) => Ok(load_node(sink, hash)?.level() as usize + 1),
+    }
+}
+
+fn descend(children: &[(Vec<u8>, NodeHash)], key: &[u8]) -> Result<NodeHash, TreeError> {
+    let index = match children.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
+        Ok(index) => index,
+        Err(0) => 0,
+        Err(index) => index - 1,
+    };
+    children
+        .get(index)
+        .map(|(_, hash)| *hash)
+        .ok_or_else(|| TreeError::BadNode("empty internal node".to_owned()))
+}
+
+/// 子树的最大键（最右叶子的末条目）。
+fn subtree_max(source: &impl NodeSource, hash: &NodeHash) -> Result<Option<Vec<u8>>, TreeError> {
+    let mut hash = *hash;
+    loop {
+        match load_node(source, &hash)? {
+            Node::Leaf { entries } => return Ok(entries.last().map(|(key, _)| key.clone())),
+            Node::Internal { children, .. } => {
+                let (_, child) = children.last().ok_or_else(|| {
+                    TreeError::BadNode("empty internal node".to_owned())
+                })?;
+                hash = *child;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    /// 按内容寻址的内存池。
+    #[derive(Default)]
+    struct MemStore {
+        map: BTreeMap<NodeHash, Vec<u8>>,
+    }
+
+    impl NodeSource for MemStore {
+        fn load(&self, hash: &NodeHash) -> Result<Vec<u8>, TreeError> {
+            self.map.get(hash).cloned().ok_or(TreeError::Missing(*hash))
+        }
+    }
+
+    impl NodeSink for MemStore {
+        fn store(&mut self, hash: &NodeHash, node: Vec<u8>) -> Result<(), TreeError> {
+            self.map.insert(*hash, node);
+            Ok(())
+        }
+    }
+
+    /// 确定性 PRNG（xorshift64*），固定种子：属性测试可复现，不添新依赖。
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                out.extend_from_slice(&self.next().to_be_bytes());
+            }
+            out.truncate(len);
+            out
+        }
+    }
+
+    fn sample_entries(rng: &mut Rng, count: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut entries = BTreeMap::new();
+        while entries.len() < count {
+            let key_len = 8 + (rng.next() % 24) as usize;
+            let key = rng.bytes(key_len);
+            let value_len = (rng.next() % 200) as usize;
+            let value = rng.bytes(value_len);
+            entries.insert(key, value);
+        }
+        entries.into_iter().collect()
+    }
+
+    fn shuffle<T>(rng: &mut Rng, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = (rng.next() as usize) % (i + 1);
+            items.swap(i, j);
+        }
+    }
+
+    fn insert_all(
+        store: &mut MemStore,
+        root: Option<NodeHash>,
+        entries: &[(Vec<u8>, Vec<u8>)],
+    ) -> Option<NodeHash> {
+        let mut root = root;
+        for (key, value) in entries {
+            let report = insert(store, root, key.clone(), value.clone(), None).unwrap();
+            root = report.root;
+        }
+        root
+    }
+
+    #[test]
+    fn order_does_not_change_root() {
+        for seed in [11u64, 22, 33] {
+            let mut rng = Rng(seed);
+            let mut entries = sample_entries(&mut rng, 300);
+            let mut store = MemStore::default();
+            let root1 = insert_all(&mut store, None, &entries);
+            shuffle(&mut rng, &mut entries);
+            let mut store2 = MemStore::default();
+            let root2 = insert_all(&mut store2, None, &entries);
+            assert_eq!(root1, root2, "seed {seed}");
+            // 批量构建与逐条插入一致。
+            let mut store3 = MemStore::default();
+            let root3 = build(&mut store3, entries, None).unwrap();
+            assert_eq!(root1, root3, "build seed {seed}");
+        }
+    }
+
+    fn build_of(model: &BTreeMap<Vec<u8>, Vec<u8>>) -> Option<NodeHash> {
+        let mut store = MemStore::default();
+        build(&mut store, model.clone().into_iter().collect(), None).unwrap()
+    }
+
+    /// 每一步都与同内容的批量构建对比：插入、改值、删除随机交错。
+    #[test]
+    fn every_step_matches_build() {
+        for seed in [11u64, 22, 33] {
+            let mut rng = Rng(seed);
+            let pool = sample_entries(&mut rng, 400);
+            let mut model = BTreeMap::new();
+            let mut store = MemStore::default();
+            let mut root = None;
+            for step in 0..1200 {
+                let (key, value) = &pool[(rng.next() as usize) % pool.len()];
+                if rng.next() % 3 == 0 {
+                    let report = remove(&mut store, root, key, None).unwrap();
+                    assert_eq!(report.old, model.remove(key));
+                    root = report.root;
+                } else {
+                    let mut value = value.clone();
+                    value.push((step % 7) as u8);
+                    let report = insert(&mut store, root, key.clone(), value.clone(), None).unwrap();
+                    assert_eq!(report.old, model.insert(key.clone(), value));
+                    root = report.root;
+                }
+                assert_eq!(root, build_of(&model), "seed {seed} step {step}");
+            }
+        }
+    }
+
+    /// 深树（三层以上）：删掉每个高层级的边界键都与构建一致，插回根复原。
+    /// 这条覆盖跨父节点的多层合并与根塌缩。
+    #[test]
+    fn boundary_keys_merge_across_levels() {
+        let mut rng = Rng(4242);
+        let entries = sample_entries(&mut rng, 20_000);
+        let mut store = MemStore::default();
+        let root = build(&mut store, entries.clone(), None).unwrap();
+        assert!(levels(&store, &root).unwrap() >= 3);
+        let model: BTreeMap<Vec<u8>, Vec<u8>> = entries.iter().cloned().collect();
+        let mut boundary: Vec<(Vec<u8>, Vec<u8>)> = entries
+            .iter()
+            .filter(|(key, _)| is_boundary(key, 0))
+            .cloned()
+            .collect();
+        // 层级最高的先测，再加上全局首尾键。
+        boundary.sort_by_key(|(key, _)| std::cmp::Reverse(key_height(key)));
+        boundary.truncate(12);
+        for (key, value) in [model.iter().next(), model.iter().next_back()].into_iter().flatten() {
+            boundary.push((key.clone(), value.clone()));
+        }
+        for (key, value) in &boundary {
+            let removed = remove(&mut store, root, key, None).unwrap();
+            let mut without = model.clone();
+            without.remove(key);
+            assert_eq!(removed.root, build_of(&without), "remove h={}", key_height(key));
+            let back = insert(&mut store, removed.root, key.clone(), value.clone(), None).unwrap();
+            assert_eq!(back.root, root, "reinsert h={}", key_height(key));
+        }
+    }
+
+    /// 乱序插满，再乱序删掉一半：一路与构建一致。
+    #[test]
+    fn shuffled_inserts_then_deletes_match_build() {
+        let mut rng = Rng(808);
+        let mut entries = sample_entries(&mut rng, 3000);
+        shuffle(&mut rng, &mut entries);
+        let mut store = MemStore::default();
+        let root = insert_all(&mut store, None, &entries);
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = entries.iter().cloned().collect();
+        assert_eq!(root, build_of(&model));
+        shuffle(&mut rng, &mut entries);
+        let mut root = root;
+        for (step, (key, _)) in entries.iter().take(1500).enumerate() {
+            let before = levels(&store, &root).unwrap();
+            let report = remove(&mut store, root, key, None).unwrap();
+            // 每层至多写一个新节点（合并或重写）。
+            assert!(report.stored <= before, "step {step} wrote {}", report.stored);
+            model.remove(key);
+            root = report.root;
+            if step % 100 == 0 {
+                assert_eq!(root, build_of(&model), "step {step}");
+            }
+        }
+        assert_eq!(root, build_of(&model));
+    }
+
+    #[test]
+    fn diff_matches_brute_force() {
+        let mut rng = Rng(77);
+        for _ in 0..10 {
+            let base = sample_entries(&mut rng, 200);
+            let mut store = MemStore::default();
+            let root_a = insert_all(&mut store, None, &base);
+            let mut model: BTreeMap<Vec<u8>, Vec<u8>> = base.into_iter().collect();
+            // 随机改一批：改值、删键、加键。
+            for _ in 0..30 {
+                let key_len = 8 + (rng.next() % 24) as usize;
+                let key = rng.bytes(key_len);
+                match rng.next() % 3 {
+                    0 => {
+                        let value_len = (rng.next() % 100) as usize;
+                        let value = rng.bytes(value_len);
+                        model.insert(key, value);
+                    }
+                    1 => {
+                        model.remove(&key);
+                    }
+                    _ => {
+                        if let Some(first) = model.keys().next().cloned() {
+                            model.insert(first, rng.bytes(50));
+                        }
+                    }
+                }
+            }
+            let wanted: Vec<(Vec<u8>, Vec<u8>)> = model.clone().into_iter().collect();
+            let root_b = insert_all(&mut store, root_a, &wanted);
+            // 期望：逐条比较。
+            let before: BTreeMap<Vec<u8>, Vec<u8>> = dump_all(&store, root_a);
+            let mut expected = Vec::new();
+            for (key, value) in &before {
+                match model.get(key) {
+                    None => expected.push(Change {
+                        key: key.clone(),
+                        before: Some(value.clone()),
+                        after: None,
+                    }),
+                    Some(new) if new != value => expected.push(Change {
+                        key: key.clone(),
+                        before: Some(value.clone()),
+                        after: Some(new.clone()),
+                    }),
+                    _ => {}
+                }
+            }
+            for (key, value) in &model {
+                if !before.contains_key(key) {
+                    expected.push(Change {
+                        key: key.clone(),
+                        before: None,
+                        after: Some(value.clone()),
+                    });
+                }
+            }
+            expected.sort_by(|a, b| a.key.cmp(&b.key));
+            let mut got = diff(&store, root_a, root_b).unwrap();
+            got.sort_by(|a, b| a.key.cmp(&b.key));
+            assert_eq!(got, expected);
+        }
+    }
+
+    fn dump_all(store: &MemStore, root: Option<NodeHash>) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        range(
+            store,
+            root,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            false,
+            usize::MAX,
+        )
+        .unwrap()
+        .into_iter()
+        .collect()
+    }
+
+    #[test]
+    fn delete_then_insert_restores_root() {
+        let mut rng = Rng(99);
+        let entries = sample_entries(&mut rng, 300);
+        let mut store = MemStore::default();
+        let root = insert_all(&mut store, None, &entries);
+        for (key, value) in entries.iter().take(20) {
+            let removed = remove(&mut store, root, key, None).unwrap();
+            assert_eq!(removed.old.as_deref(), Some(value.as_slice()));
+            let restored = insert(
+                &mut store,
+                removed.root,
+                key.clone(),
+                value.clone(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(restored.root, root, "key {key:?}");
+        }
+    }
+
+    /// 不是任何层边界的键（边界嵌套，叶子层不是就哪层都不是）。
+    fn plain_key(rng: &mut Rng) -> Vec<u8> {
+        loop {
+            let key = rng.bytes(16);
+            if !is_boundary(&key, 0) {
+                return key;
+            }
+        }
+    }
+
+    #[test]
+    fn single_change_writes_at_most_depth_nodes() {
+        let mut rng = Rng(1234);
+        let entries = sample_entries(&mut rng, 2000);
+        let mut store = MemStore::default();
+        let root = insert_all(&mut store, None, &entries);
+        let depth = levels(&store, &root).unwrap();
+        assert!(depth >= 2, "depth {depth}");
+        for _ in 0..20 {
+            let key = plain_key(&mut rng);
+            let before = store.map.len();
+            let report = insert(&mut store, root, key.clone(), b"v".to_vec(), None).unwrap();
+            let fresh = store.map.len() - before;
+            assert_eq!(report.stored, fresh);
+            assert_eq!(report.stored, depth, "plain insert wrote {}", report.stored);
+            assert_eq!(report.levels, depth);
+            // 删回去：根回到原值，路径上的节点全是旧的，内容寻址一个都不新写。
+            let back = remove(&mut store, report.root, &key, None).unwrap();
+            assert_eq!(back.stored, 0, "plain delete wrote {}", back.stored);
+            assert_eq!(back.root, root);
+            assert_eq!(back.old.as_deref(), Some(b"v".as_slice()));
+        }
+    }
+
+    #[test]
+    fn node_encoding_is_stable() {
+        let node = Node::Leaf {
+            entries: vec![(b"k".to_vec(), b"v".to_vec())],
+        };
+        let bytes = encode(&node);
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(encode(&decoded), bytes);
+        assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(decode(b"").is_err());
+    }
+
+    #[test]
+    fn get_and_range_match_model() {
+        let mut rng = Rng(555);
+        let entries = sample_entries(&mut rng, 300);
+        let mut store = MemStore::default();
+        let root = insert_all(&mut store, None, &entries);
+        let model: BTreeMap<Vec<u8>, Vec<u8>> = entries.into_iter().collect();
+        for (key, value) in model.iter().take(30) {
+            assert_eq!(get(&store, root, key).unwrap().as_deref(), Some(value.as_slice()));
+        }
+        assert_eq!(get(&store, root, b"missing").unwrap(), None);
+        let all = range(&store, root, Bound::Unbounded, Bound::Unbounded, false, usize::MAX).unwrap();
+        let expected: Vec<(Vec<u8>, Vec<u8>)> = model.clone().into_iter().collect();
+        assert_eq!(all, expected);
+        // 有界 + 降序。
+        let from = model.keys().nth(50).unwrap().clone();
+        let to = model.keys().nth(100).unwrap().clone();
+        let window: Vec<(Vec<u8>, Vec<u8>)> = model
+            .range(from.clone()..=to.clone())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let got = range(
+            &store,
+            root,
+            Bound::Included(from.as_slice()),
+            Bound::Included(to.as_slice()),
+            false,
+            usize::MAX,
+        )
+        .unwrap();
+        assert_eq!(got, window);
+        let mut window_desc = window.clone();
+        window_desc.reverse();
+        let got_desc = range(
+            &store,
+            root,
+            Bound::Included(from.as_slice()),
+            Bound::Included(to.as_slice()),
+            true,
+            usize::MAX,
+        )
+        .unwrap();
+        assert_eq!(got_desc, window_desc);
+        // limit 生效（正反都只取前 N 个）。
+        let got_lim = range(&store, root, Bound::Unbounded, Bound::Unbounded, false, 7).unwrap();
+        assert_eq!(got_lim, expected[..7]);
+        let got_lim_desc = range(&store, root, Bound::Unbounded, Bound::Unbounded, true, 7).unwrap();
+        let mut tail = expected[expected.len() - 7..].to_vec();
+        tail.reverse();
+        assert_eq!(got_lim_desc, tail);
+    }
+}
