@@ -1,8 +1,8 @@
 # evals
 
-评测回路：每个版本起很多个容器，让 agent 在全新的 Synap 库里做任务，按检查器判结果，把指标和它记下的摩擦汇总到一个库里。设计见 [docs/009](../docs/009-evaluation.md)。
+评测让 agent 在隔离的 Synap 库里做任务。传统场景用检查器验证库状态；`memory-recall` 让 agent 跨会话回忆材料，按答卷判分。设计见 [docs/009](../docs/009-evaluation.md)。
 
-编排多个任务的 `batch` 子命令已经可用（见"批量跑"一节）；汇总库（`eval/run`）还没建，`batch` 只写本地目录。
+`batch` 把结果和轨迹写到本地输出目录。目前还没有连接跨批次的汇总库（`eval/run`）。
 
 ```
 evals/
@@ -11,6 +11,8 @@ evals/
     main.rs             CLI：agent / check / batch
     agent.rs            运行器：对着节点跑一个 prompt，写出轨迹
     batch.rs            批量跑：多场景多轮、节点子进程、汇总
+    session.rs          独立 agent 会话、超时与只读工具面
+    recall.rs           memory-recall 的 MCP 交卷与逐题评分
     report.rs           report.md 生成
     meta.rs             task.toml 解析
     model.rs            模型参数（agent / batch 共用）
@@ -44,7 +46,7 @@ cargo run -p synap-eval -- agent --url http://127.0.0.1:8790 \
 cargo run -p synap-eval -- check grades-basic --url http://127.0.0.1:8790
 ```
 
-检查器输出一行 JSON：`{"passed": bool, "failed": [没通过的检查…]}`。新增任务时，除 `tasks/<id>/` 外，还要在 `src/tasks/mod.rs` 注册同名检查函数。`checker = false` 的开放场景不注册，`check` 遇到直接报错并以非零码退出。
+传统检查器输出一行 JSON：`{"passed": bool, "failed": [没通过的检查…]}`。新增此类任务时，除 `tasks/<id>/` 外，还要在 `src/tasks/mod.rs` 注册同名检查函数。`checker = false` 的任务不能单独用 `check` 判定。
 
 `task.toml` 字段（除 `id` 外全部可选，缺省行为和以前一致）：
 
@@ -52,10 +54,10 @@ cargo run -p synap-eval -- check grades-basic --url http://127.0.0.1:8790
 | --- | --- | --- |
 | `tags` | `[]` | 标签 |
 | `runs` | `3` | 每个版本跑几次 |
-| `timeout_s` | `600` | 一次运行的上限（秒），超时记 `timeout` 后照常收尾 |
+| `timeout_s` | `600` | 单个 agent 会话的上限（秒）。超时记 `timeout`，再照常收尾 |
 | `holdout` | `false` | `true` = 平时不跑，只在大版本验收时跑 |
 | `seed` | `""` | 初始库的明文导出目录；空 = 空库 |
-| `checker` | `true` | `false` = 开放场景，没有 Rust 检查器，跳过判定 |
+| `checker` | `true` | 是否用传统检查器查库判定；`memory-recall` 的答卷由 `batch` 另行评分 |
 | `max_turns` | 运行器默认 24 | 覆盖单次运行的模型轮数 |
 | `max_tool_calls` | 运行器默认 64 | 覆盖单次运行的工具调用数 |
 
@@ -68,7 +70,7 @@ cargo run -p synap-eval -- batch --node-bin target/release/synap-node
 
 常用开关：`--task <id>` 只跑指定场景（可重复），`--runs <n>` 覆盖每个场景的轮数，`--concurrency <n>` 并发数，`--include-holdout` 把验收场景也跑上，`--out <dir>` 输出目录（默认 `runs/<UTC时间>-<短commit>`），`--dry-agent` 跳过模型、只验证 harness 通路。模型参数（`--model`、`--base-url`、`--api-key`、`--temperature`）与 `agent` 子命令是同一套定义、同一批环境变量（`SYNAP_AI_MODEL` 等）。
 
-一次运行（场景 × 第 n 次）就是"一次运行"那六件事，`batch` 把它自动化了：每个场景跑若干次，每次一个独立的库、一个独立的节点子进程（端口从 `--port-base` 起分，绝不碰 8790–8793），跑完把结果、摩擦和异常汇总到输出目录里。
+每次运行使用独立的库和节点进程（端口从 `--port-base` 起分，避开 8790–8793）。传统场景保留运行目录；`memory-recall` 只保留整批共用的结果和轨迹。
 
 输出目录结构（`<task>-<n>` 是一次运行）：
 
@@ -77,7 +79,8 @@ cargo run -p synap-eval -- batch --node-bin target/release/synap-node
   batch.json      整批信息：commit、是否干净、node 二进制与版本、模型、并发、场景列表、开始时间
   results.jsonl   每次运行一行（outcome / passed / reopen_ok / frictions / tool_errors / repeated_errors …）
   report.md       给人读的中文汇总
-  <task>-<n>/
+  recall-traces.jsonl  memory-recall 共用轨迹，每行带运行和阶段标识
+  <task>-<n>/    仅传统场景
     vault/        这次运行的库
     node.log      节点子进程的 stdout/stderr
     trace.jsonl   agent 事件轨迹
@@ -90,7 +93,21 @@ cargo run -p synap-eval -- batch --node-bin target/release/synap-node
 
 退出码：整批跑完就是 0，任务通不通过不影响；只有 harness 自身的问题（参数、二进制不存在、输出目录写不了）才非零。
 
-## 一次运行（`batch` 做的事）
+## 记忆召回（`memory-recall`）
+
+```bash
+cargo run -p synap-eval -- batch --task memory-recall --runs 1 \
+  --node-bin target/release/synap-node
+```
+
+1. **记录（`store`）**：只给一段虚构项目历史，不给问题。Agent 自己决定如何用 `mem/note`、自建 schema 或投影来记录，写入草稿后要应用到主库。
+2. **召回（`recall`）**：新会话只看问题，拿不到前一个会话的消息或工具输出。它只能读主库，通过评测专用 MCP 工具 `submit_answers` 提交强类型答案。工具只校验结构，不反馈答案对错；评分器用私有答案逐题比较，不查 agent 存成了什么样子。
+3. **空库对照（`control`）**：相同模型、工具和问题另跑一次，库里没有记录阶段的数据。空库答对不改变召回的得分，但说明这些题可能靠提示或猜测作答。
+   材料故意没回答其中一道题；这道题填 `unknown` 才正确。空库对照在这道题得分，不代表泄漏。
+
+三个阶段分别使用 `timeout_s` 和调用预算，并分别记录耗时、调用数和 token。`results.jsonl` 保留逐题判定，区分答错、明确不知道和未交卷；`report.md` 并排显示召回与空库对照。节点和库只在运行期间使用临时目录，不保留每次运行的 `vault/` 或 `export/`。`--dry-agent` 不调模型，也不给召回打分。
+
+## 传统场景的一次运行
 
 1. 新建数据目录，装 `mem.lua`；有 `seed/` 就先导入。
 2. 起 `synap-node serve`，把 agent 指到它的 HTTP 端点，提示词是 `agent.md` + `task.md`。

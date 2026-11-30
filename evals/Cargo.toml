@@ -11,10 +11,22 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
+rmcp = { version = "3.12.0", features = [
+    "client",
+    "server",
+    "transport-streamable-http-client",
+    "transport-streamable-http-client-reqwest",
+    "transport-streamable-http-server",
+] }
+schemars = "1.2.3"
 serde.workspace = true
 serde_json.workspace = true
 synap-ai = { path = "../crates/synap-ai" }
 synap-tools = { path = "../crates/synap-tools" }
-tokio = { workspace = true, features = ["fs", "macros", "process", "rt-multi-thread", "signal"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal"] }
 toml = "0.8"

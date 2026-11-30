@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::batch::{AttemptOutput, BatchSummary};
+use crate::batch::{AttemptOutput, BatchSummary, PhaseRecord};
+use crate::recall::RecallScore;
 
 /// One anomalous run: why it is listed plus the tail of its `node.log`.
 pub struct Anomaly {
@@ -22,6 +23,7 @@ pub fn render(summary: &BatchSummary, outputs: &[AttemptOutput], anomalies: &[An
     let mut report = String::new();
     header(&mut report, summary, outputs);
     task_table(&mut report, outputs);
+    recall_section(&mut report, outputs);
     anomaly_section(&mut report, anomalies);
     friction_section(&mut report, outputs);
     error_section(&mut report, outputs);
@@ -75,7 +77,10 @@ fn task_table(report: &mut String, outputs: &[AttemptOutput]) {
             format!("{passed}/{checked}")
         };
         let crashed = runs.iter().filter(|run| run.record.node_crashed).count();
-        let reopen_failed = runs.iter().filter(|run| !run.record.reopen_ok).count();
+        let reopen_failed = runs
+            .iter()
+            .filter(|run| run.record.reopen_ok == Some(false))
+            .count();
         let with_issues = runs.iter().filter(|run| run.record.issues > 0).count();
         let calls: usize = runs.iter().map(|run| run.record.tool_calls).sum();
         let errors: usize = runs.iter().map(|run| run.record.tool_errors).sum();
@@ -88,6 +93,133 @@ fn task_table(report: &mut String, outputs: &[AttemptOutput]) {
         );
     }
     let _ = writeln!(report);
+}
+
+fn recall_section(report: &mut String, outputs: &[AttemptOutput]) {
+    let runs: Vec<&AttemptOutput> = outputs
+        .iter()
+        .filter(|output| output.record.recall.is_some())
+        .collect();
+    if runs.is_empty() {
+        return;
+    }
+    let _ = writeln!(report, "## 记忆召回");
+    let _ = writeln!(report);
+    let _ = writeln!(
+        report,
+        "| 运行 | 存储 | 召回 | 对照 | 召回得分 | 对照得分 |"
+    );
+    let _ = writeln!(report, "| --- | --- | --- | --- | --- | --- |");
+    for output in &runs {
+        let recall = output.record.recall.as_ref().expect("filtered above");
+        let control = match recall.control_state.as_str() {
+            "graded" => score_cell(recall.control_score.as_ref()),
+            "unavailable" => "不可用".to_owned(),
+            "skipped" => "跳过".to_owned(),
+            other => other.to_owned(),
+        };
+        let _ = writeln!(
+            report,
+            "| {} | {} | {} | {} | {} | {} |",
+            output.record.dir,
+            phase_cell(&recall.store),
+            phase_cell(&recall.recall),
+            phase_cell(&recall.control),
+            score_cell(recall.recall_score.as_ref()),
+            control,
+        );
+    }
+    let _ = writeln!(report);
+    let _ = writeln!(
+        report,
+        "判定只看召回得分；对照库不参与通过与否，`不可用` 与 `0/N` 是两回事。`timeout_s` 按存储、召回、对照三个会话分别计时。"
+    );
+    let _ = writeln!(report);
+    for output in runs {
+        let recall = output.record.recall.as_ref().expect("filtered above");
+        let mut notes = Vec::new();
+        if recall.store.outcome == "skipped" && !recall.recall_attempted {
+            notes.push("已跳过：dry-agent 不调模型，也没有得分。".to_owned());
+        } else if recall.store.outcome != "done" {
+            notes.push(format!(
+                "存储阶段 {}；召回{}。",
+                phase_label(&recall.store.outcome),
+                if recall.recall_attempted {
+                    "仍已尝试"
+                } else {
+                    "未尝试"
+                },
+            ));
+        }
+        if let Some(score) = &recall.recall_score {
+            if !score.submitted {
+                notes.push("召回没有交出有效答卷。".to_owned());
+            } else {
+                let failed: Vec<String> = score
+                    .items
+                    .iter()
+                    .filter(|item| item.status != "correct")
+                    .map(|item| format!("`{}` {}", item.id, item.status))
+                    .collect();
+                if !failed.is_empty() {
+                    notes.push(format!("召回未对：{}。", failed.join("、")));
+                }
+            }
+        }
+        let recall_full = recall
+            .recall_score
+            .as_ref()
+            .is_some_and(|score| score.submitted && score.correct == score.total);
+        let control_full = recall
+            .control_score
+            .as_ref()
+            .is_some_and(|score| score.submitted && score.correct == score.total);
+        if recall_full && control_full {
+            notes.push("对照库也全对：题目可能暗示太多。".to_owned());
+        }
+        if recall.control_state == "unavailable" {
+            match &recall.control_error {
+                Some(error) => notes.push(format!("对照不可用：{error}")),
+                None => notes.push("对照不可用。".to_owned()),
+            }
+        }
+        if notes.is_empty() {
+            continue;
+        }
+        let _ = writeln!(report, "### `{}`", output.record.dir);
+        let _ = writeln!(report);
+        for note in notes {
+            let _ = writeln!(report, "- {note}");
+        }
+        let _ = writeln!(report);
+    }
+}
+
+fn phase_cell(phase: &PhaseRecord) -> String {
+    let label = phase_label(&phase.outcome);
+    if phase.outcome == "skipped" {
+        return label;
+    }
+    format!("{label} {}调用/{}错", phase.tool_calls, phase.tool_errors)
+}
+
+fn phase_label(outcome: &str) -> String {
+    match outcome {
+        "done" => "完成".to_owned(),
+        "timeout" => "超时".to_owned(),
+        "agent_error" => "出错".to_owned(),
+        "setup_failed" => "未启动".to_owned(),
+        "skipped" => "跳过".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn score_cell(score: Option<&RecallScore>) -> String {
+    match score {
+        None => "—".to_owned(),
+        Some(score) if !score.submitted => "未交卷".to_owned(),
+        Some(score) => format!("{}/{}", score.correct, score.total),
+    }
 }
 
 fn anomaly_section(report: &mut String, anomalies: &[Anomaly]) {
@@ -206,8 +338,8 @@ mod tests {
                 passed: false,
                 failed: vec!["不及格名单不对".to_owned()],
                 node_crashed: false,
-                reopen_ok: true,
-                export_ok: true,
+                reopen_ok: Some(true),
+                export_ok: Some(true),
                 issues: 0,
                 frictions: 1,
                 turns: 5,
@@ -217,6 +349,7 @@ mod tests {
                 input_tokens: 100,
                 output_tokens: 50,
                 duration_ms: 1000,
+                recall: None,
             },
             notes: vec![CollectedNote {
                 dir: "grades-basic-1".to_owned(),
@@ -233,6 +366,7 @@ mod tests {
                 count: 3,
                 first_error: "boom".to_owned(),
             }],
+            lifecycle_log: None,
         }
     }
 
@@ -281,5 +415,50 @@ mod tests {
         output.record.checked = false;
         let text = render(&sample_summary(), &[output], &[]);
         assert!(text.contains("| grades-basic | 1 | — |"));
+    }
+
+    fn phase(outcome: &str) -> PhaseRecord {
+        PhaseRecord {
+            outcome: outcome.to_owned(),
+            error: None,
+            turns: 1,
+            tool_calls: 2,
+            tool_errors: 0,
+            input_tokens: 10,
+            output_tokens: 5,
+            duration_ms: 100,
+        }
+    }
+
+    #[test]
+    fn recall_section_separates_phases_and_control_state() {
+        let mut output = sample_output();
+        output.record.task = "memory-recall".to_owned();
+        output.record.dir = "memory-recall-1".to_owned();
+        output.record.recall = Some(crate::batch::RecallRecord {
+            store: phase("done"),
+            recall: phase("done"),
+            control: phase("setup_failed"),
+            recall_attempted: true,
+            recall_score: Some(RecallScore {
+                submitted: true,
+                correct: 1,
+                total: 2,
+                items: vec![crate::recall::RecallItem {
+                    id: "q2".to_owned(),
+                    status: "incorrect".to_owned(),
+                }],
+                answers: None,
+            }),
+            control_state: "unavailable".to_owned(),
+            control_score: None,
+            control_error: Some("start control node: boom".to_owned()),
+        });
+        let text = render(&sample_summary(), &[output], &[]);
+        assert!(text.contains("## 记忆召回"));
+        assert!(text.contains("| memory-recall-1 | 完成 2调用/0错 |"));
+        assert!(text.contains("| 1/2 | 不可用 |"));
+        assert!(text.contains("`q2` incorrect"));
+        assert!(text.contains("对照不可用：start control node: boom"));
     }
 }
