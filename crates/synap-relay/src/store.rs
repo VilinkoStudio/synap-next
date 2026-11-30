@@ -1,12 +1,13 @@
-//! 盲存储：`SyncId -> 密文帧`，中继不解密、不校验内容。
+//! 盲存储：`SyncId -> 密文帧`，外加一棵不加密的 `blockset` 树。中继不解密、不校验内容。
 //!
 //! * `MemoryRelayStore`：开箱即用，重启丢集合（并集幂等，客户端下次对账重推）。
-//! * `RedisRelayStore`：生产后端，键 `prefix:frame:{hex}` + `prefix:ids` SET +
-//!   `prefix:bytes` 计数器；值仍是不透明帧。`put` 经 Lua 脚本一次原子提交。
+//! * `RedisRelayStore`：帧仍按键存放；每次写入后按身份集合重算树，节点和根一起写回。
 //! * [`RelayBackend`]：HTTP/WS 层只认这个枚举，加后端不用改上层。
 
-use std::collections::HashMap;
-use synap_sync::{MerkleDigest, SyncId, SyncIdSet, SyncSession};
+use std::collections::BTreeSet;
+
+use synap_sync::NodeHash;
+use synap_sync::{MemoryNodes, SyncId};
 
 /// 中继存储后端。异步是为 Redis 留的；内存实现直接返回。
 ///
@@ -16,7 +17,12 @@ use synap_sync::{MerkleDigest, SyncId, SyncIdSet, SyncSession};
 pub trait RelayStore: Send + Sync + 'static {
     async fn put(&mut self, id: SyncId, frame: Vec<u8>);
     async fn get(&self, id: &SyncId) -> Option<Vec<u8>>;
-    async fn sync_ids(&self) -> SyncIdSet;
+    /// `blockset` 根。还没有帧时是 `None`。
+    async fn root(&self) -> Option<NodeHash>;
+    /// 一个 `blockset` 节点的编码。
+    async fn node(&self, hash: &NodeHash) -> Option<Vec<u8>>;
+    /// 全部同步身份。
+    async fn ids(&self) -> Vec<SyncId>;
     async fn total_bytes(&self) -> u64;
     async fn batch_get(&self, ids: &[SyncId]) -> Vec<(SyncId, Vec<u8>)> {
         let mut out = Vec::with_capacity(ids.len());
@@ -36,8 +42,10 @@ pub trait RelayStore: Send + Sync + 'static {
 /// 内存实现：单测、本地开发、单机部署用。
 #[derive(Debug, Default)]
 pub struct MemoryRelayStore {
-    frames: HashMap<SyncId, Vec<u8>>,
-    ids: SyncIdSet,
+    frames: std::collections::HashMap<SyncId, Vec<u8>>,
+    ids: BTreeSet<SyncId>,
+    nodes: MemoryNodes,
+    root: Option<NodeHash>,
     bytes: u64,
 }
 
@@ -57,20 +65,32 @@ impl MemoryRelayStore {
 
 impl RelayStore for MemoryRelayStore {
     async fn put(&mut self, id: SyncId, frame: Vec<u8>) {
-        // 幂等覆盖：重复推送同一帧无副作用，无租约语义。
         if let Some(old) = self.frames.insert(id, frame) {
             self.bytes -= old.len() as u64;
         }
         self.bytes += self.frames.get(&id).map(Vec::len).unwrap_or(0) as u64;
-        self.ids.insert(id);
+        if self.ids.insert(id) {
+            self.root = self
+                .nodes
+                .insert_id(self.root, &id)
+                .expect("blockset insert");
+        }
     }
 
     async fn get(&self, id: &SyncId) -> Option<Vec<u8>> {
         self.frames.get(id).cloned()
     }
 
-    async fn sync_ids(&self) -> SyncIdSet {
-        self.ids.clone()
+    async fn root(&self) -> Option<NodeHash> {
+        self.root
+    }
+
+    async fn node(&self, hash: &NodeHash) -> Option<Vec<u8>> {
+        self.nodes.get(hash)
+    }
+
+    async fn ids(&self) -> Vec<SyncId> {
+        self.ids.iter().copied().collect()
     }
 
     async fn total_bytes(&self) -> u64 {
@@ -78,7 +98,7 @@ impl RelayStore for MemoryRelayStore {
     }
 }
 
-/// Redis 实现：多实例共享同一后端时共用一套 Merkle 集合。
+/// Redis 实现：多实例共享同一后端时共用一套帧和同一棵树。
 pub struct RedisRelayStore {
     mgr: redis::aio::ConnectionManager,
     prefix: String,
@@ -102,11 +122,94 @@ impl RedisRelayStore {
     fn bytes_key(&self) -> String {
         format!("{}:bytes", self.prefix)
     }
+
+    fn root_key(&self) -> String {
+        format!("{}:root", self.prefix)
+    }
+
+    fn node_key(&self, hash: &NodeHash) -> String {
+        format!("{}:node:{}", self.prefix, hex::encode(hash.as_bytes()))
+    }
+
+    async fn members(&self) -> Vec<SyncId> {
+        let mut conn = self.mgr.clone();
+        let members: Vec<String> = redis::cmd("SMEMBERS")
+            .arg(self.ids_key())
+            .query_async(&mut conn)
+            .await
+            .unwrap_or_default();
+        let mut ids = Vec::new();
+        for member in members {
+            if let Ok(raw) = hex::decode(&member) {
+                if let Ok(arr) = <[u8; 32]>::try_from(raw) {
+                    ids.push(SyncId::from_bytes(arr));
+                }
+            }
+        }
+        ids.sort();
+        ids
+    }
+
+    /// 身份集合决定树的形状。重算后把新节点和根写回去；旧节点留着无害。
+    async fn rebuild(&self, ids: &[SyncId]) {
+        let mut nodes = MemoryNodes::new();
+        let mut root = None;
+        for id in ids {
+            match nodes.insert_id(root, id) {
+                Ok(next) => root = next,
+                Err(_) => return,
+            }
+        }
+        let mut conn = self.mgr.clone();
+        if let Some(hash) = root {
+            let mut pending = vec![hash];
+            let mut seen = BTreeSet::new();
+            while let Some(hash) = pending.pop() {
+                if !seen.insert(hash) {
+                    continue;
+                }
+                let Some(body) = nodes.get(&hash) else {
+                    continue;
+                };
+                if redis::cmd("SET")
+                    .arg(self.node_key(&hash))
+                    .arg(body.as_slice())
+                    .query_async::<()>(&mut conn)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if let Ok(synap_sync::OpenedNode::Internal { children }) =
+                    synap_sync::open_node(&body)
+                {
+                    for (_, child) in children {
+                        pending.push(child);
+                    }
+                }
+            }
+        }
+        // Publish only after the nodes exist. Since this set only grows, its
+        // cardinality tells us if another relay instance has added more IDs
+        // since we read the snapshot; an older rebuild must not replace it.
+        let publish = redis::Script::new(
+            "if redis.call('SCARD', KEYS[1]) == tonumber(ARGV[1]) then              return redis.call('SET', KEYS[2], ARGV[2]) end",
+        );
+        let root_hex = root
+            .map(|hash| hex::encode(hash.as_bytes()))
+            .unwrap_or_default();
+        let _: redis::RedisResult<Option<String>> = publish
+            .key(self.ids_key())
+            .key(self.root_key())
+            .arg(ids.len())
+            .arg(root_hex)
+            .invoke_async(&mut conn)
+            .await;
+    }
 }
 
 impl RelayStore for RedisRelayStore {
     async fn put(&mut self, id: SyncId, frame: Vec<u8>) {
-        // SET + SADD + 字节计数一次原子提交；重复推送只调计数差值。
         let script = redis::Script::new(
             r#"
             local old = redis.call('GET', KEYS[1])
@@ -132,6 +235,8 @@ impl RelayStore for RedisRelayStore {
             .invoke_async(&mut conn)
             .await
             .unwrap_or(());
+        let ids = self.members().await;
+        self.rebuild(&ids).await;
     }
 
     async fn get(&self, id: &SyncId) -> Option<Vec<u8>> {
@@ -156,26 +261,37 @@ impl RelayStore for RedisRelayStore {
             .unwrap_or_default();
         ids.iter()
             .zip(frames)
-            .filter_map(|(id, f)| f.map(|raw| (*id, raw)))
+            .filter_map(|(id, frame)| frame.map(|raw| (*id, raw)))
             .collect()
     }
 
-    async fn sync_ids(&self) -> SyncIdSet {
+    async fn root(&self) -> Option<NodeHash> {
         let mut conn = self.mgr.clone();
-        let members: Vec<String> = redis::cmd("SMEMBERS")
-            .arg(self.ids_key())
+        let text: Option<String> = redis::cmd("GET")
+            .arg(self.root_key())
             .query_async(&mut conn)
             .await
-            .unwrap_or_default();
-        let mut set = SyncIdSet::new();
-        for m in members {
-            if let Ok(raw) = hex::decode(&m) {
-                if let Ok(arr) = <[u8; 32]>::try_from(raw) {
-                    set.insert(SyncId::from_bytes(arr));
-                }
-            }
+            .unwrap_or(None);
+        let text = text?;
+        if text.len() != 64 {
+            return None;
         }
-        set
+        let raw = hex::decode(text).ok()?;
+        let raw: [u8; 32] = raw.try_into().ok()?;
+        Some(NodeHash::from_bytes(raw))
+    }
+
+    async fn node(&self, hash: &NodeHash) -> Option<Vec<u8>> {
+        let mut conn = self.mgr.clone();
+        redis::cmd("GET")
+            .arg(self.node_key(hash))
+            .query_async(&mut conn)
+            .await
+            .unwrap_or(None)
+    }
+
+    async fn ids(&self) -> Vec<SyncId> {
+        self.members().await
     }
 
     async fn total_bytes(&self) -> u64 {
@@ -193,7 +309,7 @@ impl RelayStore for RedisRelayStore {
         redis::cmd("PING")
             .query_async::<String>(&mut conn)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -220,72 +336,66 @@ impl RelayBackend {
     }
 
     pub async fn frame_count(&self) -> usize {
-        self.sync_ids().await.len()
+        self.ids().await.len()
     }
 }
 
 impl RelayStore for RelayBackend {
     async fn put(&mut self, id: SyncId, frame: Vec<u8>) {
         match self {
-            Self::Memory(s) => s.put(id, frame).await,
-            Self::Redis(s) => s.put(id, frame).await,
+            Self::Memory(store) => store.put(id, frame).await,
+            Self::Redis(store) => store.put(id, frame).await,
         }
     }
 
     async fn get(&self, id: &SyncId) -> Option<Vec<u8>> {
         match self {
-            Self::Memory(s) => s.get(id).await,
-            Self::Redis(s) => s.get(id).await,
+            Self::Memory(store) => store.get(id).await,
+            Self::Redis(store) => store.get(id).await,
         }
     }
 
-    async fn sync_ids(&self) -> SyncIdSet {
+    async fn root(&self) -> Option<NodeHash> {
         match self {
-            Self::Memory(s) => s.sync_ids().await,
-            Self::Redis(s) => s.sync_ids().await,
+            Self::Memory(store) => store.root().await,
+            Self::Redis(store) => store.root().await,
+        }
+    }
+
+    async fn node(&self, hash: &NodeHash) -> Option<Vec<u8>> {
+        match self {
+            Self::Memory(store) => store.node(hash).await,
+            Self::Redis(store) => store.node(hash).await,
+        }
+    }
+
+    async fn ids(&self) -> Vec<SyncId> {
+        match self {
+            Self::Memory(store) => store.ids().await,
+            Self::Redis(store) => store.ids().await,
         }
     }
 
     async fn total_bytes(&self) -> u64 {
         match self {
-            Self::Memory(s) => s.total_bytes().await,
-            Self::Redis(s) => s.total_bytes().await,
+            Self::Memory(store) => store.total_bytes().await,
+            Self::Redis(store) => store.total_bytes().await,
         }
     }
 
     async fn batch_get(&self, ids: &[SyncId]) -> Vec<(SyncId, Vec<u8>)> {
         match self {
-            Self::Memory(s) => s.batch_get(ids).await,
-            Self::Redis(s) => s.batch_get(ids).await,
+            Self::Memory(store) => store.batch_get(ids).await,
+            Self::Redis(store) => store.batch_get(ids).await,
         }
     }
 
     async fn health(&self) -> Result<String, String> {
         match self {
-            Self::Memory(s) => s.health().await,
-            Self::Redis(s) => s.health().await,
+            Self::Memory(store) => store.health().await,
+            Self::Redis(store) => store.health().await,
         }
     }
-}
-
-/// 对账入口：本端摘要发给对端；对端回桶差异或全量 offer，再回缺块。
-pub async fn local_digest<S: RelayStore>(store: &S) -> MerkleDigest {
-    store.sync_ids().await.digest()
-}
-
-/// 对端 offer 全量 ID 时算出本端缺的（小库直连）。
-pub async fn missing_from_offer<S: RelayStore>(store: &S, offered: &[SyncId]) -> Vec<SyncId> {
-    let session = SyncSession::new(store.sync_ids().await);
-    session
-        .missing_from_offer(offered)
-        .map(|w| w.ids)
-        .unwrap_or_default()
-}
-
-/// 对端按桶索要 ID 列表时过滤。
-pub async fn ids_in_buckets<S: RelayStore>(store: &S, buckets: &[u8]) -> Vec<SyncId> {
-    let session = SyncSession::new(store.sync_ids().await);
-    session.ids_in_buckets(buckets)
 }
 
 #[cfg(test)]
@@ -294,32 +404,33 @@ mod tests {
 
     fn id(n: u8) -> SyncId {
         SyncId::from_bytes({
-            let mut b = [0u8; 32];
-            b[0] = n;
-            b
+            let mut raw = [0u8; 32];
+            raw[0] = n;
+            raw
         })
     }
 
     #[tokio::test]
-    async fn put_is_idempotent_and_digest_tracks() {
-        let mut s = MemoryRelayStore::new();
-        s.put(id(1), b"frame1".to_vec()).await;
-        s.put(id(1), b"frame1".to_vec()).await;
-        assert_eq!(s.len(), 1);
-        assert_eq!(s.total_bytes().await, 6);
-        assert_eq!(s.get(&id(1)).await, Some(b"frame1".to_vec()));
-        assert_eq!(local_digest(&s).await.count, 1);
+    async fn put_is_idempotent_and_root_tracks() {
+        let mut store = MemoryRelayStore::new();
+        store.put(id(1), b"frame1".to_vec()).await;
+        store.put(id(1), b"frame1".to_vec()).await;
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.total_bytes().await, 6);
+        assert_eq!(store.get(&id(1)).await, Some(b"frame1".to_vec()));
+        assert!(store.root().await.is_some());
+        let root = store.root().await.unwrap();
+        assert!(store.node(&root).await.is_some());
     }
 
     #[tokio::test]
-    async fn reconcile_finds_missing() {
-        let mut relay = MemoryRelayStore::new();
-        relay.put(id(1), b"a".to_vec()).await;
-        assert_eq!(
-            missing_from_offer(&relay, &[id(1), id(2)]).await,
-            vec![id(2)]
-        );
-        assert_eq!(ids_in_buckets(&relay, &[1]).await, vec![id(1)]);
-        assert!(ids_in_buckets(&relay, &[2]).await.is_empty());
+    async fn same_ids_share_a_root() {
+        let mut left = MemoryRelayStore::new();
+        let mut right = MemoryRelayStore::new();
+        left.put(id(1), b"a".to_vec()).await;
+        right.put(id(1), b"b".to_vec()).await;
+        left.put(id(2), b"c".to_vec()).await;
+        right.put(id(2), b"d".to_vec()).await;
+        assert_eq!(left.root().await, right.root().await);
     }
 }

@@ -56,8 +56,9 @@ fn state() -> AppState {
 #[tokio::test]
 async fn rest_reconcile_round_trip() {
     let s = state();
-    let (_, d0) = call(&s, "GET", "/v1/sync/digest", None).await;
+    let (_, d0) = call(&s, "GET", "/v1/sync/root", None).await;
     assert_eq!(d0["count"], 0);
+    assert!(d0["root"].is_null());
 
     let put = json!({"frames": [
         {"id": hex_id(1), "frame": b64(b"cipher1")},
@@ -72,21 +73,18 @@ async fn rest_reconcile_round_trip() {
     let (_, put_resp) = call(&s, "POST", "/v1/sync/put", Some(put)).await;
     assert_eq!(put_resp["accepted"], 1);
 
-    let (_, d) = call(&s, "GET", "/v1/sync/digest", None).await;
+    let (_, d) = call(&s, "GET", "/v1/sync/root", None).await;
     assert_eq!(d["count"], 2);
+    let root = d["root"].as_str().unwrap().to_owned();
 
-    // 对端空集：diff 应指出非空桶，offer 全量后 want 全部。
-    let empty = json!({"count": 0,
-        "root": "00".repeat(32),
-        "buckets": vec!["00".repeat(32); 256]});
-    let (_, diff) = call(&s, "POST", "/v1/sync/diff", Some(empty)).await;
-    assert!(!diff["buckets"].as_array().unwrap().is_empty());
-
-    // offer = 对端已有的 ID；中继回其中自己缺的。
-    let offer = json!({"ids": [hex_id(1), hex_id(2), hex_id(9)]});
-    let (_, want) = call(&s, "POST", "/v1/sync/offer", Some(offer)).await;
-    assert_eq!(want["want"].as_array().unwrap().len(), 1);
-    assert_eq!(want["want"][0], hex_id(9));
+    let (_, nodes) = call(
+        &s,
+        "POST",
+        "/v1/sync/nodes",
+        Some(json!({"hashes": [root]})),
+    )
+    .await;
+    assert_eq!(nodes["nodes"].as_array().unwrap().len(), 1);
 
     let fetch = json!({"ids": [hex_id(1)]});
     let (_, fetched) = call(&s, "POST", "/v1/sync/fetch", Some(fetch)).await;
@@ -112,42 +110,31 @@ async fn ws_bidirectional_reconcile() {
         .await
         .unwrap();
 
-    // 客户端摘要 {A, B} 问好。
-    let mut set = synap_sync::SyncIdSet::new();
-    for n in [1u8, 2] {
-        let mut b = [0u8; 32];
-        b[0] = n;
-        set.insert(synap_sync::SyncId::from_bytes(b));
-    }
-    let d = set.digest();
-    let hello = serde_json::json!({"t": "hello", "count": d.count,
-        "root": hex::encode(d.root),
-        "buckets": d.buckets.iter().map(hex::encode).collect::<Vec<_>>()});
+    let hello = serde_json::json!({"t": "hello", "root": serde_json::Value::Null});
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
         hello.to_string().into(),
     ))
     .await
     .unwrap();
 
-    // Diff → Offer(A,B) → Want(B? no: 中继缺 A,B) → Batch(A,B) → Ack
-    let diff: Value = {
+    let root_msg: Value = {
         let m = ws.next().await.unwrap().unwrap().into_text().unwrap();
         serde_json::from_str(&m).unwrap()
     };
-    assert_eq!(diff["t"], "diff");
-
-    let offer = serde_json::json!({"t": "offer", "ids": [hex_id(1), hex_id(2)]});
+    assert_eq!(root_msg["t"], "root");
+    let root = root_msg["root"].as_str().unwrap().to_owned();
+    let nodes_req = serde_json::json!({"t": "nodes_req", "hashes": [root]});
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        offer.to_string().into(),
+        nodes_req.to_string().into(),
     ))
     .await
     .unwrap();
-    let want: Value = {
+    let nodes: Value = {
         let m = ws.next().await.unwrap().unwrap().into_text().unwrap();
         serde_json::from_str(&m).unwrap()
     };
-    assert_eq!(want["t"], "want");
-    assert_eq!(want["want"].as_array().unwrap().len(), 2);
+    assert_eq!(nodes["t"], "nodes");
+    assert_eq!(nodes["nodes"].as_array().unwrap().len(), 1);
 
     let batch = serde_json::json!({"t": "batch", "frames": [
         {"id": hex_id(1), "frame": b64(b"cipherA")},
@@ -175,10 +162,10 @@ async fn ws_bidirectional_reconcile() {
         let m = ws.next().await.unwrap().unwrap().into_text().unwrap();
         serde_json::from_str(&m).unwrap()
     };
-    assert_eq!(batch["t"], "batch");
+    assert_eq!(batch["t"], "frames");
     assert_eq!(batch["frames"][0]["frame"], b64(b"cipherC"));
 
-    let (_, d) = call(&s, "GET", "/v1/sync/digest", None).await;
+    let (_, d) = call(&s, "GET", "/v1/sync/root", None).await;
     assert_eq!(d["count"], 3);
 }
 
@@ -187,7 +174,9 @@ async fn ws_bidirectional_reconcile() {
 async fn ws_live_push() {
     use tokio_tungstenite::tungstenite::Message;
 
-    type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+    type Ws = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
 
     async fn send(ws: &mut Ws, v: Value) {
         ws.send(Message::Text(v.to_string().into())).await.unwrap();
@@ -254,11 +243,28 @@ async fn ws_live_push() {
     // 状态可见订阅数。
     let (_, st) = call(&s, "GET", "/status", None).await;
     assert_eq!(st["live_subscribers"], 2);
+
+    // A connection doing an initial reconcile still receives frames committed
+    // after its Hello but before it subscribes.
+    let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    send(&mut c, json!({"t": "hello", "root": null})).await;
+    assert_eq!(recv(&mut c).await["t"], "root");
+    call(
+        &s,
+        "POST",
+        "/v1/sync/put",
+        Some(json!({
+            "frames": [{"id": hex_id(11), "frame": b64(b"catch-up")}]
+        })),
+    )
+    .await;
+    send(&mut c, json!({"t": "subscribe"})).await;
+    assert_eq!(recv(&mut c).await["t"], "subscribed");
+    assert_eq!(recv(&mut c).await["frames"][0]["id"], hex_id(11));
 }
 
 #[tokio::test]
-async fn ws_ids_req_round_trip() {
-    // 中继持有 C（首字节 0x03 → 3 号桶）；客户端按桶取数发现。
+async fn ws_nodes_round_trip() {
     let s = state();
     let put = json!({"frames": [{"id": hex_id(3), "frame": b64(b"cipherC")}]});
     call(&s, "POST", "/v1/sync/put", Some(put)).await;
@@ -270,29 +276,42 @@ async fn ws_ids_req_round_trip() {
         .await
         .unwrap();
 
-    let ids_req = json!({"t": "ids_req", "buckets": [3]});
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        ids_req.to_string().into(),
+        json!({"t": "hello", "root": Value::Null})
+            .to_string()
+            .into(),
     ))
     .await
     .unwrap();
-    let ids: Value = {
+    let root: Value = {
         let m = ws.next().await.unwrap().unwrap().into_text().unwrap();
         serde_json::from_str(&m).unwrap()
     };
-    assert_eq!(ids["t"], "ids");
-    assert_eq!(ids["ids"].as_array().unwrap(), &vec![Value::from(hex_id(3))]);
+    let hash = root["root"].as_str().unwrap();
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        json!({"t": "nodes_req", "hashes": [hash]})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let nodes: Value = {
+        let m = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        serde_json::from_str(&m).unwrap()
+    };
+    assert_eq!(nodes["t"], "nodes");
+    assert_eq!(nodes["nodes"].as_array().unwrap().len(), 1);
 
-    // 空桶返回空列表。
-    let ids_req = json!({"t": "ids_req", "buckets": [7]});
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        ids_req.to_string().into(),
+        json!({"t": "nodes_req", "hashes": ["ab".repeat(32)]})
+            .to_string()
+            .into(),
     ))
     .await
     .unwrap();
-    let ids: Value = {
+    let missing: Value = {
         let m = ws.next().await.unwrap().unwrap().into_text().unwrap();
         serde_json::from_str(&m).unwrap()
     };
-    assert_eq!(ids["ids"].as_array().unwrap().len(), 0);
+    assert_eq!(missing["nodes"].as_array().unwrap().len(), 0);
 }
