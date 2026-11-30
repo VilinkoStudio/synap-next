@@ -11,7 +11,9 @@ mod batch;
 mod check;
 mod meta;
 mod model;
+mod recall;
 mod report;
+mod session;
 mod tasks;
 
 use clap::{Parser, Subcommand};

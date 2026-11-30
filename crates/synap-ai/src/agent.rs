@@ -146,21 +146,33 @@ pub struct Agent {
     model: Arc<dyn ChatModel>,
     host: Arc<dyn ToolHost>,
     config: AgentConfig,
+    tools: Vec<ToolSpec>,
 }
 
 impl Agent {
-    /// Build an agent.
+    /// Build an agent with the full Synap tool catalog.
     pub fn new(model: Arc<dyn ChatModel>, host: Arc<dyn ToolHost>, config: AgentConfig) -> Self {
         Self {
             model,
             host,
             config,
+            tools: specs(),
         }
+    }
+
+    /// Narrow or replace the catalog the model sees.
+    ///
+    /// The default is [`specs`], every tool. Evaluation hosts that expose a
+    /// smaller surface (the recall session allows reads and one submit tool)
+    /// pass their own list; the host still enforces it on dispatch.
+    pub fn with_tools(mut self, tools: Vec<ToolSpec>) -> Self {
+        self.tools = tools;
+        self
     }
 
     /// The tool catalog this agent exposes.
     pub fn tools(&self) -> Vec<ToolSpec> {
-        specs()
+        self.tools.clone()
     }
 
     /// Run a prompt to completion, emitting events as they happen.
@@ -510,6 +522,27 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn with_tools_replaces_the_catalog() {
+        let model = Arc::new(Scripted::new(vec![reply(Some("done"), Vec::new())]));
+        let agent = Agent::new(
+            model.clone(),
+            Arc::new(Host::default()),
+            AgentConfig::default(),
+        )
+        .with_tools(vec![ToolSpec {
+            name: "lookup".to_owned(),
+            description: "look one thing up".to_owned(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }]);
+        let outcome = agent.run("hello").await.expect("run");
+        assert_eq!(outcome.text, "done");
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].tools.len(), 1);
+        assert_eq!(requests[0].tools[0].name, "lookup");
     }
 
     #[tokio::test]

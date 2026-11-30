@@ -6,6 +6,16 @@
 //! The harness itself exits 0 once the batch is done, no matter how many
 //! tasks failed: only harness problems (bad flags, missing binary,
 //! unwritable output) exit non-zero.
+//!
+//! A memory-recall attempt (`memory-recall`) is
+//! three sessions instead: a store session writes into a temporary vault, a
+//! fresh read-only session answers `QUESTIONS` against committed main, and a
+//! matched control session answers the same questions against an independent
+//! empty vault. `timeout_s` applies **per session** (store, recall, control),
+//! exactly like the legacy single-run budget, so a recall attempt can take
+//! about three times that budget plus node startup. Its working data lives in
+//! a `TempDir`; only `results.jsonl` and the flat `recall-traces.jsonl`
+//! survive.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -25,7 +35,9 @@ use tokio::sync::{Mutex, Semaphore};
 
 use crate::meta::{self, TaskMeta};
 use crate::model::ModelArgs;
+use crate::recall::{self, RecallScore};
 use crate::report::{self, Anomaly};
+use crate::session::{self, RecallHost, SessionRun};
 use crate::tasks;
 
 /// The dev memory node lives here. Batch vaults must never touch these ports.
@@ -39,6 +51,16 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_TAIL_LINES: usize = 20;
 /// Per-request deadline for harness tool calls (reopen checks, notes).
 const HOST_TIMEOUT: Duration = Duration::from_secs(120);
+/// The one built-in scenario that uses the three-session flow.
+const RECALL_TASK: &str = "memory-recall";
+/// One flat trace for every recall phase in the batch, keyed by run + phase.
+const RECALL_TRACE: &str = "recall-traces.jsonl";
+/// Terse framing shared by the recall and control sessions. It must not ask
+/// for drafts, writes or friction notes: both sessions are read-only.
+const RECALL_SYSTEM: &str = "You answer questions about a project using the Synap vault. \
+     You can only read committed main with status, describe, query and get. Submit typed \
+     answers with submit_answers; do not guess, submit \"unknown\" for a field the vault \
+     does not support. Do not describe your process, just answer.";
 
 #[derive(Debug, Args)]
 pub struct BatchArgs {
@@ -90,8 +112,12 @@ pub struct RunRecord {
     pub passed: bool,
     pub failed: Vec<String>,
     pub node_crashed: bool,
-    pub reopen_ok: bool,
-    pub export_ok: bool,
+    /// `None` when the attempt never ran the reopen check (recall attempts).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reopen_ok: Option<bool>,
+    /// `None` when the attempt never ran the export check (recall attempts).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub export_ok: Option<bool>,
     pub issues: usize,
     pub frictions: usize,
     pub turns: usize,
@@ -101,6 +127,88 @@ pub struct RunRecord {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub duration_ms: u64,
+    /// Present only for memory-recall attempts: the three phases and both
+    /// scores. Legacy rows keep the same shape without this field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recall: Option<RecallRecord>,
+}
+
+/// One session of a memory-recall attempt: what it cost and how it ended.
+#[derive(Debug, Clone, Serialize)]
+pub struct PhaseRecord {
+    /// `done`, `timeout`, `agent_error`, `setup_failed` or `skipped`.
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub turns: usize,
+    pub tool_calls: usize,
+    pub tool_errors: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub duration_ms: u64,
+}
+
+impl PhaseRecord {
+    fn skipped() -> Self {
+        Self {
+            outcome: "skipped".to_owned(),
+            error: None,
+            turns: 0,
+            tool_calls: 0,
+            tool_errors: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            duration_ms: 0,
+        }
+    }
+
+    fn setup_failed(error: impl Into<String>) -> Self {
+        Self {
+            outcome: "setup_failed".to_owned(),
+            error: Some(error.into()),
+            ..Self::skipped()
+        }
+    }
+
+    fn from_run(run: &SessionRun, elapsed: Duration) -> Self {
+        let outcome = if run.timed_out() {
+            "timeout"
+        } else if run.error.is_some() {
+            "agent_error"
+        } else {
+            "done"
+        };
+        Self {
+            outcome: outcome.to_owned(),
+            error: run.error.clone(),
+            turns: run.outcome.turns,
+            tool_calls: run.outcome.tool_calls,
+            tool_errors: run.tool_errors(),
+            input_tokens: run.outcome.usage.input_tokens,
+            output_tokens: run.outcome.usage.output_tokens,
+            duration_ms: elapsed.as_millis() as u64,
+        }
+    }
+}
+
+/// The store → recall → control cycle of one memory-recall attempt.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecallRecord {
+    pub store: PhaseRecord,
+    pub recall: PhaseRecord,
+    pub control: PhaseRecord,
+    /// False when no recall session could start (dry-agent, setup failure).
+    pub recall_attempted: bool,
+    /// `None` only when the recall session never produced a grade.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recall_score: Option<RecallScore>,
+    /// `graded`, `unavailable` or `skipped`. A graded 0/0 (`submitted =
+    /// false`) is different from an unavailable control.
+    pub control_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_score: Option<RecallScore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_error: Option<String>,
 }
 
 /// One `mem/note` collected from a finished run.
@@ -134,6 +242,9 @@ pub struct AttemptOutput {
     pub record: RunRecord,
     pub notes: Vec<CollectedNote>,
     pub segments: Vec<ErrorSegment>,
+    /// Tail of the temporary lifecycle logs for recall attempts. `None` for
+    /// legacy attempts, whose `node.log` still lives under the run directory.
+    pub lifecycle_log: Option<String>,
 }
 
 /// Batch-level facts for `batch.json` and the report header.
@@ -167,6 +278,8 @@ struct Ctx {
     out: PathBuf,
     results: Mutex<tokio::fs::File>,
     collected: Mutex<Vec<AttemptOutput>>,
+    /// Shared flat trace for recall phases; `None` when no recall task runs.
+    recall_trace: Option<Arc<Mutex<tokio::fs::File>>>,
 }
 
 pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
@@ -269,6 +382,19 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
         .open(out.join("results.jsonl"))
         .await
         .with_context(|| format!("open {}/results.jsonl", out.display()))?;
+    let recall_runs = scenarios.iter().any(|(meta, _)| is_recall(meta));
+    let recall_trace = if recall_runs {
+        let file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(out.join(RECALL_TRACE))
+            .await
+            .with_context(|| format!("open {}/{RECALL_TRACE}", out.display()))?;
+        Some(Arc::new(Mutex::new(file)))
+    } else {
+        None
+    };
 
     let (commit, dirty) = git_state().await;
     let summary = BatchSummary {
@@ -293,6 +419,8 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
         "dry_agent": args.dry_agent,
         "concurrency": args.concurrency,
         "port_base": args.port_base,
+        "recall_trace": recall_runs.then_some(RECALL_TRACE),
+        "recall_timeout_policy": "per session (store, recall, control)",
         "scenarios": scenarios.iter().map(|(meta, _)| serde_json::json!({
             "id": meta.id,
             "tags": meta.tags,
@@ -315,6 +443,7 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
         out: out.clone(),
         results: Mutex::new(results_file),
         collected: Mutex::new(Vec::new()),
+        recall_trace,
     });
 
     let batch_started = Instant::now();
@@ -399,6 +528,9 @@ async fn run_one(ctx: &Ctx, mut attempt: Attempt) {
 
 #[allow(clippy::too_many_lines)]
 async fn run_attempt(ctx: &Ctx, attempt: &Attempt) -> AttemptOutput {
+    if is_recall(&attempt.meta) {
+        return run_recall_attempt(ctx, attempt).await;
+    }
     let _ = std::fs::create_dir_all(&attempt.dir);
     let vault = attempt.dir.join("vault");
 
@@ -538,8 +670,8 @@ async fn run_attempt(ctx: &Ctx, attempt: &Attempt) -> AttemptOutput {
             passed,
             failed,
             node_crashed,
-            reopen_ok,
-            export_ok,
+            reopen_ok: Some(reopen_ok),
+            export_ok: Some(export_ok),
             issues: issues_count,
             frictions,
             turns: outcome.turns,
@@ -549,10 +681,437 @@ async fn run_attempt(ctx: &Ctx, attempt: &Attempt) -> AttemptOutput {
             input_tokens: outcome.usage.input_tokens,
             output_tokens: outcome.usage.output_tokens,
             duration_ms: 0,
+            recall: None,
         },
         notes,
         segments: metrics.segments,
+        lifecycle_log: None,
     }
+}
+
+/// The `memory-recall` fixture uses the three-session flow instead of the
+/// legacy single-agent layout.
+fn is_recall(meta: &TaskMeta) -> bool {
+    meta.id == RECALL_TASK
+}
+
+fn agent_config(ctx: &Ctx, attempt: &Attempt, system_prompt: String) -> AgentConfig {
+    AgentConfig {
+        system_prompt,
+        max_turns: attempt.meta.turns(24),
+        max_tool_calls: attempt.meta.tool_calls(64),
+        max_tool_output_bytes: 32 * 1024,
+        temperature: ctx.temperature,
+        model_timeout: Duration::from_secs(120),
+        tool_timeout: Duration::from_secs(300),
+    }
+}
+
+fn build_agent(
+    ctx: &Ctx,
+    attempt: &Attempt,
+    host: Arc<dyn ToolHost>,
+    system_prompt: String,
+    tools: Option<Vec<synap_tools::ToolSpec>>,
+) -> Agent {
+    let agent = Agent::new(
+        ctx.model.clone().expect("recall needs a model"),
+        host,
+        agent_config(ctx, attempt, system_prompt),
+    );
+    match tools {
+        Some(tools) => agent.with_tools(tools),
+        None => agent,
+    }
+}
+
+fn score_passed(score: &RecallScore) -> bool {
+    score.submitted && score.correct == score.total
+}
+
+fn score_failures(score: &RecallScore) -> Vec<String> {
+    score
+        .items
+        .iter()
+        .filter(|item| item.status != "correct")
+        .map(|item| format!("{}: {}", item.id, item.status))
+        .collect()
+}
+
+fn phase_segments(phase: &str, events: &[AgentEvent]) -> Vec<ErrorSegment> {
+    Metrics::from_events(events)
+        .segments
+        .into_iter()
+        .map(|mut segment| {
+            segment.tool = format!("{phase}/{}", segment.tool);
+            segment
+        })
+        .collect()
+}
+
+fn recall_output(
+    attempt: &Attempt,
+    recall: RecallRecord,
+    notes: Vec<CollectedNote>,
+    segments: Vec<ErrorSegment>,
+    issues: usize,
+    node_crashed: bool,
+    lifecycle_log: Option<String>,
+) -> AttemptOutput {
+    let (outcome, agent_error) = if recall.recall_attempted {
+        (recall.recall.outcome.clone(), recall.recall.error.clone())
+    } else if recall.store.outcome == "setup_failed" || recall.recall.outcome == "setup_failed" {
+        (
+            "setup_failed".to_owned(),
+            recall
+                .recall
+                .error
+                .clone()
+                .or_else(|| recall.store.error.clone()),
+        )
+    } else if recall.store.outcome == "skipped" {
+        ("dry_agent".to_owned(), None)
+    } else {
+        ("skipped".to_owned(), None)
+    };
+    let score = recall.recall_score.as_ref();
+    let checked = score.is_some();
+    let passed = score.is_some_and(score_passed);
+    let failed = score.map(score_failures).unwrap_or_default();
+    let frictions = notes.iter().filter(|note| note.kind == "friction").count();
+    let turns = recall.store.turns + recall.recall.turns + recall.control.turns;
+    let tool_calls = recall.store.tool_calls + recall.recall.tool_calls + recall.control.tool_calls;
+    let tool_errors =
+        recall.store.tool_errors + recall.recall.tool_errors + recall.control.tool_errors;
+    let input_tokens =
+        recall.store.input_tokens + recall.recall.input_tokens + recall.control.input_tokens;
+    let output_tokens =
+        recall.store.output_tokens + recall.recall.output_tokens + recall.control.output_tokens;
+    AttemptOutput {
+        record: RunRecord {
+            task: attempt.meta.id.clone(),
+            attempt: attempt.attempt,
+            dir: attempt.name.clone(),
+            outcome,
+            agent_error,
+            checked,
+            passed,
+            failed,
+            node_crashed,
+            reopen_ok: None,
+            export_ok: None,
+            issues,
+            frictions,
+            turns,
+            tool_calls,
+            tool_errors,
+            repeated_errors: segments.len(),
+            input_tokens,
+            output_tokens,
+            duration_ms: 0,
+            recall: Some(recall),
+        },
+        notes,
+        segments,
+        lifecycle_log,
+    }
+}
+
+fn recall_setup_failure(
+    attempt: &Attempt,
+    message: String,
+    lifecycle_log: Option<String>,
+) -> AttemptOutput {
+    recall_output(
+        attempt,
+        RecallRecord {
+            store: PhaseRecord::setup_failed(message),
+            recall: PhaseRecord::skipped(),
+            control: PhaseRecord::skipped(),
+            recall_attempted: false,
+            recall_score: None,
+            control_state: "unavailable".to_owned(),
+            control_score: None,
+            control_error: None,
+        },
+        Vec::new(),
+        Vec::new(),
+        0,
+        false,
+        lifecycle_log,
+    )
+}
+
+fn recall_skipped(attempt: &Attempt) -> AttemptOutput {
+    recall_output(
+        attempt,
+        RecallRecord {
+            store: PhaseRecord::skipped(),
+            recall: PhaseRecord::skipped(),
+            control: PhaseRecord::skipped(),
+            recall_attempted: false,
+            recall_score: None,
+            control_state: "skipped".to_owned(),
+            control_score: None,
+            control_error: None,
+        },
+        Vec::new(),
+        Vec::new(),
+        0,
+        false,
+        None,
+    )
+}
+
+/// Append one phase's events to the batch's flat recall trace.
+async fn write_recall_trace(ctx: &Ctx, attempt: &Attempt, phase: &str, events: &[AgentEvent]) {
+    let Some(trace) = &ctx.recall_trace else {
+        return;
+    };
+    use tokio::io::AsyncWriteExt;
+    let mut file = trace.lock().await;
+    for event in events {
+        let line = serde_json::json!({
+            "run": attempt.name,
+            "phase": phase,
+            "event": event,
+        });
+        let Ok(line) = serde_json::to_string(&line) else {
+            continue;
+        };
+        let _ = file.write_all(line.as_bytes()).await;
+        let _ = file.write_all(b"\n").await;
+    }
+    let _ = file.flush().await;
+}
+
+async fn lifecycle_tail(logs: &[(&str, &Path)]) -> Option<String> {
+    let mut parts = Vec::new();
+    for (label, path) in logs {
+        let tail = read_tail(path).await;
+        if tail.trim().is_empty() {
+            continue;
+        }
+        parts.push(format!("[{label}]\n{}", tail.trim_end()));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+/// Start a node, point a host at it, install `mem`. On failure the child is
+/// already gone, so callers only need to report the message.
+async fn start_recall_node(
+    ctx: &Ctx,
+    attempt: &Attempt,
+    vault: &Path,
+    log: &Path,
+    label: &str,
+) -> Result<(tokio::process::Child, Arc<HttpToolHost>), String> {
+    let mut node = start_node(
+        &ctx.node_bin,
+        vault,
+        attempt.http_port,
+        attempt.mcp_port,
+        log,
+    )
+    .await
+    .map_err(|error| format!("start {label} node: {error}"))?;
+    let url = format!("http://127.0.0.1:{}", attempt.http_port);
+    let http = match HttpToolHost::with_timeout(url, HOST_TIMEOUT) {
+        Ok(host) => Arc::new(host),
+        Err(error) => {
+            let message = format!("bad {label} node url: {}", error.message);
+            stop_node(&mut node).await;
+            return Err(message);
+        }
+    };
+    if let Err(message) = install_mem(&http, &ctx.mem_source).await {
+        stop_node(&mut node).await;
+        return Err(format!("{label}: {message}"));
+    }
+    Ok((node, http))
+}
+
+/// One read-only session: fresh context, committed main plus the submit tool,
+/// a fresh submission server, and an authoritative grade even if the model
+/// fails after submitting.
+async fn run_read_only_session(
+    ctx: &Ctx,
+    attempt: &Attempt,
+    host: Arc<dyn ToolHost>,
+    phase: &str,
+    timeout: Duration,
+) -> (
+    PhaseRecord,
+    Option<RecallScore>,
+    Option<String>,
+    Vec<ErrorSegment>,
+) {
+    let submission = match recall::Submission::start().await {
+        Ok(submission) => submission,
+        Err(error) => {
+            let message = format!("start {phase} submission server: {error}");
+            return (
+                PhaseRecord::setup_failed(message.clone()),
+                None,
+                Some(message),
+                Vec::new(),
+            );
+        }
+    };
+    let recall_host = Arc::new(RecallHost::new(host, submission.client()));
+    let tools = recall_host.tools();
+    let read_host: Arc<dyn ToolHost> = recall_host;
+    let agent = build_agent(
+        ctx,
+        attempt,
+        read_host,
+        RECALL_SYSTEM.to_owned(),
+        Some(tools),
+    );
+    let started = Instant::now();
+    let run = session::run_session(&agent, recall::QUESTIONS.to_owned(), timeout).await;
+    let elapsed = started.elapsed();
+    write_recall_trace(ctx, attempt, phase, &run.events).await;
+    let record = PhaseRecord::from_run(&run, elapsed);
+    let segments = phase_segments(phase, &run.events);
+    // Grade even when the session later failed: the first valid submission is
+    // authoritative and must not be erased by a model error or timeout.
+    let score = submission.grade();
+    (record, Some(score), None, segments)
+}
+
+/// The empty-vault control: same questions, same model config, one read-only
+/// session against a vault that never saw the materials.
+async fn run_control_session(
+    ctx: &Ctx,
+    attempt: &Attempt,
+    vault: &Path,
+    log: &Path,
+    timeout: Duration,
+) -> (
+    PhaseRecord,
+    Option<RecallScore>,
+    Option<String>,
+    bool,
+    Vec<ErrorSegment>,
+) {
+    let (mut node, http) = match start_recall_node(ctx, attempt, vault, log, "control").await {
+        Ok(started) => started,
+        Err(message) => {
+            return (
+                PhaseRecord::setup_failed(message.clone()),
+                None,
+                Some(message),
+                false,
+                Vec::new(),
+            );
+        }
+    };
+    let (phase, score, error, segments) =
+        run_read_only_session(ctx, attempt, http, "control", timeout).await;
+    let crashed = matches!(node.try_wait(), Ok(Some(_)));
+    stop_node(&mut node).await;
+    (phase, score, error, crashed, segments)
+}
+
+/// Store → recall → control, entirely inside one `TempDir`.
+async fn run_recall_attempt(ctx: &Ctx, attempt: &Attempt) -> AttemptOutput {
+    if ctx.model.is_none() {
+        // Honest dry-agent: no model means no store, recall or control session.
+        return recall_skipped(attempt);
+    }
+    let timeout = Duration::from_secs(attempt.meta.timeout_s.max(1));
+    let temp = match tempfile::tempdir() {
+        Ok(temp) => temp,
+        Err(error) => {
+            return recall_setup_failure(attempt, format!("create temp dir: {error}"), None);
+        }
+    };
+    let root = temp.path();
+    let store_vault = root.join("vault-store");
+    let control_vault = root.join("vault-control");
+    let store_log = root.join("store.log");
+    let control_log = root.join("control.log");
+
+    let (mut node, http) =
+        match start_recall_node(ctx, attempt, &store_vault, &store_log, "store").await {
+            Ok(started) => started,
+            Err(message) => {
+                let tail = lifecycle_tail(&[("store", &store_log)]).await;
+                return recall_setup_failure(attempt, message, tail);
+            }
+        };
+    let host: Arc<dyn ToolHost> = http;
+
+    // Store: the configured system prompt (agent.md by default) plus the
+    // materials. This is the only phase allowed to write.
+    let store_agent = build_agent(
+        ctx,
+        attempt,
+        host.clone(),
+        ctx.system_prompt.clone().unwrap_or_default(),
+        None,
+    );
+    let started = Instant::now();
+    let store_run = session::run_session(&store_agent, recall::MATERIALS.to_owned(), timeout).await;
+    let elapsed = started.elapsed();
+    write_recall_trace(ctx, attempt, "store", &store_run.events).await;
+    let store = PhaseRecord::from_run(&store_run, elapsed);
+    let mut segments = phase_segments("store", &store_run.events);
+
+    let notes = collect_notes(host.as_ref(), attempt).await;
+    let issues = match host.describe().await {
+        Ok(describe) => describe
+            .get("issues")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0),
+        Err(_) => 0,
+    };
+
+    // Recall: fresh agent, fresh submission server, committed main only.
+    let (recall, recall_score, _recall_error, recall_segments) =
+        run_read_only_session(ctx, attempt, host.clone(), "recall", timeout).await;
+    segments.extend(recall_segments);
+    let recall_attempted = recall_score.is_some();
+    let mut node_crashed = matches!(node.try_wait(), Ok(Some(_)));
+    stop_node(&mut node).await;
+
+    // Control: same ports, same questions/config, an independent empty vault.
+    let (control, control_score, control_error, control_crashed, control_segments) =
+        run_control_session(ctx, attempt, &control_vault, &control_log, timeout).await;
+    segments.extend(control_segments);
+    node_crashed |= control_crashed;
+    let control_state = if control_score.is_some() {
+        "graded"
+    } else {
+        "unavailable"
+    };
+
+    let lifecycle_log = lifecycle_tail(&[("store", &store_log), ("control", &control_log)]).await;
+
+    recall_output(
+        attempt,
+        RecallRecord {
+            store,
+            recall,
+            control,
+            recall_attempted,
+            recall_score,
+            control_state: control_state.to_owned(),
+            control_score,
+            control_error,
+        },
+        notes,
+        segments,
+        issues,
+        node_crashed,
+        lifecycle_log,
+    )
 }
 
 fn failed_attempt(attempt: &Attempt, outcome: &str, message: String) -> AttemptOutput {
@@ -567,8 +1126,8 @@ fn failed_attempt(attempt: &Attempt, outcome: &str, message: String) -> AttemptO
             passed: false,
             failed: Vec::new(),
             node_crashed: false,
-            reopen_ok: false,
-            export_ok: false,
+            reopen_ok: Some(false),
+            export_ok: Some(false),
             issues: 0,
             frictions: 0,
             turns: 0,
@@ -578,9 +1137,11 @@ fn failed_attempt(attempt: &Attempt, outcome: &str, message: String) -> AttemptO
             input_tokens: 0,
             output_tokens: 0,
             duration_ms: 0,
+            recall: None,
         },
         notes: Vec::new(),
         segments: Vec::new(),
+        lifecycle_log: None,
     }
 }
 
@@ -1121,14 +1682,39 @@ async fn collect_anomalies(out: &Path, outputs: &[AttemptOutput]) -> Vec<Anomaly
         if record.node_crashed {
             reasons.push("node_crashed".to_owned());
         }
-        if !record.reopen_ok {
+        if record.reopen_ok == Some(false) {
             reasons.push("reopen_ok = false".to_owned());
         }
-        if !record.export_ok {
+        if record.export_ok == Some(false) {
             reasons.push("export_ok = false".to_owned());
         }
         if record.issues > 0 {
             reasons.push(format!("issues = {}", record.issues));
+        }
+        if let Some(recall) = &record.recall {
+            for (label, phase) in [
+                ("store", &recall.store),
+                ("recall", &recall.recall),
+                ("control", &recall.control),
+            ] {
+                if matches!(
+                    phase.outcome.as_str(),
+                    "timeout" | "agent_error" | "setup_failed"
+                ) {
+                    reasons.push(format!("{label} = {}", phase.outcome));
+                }
+            }
+            if recall.recall_attempted
+                && recall
+                    .recall_score
+                    .as_ref()
+                    .is_some_and(|score| !score.submitted)
+            {
+                reasons.push("recall submission missing".to_owned());
+            }
+            if recall.control_state == "unavailable" {
+                reasons.push("control unavailable".to_owned());
+            }
         }
         if reasons.is_empty() {
             continue;
@@ -1136,7 +1722,20 @@ async fn collect_anomalies(out: &Path, outputs: &[AttemptOutput]) -> Vec<Anomaly
         if let Some(message) = &record.agent_error {
             reasons.push(format!("detail: {message}"));
         }
-        let log_tail = read_tail(&out.join(&record.dir).join("node.log")).await;
+        if let Some(recall) = &record.recall {
+            for (label, phase) in [("store", &recall.store), ("recall", &recall.recall)] {
+                if let Some(error) = &phase.error {
+                    reasons.push(format!("{label}: {error}"));
+                }
+            }
+            if let Some(error) = &recall.control_error {
+                reasons.push(format!("control: {error}"));
+            }
+        }
+        let log_tail = match &output.lifecycle_log {
+            Some(tail) => tail.clone(),
+            None => read_tail(&out.join(&record.dir).join("node.log")).await,
+        };
         anomalies.push(Anomaly {
             dir: record.dir.clone(),
             reasons,
@@ -1272,8 +1871,8 @@ mod tests {
             passed: false,
             failed: vec!["x".to_owned()],
             node_crashed: false,
-            reopen_ok: true,
-            export_ok: true,
+            reopen_ok: Some(true),
+            export_ok: Some(true),
             issues: 0,
             frictions: 2,
             turns: 18,
@@ -1283,6 +1882,7 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
             duration_ms: 0,
+            recall: None,
         };
         let value = serde_json::to_value(&record).expect("serializes");
         for field in [
@@ -1311,5 +1911,193 @@ mod tests {
         }
         assert_eq!(value["outcome"], "done");
         assert_eq!(value["repeated_errors"], 2);
+        assert!(value.get("recall").is_none(), "legacy rows omit recall");
+    }
+
+    fn meta(id: &str, tags: &[&str]) -> TaskMeta {
+        TaskMeta {
+            id: id.to_owned(),
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            runs: 1,
+            timeout_s: 1,
+            holdout: false,
+            seed: String::new(),
+            checker: false,
+            max_turns: None,
+            max_tool_calls: None,
+        }
+    }
+
+    fn score(submitted: bool, correct: usize, total: usize) -> RecallScore {
+        RecallScore {
+            submitted,
+            correct,
+            total,
+            items: Vec::new(),
+            answers: None,
+        }
+    }
+
+    fn sample_attempt(meta: TaskMeta) -> Attempt {
+        Attempt {
+            meta,
+            task_dir: PathBuf::from("tasks/memory-recall"),
+            dir: PathBuf::from("runs/memory-recall-1"),
+            name: "memory-recall-1".to_owned(),
+            attempt: 1,
+            http_port: 18800,
+            mcp_port: 18801,
+        }
+    }
+
+    fn full_recall(
+        recall_score: Option<RecallScore>,
+        control_state: &str,
+        control_score: Option<RecallScore>,
+    ) -> RecallRecord {
+        RecallRecord {
+            store: PhaseRecord::skipped(),
+            recall: PhaseRecord::skipped(),
+            control: PhaseRecord::skipped(),
+            recall_attempted: true,
+            recall_score,
+            control_state: control_state.to_owned(),
+            control_score,
+            control_error: None,
+        }
+    }
+
+    #[test]
+    fn recall_is_selected_by_id_only() {
+        assert!(is_recall(&meta("memory-recall", &[])));
+        assert!(is_recall(&meta("memory-recall", &["something-else"])));
+        assert!(!is_recall(&meta("anything", &["recall", "memory"])));
+        assert!(!is_recall(&meta("grades-basic", &["plugin"])));
+    }
+
+    #[test]
+    fn passed_needs_a_submitted_full_score() {
+        assert!(score_passed(&score(true, 3, 3)));
+        assert!(!score_passed(&score(true, 2, 3)));
+        assert!(!score_passed(&score(false, 0, 3)));
+    }
+
+    #[test]
+    fn failures_list_every_non_correct_item() {
+        let score = RecallScore {
+            submitted: true,
+            correct: 1,
+            total: 4,
+            items: vec![
+                recall::RecallItem {
+                    id: "q1".to_owned(),
+                    status: "correct".to_owned(),
+                },
+                recall::RecallItem {
+                    id: "q2".to_owned(),
+                    status: "incorrect".to_owned(),
+                },
+                recall::RecallItem {
+                    id: "q3".to_owned(),
+                    status: "unknown".to_owned(),
+                },
+                recall::RecallItem {
+                    id: "q4".to_owned(),
+                    status: "missing".to_owned(),
+                },
+            ],
+            answers: None,
+        };
+        assert_eq!(
+            score_failures(&score),
+            vec!["q2: incorrect", "q3: unknown", "q4: missing"]
+        );
+    }
+
+    #[test]
+    fn control_never_changes_pass_fail() {
+        let attempt = sample_attempt(meta("memory-recall", &["recall"]));
+        let output = recall_output(
+            &attempt,
+            full_recall(Some(score(true, 3, 3)), "graded", Some(score(true, 0, 3))),
+            Vec::new(),
+            Vec::new(),
+            0,
+            false,
+            None,
+        );
+        assert!(output.record.checked);
+        assert!(output.record.passed);
+        let recall = output.record.recall.expect("recall record");
+        assert_eq!(recall.control_state, "graded");
+        assert_eq!(recall.control_score.expect("control score").correct, 0);
+    }
+
+    #[test]
+    fn unavailable_control_is_not_a_zero_score() {
+        let attempt = sample_attempt(meta("memory-recall", &["recall"]));
+        let output = recall_output(
+            &attempt,
+            full_recall(Some(score(true, 1, 1)), "unavailable", None),
+            Vec::new(),
+            Vec::new(),
+            0,
+            false,
+            None,
+        );
+        let recall = output.record.recall.as_ref().expect("recall record");
+        assert_eq!(recall.control_state, "unavailable");
+        assert!(recall.control_score.is_none());
+        let value = serde_json::to_value(&output.record).expect("serializes");
+        assert!(value["recall"].get("control_score").is_none());
+        assert_eq!(value["recall"]["control_state"], "unavailable");
+    }
+
+    #[test]
+    fn store_error_keeps_recall_attempt_and_its_metrics() {
+        let attempt = sample_attempt(meta("memory-recall", &["recall"]));
+        let mut recall = full_recall(Some(score(false, 0, 2)), "unavailable", None);
+        recall.store = PhaseRecord {
+            outcome: "timeout".to_owned(),
+            error: Some("run timed out after 600s (timeout_s)".to_owned()),
+            turns: 3,
+            tool_calls: 4,
+            tool_errors: 1,
+            input_tokens: 10,
+            output_tokens: 20,
+            duration_ms: 600_000,
+        };
+        recall.recall = PhaseRecord {
+            outcome: "done".to_owned(),
+            error: None,
+            turns: 2,
+            tool_calls: 2,
+            tool_errors: 0,
+            input_tokens: 5,
+            output_tokens: 6,
+            duration_ms: 100,
+        };
+        let output = recall_output(&attempt, recall, Vec::new(), Vec::new(), 0, false, None);
+        assert_eq!(output.record.outcome, "done");
+        assert_eq!(output.record.turns, 5);
+        assert_eq!(output.record.tool_calls, 6);
+        assert_eq!(output.record.tool_errors, 1);
+        assert!(!output.record.passed);
+        let record = output.record.recall.expect("recall record");
+        assert!(record.recall_attempted);
+        assert_eq!(record.store.outcome, "timeout");
+    }
+
+    #[test]
+    fn skipped_recall_is_ungraded_and_honest() {
+        let output = recall_skipped(&sample_attempt(meta("memory-recall", &["recall"])));
+        assert_eq!(output.record.outcome, "dry_agent");
+        assert!(!output.record.checked);
+        assert!(!output.record.passed);
+        assert!(output.record.failed.is_empty());
+        let recall = output.record.recall.expect("recall record");
+        assert!(!recall.recall_attempted);
+        assert!(recall.recall_score.is_none());
+        assert_eq!(recall.control_state, "skipped");
     }
 }
