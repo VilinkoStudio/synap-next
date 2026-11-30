@@ -11,7 +11,7 @@
 * **`EntityId([u8; 16])`**：实体全局唯一标识（UUIDv7，兼具时间局部性与无中心生成能力）。
 * **`SchemaId(String)`**：Schema 的稳定名义身份，形如 `namespace/name`（如 `vilinko.todo/item`），跨版本不变。
 * **`TraitId { name: String, major: u16 }`**：Trait 身份，如 `std/Checkable@1`；只有大版本参与身份；同一大版本内的修订须向后兼容，由 runtime 校验（见 006 §6.1）。
-* **`LocalSeq(u64)`**：本机单调自增到达流水号，永不跨端同步。
+* **`NodeHash([u8; 32])`**：状态树节点的哈希。除块集合树外，用库密钥派生的带密钥 BLAKE3 计算（与 `SyncId` 同理），不持有密钥的一方无法拿猜测的内容去比对。一棵树由它的根节点的 `NodeHash` 表示（见 005 §2）。
 * **`Hlc`**：混合逻辑时钟 `{ physical_ms: u64, logical: u16, node_id: u32 }`，实现 `Ord`，用于跨端偏序收敛与 LWW 决断。
 * **`SyncId([u8; 32])`**：块在同步层的对外身份，`SyncId = BLAKE3_keyed(sync_key, BlockHash)`，`sync_key` 由库密钥派生。同一个库的所有设备对同一块算出同一个 `SyncId`，而不持有密钥的一方无法从它反推 `BlockHash`，也无法用猜测的明文去比对。
 * **`ProjNamespace`**：`{ proj_id: String, def_hash: [u8; 32] }`，投影的完整物理身份，定义哈希涵盖算子定义、所依赖的 Trait 与相关 Impl 各自的修订，以及 Host API 版本。
@@ -59,7 +59,8 @@ pub struct Block {
 
 1. **`Block` 规范化编码：** `parents` 排序，采用确定性编码（如 RFC 8949 Deterministic CBOR 或固定二进制布局），保证不同设备对同一逻辑块算出完全相同的 `BlockHash`。
 2. **`CanonicalValue`（Payload 与 Trait 输出值编码）：** Lua table 遍历顺序不保证一致，Payload 与进入计算图的 Trait 输出都必须统一转为规范化有序结构，否则 `BlockHash`、早停（Early Cutoff）和 `Delta` 撤销（`-1`）会失效。值类型集合封闭：`null / bool / int / float / string / bytes / list / map（键有序）/ ref(EntityId) / blob(BlobHash) / hlc`。其中 **`ref` 是内核唯一认识的语义类型**，`sys/backlinks` 据此建反向索引。
-3. **有序 Key 编码（`KeyCodec`）：** 供 `BTreeMap` 和 `redb` 共用的保序字节编码（大端整数、带转义分隔符的字符串拼接、反码降序等），保证前缀扫描、范围查询和排序分页的字节序与逻辑序严格一致。
+3. **有序 Key 编码（`KeyCodec`）：** 供 `BTreeMap` 和状态树共用的保序字节编码（大端整数、带转义分隔符的字符串拼接、反码降序等），保证前缀扫描、范围查询和排序分页的字节序与逻辑序严格一致。
+4. **状态树的形状只由内容决定：** 状态树用 Merkle Search Tree，每个键落在第几层由键的哈希决定，节点内条目按 `KeyCodec` 排序、编码确定。同一组条目，无论以什么顺序写入，都必须得到同一个根；否则跨设备比较块集合、草稿的差异都会失效。算法与节点编码放在本 crate，盲中继不打开库也要用它。
 
 ## 4. 计算图与冲突原语
 

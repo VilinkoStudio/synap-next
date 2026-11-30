@@ -81,18 +81,28 @@ $N create --url $U --schema mem/note@1 --args '{
 
 记忆插件源码在库目录的 `plugins/mem.lua`（`mem/Recall@1`、`mem/note`、投影 `mem/recent`、`mem/by_kind`、`mem/by_subject`、`mem/open`）。仓库副本是 `evals/plugins/mem.lua`，改一处就同步另一处。定义不能捕获文件顶层的 `local`，辅助函数写在被注册的函数里面。
 
-正在跑的二进制已经认识这份源码时，编辑后热装，节点会重开库并重建投影：
+正在跑的二进制已经认识这份源码时，编辑后先在草稿里试装，看变更集，再应用。`--install` 自己开草稿、装上、应用；失败则 main 不变，不会重开库：
 
 ```bash
+$N plugin --url $U --file ~/.local/share/synap/memory/plugins/mem.lua
 $N plugin --url $U --file ~/.local/share/synap/memory/plugins/mem.lua --install
 ```
 
-写插件前先 `$N describe --url $U`。不落盘的试跑是 `plugin --file <src>` 不加 `--install`，或者 `POST /v1/plugins {"source": "...", "install": false}`。报告里的 `migration.would_migrate` 是试出来的，`migration` 才是装进去的结果。
+写插件前先 `$N describe --url $U`。不落盘的试跑是 `plugin --file <src>` 不加 `--install`，或者 `POST /v1/plugins {"source": "...", "install": false}`。返回的是草稿变更集：`steps[].migration` 里是升了多少、哪些失败（附原始记录）。`plugins/` 是收件箱，开库时每个文件走同一条路；装不上就记在 `describe.issues` 里，已生效的定义不动。
+
+自己开草稿时：
+
+```bash
+$N draft --url $U open
+$N create --url $U --draft <id> --schema mem/note@1 --args '{"title":"…","text":"…","kind":"fact"}'
+$N draft --url $U changeset --id <id>
+$N draft --url $U apply --id <id>
+```
 
 - 需要新语法的插件不要先放进 `plugins/` 再拿旧二进制去开：旧引擎会用旧语义跑它，或者直接拒绝。
-- `describe` 的 `plugins[].versions` 给出每个版本的 `current` / `entities` / `deprecated`。迁移失败的实体留在旧版本，当前 `get` 读不出旧字段，先看 `describe.migration.failed`。
+- `describe` 的 `plugins[].versions` 给出每个版本的 `current` / `entities` / `deprecated`。迁移失败的实体留在旧版本，当前 `get` 读不出旧字段，看变更集里的 `migration.failed`。
 - 投影重建没跑完时读到空列表，先看 `describe.issues`。
-- 验收：`status`、`describe` 的 issues、`mem/recent` 行数。
+- 验收：`status` 打出 main 的根哈希（没有 `tip`）、`describe` 的 issues、`mem/recent` 行数。
 
 ## 开发期切库
 
@@ -104,7 +114,7 @@ $N plugin --url $U --file ~/.local/share/synap/memory/plugins/mem.lua --install
 
 装了 `just` 时同一条配方是 `just memory-cutover`。这台机器当前没有 `just`。
 
-脚本自己停 `synap-memory`。它先把每条记忆的字段存下来，再把当前库和当前 `synap-node` 复制到 `~/.local/share/synap/snapshots/<时间>/`。导出打在副本上，不打开正在使用的目录。然后 `cargo install` 工作区的 `crates/synap-node`，建空库，放上导出的插件（不放 `std.lua`，标准库在二进制里），`--dry-run` 通过后才写入。空库先在 `127.0.0.1:8792` 上对字段和投影行数（MCP 在 `8793`，避免和正式端口撞），对上了才换到 `~/.local/share/synap/memory` 并拉起服务。
+脚本自己停 `synap-memory`。它先把每条记忆的字段存下来，再把当前库和当前 `synap-node` 复制到 `~/.local/share/synap/snapshots/<时间>/`。导出打在副本上，不打开正在使用的目录。然后 `cargo install` 工作区的 `crates/synap-node`，建空库，放上导出的插件（不放 `std.lua`，标准库在二进制里），`import --draft` 看变更集通过后才写入 main。空库先在 `127.0.0.1:8792` 上对实体数和字段（MCP 在 `8793`，避免和正式端口撞），对上了才换到 `~/.local/share/synap/memory` 并拉起服务。`status` 核对的是根哈希，不是到达序号。
 
 换目录之前失败，脚本把旧二进制放回去，重新打开原来的库。换上去的前一份库留在同一次快照的 `vault-previous`，不自动删。快照里的明文目录可以给人读、给 git 比较。日常只改插件时不要走这条，用上面的热装。
 

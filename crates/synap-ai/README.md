@@ -4,7 +4,7 @@ Synap 的 agent 运行时。它把"模型 + 工具"这一层收在一个包里�
 `synap-core/store/runtime/http/node` 都不依赖它，agent 只是一个普通调用方。
 
 ```
-synap-tools   工具契约：ToolHost trait、七个工具的 DTO 与 JSON Schema
+synap-tools   工具契约：ToolHost trait、八个工具的 DTO 与 JSON Schema
 synap-ai      本轮循环：ChatModel trait、Rig 适配、prompt、事件、轨迹
 synap-eval    评测二进制：`synap-eval batch` 按场景跑分阶段会话
 ```
