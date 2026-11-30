@@ -183,39 +183,6 @@ impl fmt::Display for TraitId {
     }
 }
 
-/// 本机单调到达序号。只在本机增长，不参与同步。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LocalSeq(u64);
-
-impl LocalSeq {
-    /// 序号 0。库里还没有块时的水位。
-    pub const ZERO: Self = Self(0);
-
-    /// 由已落盘的序号构造。
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    /// 数值。
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    /// 下一条。`u64::MAX` 时返回 `None`。
-    pub const fn checked_next(self) -> Option<Self> {
-        match self.0.checked_add(1) {
-            Some(value) => Some(Self(value)),
-            None => None,
-        }
-    }
-}
-
-impl fmt::Display for LocalSeq {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
 /// 混合逻辑时钟。排序先看 `physical_ms`，再看 `logical`，最后用 `node_id` 做平局。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hlc {
@@ -308,11 +275,5 @@ mod tests {
         assert!(base < later_ms);
         assert!(base < later_logical);
         assert!(base < later_node);
-    }
-
-    #[test]
-    fn local_seq_stops_at_max() {
-        assert_eq!(LocalSeq::new(u64::MAX).checked_next(), None);
-        assert_eq!(LocalSeq::ZERO.checked_next(), Some(LocalSeq::new(1)));
     }
 }

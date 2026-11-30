@@ -5,7 +5,7 @@
 //!   尾零数够第 L 层阈值的键是第 L 层的边界，该层节点在它之后结束；
 //!   阈值逐层递增，所以边界嵌套（第 L 层的边界也是更低各层的边界），
 //!   整棵树就是一张按键哈希分层的跳表；
-//! * 节点哈希带不带密钥由调用方选：`blockset` 不带（中继要比较），其余带；
+//! * 节点哈希带不带密钥是节点池的属性（[`NodeSink::hash_key`]）：`blockset` 不带（中继要比较），其余带；
 //! * Sans-IO：节点存取经 [`NodeSource`] / [`NodeSink`]，本 crate 不碰存储。
 //!
 //! 推论（下面的测试逐条锁定）：
@@ -59,10 +59,15 @@ pub trait NodeSource {
     fn load(&self, hash: &NodeHash) -> Result<Vec<u8>, TreeError>;
 }
 
-/// 可写的节点池：更新、批量构建。写入是内容寻址的，重复存无害。
+/// 可写的节点池：更新、批量构建。
+///
+/// 节点哈希带不带密钥是池的属性，不是每次调用的参数：同一个池里的节点
+/// 必须用同一种哈希，否则同样的内容会得到两个根。
 pub trait NodeSink: NodeSource {
-    /// 存入节点编码。
-    fn store(&mut self, hash: &NodeHash, node: Vec<u8>) -> Result<(), TreeError>;
+    /// 节点哈希的密钥。`None` 即不带密钥（`blockset` 树，中继可比）。
+    fn hash_key(&self) -> Option<&[u8; 32]>;
+    /// 存入节点编码。内容寻址，已经有了就什么都不做，返回 `false`。
+    fn store(&mut self, hash: &NodeHash, node: Vec<u8>) -> Result<bool, TreeError>;
 }
 
 /// 叶子层阈值：尾零数 `>= 7` 的键是叶子边界（平均每叶约 128 条）。
@@ -192,6 +197,29 @@ fn decode(bytes: &[u8]) -> Result<Node, TreeError> {
     }
 }
 
+/// 打开后的节点。同步从上往下请求子树时用，不暴露内部编码。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenedNode {
+    /// 叶子：键值按键排序。
+    Leaf {
+        /// 键和值。
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+    },
+    /// 内节点：每个孩子的首键和哈希。
+    Internal {
+        /// 首键和子节点哈希。
+        children: Vec<(Vec<u8>, NodeHash)>,
+    },
+}
+
+/// 解码一个节点。字节必须是 [`hash_node`] 之前的那份编码。
+pub fn open_node(bytes: &[u8]) -> Result<OpenedNode, TreeError> {
+    Ok(match decode(bytes)? {
+        Node::Leaf { entries } => OpenedNode::Leaf { entries },
+        Node::Internal { children, .. } => OpenedNode::Internal { children },
+    })
+}
+
 fn split_len(bytes: &[u8]) -> Option<(usize, &[u8])> {
     if bytes.len() < 4 {
         return None;
@@ -219,24 +247,18 @@ fn load_node(source: &impl NodeSource, hash: &NodeHash) -> Result<Node, TreeErro
     decode(&bytes)
 }
 
-/// 存节点；同哈希已存在就跳过（内容寻址天然去重）。返回是否新写。
+/// 存节点；同哈希已存在就跳过（内容寻址天然去重），只数新写的。
 fn store_new(
     sink: &mut impl NodeSink,
     node: &Node,
-    key: Option<&[u8; 32]>,
     stored: &mut usize,
 ) -> Result<NodeHash, TreeError> {
     let encoding = encode(node);
-    let hash = hash_node(&encoding, key);
-    match sink.load(&hash) {
-        Ok(_) => Ok(hash),
-        Err(TreeError::Missing(_)) => {
-            sink.store(&hash, encoding)?;
-            *stored += 1;
-            Ok(hash)
-        }
-        Err(err) => Err(err),
+    let hash = hash_node(&encoding, sink.hash_key());
+    if sink.store(&hash, encoding)? {
+        *stored += 1;
     }
+    Ok(hash)
 }
 
 /// 更新过程中流动的“一段”：某层的一个节点，连同它的首键和末键。
@@ -271,12 +293,11 @@ impl Piece {
     fn seal(
         self,
         sink: &mut impl NodeSink,
-        hash_key: Option<&[u8; 32]>,
         stored: &mut usize,
     ) -> Result<(Vec<u8>, NodeHash), TreeError> {
         let hash = match self.body {
             Body::Stored(hash) => hash,
-            Body::Pending(node) => store_new(sink, &node, hash_key, stored)?,
+            Body::Pending(node) => store_new(sink, &node, stored)?,
         };
         Ok((self.first, hash))
     }
@@ -306,14 +327,13 @@ fn internal_piece(
     sink: &mut impl NodeSink,
     level: u8,
     mut items: Vec<Piece>,
-    hash_key: Option<&[u8; 32]>,
     stored: &mut usize,
 ) -> Result<Piece, TreeError> {
     let first = items.first().expect("nonempty internal").first.clone();
     let last = items.last_mut().expect("nonempty internal").last.take();
     let children = items
         .into_iter()
-        .map(|item| item.seal(sink, hash_key, stored))
+        .map(|item| item.seal(sink, stored))
         .collect::<Result<_, _>>()?;
     Ok(Piece {
         first,
@@ -343,7 +363,6 @@ fn cut_pieces(
     sink: &mut impl NodeSink,
     items: Vec<Piece>,
     level: u8,
-    hash_key: Option<&[u8; 32]>,
     stored: &mut usize,
 ) -> Result<Vec<Piece>, TreeError> {
     debug_assert!(level >= 1);
@@ -354,7 +373,7 @@ fn cut_pieces(
         let cut = item.last.as_deref().is_some_and(|key| is_boundary(key, level));
         current.push(item);
         if cut || iter.peek().is_none() {
-            out.push(internal_piece(sink, level, std::mem::take(&mut current), hash_key, stored)?);
+            out.push(internal_piece(sink, level, std::mem::take(&mut current), stored)?);
         }
     }
     Ok(out)
@@ -365,7 +384,6 @@ fn cut_pieces(
 fn seal_root(
     sink: &mut impl NodeSink,
     top: Piece,
-    hash_key: Option<&[u8; 32]>,
     stored: &mut usize,
 ) -> Result<NodeHash, TreeError> {
     let mut hash = match top.body {
@@ -378,7 +396,7 @@ fn seal_root(
                 last: None,
                 body,
             }
-            .seal(sink, hash_key, stored)?
+            .seal(sink, stored)?
             .1
         }
     };
@@ -750,10 +768,9 @@ pub fn insert(
     root: Option<NodeHash>,
     key: Vec<u8>,
     value: Vec<u8>,
-    hash_key: Option<&[u8; 32]>,
 ) -> Result<InsertReport, TreeError> {
     let mut stored = 0;
-    let (new_root, old) = apply(sink, root, &key, Op::Put(value), hash_key, &mut stored)?;
+    let (new_root, old) = apply(sink, root, &key, Op::Put(value), &mut stored)?;
     Ok(InsertReport {
         root: new_root,
         stored,
@@ -767,10 +784,9 @@ pub fn remove(
     sink: &mut impl NodeSink,
     root: Option<NodeHash>,
     key: &[u8],
-    hash_key: Option<&[u8; 32]>,
 ) -> Result<RemoveReport, TreeError> {
     let mut stored = 0;
-    let (new_root, old) = apply(sink, root, key, Op::Delete, hash_key, &mut stored)?;
+    let (new_root, old) = apply(sink, root, key, Op::Delete, &mut stored)?;
     Ok(RemoveReport {
         root: new_root,
         stored,
@@ -815,11 +831,10 @@ fn apply(
     root: Option<NodeHash>,
     key: &[u8],
     op: Op,
-    hash_key: Option<&[u8; 32]>,
     stored: &mut usize,
 ) -> Result<(Option<NodeHash>, Option<Vec<u8>>), TreeError> {
     let mut level = root_level(sink, &root)?;
-    let (pieces, old) = update(sink, root, key, op, hash_key, stored)?;
+    let (pieces, old) = update(sink, root, key, op, stored)?;
     let Some(mut pieces) = pieces else {
         return Ok((root, old));
     };
@@ -828,12 +843,12 @@ fn apply(
         level = level
             .checked_add(1)
             .ok_or_else(|| TreeError::BadNode("tree too deep".to_owned()))?;
-        pieces = cut_pieces(sink, pieces, level, hash_key, stored)?;
+        pieces = cut_pieces(sink, pieces, level, stored)?;
     }
     match pieces.pop() {
         None => Ok((None, old)),
         // 删除可能让根只剩一个孩子，`seal_root` 负责塌缩。
-        Some(top) => Ok((Some(seal_root(sink, top, hash_key, stored)?), old)),
+        Some(top) => Ok((Some(seal_root(sink, top, stored)?), old)),
     }
 }
 
@@ -844,7 +859,6 @@ fn update(
     hash: Option<NodeHash>,
     key: &[u8],
     op: Op,
-    hash_key: Option<&[u8; 32]>,
     stored: &mut usize,
 ) -> Result<(Option<Vec<Piece>>, Option<Vec<u8>>), TreeError> {
     let node = match hash {
@@ -893,7 +907,7 @@ fn update(
             }
             let was_final = target + 1 == children.len();
             let (replacement, old) =
-                update(sink, Some(children[target].1), key, op, hash_key, stored)?;
+                update(sink, Some(children[target].1), key, op, stored)?;
             let Some(replacement) = replacement else {
                 return Ok((None, old));
             };
@@ -927,13 +941,13 @@ fn update(
                 if open {
                     let right = items.remove(index + 1);
                     let left = items.remove(index);
-                    let merged = merge(sink, left, right, child_level, hash_key, stored)?;
+                    let merged = merge(sink, left, right, child_level, stored)?;
                     items.insert(index, merged);
                 } else {
                     index += 1;
                 }
             }
-            Ok((Some(cut_pieces(sink, items, level, hash_key, stored)?), old))
+            Ok((Some(cut_pieces(sink, items, level, stored)?), old))
         }
     }
 }
@@ -946,7 +960,6 @@ fn merge(
     mut left: Piece,
     right: Piece,
     level: u8,
-    hash_key: Option<&[u8; 32]>,
     stored: &mut usize,
 ) -> Result<Piece, TreeError> {
     let left_last = left
@@ -971,12 +984,12 @@ fn merge(
                 let mut inner_left = items.pop().expect("nonempty");
                 inner_left.last = Some(left_last);
                 let inner_right = tail.next().expect("nonempty");
-                items.push(merge(sink, inner_left, inner_right, level - 1, hash_key, stored)?);
+                items.push(merge(sink, inner_left, inner_right, level - 1, stored)?);
                 items.extend(tail);
             }
             // 末键沿用 right 的：right 没变过，规范树里它就以该键收口。
             items.last_mut().expect("nonempty").last = right_last;
-            internal_piece(sink, level, items, hash_key, stored)
+            internal_piece(sink, level, items, stored)
         }
         _ => Err(TreeError::BadNode("merge across levels".to_owned())),
     }
@@ -994,7 +1007,6 @@ fn root_level(sink: &impl NodeSink, root: &Option<NodeHash>) -> Result<u8, TreeE
 pub fn build(
     sink: &mut impl NodeSink,
     mut entries: Vec<(Vec<u8>, Vec<u8>)>,
-    hash_key: Option<&[u8; 32]>,
 ) -> Result<Option<NodeHash>, TreeError> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries.dedup_by(|later, earlier| later.0 == earlier.0);
@@ -1008,11 +1020,11 @@ pub fn build(
         level = level
             .checked_add(1)
             .ok_or_else(|| TreeError::BadNode("tree too deep".to_owned()))?;
-        pieces = cut_pieces(sink, pieces, level, hash_key, &mut stored)?;
+        pieces = cut_pieces(sink, pieces, level, &mut stored)?;
     }
     pieces
         .pop()
-        .map(|top| seal_root(sink, top, hash_key, &mut stored))
+        .map(|top| seal_root(sink, top, &mut stored))
         .transpose()
 }
 
@@ -1061,6 +1073,7 @@ mod tests {
     #[derive(Default)]
     struct MemStore {
         map: BTreeMap<NodeHash, Vec<u8>>,
+        key: Option<[u8; 32]>,
     }
 
     impl NodeSource for MemStore {
@@ -1070,9 +1083,12 @@ mod tests {
     }
 
     impl NodeSink for MemStore {
-        fn store(&mut self, hash: &NodeHash, node: Vec<u8>) -> Result<(), TreeError> {
-            self.map.insert(*hash, node);
-            Ok(())
+        fn hash_key(&self) -> Option<&[u8; 32]> {
+            self.key.as_ref()
+        }
+
+        fn store(&mut self, hash: &NodeHash, node: Vec<u8>) -> Result<bool, TreeError> {
+            Ok(self.map.insert(*hash, node).is_none())
         }
     }
 
@@ -1125,7 +1141,7 @@ mod tests {
     ) -> Option<NodeHash> {
         let mut root = root;
         for (key, value) in entries {
-            let report = insert(store, root, key.clone(), value.clone(), None).unwrap();
+            let report = insert(store, root, key.clone(), value.clone()).unwrap();
             root = report.root;
         }
         root
@@ -1144,14 +1160,14 @@ mod tests {
             assert_eq!(root1, root2, "seed {seed}");
             // 批量构建与逐条插入一致。
             let mut store3 = MemStore::default();
-            let root3 = build(&mut store3, entries, None).unwrap();
+            let root3 = build(&mut store3, entries).unwrap();
             assert_eq!(root1, root3, "build seed {seed}");
         }
     }
 
     fn build_of(model: &BTreeMap<Vec<u8>, Vec<u8>>) -> Option<NodeHash> {
         let mut store = MemStore::default();
-        build(&mut store, model.clone().into_iter().collect(), None).unwrap()
+        build(&mut store, model.clone().into_iter().collect()).unwrap()
     }
 
     /// 每一步都与同内容的批量构建对比：插入、改值、删除随机交错。
@@ -1166,13 +1182,13 @@ mod tests {
             for step in 0..1200 {
                 let (key, value) = &pool[(rng.next() as usize) % pool.len()];
                 if rng.next() % 3 == 0 {
-                    let report = remove(&mut store, root, key, None).unwrap();
+                    let report = remove(&mut store, root, key).unwrap();
                     assert_eq!(report.old, model.remove(key));
                     root = report.root;
                 } else {
                     let mut value = value.clone();
                     value.push((step % 7) as u8);
-                    let report = insert(&mut store, root, key.clone(), value.clone(), None).unwrap();
+                    let report = insert(&mut store, root, key.clone(), value.clone()).unwrap();
                     assert_eq!(report.old, model.insert(key.clone(), value));
                     root = report.root;
                 }
@@ -1188,7 +1204,7 @@ mod tests {
         let mut rng = Rng(4242);
         let entries = sample_entries(&mut rng, 20_000);
         let mut store = MemStore::default();
-        let root = build(&mut store, entries.clone(), None).unwrap();
+        let root = build(&mut store, entries.clone()).unwrap();
         assert!(levels(&store, &root).unwrap() >= 3);
         let model: BTreeMap<Vec<u8>, Vec<u8>> = entries.iter().cloned().collect();
         let mut boundary: Vec<(Vec<u8>, Vec<u8>)> = entries
@@ -1203,11 +1219,11 @@ mod tests {
             boundary.push((key.clone(), value.clone()));
         }
         for (key, value) in &boundary {
-            let removed = remove(&mut store, root, key, None).unwrap();
+            let removed = remove(&mut store, root, key).unwrap();
             let mut without = model.clone();
             without.remove(key);
             assert_eq!(removed.root, build_of(&without), "remove h={}", key_height(key));
-            let back = insert(&mut store, removed.root, key.clone(), value.clone(), None).unwrap();
+            let back = insert(&mut store, removed.root, key.clone(), value.clone()).unwrap();
             assert_eq!(back.root, root, "reinsert h={}", key_height(key));
         }
     }
@@ -1226,7 +1242,7 @@ mod tests {
         let mut root = root;
         for (step, (key, _)) in entries.iter().take(1500).enumerate() {
             let before = levels(&store, &root).unwrap();
-            let report = remove(&mut store, root, key, None).unwrap();
+            let report = remove(&mut store, root, key).unwrap();
             // 每层至多写一个新节点（合并或重写）。
             assert!(report.stored <= before, "step {step} wrote {}", report.stored);
             model.remove(key);
@@ -1323,14 +1339,13 @@ mod tests {
         let mut store = MemStore::default();
         let root = insert_all(&mut store, None, &entries);
         for (key, value) in entries.iter().take(20) {
-            let removed = remove(&mut store, root, key, None).unwrap();
+            let removed = remove(&mut store, root, key).unwrap();
             assert_eq!(removed.old.as_deref(), Some(value.as_slice()));
             let restored = insert(
                 &mut store,
                 removed.root,
                 key.clone(),
                 value.clone(),
-                None,
             )
             .unwrap();
             assert_eq!(restored.root, root, "key {key:?}");
@@ -1358,13 +1373,13 @@ mod tests {
         for _ in 0..20 {
             let key = plain_key(&mut rng);
             let before = store.map.len();
-            let report = insert(&mut store, root, key.clone(), b"v".to_vec(), None).unwrap();
+            let report = insert(&mut store, root, key.clone(), b"v".to_vec()).unwrap();
             let fresh = store.map.len() - before;
             assert_eq!(report.stored, fresh);
             assert_eq!(report.stored, depth, "plain insert wrote {}", report.stored);
             assert_eq!(report.levels, depth);
             // 删回去：根回到原值，路径上的节点全是旧的，内容寻址一个都不新写。
-            let back = remove(&mut store, report.root, &key, None).unwrap();
+            let back = remove(&mut store, report.root, &key).unwrap();
             assert_eq!(back.stored, 0, "plain delete wrote {}", back.stored);
             assert_eq!(back.root, root);
             assert_eq!(back.old.as_deref(), Some(b"v".as_slice()));
@@ -1433,5 +1448,22 @@ mod tests {
         let mut tail = expected[expected.len() - 7..].to_vec();
         tail.reverse();
         assert_eq!(got_lim_desc, tail);
+    }
+
+    #[test]
+    fn hash_key_belongs_to_the_pool() {
+        let mut rng = Rng(0x5eed_0007);
+        let entries = sample_entries(&mut rng, 500);
+        let plain = build(&mut MemStore::default(), entries.clone()).unwrap();
+        let keyed = |key: [u8; 32]| {
+            let mut store = MemStore {
+                key: Some(key),
+                ..MemStore::default()
+            };
+            build(&mut store, entries.clone()).unwrap()
+        };
+        assert_ne!(plain, keyed([1; 32]));
+        assert_ne!(keyed([1; 32]), keyed([2; 32]));
+        assert_eq!(keyed([1; 32]), keyed([1; 32]));
     }
 }

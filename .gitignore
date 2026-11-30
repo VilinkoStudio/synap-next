@@ -22,7 +22,6 @@ web/.dart_tool/
 web/.flutter-plugins
 web/.flutter-plugins-dependencies
 web/build/
-
 # flutter_rust_bridge 运行时下载物，不进仓
 app/android/app/src/main/jniLibs/
 
@@ -32,3 +31,6 @@ app/android/app/src/main/jniLibs/
 
 # 本地节点数据（compose / docker run 默认挂载目录）
 /data/
+
+# 本地密钥（评测用的 provider key 等），绝不进仓
+/evals/.commandcode.key
