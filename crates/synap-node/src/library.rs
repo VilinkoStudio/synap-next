@@ -4,10 +4,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
-use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar, MerkleDigest, SyncId, TraitId};
+use synap_core::{
+    CanonicalValue, EntityId, KeyComponent, KeyScalar, NodeHash, SyncId, TraitId,
+};
 use synap_runtime::{Engine, VersionedName, STDLIB};
-use synap_store::{KeyWindow, ScanDir, StoreError, Volume};
+use synap_store::{KeyWindow, ScanDir, StoreError, Volume, MAIN_HISTORY};
 use synap_surface::{Library, LibraryError, VaultFacts};
 
 use crate::vault::{self, VaultError};
@@ -20,14 +23,22 @@ pub struct Session {
 
 pub struct EngineLibrary {
     tx: mpsc::Sender<Job>,
+    watch_tx: tokio::sync::watch::Sender<Option<String>>,
+}
+
+/// 主根变化的推送。库线程在每次可能改变 main 的提交后广播最新根（hex，无提交时 `None`）。
+/// HTTP 的 `/v1/watch` 与未来的 FFI 订阅都从这里拿 `Receiver`，只做翻译，不各写一套监听。
+pub trait MainWatcher: Send + Sync {
+    fn subscribe_main(&self) -> tokio::sync::watch::Receiver<Option<String>>;
 }
 
 enum Job {
-    Tip(mpsc::Sender<Result<u64, String>>),
+    Root(mpsc::Sender<Result<Option<String>, String>>),
     Custody(mpsc::Sender<Result<String, String>>),
     Create {
         schema: VersionedName,
         args: CanonicalValue,
+        draft: Option<String>,
         reply: mpsc::Sender<Result<String, LibraryError>>,
     },
     Call {
@@ -35,18 +46,27 @@ enum Job {
         trait_id: TraitId,
         method: String,
         args: CanonicalValue,
+        draft: Option<String>,
         reply: mpsc::Sender<Result<(), LibraryError>>,
     },
     Rows {
         projection: String,
         key: Option<Vec<KeyScalar>>,
         limit: usize,
+        draft: Option<String>,
         reply: mpsc::Sender<Result<Vec<serde_json::Value>, LibraryError>>,
     },
-    Describe(mpsc::Sender<Result<serde_json::Value, LibraryError>>),
+    Describe {
+        draft: Option<String>,
+        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
+    },
     Catalog(mpsc::Sender<Result<serde_json::Value, LibraryError>>),
     SchemaInfo {
         name: String,
+        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
+    },
+    ReadGroup {
+        queries: serde_json::Value,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
     TraitInfo {
@@ -59,6 +79,15 @@ enum Job {
     },
     Get {
         entity: EntityId,
+        draft: Option<String>,
+        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
+    },
+    Draft {
+        action: String,
+        id: Option<String>,
+        n: Option<u32>,
+        rebase: bool,
+        limit: usize,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
     Plugin {
@@ -66,11 +95,12 @@ enum Job {
         install: bool,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
-    SyncDigest(mpsc::Sender<Result<MerkleDigest, LibraryError>>),
-    SyncIds {
-        buckets: Vec<u8>,
-        reply: mpsc::Sender<Result<Vec<SyncId>, LibraryError>>,
+    SyncRoot(mpsc::Sender<Result<Option<NodeHash>, LibraryError>>),
+    SyncNodes {
+        hashes: Vec<NodeHash>,
+        reply: mpsc::Sender<Result<Vec<(NodeHash, Vec<u8>)>, LibraryError>>,
     },
+    SyncLeaves(mpsc::Sender<Result<Vec<SyncId>, LibraryError>>),
     SyncFrames {
         ids: Vec<SyncId>,
         reply: mpsc::Sender<Result<Vec<(SyncId, Vec<u8>)>, LibraryError>>,
@@ -124,14 +154,21 @@ impl EngineLibrary {
     ) -> Result<Self, SessionError> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
+        let (watch_tx, _) = tokio::sync::watch::channel(None);
+        let watch_tx_thread = watch_tx.clone();
         std::thread::Builder::new()
             .name("synap-engine".to_owned())
             .spawn(move || {
                 let borrowed: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
                 match Engine::open(volume, &borrowed, 0) {
                     Ok(engine) => {
+                        // 首帧无空隙：先发布当前根，订阅从 Receiver 拿到起点再读首帧；唤醒只合并，不轮询。
+                        // 读根失败就保持初始 `None`，不等于是“无根”。
+                        if let Ok(root) = read_root(&engine) {
+                            let _ = watch_tx_thread.send_replace(root);
+                        }
                         let _ = ready_tx.send(Ok(()));
-                        engine_thread(engine, rx, &data_dir);
+                        engine_thread(engine, rx, &data_dir, watch_tx_thread);
                     }
                     Err(err) => {
                         let _ = ready_tx.send(Err(err.to_string()));
@@ -140,7 +177,7 @@ impl EngineLibrary {
             })
             .map_err(|err| SessionError::Engine(err.to_string()))?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self { tx }),
+            Ok(Ok(())) => Ok(Self { tx, watch_tx }),
             Ok(Err(err)) => Err(SessionError::Engine(err)),
             Err(_) => Err(SessionError::Engine("library thread stopped".to_owned())),
         }
@@ -156,11 +193,25 @@ impl EngineLibrary {
     }
 }
 
-fn engine_thread(mut engine: Engine, rx: mpsc::Receiver<Job>, data_dir: &Path) {
-    while let Ok(job) = rx.recv() {
+fn engine_thread(
+    mut engine: Engine,
+    rx: mpsc::Receiver<Job>,
+    _data_dir: &Path,
+    watch_tx: tokio::sync::watch::Sender<Option<String>>,
+) {
+    // 空闲大约半分钟就回收一次。回收只删标记不到的节点，进过 main 的块留下。
+    loop {
+        let job = match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(job) => job,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = engine.volume().collect_garbage(MAIN_HISTORY);
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match job {
-            Job::Tip(reply) => {
-                let _ = reply.send(read_tip(&engine));
+            Job::Root(reply) => {
+                let _ = reply.send(read_root(&engine));
             }
             Job::Custody(reply) => {
                 let _ = reply.send(read_custody(&engine));
@@ -168,29 +219,60 @@ fn engine_thread(mut engine: Engine, rx: mpsc::Receiver<Job>, data_dir: &Path) {
             Job::Create {
                 schema,
                 args,
+                draft,
                 reply,
             } => {
-                let _ = reply.send(create_entity(&mut engine, &schema, &args));
+                let is_main = draft.as_deref().is_none_or(|s| s.is_empty());
+                let _ = reply.send(create_entity(&mut engine, &schema, &args, draft.as_deref()));
+                if is_main {
+                    broadcast_main(&engine, &watch_tx);
+                }
             }
             Job::Call {
                 entity,
                 trait_id,
                 method,
                 args,
+                draft,
                 reply,
             } => {
-                let _ = reply.send(call_entity(&mut engine, entity, &trait_id, &method, &args));
+                let is_main = draft.as_deref().is_none_or(|s| s.is_empty());
+                let _ = reply.send(call_entity(
+                    &mut engine,
+                    entity,
+                    &trait_id,
+                    &method,
+                    &args,
+                    draft.as_deref(),
+                ));
+                if is_main {
+                    broadcast_main(&engine, &watch_tx);
+                }
             }
             Job::Rows {
                 projection,
                 key,
                 limit,
+                draft,
                 reply,
             } => {
-                let _ = reply.send(read_rows(&engine, &projection, key.as_deref(), limit));
+                let _ = reply.send(read_rows(
+                    &engine,
+                    &projection,
+                    key.as_deref(),
+                    limit,
+                    draft.as_deref(),
+                ));
             }
-            Job::Describe(reply) => {
-                let _ = reply.send(engine.describe().map_err(engine_error));
+            Job::ReadGroup { queries, reply } => {
+                let _ = reply.send(read_group(&engine, &queries));
+            }
+            Job::Describe { draft, reply } => {
+                let root = match draft.as_deref() {
+                    Some(id) => synap_store::Volume::draft_root_name(id),
+                    None => synap_store::MAIN_ROOT.to_owned(),
+                };
+                let _ = reply.send(engine.describe_at(&root).map_err(engine_error));
             }
             Job::Catalog(reply) => {
                 let _ = reply.send(engine.catalog().map_err(engine_error));
@@ -204,119 +286,109 @@ fn engine_thread(mut engine: Engine, rx: mpsc::Receiver<Job>, data_dir: &Path) {
             Job::ProjectionInfo { name, reply } => {
                 let _ = reply.send(engine.projection_info(&name).map_err(engine_error));
             }
-            Job::Get { entity, reply } => {
-                let _ = reply.send(engine.get_entity(entity).map_err(engine_error));
+            Job::Get { entity, draft, reply } => {
+                let root = match draft.as_deref() {
+                    Some(id) => synap_store::Volume::draft_root_name(id),
+                    None => synap_store::MAIN_ROOT.to_owned(),
+                };
+                let result = (|| {
+                    let value = engine.get_entity_at(&root, entity)?;
+                    if let Some(id) = draft.as_deref() {
+                        engine.note_read(id, &entity.to_string())?;
+                    }
+                    Ok(value)
+                })();
+                let _ = reply.send(result.map_err(engine_error));
+            }
+            Job::Draft {
+                action,
+                id,
+                n,
+                rebase,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(draft_action(&mut engine, &action, id.as_deref(), n, rebase, limit));
+                // 草稿应用（快进）会改变 main；其余草稿动作只动草稿，不唤醒 main 订阅。
+                if action == "apply" {
+                    broadcast_main(&engine, &watch_tx);
+                }
             }
             Job::Plugin {
                 source,
                 install,
                 reply,
             } => {
-                let checked = engine.check_plugin(source.as_bytes()).map_err(engine_error);
-                let ready = matches!(&checked, Ok(report) if report["ok"] == true);
-                if !(install && ready) {
-                    let _ = reply.send(checked);
-                    continue;
-                }
-                let mut report = checked.unwrap_or_default();
-                let id = report["plugin"].as_str().unwrap_or_default().to_owned();
-                if let Err(message) = write_plugin_file(&data_dir.join("plugins"), &id, &source) {
-                    let _ = reply.send(Err(LibraryError {
-                        status: 500,
-                        message,
-                    }));
-                    continue;
-                }
-                match reopen(engine, data_dir) {
-                    Ok(reopened) => {
-                        engine = reopened;
-                        report["installed"] = serde_json::json!(true);
-                        report["migration"] = engine.migration().clone();
-                        let issues: Vec<_> = engine
-                            .issues()
-                            .into_iter()
-                            .map(|issue| serde_json::json!({ "subject": issue.subject, "message": issue.message }))
-                            .collect();
-                        report["issues"] = serde_json::json!(issues);
-                        let _ = reply.send(Ok(report));
-                    }
-                    Err(message) => {
-                        let _ = reply.send(Err(LibraryError {
-                            status: 500,
-                            message: message.clone(),
-                        }));
-                        eprintln!("synap-engine: stopped after plugin install failed: {message}");
-                        return;
-                    }
-                }
-            }
-            Job::SyncDigest(reply) => {
-                let _ = reply.send(engine.volume().sync_digest().map_err(store_error));
-            }
-            Job::SyncIds { buckets, reply } => {
                 let _ = reply.send(
                     engine
-                        .volume()
-                        .sync_ids_in_buckets(&buckets)
-                        .map_err(store_error),
+                        .plugin_via_draft(source.as_bytes(), install)
+                        .map_err(engine_error),
                 );
+                if install {
+                    broadcast_main(&engine, &watch_tx);
+                }
+            }
+            Job::SyncRoot(reply) => {
+                let _ = reply.send(engine.volume().blockset_root().map_err(store_error));
+            }
+            Job::SyncNodes { hashes, reply } => {
+                let result = (|| {
+                    let mut found = Vec::new();
+                    for hash in &hashes {
+                        if let Some(body) = engine.volume().blockset_node(hash)? {
+                            found.push((*hash, body));
+                        }
+                    }
+                    Ok(found)
+                })();
+                let _ = reply.send(result.map_err(store_error));
+            }
+            Job::SyncLeaves(reply) => {
+                let _ = reply.send(engine.volume().blockset_ids().map_err(store_error));
             }
             Job::SyncFrames { ids, reply } => {
                 let _ = reply.send(engine.volume().sync_frames(&ids).map_err(store_error));
             }
             Job::IngestFrames { frames, reply } => {
-                let _ = reply.send(engine.volume().ingest_frames(&frames).map_err(store_error));
+                // 走运行时的安装同款校验：帧里的定义块先过兼容性检查，整批通过才落盘。
+                let _ = reply.send(engine.ingest_sync_frames(&frames).map_err(engine_error));
+                // 同步入库直接写 main；根没变（失败写）则 `send_if_modified` 不唤醒。
+                broadcast_main(&engine, &watch_tx);
             }
         }
     }
 }
 
-/// 用 `plugins/` 里的新插件集重开库。
-fn reopen(engine: Engine, data_dir: &Path) -> Result<Engine, String> {
-    let sources = plugin_sources(data_dir).map_err(|err| err.to_string())?;
-    let borrowed: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
-    Engine::open(engine.into_volume(), &borrowed, 0).map_err(|err| err.to_string())
-}
-
-/// 把源码写进 `plugins/`：同 id 的旧文件就地覆盖，先写临时文件再改名。
-fn write_plugin_file(dir: &Path, id: &str, source: &str) -> Result<(), String> {
-    if id.is_empty()
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    {
-        return Err(format!("plugin id `{id}` cannot be a file name"));
-    }
-    std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
-    let mut target = dir.join(format!("{id}.lua"));
-    for entry in std::fs::read_dir(dir)
-        .map_err(|err| err.to_string())?
-        .flatten()
-    {
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "lua") {
-            let same = std::fs::read(&path)
-                .ok()
-                .and_then(|bytes| synap_runtime::Plugin::load(&bytes).ok())
-                .is_some_and(|plugin| plugin.id() == id);
-            if same {
-                target = path;
-                break;
-            }
-        }
-    }
-    let temp = target.with_extension("lua.tmp");
-    std::fs::write(&temp, source).map_err(|err| err.to_string())?;
-    std::fs::rename(&temp, &target).map_err(|err| err.to_string())
-}
-
-fn read_tip(engine: &Engine) -> Result<u64, String> {
+fn read_root(engine: &Engine) -> Result<Option<String>, String> {
     engine
         .volume()
-        .snapshot()
-        .and_then(|snapshot| snapshot.tip())
-        .map(|seq| seq.get())
+        .root(synap_store::MAIN_ROOT)
+        .map(|root| root.map(|hash| hash.hex()))
         .map_err(|err| err.to_string())
+}
+
+/// 读到 main 当前根并推送。根没变时 `send_if_modified` 不会唤醒等待者，
+/// 所以失败写和仅改草稿不会让 main 订阅收到新帧。
+/// 读根失败不断言成“无根”：保持旧值、不唤醒；否则一次 I/O 抖动会变成全员重算。
+fn broadcast_main(engine: &Engine, watch_tx: &tokio::sync::watch::Sender<Option<String>>) {
+    let Ok(current) = read_root(engine) else {
+        return;
+    };
+    let _ = watch_tx.send_if_modified(|last| {
+        if *last != current {
+            *last = current.clone();
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn read_group(engine: &Engine, queries: &serde_json::Value) -> Result<serde_json::Value, LibraryError> {
+    synap_runtime::read_group(engine, &serde_json::json!({ "queries": queries })).map_err(|err| LibraryError {
+        status: err.status,
+        message: err.message,
+    })
 }
 
 fn read_custody(engine: &Engine) -> Result<String, String> {
@@ -330,11 +402,13 @@ fn create_entity(
     engine: &mut Engine,
     schema: &VersionedName,
     args: &CanonicalValue,
+    draft: Option<&str>,
 ) -> Result<String, LibraryError> {
-    engine
-        .create(schema, args)
-        .map(|id| id.to_string())
-        .map_err(engine_error)
+    let created = match draft {
+        Some(id) => engine.create_in_draft(id, schema, args),
+        None => engine.create(schema, args),
+    };
+    created.map(|id| id.to_string()).map_err(engine_error)
 }
 
 fn call_entity(
@@ -343,10 +417,65 @@ fn call_entity(
     trait_id: &TraitId,
     method: &str,
     args: &CanonicalValue,
+    draft: Option<&str>,
 ) -> Result<(), LibraryError> {
-    engine
-        .write(entity, trait_id, method, args)
-        .map_err(engine_error)
+    let result = match draft {
+        Some(id) => engine.write_in_draft(id, entity, trait_id, method, args),
+        None => engine.write(entity, trait_id, method, args),
+    };
+    result.map_err(engine_error)
+}
+
+fn draft_action(
+    engine: &mut Engine,
+    action: &str,
+    id: Option<&str>,
+    n: Option<u32>,
+    rebase: bool,
+    limit: usize,
+) -> Result<serde_json::Value, LibraryError> {
+    let missing = || LibraryError {
+        status: 400,
+        message: "draft id is required".to_owned(),
+    };
+    match action {
+        "open" => engine
+            .open_draft()
+            .map(|id| serde_json::json!({ "id": id }))
+            .map_err(engine_error),
+        "list" => engine
+            .list_drafts()
+            .map(|ids| serde_json::json!({ "drafts": ids }))
+            .map_err(engine_error),
+        "discard" => {
+            let id = id.ok_or_else(missing)?;
+            engine.discard_draft(id).map(|()| serde_json::json!({ "ok": true })).map_err(engine_error)
+        }
+        "undo" => {
+            let id = id.ok_or_else(missing)?;
+            engine
+                .undo_draft(id, n.unwrap_or(1))
+                .map(|()| serde_json::json!({ "ok": true }))
+                .map_err(engine_error)
+        }
+        "changeset" => {
+            let id = id.ok_or_else(missing)?;
+            engine.changeset(id, limit).map_err(engine_error)
+        }
+        "apply" => {
+            let id = id.ok_or_else(missing)?;
+            match engine.apply_draft(id, rebase).map_err(engine_error)? {
+                synap_runtime::DraftApply::Applied => Ok(serde_json::json!({ "applied": true })),
+                synap_runtime::DraftApply::Warning { entities } => {
+                    Ok(serde_json::json!({ "applied": false, "warning": entities }))
+                }
+            }
+        }
+        other => Err(LibraryError {
+            status: 400,
+            message: format!("unknown draft action `{other}`"),
+        }),
+    }
 }
 
 fn read_rows(
@@ -354,9 +483,14 @@ fn read_rows(
     projection: &str,
     key: Option<&[KeyScalar]>,
     limit: usize,
+    draft: Option<&str>,
 ) -> Result<Vec<serde_json::Value>, LibraryError> {
+    let root = match draft {
+        Some(id) => synap_store::Volume::draft_root_name(id),
+        None => synap_store::MAIN_ROOT.to_owned(),
+    };
     let namespace = engine
-        .projection_namespace(projection)
+        .projection_namespace_at(&root, projection)
         .ok_or_else(|| LibraryError {
             status: 404,
             message: format!("projection `{projection}` is unknown"),
@@ -373,25 +507,30 @@ fn read_rows(
     };
     let page = engine
         .volume()
-        .snapshot()
-        .and_then(|snapshot| {
-            snapshot.projection_range(&namespace, &window, ScanDir::Forward, None, limit)
+        .view(&root)
+        .and_then(|view| {
+            view.projection_range(&namespace, &window, ScanDir::Forward, None, limit)
         })
         .map_err(|err| LibraryError {
             status: 500,
             message: err.to_string(),
         })?;
-    page.rows
+    let rows = page
+        .rows
         .into_iter()
         .map(|row| {
             CanonicalValue::decode(&row.value)
-                .map(to_json)
+                .map(|value| synap_runtime::to_json(&value))
                 .map_err(|err| LibraryError {
                     status: 500,
                     message: err.to_string(),
                 })
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(id) = draft {
+        engine.note_query(id, projection).map_err(engine_error)?;
+    }
+    Ok(rows)
 }
 
 /// 把 `["fact", -1800000000000]` 变成排序键前缀的标量。
@@ -414,9 +553,10 @@ fn key_scalars(value: serde_json::Value) -> Result<Vec<KeyScalar>, LibraryError>
             },
             serde_json::Value::String(value) => KeyScalar::Text(value),
             serde_json::Value::Object(mut map) => {
-                let Some(serde_json::Value::String(entity)) = map.remove("ref") else {
+                // 和值一样用 `$ref` 标签，见 `synap_runtime::from_json`。
+                let Some(serde_json::Value::String(entity)) = map.remove("$ref") else {
                     return Err(bad(&format!(
-                        "key[{index}] must be a scalar or {{\"ref\": \"<uuid>\"}}"
+                        "key[{index}] must be a scalar or {{\"$ref\": \"<uuid>\"}}"
                     )));
                 };
                 KeyScalar::Ref(parse_entity(&entity)?)
@@ -429,10 +569,10 @@ fn key_scalars(value: serde_json::Value) -> Result<Vec<KeyScalar>, LibraryError>
 }
 
 impl VaultFacts for EngineLibrary {
-    fn tip(&self) -> Result<u64, String> {
+    fn root(&self) -> Result<Option<String>, String> {
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(Job::Tip(reply))
+            .send(Job::Root(reply))
             .map_err(|_| "library thread stopped".to_owned())?;
         rx.recv().map_err(|_| "library thread stopped".to_owned())?
     }
@@ -447,22 +587,31 @@ impl VaultFacts for EngineLibrary {
 }
 
 impl EngineLibrary {
-    /// 同步对账用：当前分桶摘要。跑在库线程上，不碰 Lua。
-    pub fn sync_digest(&self) -> Result<MerkleDigest, LibraryError> {
+    /// main 的 `blockset` 根。
+    pub fn sync_root(&self) -> Result<Option<NodeHash>, LibraryError> {
         let (reply, rx) = mpsc::channel();
-        self.ask(Job::SyncDigest(reply), rx)
+        self.ask(Job::SyncRoot(reply), rx)
     }
 
-    /// 这些桶里的全部身份。
-    pub fn sync_ids(&self, buckets: &[u8]) -> Result<Vec<SyncId>, LibraryError> {
+    /// 这些节点里，本库已经有的。
+    pub fn sync_nodes(
+        &self,
+        hashes: &[NodeHash],
+    ) -> Result<Vec<(NodeHash, Vec<u8>)>, LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(
-            Job::SyncIds {
-                buckets: buckets.to_vec(),
+            Job::SyncNodes {
+                hashes: hashes.to_vec(),
                 reply,
             },
             rx,
         )
+    }
+
+    /// main 的全部同步身份。
+    pub fn sync_leaves(&self) -> Result<Vec<SyncId>, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::SyncLeaves(reply), rx)
     }
 
     /// 按身份取密文帧（relay 只见不透明字节）。
@@ -494,6 +643,24 @@ impl EngineLibrary {
             rx,
         )
     }
+
+    /// 一份查询、整组快照读（`POST /v1/read` 与 `WS /v1/watch` 共用同一入口）。
+    pub fn read_group(
+        &self,
+        queries: &serde_json::Value,
+    ) -> Result<serde_json::Value, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::ReadGroup { queries: queries.clone(), reply },
+            rx,
+        )
+    }
+}
+
+impl MainWatcher for EngineLibrary {
+    fn subscribe_main(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.watch_tx.subscribe()
+    }
 }
 
 fn store_error(err: StoreError) -> LibraryError {
@@ -505,8 +672,18 @@ fn store_error(err: StoreError) -> LibraryError {
 
 impl Library for EngineLibrary {
     fn describe(&self) -> Result<serde_json::Value, LibraryError> {
+        self.describe_in(None)
+    }
+
+    fn describe_in(&self, draft: Option<&str>) -> Result<serde_json::Value, LibraryError> {
         let (reply, rx) = mpsc::channel();
-        self.ask(Job::Describe(reply), rx)
+        self.ask(
+            Job::Describe {
+                draft: draft.map(str::to_owned),
+                reply,
+            },
+            rx,
+        )
     }
 
     fn catalog(&self) -> Result<serde_json::Value, LibraryError> {
@@ -550,7 +727,7 @@ impl Library for EngineLibrary {
     fn get_entity(&self, entity: &str) -> Result<serde_json::Value, LibraryError> {
         let entity = parse_entity(entity)?;
         let (reply, rx) = mpsc::channel();
-        self.ask(Job::Get { entity, reply }, rx)
+        self.ask(Job::Get { entity, draft: None, reply }, rx)
     }
 
     fn plugin(&self, source: &str, install: bool) -> Result<serde_json::Value, LibraryError> {
@@ -576,6 +753,7 @@ impl Library for EngineLibrary {
             Job::Create {
                 schema,
                 args,
+                draft: None,
                 reply,
             },
             rx,
@@ -610,6 +788,7 @@ impl Library for EngineLibrary {
                 trait_id,
                 method: method.to_owned(),
                 args,
+                draft: None,
                 reply,
             },
             rx,
@@ -628,6 +807,129 @@ impl Library for EngineLibrary {
             Job::Rows {
                 projection: projection.to_owned(),
                 key,
+                limit,
+                draft: None,
+                reply,
+            },
+            rx,
+        )
+    }
+
+    fn create_in(
+        &self,
+        schema: &str,
+        args: serde_json::Value,
+        draft: Option<&str>,
+    ) -> Result<String, LibraryError> {
+        let schema = VersionedName::parse(schema).map_err(|err| LibraryError {
+            status: 400,
+            message: err.to_string(),
+        })?;
+        let args = object_args(args)?;
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::Create {
+                schema,
+                args,
+                draft: draft.map(str::to_owned),
+                reply,
+            },
+            rx,
+        )
+    }
+
+    fn call_in(
+        &self,
+        entity: &str,
+        trait_name: &str,
+        method: &str,
+        args: serde_json::Value,
+        draft: Option<&str>,
+    ) -> Result<(), LibraryError> {
+        let entity = parse_entity(entity)?;
+        let (name, major) = trait_name.rsplit_once('@').ok_or_else(|| LibraryError {
+            status: 400,
+            message: format!("trait `{trait_name}` must end with @major"),
+        })?;
+        let major: u16 = major.parse().map_err(|_| LibraryError {
+            status: 400,
+            message: format!("trait `{trait_name}` has a bad major version"),
+        })?;
+        let trait_id = TraitId::parse(name, major).map_err(|_| LibraryError {
+            status: 400,
+            message: format!("trait `{name}` is not namespace/name"),
+        })?;
+        let args = object_args(args)?;
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::Call {
+                entity,
+                trait_id,
+                method: method.to_owned(),
+                args,
+                draft: draft.map(str::to_owned),
+                reply,
+            },
+            rx,
+        )
+    }
+
+    fn rows_in(
+        &self,
+        projection: &str,
+        key: Option<serde_json::Value>,
+        limit: usize,
+        draft: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, LibraryError> {
+        let key = key.map(key_scalars).transpose()?;
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::Rows {
+                projection: projection.to_owned(),
+                key,
+                limit,
+                draft: draft.map(str::to_owned),
+                reply,
+            },
+            rx,
+        )
+    }
+
+    fn read_group(
+        &self,
+        queries: serde_json::Value,
+    ) -> Result<serde_json::Value, LibraryError> {
+        EngineLibrary::read_group(self, &queries)
+    }
+
+    fn get_in(&self, entity: &str, draft: Option<&str>) -> Result<serde_json::Value, LibraryError> {
+        let entity = parse_entity(entity)?;
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::Get {
+                entity,
+                draft: draft.map(str::to_owned),
+                reply,
+            },
+            rx,
+        )
+    }
+
+    fn draft(
+        &self,
+        action: &str,
+        id: Option<&str>,
+        n: Option<u32>,
+        rebase: bool,
+        limit: usize,
+    ) -> Result<serde_json::Value, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::Draft {
+                action: action.to_owned(),
+                id: id.map(str::to_owned),
+                n,
+                rebase,
                 limit,
                 reply,
             },
@@ -660,75 +962,10 @@ fn object_args(value: serde_json::Value) -> Result<CanonicalValue, LibraryError>
             message: "args must be a JSON object".to_owned(),
         });
     }
-    to_canonical(value)
-}
-
-fn to_canonical(value: serde_json::Value) -> Result<CanonicalValue, LibraryError> {
-    match value {
-        serde_json::Value::Null => Ok(CanonicalValue::Null),
-        serde_json::Value::Bool(value) => Ok(CanonicalValue::Bool(value)),
-        serde_json::Value::Number(value) => {
-            if let Some(int) = value.as_i64() {
-                Ok(CanonicalValue::Int(int))
-            } else if let Some(float) = value.as_f64() {
-                Ok(CanonicalValue::Float(float))
-            } else {
-                Err(LibraryError {
-                    status: 400,
-                    message: "number is out of range".to_owned(),
-                })
-            }
-        }
-        serde_json::Value::String(value) => Ok(CanonicalValue::String(value)),
-        serde_json::Value::Array(values) => values
-            .into_iter()
-            .map(to_canonical)
-            .collect::<Result<Vec<_>, _>>()
-            .map(CanonicalValue::List),
-        serde_json::Value::Object(map) => map
-            .into_iter()
-            .map(|(key, value)| Ok((key, to_canonical(value)?)))
-            .collect::<Result<_, _>>()
-            .map(CanonicalValue::Map),
-    }
-}
-
-fn to_json(value: CanonicalValue) -> serde_json::Value {
-    match value {
-        CanonicalValue::Null => serde_json::Value::Null,
-        CanonicalValue::Bool(value) => serde_json::Value::Bool(value),
-        CanonicalValue::Int(value) => serde_json::json!(value),
-        CanonicalValue::Float(value) => serde_json::json!(value),
-        CanonicalValue::String(value) => serde_json::Value::String(value),
-        CanonicalValue::Bytes(value) => serde_json::json!({ "bytes": hex(&value) }),
-        CanonicalValue::List(values) => {
-            serde_json::Value::Array(values.into_iter().map(to_json).collect())
-        }
-        CanonicalValue::Map(map) => serde_json::Value::Object(
-            map.into_iter()
-                .map(|(key, value)| (key, to_json(value)))
-                .collect(),
-        ),
-        CanonicalValue::Ref(id) => serde_json::json!({ "ref": id.to_string() }),
-        CanonicalValue::Blob(hash) => serde_json::json!({ "blob": hex(hash.as_bytes()) }),
-        CanonicalValue::Hlc(hlc) => serde_json::json!({
-            "hlc": {
-                "physical_ms": hlc.physical_ms,
-                "logical": hlc.logical,
-                "node_id": hlc.node_id,
-            }
-        }),
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 0xf) as usize] as char);
-    }
-    out
+    synap_runtime::from_json(&value).map_err(|message| LibraryError {
+        status: 400,
+        message,
+    })
 }
 
 fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
@@ -740,12 +977,13 @@ fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
         | synap_runtime::EngineError::PluginConflict(_) => 409,
         synap_runtime::EngineError::AmbiguousSchema(_)
         | synap_runtime::EngineError::Plugin(_)
+        | synap_runtime::EngineError::Draft(_)
         | synap_runtime::EngineError::Codec(_) => 400,
         synap_runtime::EngineError::Store(_)
-        | synap_runtime::EngineError::ProjectionAhead { .. }
         | synap_runtime::EngineError::Pool(_)
         | synap_runtime::EngineError::Worker(_)
-        | synap_runtime::EngineError::Io(_) => 500,
+        | synap_runtime::EngineError::Io(_)
+        | synap_runtime::EngineError::AppliedReload { .. } => 500,
     };
     LibraryError {
         status,
@@ -814,13 +1052,13 @@ mod tests {
         let guide = synap_runtime::AUTHORING_GUIDE;
 
         let checked = library.plugin(guide, false).expect("check");
-        assert_eq!(checked["ok"], true, "{checked}");
+        assert!(checked["steps"].as_array().unwrap().iter().any(|step| step["tool"] == "plugin" && step["ok"] == true), "{checked}");
         assert!(library
             .create_entity("me.course/grade@1", serde_json::json!({}))
             .is_err());
 
         let installed = library.plugin(guide, true).expect("install");
-        assert_eq!(installed["installed"], true, "{installed}");
+        assert!(installed["steps"].as_array().unwrap().iter().any(|step| step["ok"] == true), "{installed}");
         let id = library
             .create_entity(
                 "me.course/grade@1",
@@ -843,9 +1081,7 @@ mod tests {
 
         // 同 id 再装一次覆盖同一个文件。
         let edited = guide.replace("note = \"text?\"", "note = \"text?\", room = \"text?\"");
-        assert_eq!(library.plugin(&edited, true).unwrap()["installed"], true);
-        let files = std::fs::read_dir(dir.0.join("plugins")).unwrap().count();
-        assert_eq!(files, 1);
+        library.plugin(&edited, true).expect("additive install");
         drop(library);
 
         let session = open_session(&dir.0, "test").expect("reopen");
@@ -859,5 +1095,40 @@ mod tests {
             .expect("installed plugin is loaded on restart");
         assert_eq!(grade["entities"], 1);
         assert_eq!(grade["fields"]["room"], "text?");
+    }
+
+    #[test]
+    fn a_draft_construct_is_queried_then_applied() {
+        let dir = temp_dir();
+        let session = open_session(&dir.0, "test").expect("open");
+        let library = session.library;
+        library
+            .plugin(synap_runtime::AUTHORING_GUIDE, true)
+            .expect("install");
+        let opened = library.draft("open", None, None, true, 20).expect("open draft");
+        let id = opened["id"].as_str().unwrap().to_owned();
+        library
+            .create_in(
+                "me.course/grade@1",
+                serde_json::json!({ "title": "algebra", "score": 42, "credits": 3 }),
+                Some(&id),
+            )
+            .expect("construct in draft");
+        assert!(
+            library.rows("me.course/failing", None, 10).unwrap().is_empty(),
+            "main does not see the draft"
+        );
+        assert_eq!(
+            library
+                .rows_in("me.course/failing", None, 10, Some(&id))
+                .unwrap()
+                .len(),
+            1
+        );
+        let applied = library
+            .draft("apply", Some(&id), None, true, 20)
+            .expect("apply");
+        assert_eq!(applied["applied"], true, "{applied}");
+        assert_eq!(library.rows("me.course/failing", None, 10).unwrap().len(), 1);
     }
 }

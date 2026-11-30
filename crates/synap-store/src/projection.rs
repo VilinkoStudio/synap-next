@@ -1,22 +1,21 @@
-//! 投影索引的读写。管道在 runtime 里算，这里保存行和水位。
+//! 投影索引的读写。每棵投影是 `roots` 里 `projections` 映射下的一棵独立有序树。
 //!
-//! 所有常驻投影共用 `projections` 这一棵有序树。一轮追平里多个命名空间同一次提交，
-//! 见 [`crate::round`]。值是覆盖索引，范围扫描按键返回，不回读块。
+//! 一次提交里多个命名空间的变更和根一起落盘，见 [`crate::round`]。值是覆盖索引，
+//! 范围扫描按键返回，不回读块。
 
 use std::ops::Bound;
 
-use redb::ReadableTable;
 use synap_core::{
-    encode_prefix, exclusive_prefix_end, namespace_prefix, CoreError, IndexKey, KeyComponent,
-    LocalSeq, ProjNamespace,
+    encode_prefix, exclusive_prefix_end, namespace_prefix, tree, CoreError, IndexKey,
+    KeyComponent, NodeHash, ProjNamespace,
 };
 
-use crate::error::StoreError;
-use crate::tables::{META, PROJECTIONS};
-use crate::volume::Volume;
+use std::collections::BTreeSet;
 
-/// 投影水位在 `meta` 里的键标签。别的状态以后用其它标签。
-const CHECKPOINT_TAG: u8 = 0x01;
+use synap_core::{NodeSink, NodeSource};
+
+use crate::error::StoreError;
+use crate::view::{everything, View};
 
 /// 一次投影提交里的一行变更。同一键出现多次时，后者生效。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,32 +95,29 @@ pub struct ProjPage {
     pub resume: Option<IndexKey>,
 }
 
-impl Volume {
-    /// 把一个命名空间的行变更和水位一次提交。`to == from` 只在变更为空时成立。
-    pub fn apply_projection(
-        &self,
-        namespace: &ProjNamespace,
-        from: LocalSeq,
-        to: LocalSeq,
-        ops: &[ProjChange],
-    ) -> Result<(), StoreError> {
-        self.commit_round(&[crate::round::NamespaceWrite {
-            namespace: namespace.clone(),
-            from,
-            to,
-            ops: ops.to_vec(),
-        }])
+/// 命名空间在 `projections` 映射里的键：投影身份的稳定编码。
+pub(crate) fn map_key(namespace: &ProjNamespace) -> Result<Vec<u8>, StoreError> {
+    Ok(namespace_prefix(namespace)?)
+}
+
+fn map_root(bytes: Option<Vec<u8>>) -> Result<Option<NodeHash>, StoreError> {
+    match bytes {
+        None => Ok(None),
+        Some(bytes) => {
+            let raw: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| StoreError::CorruptValue)?;
+            Ok(Some(NodeHash::from_bytes(raw)))
+        }
     }
 }
 
-impl super::ingest::Snapshot {
-    /// 投影追赶到的本机序号。还没提交过是 [`LocalSeq::ZERO`]。
-    pub fn projection_checkpoint(&self, namespace: &ProjNamespace) -> Result<LocalSeq, StoreError> {
-        let meta = self.txn.open_table(META)?;
-        let bytes = meta
-            .get(checkpoint_key(namespace)?.as_slice())?
-            .map(|guard| guard.value().to_vec());
-        seq_from(bytes.as_deref())
+impl View {
+    /// 这个命名空间的投影树根。没写过是 `None`。
+    fn proj_root(&self, namespace: &ProjNamespace) -> Result<Option<NodeHash>, StoreError> {
+        let bytes = tree::get(&self.sealed_nodes(), self.record.projections, &map_key(namespace)?)?;
+        map_root(bytes)
     }
 
     /// 取一行。没有则是 `None`。
@@ -130,12 +126,12 @@ impl super::ingest::Snapshot {
         namespace: &ProjNamespace,
         key: &IndexKey,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let table = self.txn.open_table(PROJECTIONS)?;
-        let encoded = key.encode(namespace)?;
-        let Some(guard) = table.get(encoded.as_slice())? else {
+        let Some(root) = self.proj_root(namespace)? else {
             return Ok(None);
         };
-        Ok(Some(guard.value().to_vec()))
+        let store = self.sealed_nodes();
+        let encoded = key.encode(namespace)?;
+        Ok(tree::get(&store, Some(root), &encoded)?)
     }
 
     /// 按窗口扫描一页。`limit` 为 0 时返回空页。
@@ -153,30 +149,29 @@ impl super::ingest::Snapshot {
                 resume: None,
             });
         }
+        let Some(root) = self.proj_root(namespace)? else {
+            return Ok(ProjPage {
+                rows: Vec::new(),
+                resume: None,
+            });
+        };
         let Some((lower, upper)) = clip(namespace, window, direction, from)? else {
             return Ok(ProjPage {
                 rows: Vec::new(),
                 resume: None,
             });
         };
-        let table = self.txn.open_table(PROJECTIONS)?;
-        let mut range = table.range_owned((borrowed(&lower), borrowed(&upper)))?;
-        let mut raw = Vec::new();
+        let store = self.sealed_nodes();
+        let reverse = direction == ScanDir::Backward;
         let fetch = limit.saturating_add(1);
-        while raw.len() < fetch {
-            let next = match direction {
-                ScanDir::Forward => range.next(),
-                ScanDir::Backward => range.next_back(),
-            };
-            match next {
-                None => break,
-                Some(Err(err)) => return Err(err.into()),
-                Some(Ok((key, value))) => {
-                    raw.push((key.value().to_vec(), value.value().to_vec()));
-                }
-            }
-        }
-        drop(range);
+        let mut raw = tree::range(
+            &store,
+            Some(root),
+            borrowed(&lower),
+            borrowed(&upper),
+            reverse,
+            fetch,
+        )?;
         let more = raw.len() > limit;
         if more {
             raw.pop();
@@ -197,26 +192,97 @@ impl super::ingest::Snapshot {
     }
 }
 
-pub(crate) fn checkpoint_key(namespace: &ProjNamespace) -> Result<Vec<u8>, StoreError> {
-    let mut key = Vec::with_capacity(1 + namespace.proj_id.len() + 32);
-    key.push(CHECKPOINT_TAG);
-    key.extend(namespace_prefix(namespace)?);
-    Ok(key)
-}
-
-pub(crate) fn seq_from(bytes: Option<&[u8]>) -> Result<LocalSeq, StoreError> {
-    match bytes {
-        None => Ok(LocalSeq::ZERO),
-        Some(bytes) if bytes.len() == 8 => {
-            let mut buf = [0u8; 8];
-            buf.copy_from_slice(bytes);
-            Ok(LocalSeq::new(u64::from_le_bytes(buf)))
+/// 映射里已有的命名空间。
+pub(crate) fn namespaces(
+    nodes: &impl NodeSource,
+    map: Option<NodeHash>,
+) -> Result<BTreeSet<ProjNamespace>, StoreError> {
+    let mut out = BTreeSet::new();
+    for (key, _) in everything(nodes, map)? {
+        let (namespace, rest) = synap_core::split_namespace(&key)?;
+        if !rest.is_empty() {
+            return Err(StoreError::CorruptValue);
         }
-        Some(_) => Err(StoreError::CorruptValue),
+        out.insert(namespace);
     }
+    Ok(out)
 }
 
-fn decode_stored(bytes: &[u8], namespace: &ProjNamespace) -> Result<IndexKey, StoreError> {
+/// 把一个命名空间的行变更写进它的投影树，再把新树根记回映射。返回新的映射根。
+pub(crate) fn apply(
+    nodes: &mut impl NodeSink,
+    map: Option<NodeHash>,
+    namespace: &ProjNamespace,
+    ops: &[ProjChange],
+) -> Result<Option<NodeHash>, StoreError> {
+    let key = map_key(namespace)?;
+    let mut root = map_root(tree::get(nodes, map, &key)?)?;
+    for op in ops {
+        let encoded = op.key().encode(namespace)?;
+        root = match op {
+            ProjChange::Put { value, .. } => tree::insert(nodes, root, encoded, value.clone())?.root,
+            ProjChange::Delete { .. } => tree::remove(nodes, root, &encoded)?.root,
+        };
+    }
+    Ok(match root {
+        Some(root) => tree::insert(nodes, map, key, root.as_bytes().to_vec())?.root,
+        None => tree::remove(nodes, map, &key)?.root,
+    })
+}
+
+/// 从映射里摘掉一个命名空间。它的节点没人引用了，留给回收。
+pub(crate) fn detach(
+    nodes: &mut impl NodeSink,
+    map: Option<NodeHash>,
+    namespace: &ProjNamespace,
+) -> Result<Option<NodeHash>, StoreError> {
+    Ok(tree::remove(nodes, map, &map_key(namespace)?)?.root)
+}
+
+/// 两份投影映射之间变了的行，按命名空间分组。
+///
+/// 通知监听者用：和驱动算出来的行无关，只看落盘的投影树前后差了什么。
+pub(crate) fn changes_between(
+    nodes: &impl NodeSource,
+    before: Option<NodeHash>,
+    after: Option<NodeHash>,
+) -> Result<Vec<crate::round::NamespaceWrite>, StoreError> {
+    let mut out = Vec::new();
+    for change in tree::diff(nodes, before, after)? {
+        let (namespace, rest) = synap_core::split_namespace(&change.key)?;
+        if !rest.is_empty() {
+            return Err(StoreError::CorruptValue);
+        }
+        let mut ops = Vec::new();
+        for row in tree::diff(nodes, map_root(change.before)?, map_root(change.after)?)? {
+            match (&row.before, &row.after) {
+                (None, None) => {}
+                (Some(_), None) => ops.push(ProjChange::Delete {
+                    key: decode_stored(&row.key, &namespace)?,
+                }),
+                (None, Some(value)) => ops.push(ProjChange::Put {
+                    key: decode_stored(&row.key, &namespace)?,
+                    value: value.clone(),
+                }),
+                (Some(old), Some(value)) if old != value => {
+                    let key = decode_stored(&row.key, &namespace)?;
+                    ops.push(ProjChange::Delete { key: key.clone() });
+                    ops.push(ProjChange::Put {
+                        key,
+                        value: value.clone(),
+                    });
+                }
+                (Some(_), Some(_)) => {}
+            }
+        }
+        if !ops.is_empty() {
+            out.push(crate::round::NamespaceWrite { namespace, ops });
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_stored(bytes: &[u8], namespace: &ProjNamespace) -> Result<IndexKey, StoreError> {
     let (found, key) = IndexKey::decode(bytes).map_err(|err| match err {
         CoreError::InvalidKey => StoreError::CorruptValue,
         other => StoreError::Core(other),
@@ -323,407 +389,208 @@ fn borrowed(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use synap_core::{
-        Block, BlockHash, BlockHeader, EntityId, Hlc, IndexKey, KeyComponent, KeyScalar, LocalSeq,
-        ProjNamespace, SchemaId,
-    };
+    use std::sync::Arc;
 
     use super::*;
-    use crate::crypto::MasterCustody;
-    use crate::volume::Volume;
+    use crate::commit::CommitBatch;
+    use crate::roots::MAIN_ROOT;
+    use crate::round::{NamespaceWrite, ProjectionDriver, World};
+    use crate::testing::{block, eid, key, ns, TempDir};
 
-    struct TempFile {
-        path: PathBuf,
+    /// 每个变化的实体写一行 `key(entity, 1)`，值是它的头块数。
+    struct OneRow {
+        namespace: ProjNamespace,
     }
 
-    impl TempFile {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let mut path = std::env::temp_dir();
-            path.push(format!(
-                "synap-proj-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            Self { path }
+    impl ProjectionDriver for OneRow {
+        fn namespaces(&self) -> BTreeSet<ProjNamespace> {
+            BTreeSet::from([self.namespace.clone()])
         }
-    }
 
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-
-    fn eid(n: u8) -> EntityId {
-        let mut bytes = [0u8; 16];
-        bytes[6] = 0x70;
-        bytes[8] = 0x80;
-        bytes[15] = n;
-        EntityId::try_from_bytes(bytes).unwrap()
-    }
-
-    fn ns(name: &str) -> ProjNamespace {
-        ProjNamespace {
-            proj_id: name.to_owned(),
-            def_hash: [7; 32],
-        }
-    }
-
-    fn text_key(title: &str, entity: EntityId) -> IndexKey {
-        IndexKey::new(
-            vec![KeyComponent::asc(KeyScalar::Text(title.into()))],
-            entity,
-        )
-    }
-
-    fn put(key: IndexKey, value: &[u8]) -> ProjChange {
-        ProjChange::Put {
-            key,
-            value: value.to_vec(),
+        fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+            let ops = world
+                .changed()
+                .iter()
+                .map(|unit| ProjChange::Put {
+                    key: key(unit.entity, 1),
+                    value: unit.after.len().to_string().into_bytes(),
+                })
+                .collect();
+            Ok(vec![NamespaceWrite {
+                namespace: self.namespace.clone(),
+                ops,
+            }])
         }
     }
 
     #[test]
-    fn rows_follow_key_order_and_the_checkpoint_pages_with_them() {
-        let file = TempFile::new();
-        let created = Volume::create(&file.path, MasterCustody::Embedded).unwrap();
-        let namespace = ns("todo/open");
-        let first = text_key("a", eid(1));
-        let second = text_key("b", eid(1));
-        let third = text_key("c", eid(2));
-        created
-            .volume
-            .apply_projection(
-                &namespace,
-                LocalSeq::ZERO,
-                LocalSeq::new(3),
-                &[
-                    put(second.clone(), b"B"),
-                    put(first.clone(), b"A"),
-                    put(third.clone(), b"C"),
-                ],
+    fn put_get_and_range_round_trip() {
+        let dir = TempDir::new("proj");
+        let volume = dir.volume();
+        let namespace = ns("notes");
+        volume
+            .set_driver(Some(Arc::new(OneRow {
+                namespace: namespace.clone(),
+            })))
+            .unwrap();
+        let a = eid(1);
+        let report = volume
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch {
+                    blocks: vec![block(a, vec![], b"hello")],
+                    ..CommitBatch::default()
+                },
             )
             .unwrap();
-        let again = put(first.clone(), b"A2");
-        created
-            .volume
-            .apply_projection(
-                &namespace,
-                LocalSeq::new(3),
-                LocalSeq::new(4),
-                &[
-                    again,
-                    ProjChange::Delete {
-                        key: second.clone(),
-                    },
-                ],
-            )
-            .unwrap();
+        assert_eq!(report.accepted, 1);
 
-        let snapshot = created.volume.snapshot().unwrap();
-        assert_eq!(
-            snapshot.projection_checkpoint(&namespace).unwrap(),
-            LocalSeq::new(4)
-        );
-        assert_eq!(
-            snapshot
-                .projection_get(&namespace, &first)
-                .unwrap()
-                .unwrap(),
-            b"A2"
-        );
-        assert!(snapshot
-            .projection_get(&namespace, &second)
-            .unwrap()
-            .is_none());
-        let page = snapshot
-            .projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, 1)
+        let view = volume.view(MAIN_ROOT).unwrap();
+        assert_eq!(view.root(), report.root);
+        let row = view.projection_get(&namespace, &key(a, 1)).unwrap();
+        assert_eq!(row.as_deref(), Some(&b"1"[..]));
+
+        let page = view
+            .projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, 10)
             .unwrap();
         assert_eq!(page.rows.len(), 1);
-        assert_eq!(page.rows[0].key, first);
-        let next = snapshot
+        assert_eq!(page.rows[0].key, key(a, 1));
+        assert!(page.resume.is_none());
+
+        // 没写过的命名空间是空的。
+        let other = ns("other");
+        assert_eq!(view.projection_get(&other, &key(a, 1)).unwrap(), None);
+        let empty = view
+            .projection_range(&other, &KeyWindow::All, ScanDir::Forward, None, 10)
+            .unwrap();
+        assert!(empty.rows.is_empty());
+    }
+
+    #[test]
+    fn range_pagination_and_delete() {
+        let dir = TempDir::new("proj");
+        let volume = dir.volume();
+        let namespace = ns("notes");
+        volume
+            .set_driver(Some(Arc::new(OneRow {
+                namespace: namespace.clone(),
+            })))
+            .unwrap();
+        let blocks = (1..=3).map(|n| block(eid(n), vec![], b"x")).collect();
+        volume
+            .commit(MAIN_ROOT, None, CommitBatch { blocks, ..CommitBatch::default() })
+            .unwrap();
+
+        let view = volume.view(MAIN_ROOT).unwrap();
+        let first = view
+            .projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, 2)
+            .unwrap();
+        assert_eq!(first.rows.len(), 2);
+        let resume = first.resume.clone().expect("must have next page");
+        let second = view
             .projection_range(
                 &namespace,
                 &KeyWindow::All,
                 ScanDir::Forward,
-                Some(&KeyBound::Exclusive(page.resume.unwrap())),
-                10,
-            )
-            .unwrap();
-        assert_eq!(next.rows.len(), 1);
-        assert_eq!(next.rows[0].key, third);
-        assert!(next.resume.is_none());
-        let backward = snapshot
-            .projection_range(&namespace, &KeyWindow::All, ScanDir::Backward, None, 10)
-            .unwrap();
-        assert_eq!(
-            backward
-                .rows
-                .iter()
-                .map(|row| row.key.clone())
-                .collect::<Vec<_>>(),
-            vec![third.clone(), first.clone()]
-        );
-        drop(snapshot);
-        drop(created);
-
-        let volume = Volume::open(&file.path, None).unwrap();
-        let snapshot = volume.snapshot().unwrap();
-        assert_eq!(
-            snapshot
-                .projection_get(&namespace, &first)
-                .unwrap()
-                .unwrap(),
-            b"A2"
-        );
-        assert_eq!(
-            snapshot.projection_checkpoint(&namespace).unwrap(),
-            LocalSeq::new(4)
-        );
-    }
-
-    #[test]
-    fn a_prefix_page_does_not_spill_into_the_next_prefix() {
-        let file = TempFile::new();
-        let created = Volume::create(&file.path, MasterCustody::Embedded).unwrap();
-        let namespace = ns("calendar/day");
-        let day = |n: i64, entity| {
-            IndexKey::new(
-                vec![
-                    KeyComponent::asc(KeyScalar::Int(n)),
-                    KeyComponent::asc(KeyScalar::Text("item".into())),
-                ],
-                entity,
-            )
-        };
-        let march_a = day(3, eid(1));
-        let march_b = day(3, eid(2));
-        let april = day(4, eid(1));
-        created
-            .volume
-            .apply_projection(
-                &namespace,
-                LocalSeq::ZERO,
-                LocalSeq::new(1),
-                &[
-                    put(april.clone(), b"apr"),
-                    put(march_b.clone(), b"b"),
-                    put(march_a.clone(), b"a"),
-                ],
-            )
-            .unwrap();
-        let window = KeyWindow::Prefix(vec![KeyComponent::asc(KeyScalar::Int(3))]);
-        let snapshot = created.volume.snapshot().unwrap();
-        let first = snapshot
-            .projection_range(&namespace, &window, ScanDir::Forward, None, 1)
-            .unwrap();
-        assert_eq!(first.rows[0].key, march_a);
-        let second = snapshot
-            .projection_range(
-                &namespace,
-                &window,
-                ScanDir::Forward,
-                Some(&KeyBound::Exclusive(first.resume.unwrap())),
-                10,
+                Some(&KeyBound::Exclusive(resume)),
+                2,
             )
             .unwrap();
         assert_eq!(second.rows.len(), 1);
-        assert_eq!(second.rows[0].key, march_b);
         assert!(second.resume.is_none());
-        let desc = snapshot
-            .projection_range(
-                &ns("score/desc"),
-                &KeyWindow::All,
-                ScanDir::Forward,
-                None,
-                10,
-            )
-            .unwrap();
-        assert!(desc.rows.is_empty());
-    }
 
-    #[test]
-    fn descending_components_reverse_the_forward_scan() {
-        let file = TempFile::new();
-        let created = Volume::create(&file.path, MasterCustody::Embedded).unwrap();
-        let namespace = ns("score/top");
-        let score =
-            |n: i64, entity| IndexKey::new(vec![KeyComponent::desc(KeyScalar::Int(n))], entity);
-        let low = score(1, eid(1));
-        let mid = score(3, eid(1));
-        let high = score(10, eid(1));
-        created
-            .volume
-            .apply_projection(
-                &namespace,
-                LocalSeq::ZERO,
-                LocalSeq::new(1),
-                &[
-                    put(low.clone(), b"1"),
-                    put(high.clone(), b"10"),
-                    put(mid.clone(), b"3"),
-                ],
-            )
+        // 反向扫，顺序和正向相反。
+        let back = view
+            .projection_range(&namespace, &KeyWindow::All, ScanDir::Backward, None, 10)
             .unwrap();
-        let rows = created
-            .volume
-            .snapshot()
-            .unwrap()
-            .projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, 10)
-            .unwrap()
-            .rows;
-        assert_eq!(
-            rows.into_iter().map(|row| row.key).collect::<Vec<_>>(),
-            vec![high, mid, low]
-        );
-    }
+        assert_eq!(back.rows.len(), 3);
+        assert_eq!(back.rows[0].key, second.rows[0].key);
+        assert_eq!(back.rows[2].key, first.rows[0].key);
 
-    #[test]
-    fn the_checkpoint_rejects_a_gap_a_rewind_and_a_stalled_write() {
-        let file = TempFile::new();
-        let created = Volume::create(&file.path, MasterCustody::Embedded).unwrap();
-        let namespace = ns("todo/open");
-        let key = text_key("a", eid(1));
-        created
-            .volume
-            .apply_projection(
-                &namespace,
-                LocalSeq::ZERO,
-                LocalSeq::new(2),
-                &[put(key.clone(), b"v")],
-            )
-            .unwrap();
-        let mismatch = created
-            .volume
-            .apply_projection(
-                &namespace,
-                LocalSeq::ZERO,
-                LocalSeq::new(3),
-                &[put(key.clone(), b"no")],
-            )
-            .unwrap_err();
-        assert!(matches!(
-            mismatch,
-            StoreError::CheckpointMismatch {
-                stored,
-                expected
-            } if stored == LocalSeq::new(2) && expected == LocalSeq::ZERO
-        ));
-        assert!(matches!(
-            created
-                .volume
-                .apply_projection(&namespace, LocalSeq::new(2), LocalSeq::new(1), &[],),
-            Err(StoreError::CheckpointRewind)
-        ));
-        assert!(matches!(
-            created.volume.apply_projection(
-                &namespace,
-                LocalSeq::new(2),
-                LocalSeq::new(2),
-                &[put(key.clone(), b"no")],
-            ),
-            Err(StoreError::CheckpointStalled)
-        ));
-        created
-            .volume
-            .apply_projection(&namespace, LocalSeq::new(2), LocalSeq::new(2), &[])
-            .unwrap();
-        let snapshot = created.volume.snapshot().unwrap();
-        assert_eq!(
-            snapshot.projection_get(&namespace, &key).unwrap().unwrap(),
-            b"v"
-        );
-        assert_eq!(
-            snapshot.projection_checkpoint(&namespace).unwrap(),
-            LocalSeq::new(2)
-        );
-        let other = ns("todo/done");
-        assert_eq!(
-            snapshot.projection_checkpoint(&other).unwrap(),
-            LocalSeq::ZERO
-        );
-        assert!(snapshot
-            .projection_range(&other, &KeyWindow::All, ScanDir::Forward, None, 10)
-            .unwrap()
-            .rows
-            .is_empty());
-    }
-
-    #[test]
-    fn a_corrupt_index_key_fails_the_scan() {
-        let file = TempFile::new();
-        let created = Volume::create(&file.path, MasterCustody::Embedded).unwrap();
-        let namespace = ns("todo/open");
-        let mut bad = namespace_prefix(&namespace).unwrap();
-        bad.push(0);
-        let txn = created.volume.database().begin_write().unwrap();
-        {
-            let mut table = txn.open_table(PROJECTIONS).unwrap();
-            table.insert(bad.as_slice(), b"x".as_slice()).unwrap();
+        // 删掉中间一行：换个只做删除的驱动，走一次空提交。
+        struct Deleter {
+            namespace: ProjNamespace,
+            key: IndexKey,
         }
-        txn.commit().unwrap();
-        let err = created
-            .volume
-            .snapshot()
-            .unwrap()
+        impl ProjectionDriver for Deleter {
+            fn namespaces(&self) -> BTreeSet<ProjNamespace> {
+                BTreeSet::from([self.namespace.clone()])
+            }
+
+            fn plan(&self, _: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+                Ok(vec![NamespaceWrite {
+                    namespace: self.namespace.clone(),
+                    ops: vec![ProjChange::Delete {
+                        key: self.key.clone(),
+                    }],
+                }])
+            }
+        }
+        volume
+            .set_driver(Some(Arc::new(Deleter {
+                namespace: namespace.clone(),
+                key: key(eid(2), 1),
+            })))
+            .unwrap();
+        volume.commit(MAIN_ROOT, None, CommitBatch::default()).unwrap();
+        let view = volume.view(MAIN_ROOT).unwrap();
+        assert_eq!(view.projection_get(&namespace, &key(eid(2), 1)).unwrap(), None);
+        let page = view
             .projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, 10)
-            .unwrap_err();
-        assert!(matches!(err, StoreError::CorruptValue));
+            .unwrap();
+        assert_eq!(page.rows.len(), 2);
     }
 
     #[test]
-    fn applying_after_ingest_leaves_the_arrival_log_intact() {
-        let file = TempFile::new();
-        let created = Volume::create(&file.path, MasterCustody::Embedded).unwrap();
-        let entity = eid(4);
-        let block = Block {
-            header: BlockHeader {
-                entity_id: entity,
-                parents: Vec::new(),
-                schema_id: SchemaId::parse("notes/item").unwrap(),
-                schema_version: BlockHash::ZERO,
-                hlc: Hlc {
-                    physical_ms: 1,
-                    logical: 0,
-                    node_id: 1,
-                },
-                is_tombstone: false,
-            },
-            payload: b"hello".to_vec(),
-        };
-        let ingested = created.volume.ingest(&block).unwrap();
-        let seq = ingested.seq.unwrap();
-        let namespace = ns("notes/by-title");
-        let key = text_key("hello", entity);
-        created
-            .volume
-            .apply_projection(
-                &namespace,
-                LocalSeq::ZERO,
-                seq,
-                &[put(key.clone(), b"hello")],
-            )
+    fn namespaces_the_driver_no_longer_keeps_are_detached() {
+        let dir = TempDir::new("proj");
+        let volume = dir.volume();
+        let old = ns("notes-v1");
+        volume
+            .set_driver(Some(Arc::new(OneRow { namespace: old.clone() })))
             .unwrap();
-        let snapshot = created.volume.snapshot().unwrap();
-        assert_eq!(snapshot.projection_checkpoint(&namespace).unwrap(), seq);
-        assert_eq!(
-            snapshot.projection_get(&namespace, &key).unwrap().unwrap(),
-            b"hello"
-        );
-        let arrived = snapshot
-            .since(LocalSeq::ZERO)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
+        let a = eid(1);
+        let blocks = vec![block(a, vec![], b"x")];
+        volume
+            .commit(MAIN_ROOT, None, CommitBatch { blocks, ..CommitBatch::default() })
             .unwrap();
-        assert_eq!(arrived, vec![(seq, ingested.hash)]);
-        assert!(snapshot
-            .projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, 0)
-            .unwrap()
-            .rows
-            .is_empty());
+        assert!(volume.view(MAIN_ROOT).unwrap().projection_get(&old, &key(a, 1)).unwrap().is_some());
+
+        // 定义变了：驱动换成新的命名空间。旧树从根上摘掉，新树按全量建。
+        struct Rebuild {
+            namespace: ProjNamespace,
+        }
+        impl ProjectionDriver for Rebuild {
+            fn namespaces(&self) -> BTreeSet<ProjNamespace> {
+                BTreeSet::from([self.namespace.clone()])
+            }
+
+            fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+                assert!(!world.has(&self.namespace));
+                let ops = world
+                    .all()?
+                    .into_iter()
+                    .map(|state| ProjChange::Put {
+                        key: key(state.entity, 2),
+                        value: Vec::new(),
+                    })
+                    .collect();
+                Ok(vec![NamespaceWrite {
+                    namespace: self.namespace.clone(),
+                    ops,
+                }])
+            }
+        }
+        let new = ns("notes-v2");
+        volume
+            .set_driver(Some(Arc::new(Rebuild { namespace: new.clone() })))
+            .unwrap();
+        volume.commit(MAIN_ROOT, None, CommitBatch::default()).unwrap();
+        let view = volume.view(MAIN_ROOT).unwrap();
+        assert_eq!(view.projection_get(&old, &key(a, 1)).unwrap(), None);
+        assert!(view.projection_get(&new, &key(a, 2)).unwrap().is_some());
+        let left = namespaces(&view.sealed_nodes(), view.record().projections).unwrap();
+        assert_eq!(left, BTreeSet::from([new]));
     }
 }

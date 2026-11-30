@@ -21,7 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Number, Value};
-use synap_core::{BlobHash, Block, BlockHeader, CanonicalValue, EntityId, Hlc, LocalSeq};
+use synap_core::{BlobHash, Block, BlockHeader, CanonicalValue, EntityId, Hlc};
+
+use synap_store::{CommitBatch, DraftStep, DraftStepCommit, MAIN_ROOT};
 
 use crate::engine::{is_runtime_block, Engine, EngineError};
 use crate::types::VersionedName;
@@ -30,12 +32,12 @@ const TAGS: [&str; 6] = ["$ref", "$hlc", "$bytes", "$blob", "$float", "$map"];
 const PLUGIN_DIR: &str = "plugins";
 
 /// 导入选项。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ImportOptions {
     /// 库里存在、导出目录里没有的实体写 Tombstone。默认关闭，防止拿一个不完整的目录误删。
     pub delete_missing: bool,
-    /// 只比较，不写块。
-    pub dry_run: bool,
+    /// 写到这个根。空就是 main。给草稿的根名时，main 不动。
+    pub root: Option<String>,
 }
 
 /// 导出的结果。
@@ -115,7 +117,10 @@ impl Engine {
         let mut files = Vec::new();
         collect_md(dir, &dir.join(PLUGIN_DIR), &mut files)?;
         files.sort();
-        let current = self.current_entities()?;
+        let root = options.root.as_deref().unwrap_or(MAIN_ROOT);
+        // 读基准和写目标必须是同一个根：草稿导入按草稿自己的树算差异，
+        // 否则 main 在草稿打开后动过的块会被当成父块引用，导入直接失败。
+        let current = self.current_entities_at(root)?;
         let mut seen = BTreeSet::new();
         let mut blocks = Vec::new();
 
@@ -177,37 +182,77 @@ impl Engine {
                 }
             }
         }
-        if options.dry_run {
-            return Ok(report);
-        }
+        // 整个目录一次提交：要么全部进这个根，要么它不变。
+        let mut batch = Vec::with_capacity(blocks.len());
+        let mut created = Vec::new();
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
         for (entity, schema, payload, heads) in blocks {
-            self.append_raw(entity, &schema, payload, &heads)?;
+            if heads.is_empty() {
+                created.push(entity.to_string());
+            } else {
+                reads.push(entity.to_string());
+            }
+            writes.push(entity.to_string());
+            batch.push(self.raw_block(entity, &schema, payload, &heads)?);
         }
-        if report.writes() > 0 {
-            self.settle_public();
+        if !batch.is_empty() {
+            let encoded: Vec<String> = batch
+                .iter()
+                .map(|block| Ok(hex(&block.canonical_bytes()?)))
+                .collect::<Result<_, EngineError>>()?;
+            match root
+                .strip_prefix("draft/")
+                .filter(|id| self.volume().draft_steps(id).is_ok())
+                .map(str::to_owned)
+            {
+                // 草稿导入记成一步可以重放的日志：main 之后动过，apply 重放这批块。
+                Some(draft) => {
+                    let step = DraftStepCommit {
+                        draft,
+                        step: DraftStep {
+                            tool: "import".into(),
+                            args: json!({ "blocks": encoded }),
+                            ok: true,
+                            error: None,
+                            created,
+                            reads,
+                            writes,
+                            queries: Vec::new(),
+                            root_after: None,
+                        },
+                        now_ms: crate::engine::now_ms(),
+                    };
+                    self.volume()
+                        .commit_draft_step(None, CommitBatch::of_blocks(batch), step)?;
+                }
+                None => {
+                    self.volume().commit(root, None, CommitBatch::of_blocks(batch))?;
+                }
+            }
         }
         Ok(report)
     }
 
     /// 每个数据实体当前的状态。多 Head 时取 Hlc 最新的一个作为内容。
     fn current_entities(&self) -> Result<BTreeMap<EntityId, Current>, EngineError> {
-        let snapshot = self.volume().snapshot()?;
-        let mut entities = BTreeSet::new();
-        for arrival in snapshot.since(LocalSeq::ZERO)? {
-            let (_, hash) = arrival?;
-            if let Some(block) = snapshot.block(&hash)? {
-                if !is_runtime_block(&block.header.schema_id) {
-                    entities.insert(block.header.entity_id);
+        self.current_entities_at(MAIN_ROOT)
+    }
+
+    fn current_entities_at(&self, root: &str) -> Result<BTreeMap<EntityId, Current>, EngineError> {
+        let view = self.volume().view(root)?;
+        let mut out = BTreeMap::new();
+        for entity in view.entities()? {
+            let mut heads = Vec::new();
+            for hash in view.heads(&entity)? {
+                if let Some(block) = view.block(&hash)? {
+                    if !is_runtime_block(&block.header.schema_id) {
+                        heads.push(block);
+                    }
                 }
             }
-        }
-        let mut out = BTreeMap::new();
-        for entity in entities {
-            let mut heads = Vec::new();
-            for hash in snapshot.heads(&entity)? {
-                if let Some(block) = snapshot.block(&hash)? {
-                    heads.push(block);
-                }
+            if heads.is_empty() {
+                continue;
             }
             let Some(latest) = heads.iter().max_by_key(|block| block.header.hlc) else {
                 continue;
@@ -234,36 +279,43 @@ impl Engine {
 
     fn unreadable_entities(&self) -> Result<Vec<(EntityId, String)>, EngineError> {
         let readable = self.current_entities()?;
-        let snapshot = self.volume().snapshot()?;
+        let view = self.volume().view(MAIN_ROOT)?;
         let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
-        for arrival in snapshot.since(LocalSeq::ZERO)? {
-            let (_, hash) = arrival?;
-            let Some(block) = snapshot.block(&hash)? else {
-                continue;
-            };
-            let entity = block.header.entity_id;
-            if is_runtime_block(&block.header.schema_id)
-                || readable.contains_key(&entity)
-                || !seen.insert(entity)
-            {
+        for entity in view.entities()? {
+            if readable.contains_key(&entity) {
                 continue;
             }
-            out.push((
-                entity,
-                format!("schema `{}` has no loaded plugin", block.header.schema_id),
-            ));
+            let mut schema: Option<String> = None;
+            let mut any_data = false;
+            for hash in view.heads(&entity)? {
+                let Some(block) = view.block(&hash)? else {
+                    continue;
+                };
+                if is_runtime_block(&block.header.schema_id) {
+                    continue;
+                }
+                any_data = true;
+                schema = Some(block.header.schema_id.to_string());
+                break;
+            }
+            if any_data {
+                out.push((
+                    entity,
+                    format!("schema `{}` has no loaded plugin", schema.unwrap_or_default()),
+                ));
+            }
         }
         Ok(out)
     }
 
-    fn append_raw(
+    /// 接在 `heads` 后面、内容为 `payload` 的块；`None` 是 Tombstone。
+    fn raw_block(
         &mut self,
         entity: EntityId,
         schema: &VersionedName,
         payload: Option<CanonicalValue>,
         heads: &[Block],
-    ) -> Result<(), EngineError> {
+    ) -> Result<Block, EngineError> {
         let version = self
             .registry()
             .schema_revision(schema)
@@ -284,8 +336,7 @@ impl Engine {
             },
             payload,
         };
-        self.volume().ingest(&block)?;
-        Ok(())
+        Ok(block)
     }
 }
 
@@ -349,7 +400,7 @@ fn render(entity: EntityId, schema: &VersionedName, payload: &CanonicalValue) ->
     format!("---\n{head}\n---\n{body}")
 }
 
-pub(crate) fn to_json(value: &CanonicalValue) -> Value {
+pub fn to_json(value: &CanonicalValue) -> Value {
     match value {
         CanonicalValue::Null => Value::Null,
         CanonicalValue::Bool(value) => json!(value),
@@ -400,7 +451,7 @@ fn parse(text: &str) -> Result<(EntityId, VersionedName, CanonicalValue), String
         .as_str()
         .ok_or("frontmatter needs `schema`")?;
     let schema = VersionedName::parse(schema).map_err(|error| error.to_string())?;
-    let mut payload = from_json(&head["payload"], "payload")?;
+    let mut payload = from_json_at(&head["payload"], "payload")?;
     if let Some(at) = head.get("body").and_then(Value::as_str) {
         let (alias, field) = at.split_once('.').ok_or("`body` must be `alias.field`")?;
         let CanonicalValue::Map(partitions) = &mut payload else {
@@ -417,7 +468,7 @@ fn parse(text: &str) -> Result<(EntityId, VersionedName, CanonicalValue), String
     Ok((entity, schema, payload))
 }
 
-fn from_json(value: &Value, path: &str) -> Result<CanonicalValue, String> {
+fn from_json_at(value: &Value, path: &str) -> Result<CanonicalValue, String> {
     Ok(match value {
         Value::Null => CanonicalValue::Null,
         Value::Bool(value) => CanonicalValue::Bool(*value),
@@ -433,7 +484,7 @@ fn from_json(value: &Value, path: &str) -> Result<CanonicalValue, String> {
             items
                 .iter()
                 .enumerate()
-                .map(|(index, item)| from_json(item, &format!("{path}[{index}]")))
+                .map(|(index, item)| from_json_at(item, &format!("{path}[{index}]")))
                 .collect::<Result<_, _>>()?,
         ),
         Value::Object(object) => {
@@ -447,7 +498,7 @@ fn from_json(value: &Value, path: &str) -> Result<CanonicalValue, String> {
                 object
                     .iter()
                     .map(|(key, item)| {
-                        Ok((key.clone(), from_json(item, &format!("{path}.{key}"))?))
+                        Ok((key.clone(), from_json_at(item, &format!("{path}.{key}"))?))
                     })
                     .collect::<Result<_, String>>()?,
             )
@@ -489,7 +540,7 @@ fn tagged(tag: &str, inner: &Value, path: &str) -> Result<CanonicalValue, String
                 object
                     .iter()
                     .map(|(key, item)| {
-                        Ok((key.clone(), from_json(item, &format!("{path}.{key}"))?))
+                        Ok((key.clone(), from_json_at(item, &format!("{path}.{key}"))?))
                     })
                     .collect::<Result<_, String>>()?,
             ),
@@ -511,4 +562,9 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|index| u8::from_str_radix(text.get(index..index + 2)?, 16).ok())
         .collect()
+}
+
+/// 把规范值读回 JSON。入口给 surface 用：和导出/`get` 是同一套标签。
+pub fn from_json(value: &Value) -> Result<CanonicalValue, String> {
+    from_json_at(value, "value")
 }

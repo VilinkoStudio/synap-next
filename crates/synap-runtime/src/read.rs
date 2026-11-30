@@ -1,0 +1,462 @@
+//! 一份查询，两种用法：`POST /v1/read` 与 `WS /v1/watch` 共用同一套语义。
+//!
+//! 组内所有查询只开一个 [`View`]，`snapshot` 是该视图的根哈希，
+//! `definition` 是投影名当前修订（`def_hash` 的十六进制）。
+//! 行的 `key` 是不透明游标：`IndexKey::encode(namespace)` 的十六进制，
+//! 含投影身份与修订，客户端原样存、比、传，不解析。
+
+use std::collections::BTreeMap;
+
+use serde_json::{json, Value};
+use synap_core::{IndexKey, KeyComponent, KeyScalar, ProjNamespace};
+use synap_store::{KeyBound, KeyWindow, ScanDir, View, MAIN_ROOT};
+
+use crate::engine::Engine;
+use crate::text::to_json;
+
+/// 组内最多查询数；整组超限直接报错，不返回半份结果。
+pub const MAX_QUERIES_PER_GROUP: usize = 32;
+/// 一组返回的总行数上限。
+pub const MAX_ROWS_PER_GROUP: usize = 4000;
+/// 一组序列化后的字节上限（1 MiB）。
+pub const MAX_RESULT_BYTES: usize = 1024 * 1024;
+/// `page` 默认行数。
+pub const DEFAULT_PAGE_LIMIT: usize = 50;
+/// 单个窗口的行数上限。
+pub const MAX_WINDOW_ROWS: usize = 1000;
+
+/// 查询失败。`code` 直接进 `{"error":{"code","message"}}`，`status` 是 HTTP 状态码。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryError {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl QueryError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self { status: 400, code: "invalid_query", message: message.into() }
+    }
+    fn unknown(message: impl Into<String>) -> Self {
+        Self { status: 404, code: "unknown_projection", message: message.into() }
+    }
+    fn stale(message: impl Into<String>) -> Self {
+        Self { status: 409, code: "stale_cursor", message: message.into() }
+    }
+    fn too_large(message: impl Into<String>) -> Self {
+        Self { status: 413, code: "query_too_large", message: message.into() }
+    }
+    fn internal(message: impl Into<String>) -> Self {
+        Self { status: 500, code: "internal", message: message.into() }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({ "error": { "code": self.code, "message": self.message } })
+    }
+}
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for QueryError {}
+
+#[derive(Debug, Clone)]
+struct SingleQuery {
+    namespace: ProjNamespace,
+    definition: String,
+    prefix: Vec<KeyComponent>,
+    direction: ScanDir,
+    window: Window,
+}
+
+#[derive(Debug, Clone)]
+enum Window {
+    Page { limit: usize, after: Option<DecodedKey> },
+    Span { lower: Option<DecodedKey>, upper: Option<DecodedKey> },
+}
+
+/// 解出来的不透明键：逻辑键 + 完整编码字节（字节序比较用它）。
+#[derive(Debug, Clone)]
+struct DecodedKey {
+    key: IndexKey,
+    raw: Vec<u8>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push(HEX[(byte >> 4) as usize] as char);
+        text.push(HEX[(byte & 15) as usize] as char);
+    }
+    text
+}
+
+fn unhex(text: &str) -> Result<Vec<u8>, ()> {
+    if text.len() % 2 != 0 {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    let val = |c: u8| match c {
+        b'0'..=b'9' => Ok(c - b'0'),
+        b'a'..=b'f' => Ok(c - b'a' + 10),
+        b'A'..=b'F' => Ok(c - b'A' + 10),
+        _ => Err(()),
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = val(bytes[i])?;
+        let lo = val(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(out)
+}
+
+pub fn encode_cursor(namespace: &ProjNamespace, key: &IndexKey) -> Result<String, QueryError> {
+    key.encode(namespace)
+        .map(|raw| hex(&raw))
+        .map_err(|err| QueryError::internal(format!("encode key: {err}")))
+}
+
+fn decode_cursor(
+    current: &ProjNamespace,
+    projection: &str,
+    text: &str,
+) -> Result<DecodedKey, QueryError> {
+    let raw = unhex(text).map_err(|_| QueryError::invalid("key is not hex"))?;
+    let (found, key) =
+        IndexKey::decode(&raw).map_err(|_| QueryError::invalid("key is corrupt"))?;
+    if found.proj_id != current.proj_id || found.proj_id != projection {
+        return Err(QueryError::invalid(format!(
+            "key belongs to `{}`",
+            found.proj_id
+        )));
+    }
+    if found.def_hash != current.def_hash {
+        return Err(QueryError::stale(format!(
+            "projection `{projection}` changed revision"
+        )));
+    }
+    Ok(DecodedKey { key, raw })
+}
+
+fn scalar_of(value: &Value, what: &str) -> Result<KeyScalar, QueryError> {
+    match value {
+        Value::Null => Ok(KeyScalar::Null),
+        Value::Bool(b) => Ok(KeyScalar::Bool(*b)),
+        Value::Number(n) => n.as_i64().map(KeyScalar::Int).ok_or_else(|| {
+            QueryError::invalid(format!("{what} must be an integer"))
+        }),
+        Value::String(s) => Ok(KeyScalar::Text(s.clone())),
+        Value::Object(map) => {
+            if map.len() == 1 {
+                if let Some(Value::String(id)) = map.get("$ref") {
+                    let entity = id.parse().map_err(|_| {
+                        QueryError::invalid(format!("{what} has a bad $ref"))
+                    })?;
+                    return Ok(KeyScalar::Ref(entity));
+                }
+            }
+            Err(QueryError::invalid(format!(
+                "{what} must be a scalar or {{\"$ref\": \"<uuid>\"}}"
+            )))
+        }
+        _ => Err(QueryError::invalid(format!("{what} must be a scalar"))),
+    }
+}
+
+fn parse_prefix(value: Option<&Value>) -> Result<Vec<KeyComponent>, QueryError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if *value == Value::Null {
+        return Ok(Vec::new());
+    }
+    let Value::Array(items) = value else {
+        return Err(QueryError::invalid("prefix must be an array of scalars"));
+    };
+    // 首期沿用 `/v1/rows` 的约定：前缀标量一律升序分量。
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, v)| scalar_of(v, &format!("prefix[{i}]")).map(KeyComponent::asc))
+        .collect()
+}
+
+fn parse_direction(value: Option<&Value>) -> Result<ScanDir, QueryError> {
+    match value {
+        None | Some(Value::Null) => Ok(ScanDir::Forward),
+        Some(Value::String(s)) if s == "forward" => Ok(ScanDir::Forward),
+        Some(Value::String(s)) if s == "backward" => Ok(ScanDir::Backward),
+        _ => Err(QueryError::invalid(
+            "direction must be \"forward\" or \"backward\"",
+        )),
+    }
+}
+
+/// `window` 的解码：不透明键需要当前命名空间校验身份与修订。
+fn parse_window_with_ns(
+    value: Option<&Value>,
+    ns: &ProjNamespace,
+    projection: &str,
+) -> Result<Window, QueryError> {
+    let Some(value) = value else {
+        return Ok(Window::Page { limit: DEFAULT_PAGE_LIMIT, after: None });
+    };
+    let obj = value.as_object().ok_or_else(|| QueryError::invalid("window must be an object"))?;
+    match obj.get("kind").and_then(Value::as_str) {
+        Some("page") => {
+            let limit = match obj.get("limit") {
+                None | Some(Value::Null) => DEFAULT_PAGE_LIMIT,
+                Some(Value::Number(n)) => {
+                    let Some(v) = n.as_u64() else {
+                        return Err(QueryError::invalid("page.limit must be an integer"));
+                    };
+                    if v < 1 {
+                        return Err(QueryError::invalid("page.limit must be >= 1"));
+                    }
+                    if v as usize > MAX_WINDOW_ROWS {
+                        return Err(QueryError::too_large(format!(
+                            "page.limit exceeds {MAX_WINDOW_ROWS}"
+                        )));
+                    }
+                    v as usize
+                }
+                Some(_) => return Err(QueryError::invalid("page.limit must be an integer")),
+            };
+            let after = match obj.get("after") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(decode_cursor(ns, projection, s)?),
+                Some(_) => return Err(QueryError::invalid("page.after must be a key string")),
+            };
+            Ok(Window::Page { limit, after })
+        }
+        Some("span") => {
+            let lower = match obj.get("lower") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(decode_cursor(ns, projection, s)?),
+                Some(_) => return Err(QueryError::invalid("span.lower must be a key string")),
+            };
+            let upper = match obj.get("upper") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(decode_cursor(ns, projection, s)?),
+                Some(_) => return Err(QueryError::invalid("span.upper must be a key string")),
+            };
+            if let (Some(lo), Some(hi)) = (&lower, &upper) {
+                if lo.raw.as_slice() > hi.raw.as_slice() {
+                    return Err(QueryError::invalid("span.lower is above span.upper"));
+                }
+            }
+            Ok(Window::Span { lower, upper })
+        }
+        _ => Err(QueryError::invalid("window.kind must be \"page\" or \"span\"")),
+    }
+}
+
+fn parts_start_with(parts: &[KeyComponent], prefix: &[KeyComponent]) -> bool {
+    if parts.len() < prefix.len() {
+        return false;
+    }
+    parts
+        .iter()
+        .zip(prefix.iter())
+        .all(|(got, want)| got.scalar == want.scalar)
+}
+
+/// 整组查询的一次性读。所有查询来自同一个 [`View`]。
+pub fn read_group(engine: &Engine, body: &Value) -> Result<Value, QueryError> {
+    read_group_at(engine, body, MAIN_ROOT)
+}
+
+/// 同 [`read_group`]，但绑定到 `root`：草稿读草稿根上的定义与投影。
+pub fn read_group_at(engine: &Engine, body: &Value, root: &str) -> Result<Value, QueryError> {
+    let queries_value = body.get("queries").ok_or_else(|| QueryError::invalid("missing queries"))?;
+    let queries_obj = queries_value
+        .as_object()
+        .ok_or_else(|| QueryError::invalid("queries must be an object"))?;
+    if queries_obj.is_empty() {
+        return Err(QueryError::invalid("queries must not be empty"));
+    }
+    if queries_obj.len() > MAX_QUERIES_PER_GROUP {
+        return Err(QueryError::too_large(format!(
+            "too many queries (>{MAX_QUERIES_PER_GROUP})"
+        )));
+    }
+
+    // 先把每个查询的命名空间与窗口解出来，再开一个 View 统一读。
+    let mut parsed: BTreeMap<String, SingleQuery> = BTreeMap::new();
+    for (name, spec) in queries_obj {
+        if name.is_empty() || name.len() > 128 {
+            return Err(QueryError::invalid("query name must be 1..128 chars"));
+        }
+        let spec_obj = spec
+            .as_object()
+            .ok_or_else(|| QueryError::invalid(format!("query `{name}` must be an object")))?;
+        let projection = spec_obj
+            .get("projection")
+            .and_then(Value::as_str)
+            .ok_or_else(|| QueryError::invalid(format!("query `{name}` misses projection")))?;
+        if projection.is_empty() || projection.len() > 256 {
+            return Err(QueryError::invalid(format!("query `{name}` has a bad projection")));
+        }
+        let namespace = engine
+            .projection_namespace_at(root, projection)
+            .ok_or_else(|| QueryError::unknown(format!("projection `{projection}` is unknown")))?;
+        let definition = hex(&namespace.def_hash);
+        let prefix = parse_prefix(spec_obj.get("prefix"))?;
+        let direction = parse_direction(spec_obj.get("direction"))?;
+        // 不透明键的解码需要当前命名空间（校验身份与修订），一次解完。
+        let window = parse_window_with_ns(spec_obj.get("window"), &namespace, projection)?;
+        // `page.after` 必须落在查询前缀里（删掉的行也能用：只比字节，不查存在）。
+        if let Window::Page { after: Some(after), .. } = &window {
+            if !prefix.is_empty() && !parts_start_with(&after.key.parts, &prefix) {
+                return Err(QueryError::invalid(format!(
+                    "query `{name}`: after is outside prefix"
+                )));
+            }
+        }
+        parsed.insert(
+            name.clone(),
+            SingleQuery { namespace, definition, prefix, direction, window },
+        );
+    }
+
+    let view = engine
+        .volume()
+        .view(root)
+        .map_err(|err| QueryError::internal(err.to_string()))?;
+    let snapshot = view.root().hex();
+
+    let mut results = serde_json::Map::with_capacity(parsed.len());
+    let mut total_rows: usize = 0;
+    for (name, query) in &parsed {
+        let (rows, next) = read_one(&view, query).map_err(|err| {
+            // 把“哪个查询”带进消息里，但 code 保持原样，方便按 id 终止订阅。
+            match err.code {
+                "invalid_query" | "stale_cursor" | "query_too_large" | "unknown_projection" => {
+                    QueryError { message: format!("query `{name}`: {}", err.message), ..err }
+                }
+                _ => err,
+            }
+        })?;
+        total_rows += rows.len();
+        if total_rows > MAX_ROWS_PER_GROUP {
+            return Err(QueryError::too_large(format!(
+                "group exceeds {MAX_ROWS_PER_GROUP} rows"
+            )));
+        }
+        results.insert(
+            name.clone(),
+            json!({
+                "definition": query.definition,
+                "rows": rows,
+                "next": next,
+            }),
+        );
+    }
+
+    let out = json!({ "snapshot": snapshot, "results": results });
+    let bytes = serde_json::to_vec(&out)
+        .map_err(|err| QueryError::internal(err.to_string()))?;
+    if bytes.len() > MAX_RESULT_BYTES {
+        return Err(QueryError::too_large("group result exceeds 1 MiB"));
+    }
+    Ok(out)
+}
+
+fn read_one(view: &View, query: &SingleQuery) -> Result<(Vec<Value>, Value), QueryError> {
+    match &query.window {
+        Window::Page { limit, after } => {
+            let window = if query.prefix.is_empty() {
+                KeyWindow::All
+            } else {
+                KeyWindow::Prefix(query.prefix.clone())
+            };
+            let from = after.as_ref().map(|a| KeyBound::Exclusive(IndexKey::new(
+                a.key.parts.clone(),
+                a.key.entity,
+            )));
+            let page = view
+                .projection_range(&query.namespace, &window, query.direction, from.as_ref(), *limit)
+                .map_err(|err| QueryError::internal(err.to_string()))?;
+            let mut rows = Vec::with_capacity(page.rows.len());
+            for row in &page.rows {
+                let cursor = encode_cursor(&query.namespace, &row.key)?;
+                let value = synap_core::CanonicalValue::decode(&row.value)
+                    .map_err(|err| QueryError::internal(err.to_string()))?;
+                rows.push(json!({ "key": cursor, "value": to_json(&value) }));
+            }
+            let next = match page.resume {
+                Some(key) => Value::String(encode_cursor(&query.namespace, &key)?),
+                None => Value::Null,
+            };
+            Ok((rows, next))
+        }
+        Window::Span { lower, upper } => {
+            let window = if query.prefix.is_empty() {
+                KeyWindow::All
+            } else {
+                KeyWindow::Prefix(query.prefix.clone())
+            };
+            // 固定区间：始终按索引正向定义上下界，与输出方向无关；
+            // 结果与前缀取交集，不补位。
+            let start = lower.as_ref().map(|k| {
+                KeyBound::Inclusive(IndexKey::new(k.key.parts.clone(), k.key.entity))
+            });
+            let upper_raw = upper.as_ref().map(|k| k.raw.clone());
+            let mut rows: Vec<Value> = Vec::new();
+            let mut from: Option<KeyBound> = start;
+            loop {
+                let rest = MAX_WINDOW_ROWS + 1 - rows.len();
+                let page = view
+                    .projection_range(&query.namespace, &window, ScanDir::Forward, from.as_ref(), rest)
+                    .map_err(|err| QueryError::internal(err.to_string()))?;
+                if page.rows.is_empty() {
+                    break;
+                }
+                let mut hit_end = page.resume.is_none();
+                for row in &page.rows {
+                    let raw = row
+                        .key
+                        .encode(&query.namespace)
+                        .map_err(|err| QueryError::internal(err.to_string()))?;
+                    if let Some(hi) = &upper_raw {
+                        if raw.as_slice() > hi.as_slice() {
+                            hit_end = true;
+                            break;
+                        }
+                    }
+                    if rows.len() >= MAX_WINDOW_ROWS {
+                        return Err(QueryError::too_large(format!(
+                            "span exceeds {MAX_WINDOW_ROWS} rows"
+                        )));
+                    }
+                    let cursor = hex(&raw);
+                    let value = synap_core::CanonicalValue::decode(&row.value)
+                        .map_err(|err| QueryError::internal(err.to_string()))?;
+                    rows.push(json!({ "key": cursor, "value": to_json(&value) }));
+                }
+                if hit_end {
+                    break;
+                }
+                let Some(last) = page.rows.last() else { break };
+                // `projection_range` 的 `resume` 即最后一行的键；从它之后继续。
+                from = Some(KeyBound::Exclusive(last.key.clone()));
+                if rows.len() > MAX_WINDOW_ROWS {
+                    return Err(QueryError::too_large(format!(
+                        "span exceeds {MAX_WINDOW_ROWS} rows"
+                    )));
+                }
+            }
+            if query.direction == ScanDir::Backward {
+                rows.reverse();
+            }
+            Ok((rows, Value::Null))
+        }
+    }
+}
