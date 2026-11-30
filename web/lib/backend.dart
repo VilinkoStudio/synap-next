@@ -43,6 +43,17 @@ class SynapBackend {
     final body = jsonDecode(res.body) as Map<String, dynamic>;
     return (body['rows'] as List).toList();
   }
+  /// 一次性整组快照读：`{"queries": {...}}` → `{"snapshot":…, "results":…}`。
+  /// 与 `WS /v1/watch` 的首帧/后续帧是同一形状，翻译层不另搞一套语义。
+  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async {
+    final res = await _client.post(
+      Uri.parse('$_base/v1/read'),
+      headers: {'content-type': 'application/json'},
+      body: jsonEncode({'queries': queries}),
+    );
+    _check(res);
+    return jsonDecode(res.body) as Map<String, dynamic>;
+  }
 
   Future<Map<String, dynamic>> getEntity(String id) async {
     final res =
