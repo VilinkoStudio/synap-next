@@ -4,7 +4,7 @@
 //! 逻辑长度记在这 4096 字节的末尾 8 字节。`redb` 看见的长度是逻辑长度，
 //! 每一页再密封进后面的槽。
 
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -18,7 +18,8 @@ use crate::crypto::{
     WrappedSecret,
 };
 use crate::error::StoreError;
-use crate::tables::{BLOCKS, ENTITY_HEADS, LOCAL_SEQ, META, PROJECTIONS};
+use crate::nodes::Sealing;
+use crate::tables::{BLOCKS, DRAFTS, LAYOUT_KEY, LAYOUT_VERSION, META, NODES, ROOTS, SYNC_IDS};
 
 /// 和 `redb` 默认页长一致。改这一刀时两边要一起改。
 pub(crate) const CHUNK: usize = 4096;
@@ -58,7 +59,7 @@ pub struct Volume {
 
 /// [`Volume::create`] 的结果。`External` 时卷头里没有主密钥，调用方必须留下它。
 pub struct CreatedVolume {
-    /// 已经建好五张空表的卷。
+    /// 已经建好六张空表的卷。
     pub volume: Volume,
     /// 刚生成的主密钥。`Embedded` 时卷头里还有一份明文。
     pub master: MasterKey,
@@ -116,7 +117,6 @@ impl Volume {
             session,
             coord: Arc::new(crate::round::LoopState::new()),
         };
-        crate::sync_index::ensure(&volume)?;
         Ok(volume)
     }
 
@@ -164,47 +164,47 @@ impl Volume {
 
     /// 装上对端送来的内容密钥。页密钥仍由本机主密钥派生。
     ///
-    /// 已有的帧必须能用这把新密钥解开，否则头部会退回安装之前。
+    /// 只能在还没有任何块的卷上做：块帧、树节点、同步身份都由内容密钥决定，
+    /// 换钥匙就等于换一个库。新设备配对时卷本来就是空的（008 §3）。
     pub fn install_content_key(
         &mut self,
         master: &MasterKey,
         peer: &DeviceId,
         exported: &WrappedSecret,
     ) -> Result<(), StoreError> {
-        let shared = self.session.agree(peer)?;
-        let backup = {
-            let header = self.header.lock().map_err(|_| StoreError::Poison)?;
-            header.to_bytes()?
-        };
-        let new_session = {
-            let mut header = self.header.lock().map_err(|_| StoreError::Poison)?;
-            if let Err(err) = header.install_content_key(master, &shared, exported) {
-                restore_header(&mut header, &backup);
-                return Err(err.into());
-            }
-            let session = match header.unlock(master) {
-                Ok(session) => session,
-                Err(err) => {
-                    restore_header(&mut header, &backup);
-                    return Err(err.into());
-                }
-            };
-            if let Err(err) = self.persist_header(&header) {
-                restore_header(&mut header, &backup);
-                return Err(err);
-            }
-            session
-        };
-        let previous = std::mem::replace(&mut self.session, new_session);
-        if let Err(err) = crate::sync_index::rebuild(self) {
-            self.session = previous;
-            if let Ok(mut header) = self.header.lock() {
-                restore_header(&mut header, &backup);
-                let _ = self.persist_header(&header);
-            }
-            return Err(err);
+        if !self.database().begin_read()?.open_table(BLOCKS)?.is_empty()? {
+            return Err(StoreError::NotEmpty);
         }
-        Ok(())
+        let shared = self.session.agree(peer)?;
+        let mut header = self.header.lock().map_err(|_| StoreError::Poison)?;
+        let backup = header.to_bytes()?;
+        let installed = header
+            .install_content_key(master, &shared, exported)
+            .map_err(StoreError::from)
+            .and_then(|()| Ok(header.unlock(master)?))
+            .and_then(|session| {
+                self.persist_header(&header)?;
+                Ok(session)
+            });
+        match installed {
+            Ok(session) => {
+                drop(header);
+                self.session = session;
+                Ok(())
+            }
+            Err(err) => {
+                restore_header(&mut header, &backup);
+                Err(err)
+            }
+        }
+    }
+
+    /// 除 `blockset` 外那几棵树的节点怎么存：内容密钥加密，节点密钥做带密钥哈希。
+    pub(crate) fn sealing(&self) -> Sealing {
+        Sealing::Sealed {
+            codec: self.frame_codec(),
+            key: self.session.node_key(),
+        }
     }
 
     /// 帧编码器。压缩走 `zrip`，再套内容密钥。
@@ -260,7 +260,6 @@ fn finish(file: File, header: CryptoHeader, session: Session) -> Result<Volume, 
         session,
         coord: Arc::new(crate::round::LoopState::new()),
     };
-    crate::sync_index::ensure(&volume)?;
     Ok(volume)
 }
 
@@ -278,10 +277,12 @@ fn open_database(file: &Arc<VolumeFile>, session: &Session) -> Result<redb::Data
 
 fn ensure_tables(db: &redb::Database) -> Result<(), StoreError> {
     // 表已经在时不要再提交。空提交会重写页槽，嵌入主密钥前后的页就对不上。
-    const NAMES: [&str; 5] = ["blocks", "local_seq", "entity_heads", "projections", "meta"];
+    const NAMES: [&str; 6] = ["blocks", "nodes", "roots", "drafts", "sync_ids", "meta"];
+    const OLD: [&str; 3] = ["local_seq", "entity_heads", "projections"];
+    let mut found = [false; NAMES.len()];
+    let mut saw_old = false;
     {
         let txn = db.begin_read()?;
-        let mut found = [false; NAMES.len()];
         for handle in txn.list_tables()? {
             let name = redb::TableHandle::name(&handle);
             for (index, expected) in NAMES.iter().enumerate() {
@@ -289,18 +290,40 @@ fn ensure_tables(db: &redb::Database) -> Result<(), StoreError> {
                     found[index] = true;
                 }
             }
+            if OLD.contains(&name) {
+                saw_old = true;
+            }
+        }
+        if saw_old {
+            return Err(StoreError::LayoutMismatch(0));
         }
         if found.iter().all(|present| *present) {
-            return Ok(());
+            let meta = txn.open_table(META)?;
+            let version = meta.get(LAYOUT_KEY)?.map(|guard| guard.value().to_vec());
+            let want = LAYOUT_VERSION.to_le_bytes();
+            if version.as_deref() == Some(want.as_slice()) {
+                return Ok(());
+            }
+            let stored = version
+                .as_deref()
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u32::from_le_bytes)
+                .unwrap_or(0);
+            return Err(StoreError::LayoutMismatch(stored));
+        }
+        if found.iter().any(|present| *present) {
+            return Err(StoreError::CorruptValue);
         }
     }
     let txn = db.begin_write()?;
     {
         let _blocks = txn.open_table(BLOCKS)?;
-        let _local_seq = txn.open_table(LOCAL_SEQ)?;
-        let _heads = txn.open_table(ENTITY_HEADS)?;
-        let _projections = txn.open_table(PROJECTIONS)?;
-        let _meta = txn.open_table(META)?;
+        let _nodes = txn.open_table(NODES)?;
+        let _roots = txn.open_table(ROOTS)?;
+        let _drafts = txn.open_table(DRAFTS)?;
+        let _sync_ids = txn.open_table(SYNC_IDS)?;
+        let mut meta = txn.open_table(META)?;
+        meta.insert(LAYOUT_KEY, LAYOUT_VERSION.to_le_bytes().as_slice())?;
     }
     txn.commit()?;
     Ok(())
@@ -506,5 +529,34 @@ mod tests {
         file.seek(SeekFrom::Start(at)).unwrap();
         file.write_all(&byte).unwrap();
         file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn content_key_only_goes_into_an_empty_volume() {
+        use crate::testing::{block, eid, TempDir};
+        let (left_dir, right_dir) = (TempDir::new("key"), TempDir::new("key"));
+        let left = left_dir.volume();
+        std::fs::create_dir_all(&right_dir.path).unwrap();
+        let created = Volume::create(&right_dir.path.join("v.redb"), MasterCustody::Embedded).unwrap();
+        let mut right = created.volume;
+        right
+            .commit(
+                crate::roots::MAIN_ROOT,
+                None,
+                crate::commit::CommitBatch {
+                    blocks: vec![block(eid(1), vec![], b"mine")],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let exported = left.export_content_key(&right.device_id()).unwrap();
+        let err = right
+            .install_content_key(&created.master, &left.device_id(), &exported)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NotEmpty));
+        // 原来的钥匙还在：块照样读得出来。
+        let view = right.view(crate::roots::MAIN_ROOT).unwrap();
+        let head = view.heads(&eid(1)).unwrap();
+        assert!(view.block(&head[0]).unwrap().is_some());
     }
 }

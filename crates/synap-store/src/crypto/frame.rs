@@ -2,13 +2,15 @@ use super::aead;
 use super::keys::ContentKey;
 use super::CryptoError;
 
-/// 帧里装的是逻辑块还是 Blob。
+/// 帧里装的是逻辑块、大二进制，还是一棵状态树的节点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameKind {
     /// 逻辑块的规范字节。
     Block,
     /// 大二进制。
     Blob,
+    /// 状态树节点（`blockset` 树除外，见 005 §3）。
+    Node,
 }
 
 /// 解开一帧之后的明文。
@@ -21,6 +23,7 @@ pub struct OpenedFrame {
 }
 
 /// 帧的压缩和 AEAD。内容密钥总是存在，帧格式不随用户是否保护主密钥而改变。
+#[derive(Clone)]
 pub struct FrameCodec {
     content: ContentKey,
 }
@@ -100,10 +103,11 @@ struct FrameFlags {
 
 impl FrameFlags {
     fn to_byte(self) -> u8 {
-        let kind = match self.kind {
-            FrameKind::Block => 1,
-            FrameKind::Blob => 2,
-        };
+    let kind = match self.kind {
+        FrameKind::Block => 1,
+        FrameKind::Blob => 2,
+        FrameKind::Node => 3,
+    };
         let compress = match self.compress {
             Compress::None => 0,
             Compress::Zstd => 1,
@@ -124,6 +128,7 @@ fn split_flags(frame: &[u8]) -> Result<(FrameFlags, &[u8]), CryptoError> {
     let kind = match flag_byte & 0b11 {
         1 => FrameKind::Block,
         2 => FrameKind::Blob,
+        3 => FrameKind::Node,
         _ => return Err(CryptoError::BadFlags),
     };
     let compress = match (flag_byte >> 2) & 0b11 {

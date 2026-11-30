@@ -11,6 +11,9 @@ use super::CryptoError;
 
 pub(in crate::crypto) const PAGE_KEY_INFO: &[u8] = b"synap.page-key.v1";
 pub(in crate::crypto) const SYNC_KEY_INFO: &[u8] = b"synap.sync-id.v1";
+/// 树节点带密钥哈希的派生域。和同步身份一样：同一把内容密钥在所有设备上
+/// 算出同一个节点密钥，不持有密钥的一方猜不出内容。
+pub(in crate::crypto) const NODE_KEY_INFO: &[u8] = b"synap.node-hash.v1";
 pub(in crate::crypto) const AAD_CONTENT: &[u8] = b"synap.content-key.v1";
 pub(in crate::crypto) const AAD_DEVICE: &[u8] = b"synap.device-seed.v1";
 pub(in crate::crypto) const AAD_CONTENT_PEER: &[u8] = b"synap.content-key.peer.v1";
@@ -89,6 +92,15 @@ impl ContentKey {
         let hk = Hkdf::<Sha256>::new(None, self.as_bytes());
         let mut okm = [0u8; 32];
         hk.expand(SYNC_KEY_INFO, &mut okm)
+            .expect("32-byte HKDF output is within the limit");
+        okm
+    }
+
+    /// 派生树节点带密钥哈希用的密钥。和同步身份一样跨设备确定。
+    pub(in crate::crypto) fn node_key(&self) -> [u8; 32] {
+        let hk = Hkdf::<Sha256>::new(None, self.as_bytes());
+        let mut okm = [0u8; 32];
+        hk.expand(NODE_KEY_INFO, &mut okm)
             .expect("32-byte HKDF output is within the limit");
         okm
     }
