@@ -44,7 +44,7 @@ flowchart LR
 * **App HTTP / WebSocket：** 与客户端相同的窄腰契约，给界面和外部应用取数。
 * **MCP：** 独立 listener 上的 AI 工具面；外部 agent 直接连，或经 `synap-cli` 从 stdio 转发。
 * **同步对端：** 手机与桌面在打开时同它交换块，不再需要两台设备同时在线。
-* **托管 Web 客户端：** Flutter Web 的构建产物作为静态文件由节点提供，浏览器即客户端。
+* **托管 Web 客户端：** Web 客户端是仓库顶层 `web/` 的独立产物（Flutter Web 纯 Dart，无 Rust/wasm、无 `flutter_rust_bridge`，经 `synap-http` 常驻远端连接），`flutter build web --release` 的 `build/web` 由节点直接托管，浏览器即客户端，经 `synap-http` 连接本节点的库。节点不为界面保存任何状态。
 * **多个库：** 像 CouchDB 的多个数据库一样，一个节点可以承载多个相互隔离的库，各自装各自的插件。个人数据是一个库，自己其他项目的小数据可以是另一个库。
 
 ## 三、节点能不能看到明文：可信节点与盲中继

@@ -1,6 +1,6 @@
-# 007 synap-app：宿主、桥与视图
+# 007 synap-app：原生宿主、桥与视图
 
-本文档界定官方 Flutter 客户端的边界：它怎样接上内核，宿主、视图与第一方插件怎样分工。无头节点、网络同步与对外接口见 [008](008-synap-node.md)，产品交互原则见 [003 产品形态](003-product-shape.md)，类型系统见 [006 runtime](006-synap-runtime.md)。
+> Web 薄客户端已搬出本文，归 [008](008-synap-node.md) 所有：浏览器里不运行内核、不编译 wasm 后端。
 
 ---
 
@@ -35,13 +35,11 @@ flowchart LR
 * **为什么必须独立成一层：** Rust 侧大量使用泛型、生命周期、带负载的嵌套 Enum、`Arc`/Trait 对象与零拷贝切片，这些概念无法直接穿过 C ABI。`synap-bridge` 把它们压扁成拥有所有权的平坦 DTO（`struct`、简单 `enum`、`Vec<u8>` 或规范化编码载荷）以及不透明的订阅句柄。
 * **零业务逻辑铁律：** 内部只持有一个 `Arc<Runtime>`，严禁出现任何业务判断、缓存逻辑或数据拼装。
 
-### `RemoteBackend` 与 Web 客户端
+### `RemoteBackend`：原生客户端也可以连节点
 
-Flutter Web 是客户端渲染：构建产物是一组静态文件，由节点直接托管，节点不为界面保存任何状态。浏览器里**不运行内核**——redb 用不了浏览器的存储，LuaJIT 也编译不到 Wasm——而是由 `RemoteBackend` 经 `synap-http` 调用节点：请求走 HTTP，`watch` 走 WebSocket。
+原生客户端默认经 `FfiBackend` 用本地内核，也可以同样经 `RemoteBackend` 连接自己的节点，在本地不保存完整数据（手机省空间场景）。`RemoteBackend` 经 `synap-http` 调用节点：请求走 HTTP，`watch` 走 WebSocket。
 
-* **滚动依然不等数据：** 网络比 FFI 慢一到两个数量级，但 `RangeStore` 本来就提前一屏预取，延迟被预取掩盖；`range_many` 让导图展开仍是每层一次往返。
-* **同一个客户端，也能连节点：** 手机和桌面同样可以选择“连接我的节点”，不在本地保存完整数据。
-* **代价：** Web 版首次加载体积较大，文本输入在浏览器里偶有怪异；它适合作为个人节点的界面，不适合作为公开网站。
+Web 客户端不走这里：它不在 `app/` 里，没有 `FfiBackend` / wasm 后端分支，就是一个常驻的远端连接，归属与托管见 008。`app/` 的 Web 构建产物与 `frb_generated.web.dart` 这类 wasm 桥只是 Flutter 模板与 FRB 默认生成的残留，不得接入 `RustLib.init`，下一步随 Web 拆分删除。
 
 ### 订阅生命周期直接驱动内核 GC
 
