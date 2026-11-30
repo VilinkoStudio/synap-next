@@ -361,6 +361,18 @@ impl Definitions {
                 }
             }
             for (index, def) in plugin.declarations().schemas.iter().enumerate() {
+                if let Some(earlier) = plugin
+                    .declarations()
+                    .schemas
+                    .iter()
+                    .take(index)
+                    .find(|earlier| earlier.id.name == def.id.name)
+                {
+                    return Err(PluginError::manifest(format!(
+                        "schema `{}` declares @{} and @{} in one plugin",
+                        def.id.name, earlier.id.major, def.id.major
+                    )));
+                }
                 if schemas.contains_key(&def.id) {
                     return Err(PluginError::Duplicate {
                         plugin: plugin.id().to_owned(),
