@@ -1,21 +1,21 @@
-//! `synap-eval batch`: run scenarios, several attempts each, and collect
-//! everything into one directory for humans.
+//! `synap-eval batch`: run phase-based scenarios, several attempts each, and
+//! collect everything into one directory for humans.
 //!
-//! One attempt = one vault, one node subprocess, one agent run. Attempts run
-//! concurrently under a semaphore; any failure only affects its own attempt.
-//! The harness itself exits 0 once the batch is done, no matter how many
-//! tasks failed: only harness problems (bad flags, missing binary,
-//! unwritable output) exit non-zero.
+//! One attempt = one temporary vault, one node subprocess at a time, and an
+//! ordered list of phases. A `write` phase sees the full tool catalog; a
+//! `read` phase sees [`RecallHost`]'s read-only surface plus the quiz's typed
+//! submission tool. Graded phases are scored at the end of the phase, so a
+//! later failure never erases an already-recorded score.
 //!
-//! A memory-recall attempt (`memory-recall`) is
-//! three sessions instead: a store session writes into a temporary vault, a
-//! fresh read-only session answers `QUESTIONS` against committed main, and a
-//! matched control session answers the same questions against an independent
-//! empty vault. `timeout_s` applies **per session** (store, recall, control),
-//! exactly like the legacy single-run budget, so a recall attempt can take
-//! about three times that budget plus node startup. Its working data lives in
-//! a `TempDir`; only `results.jsonl` and the flat `recall-traces.jsonl`
-//! survive.
+//! Phases marked `control` are repeated after the main node is stopped, against
+//! a freshly created empty vault on the same ports. Their score is reported
+//! separately and never counted in pass/fail.
+//!
+//! Attempts run concurrently under a semaphore; any failure only affects its
+//! own attempt. The harness itself exits 0 once the batch is done, no matter
+//! how many phases failed: only harness problems (bad flags, missing binary,
+//! unwritable output) exit non-zero. Nothing per-attempt survives on disk:
+//! results go to `results.jsonl`, every phase's events to `traces.jsonl`.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -25,20 +25,15 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{anyhow, Context};
 use clap::Args;
 use serde::Serialize;
-use synap_ai::{
-    agent::{AgentEvent, AgentOutcome, AgentRun},
-    trace::Trace,
-    Agent, AgentConfig, AiError, HttpToolHost, RigModel,
-};
-use synap_tools::{ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolHost};
+use synap_ai::{agent::AgentEvent, Agent, AgentConfig, HttpToolHost, RigModel};
+use synap_tools::{GetArgs, PluginArgs, QueryArgs, ToolHost};
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::meta::{self, TaskMeta};
+use crate::meta::{self, Access, PhaseMeta, TaskMeta};
 use crate::model::ModelArgs;
 use crate::recall::{self, RecallScore};
 use crate::report::{self, Anomaly};
 use crate::session::{self, RecallHost, SessionRun};
-use crate::tasks;
 
 /// The dev memory node lives here. Batch vaults must never touch these ports.
 const FORBIDDEN_PORT_LO: u16 = 8790;
@@ -49,15 +44,13 @@ const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// `node.log` tail length in the report.
 const LOG_TAIL_LINES: usize = 20;
-/// Per-request deadline for harness tool calls (reopen checks, notes).
+/// Per-request deadline for harness tool calls (describe, notes).
 const HOST_TIMEOUT: Duration = Duration::from_secs(120);
-/// The one built-in scenario that uses the three-session flow.
-const RECALL_TASK: &str = "memory-recall";
-/// One flat trace for every recall phase in the batch, keyed by run + phase.
-const RECALL_TRACE: &str = "recall-traces.jsonl";
-/// Terse framing shared by the recall and control sessions. It must not ask
-/// for drafts, writes or friction notes: both sessions are read-only.
-const RECALL_SYSTEM: &str = "You answer questions about a project using the Synap vault. \
+/// One flat trace for every phase in the batch, keyed by run + phase.
+const TRACES: &str = "traces.jsonl";
+/// Terse framing shared by read phases. It must not ask for drafts, writes or
+/// friction notes: these phases are read-only.
+const READ_SYSTEM: &str = "You answer questions about a project using the Synap vault. \
      You can only read committed main with status, describe, query and get. Submit typed \
      answers with submit_answers; do not guess, submit \"unknown\" for a field the vault \
      does not support. Do not describe your process, just answer.";
@@ -88,14 +81,14 @@ pub struct BatchArgs {
     /// Model, credentials and sampling. See `ModelArgs`. Unneeded for `--dry-agent`.
     #[command(flatten)]
     pub model_opts: ModelArgs,
-    /// System prompt file for real agent runs.
+    /// System prompt file for write phases.
     #[arg(long, default_value = "evals/agent.md")]
     pub system_prompt_file: PathBuf,
     /// First HTTP port; each attempt takes two (`p`, `p+1`).
     #[arg(long, default_value_t = 18800)]
     pub port_base: u16,
-    /// Skip the model: boot a node, install `mem`, write one friction note,
-    /// then run the normal teardown. Verifies the harness without a key.
+    /// Skip the model: every phase is reported `skipped` and no node is started.
+    /// Verifies the batch wiring without a key.
     #[arg(long)]
     pub dry_agent: bool,
 }
@@ -105,19 +98,13 @@ pub struct BatchArgs {
 pub struct RunRecord {
     pub task: String,
     pub attempt: usize,
+    /// Run label, e.g. `memory-recall-1`. Not a directory on disk.
     pub dir: String,
     pub outcome: String,
     pub agent_error: Option<String>,
     pub checked: bool,
     pub passed: bool,
     pub failed: Vec<String>,
-    pub node_crashed: bool,
-    /// `None` when the attempt never ran the reopen check (recall attempts).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reopen_ok: Option<bool>,
-    /// `None` when the attempt never ran the export check (recall attempts).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub export_ok: Option<bool>,
     pub issues: usize,
     pub frictions: usize,
     pub turns: usize,
@@ -127,15 +114,17 @@ pub struct RunRecord {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub duration_ms: u64,
-    /// Present only for memory-recall attempts: the three phases and both
-    /// scores. Legacy rows keep the same shape without this field.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recall: Option<RecallRecord>,
+    pub node_crashed: bool,
+    /// Every main phase, in order. Control runs are nested in [`PhaseInfo::control`].
+    pub phases: Vec<PhaseInfo>,
 }
 
-/// One session of a memory-recall attempt: what it cost and how it ended.
+/// One phase of an attempt: what it cost and how it ended.
 #[derive(Debug, Clone, Serialize)]
-pub struct PhaseRecord {
+pub struct PhaseInfo {
+    pub name: String,
+    /// `write` or `read`.
+    pub access: String,
     /// `done`, `timeout`, `agent_error`, `setup_failed` or `skipped`.
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,11 +135,19 @@ pub struct PhaseRecord {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub duration_ms: u64,
+    /// Present when a quiz graded this phase.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<QuizScore>,
+    /// Present after this phase's empty-vault control run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control: Option<QuizScore>,
 }
 
-impl PhaseRecord {
-    fn skipped() -> Self {
+impl PhaseInfo {
+    fn skipped(phase: &PhaseMeta) -> Self {
         Self {
+            name: phase.name.clone(),
+            access: phase.access.as_str().to_owned(),
             outcome: "skipped".to_owned(),
             error: None,
             turns: 0,
@@ -159,18 +156,20 @@ impl PhaseRecord {
             input_tokens: 0,
             output_tokens: 0,
             duration_ms: 0,
+            score: None,
+            control: None,
         }
     }
 
-    fn setup_failed(error: impl Into<String>) -> Self {
+    fn setup_failed(phase: &PhaseMeta, error: impl Into<String>) -> Self {
         Self {
             outcome: "setup_failed".to_owned(),
             error: Some(error.into()),
-            ..Self::skipped()
+            ..Self::skipped(phase)
         }
     }
 
-    fn from_run(run: &SessionRun, elapsed: Duration) -> Self {
+    fn from_run(phase: &PhaseMeta, run: &SessionRun, elapsed: Duration) -> Self {
         let outcome = if run.timed_out() {
             "timeout"
         } else if run.error.is_some() {
@@ -179,6 +178,8 @@ impl PhaseRecord {
             "done"
         };
         Self {
+            name: phase.name.clone(),
+            access: phase.access.as_str().to_owned(),
             outcome: outcome.to_owned(),
             error: run.error.clone(),
             turns: run.outcome.turns,
@@ -187,34 +188,30 @@ impl PhaseRecord {
             input_tokens: run.outcome.usage.input_tokens,
             output_tokens: run.outcome.usage.output_tokens,
             duration_ms: elapsed.as_millis() as u64,
+            score: None,
+            control: None,
         }
     }
 }
 
-/// The store → recall → control cycle of one memory-recall attempt.
+/// A quiz's verdict on one phase, including the quiz id that produced it.
 #[derive(Debug, Clone, Serialize)]
-pub struct RecallRecord {
-    pub store: PhaseRecord,
-    pub recall: PhaseRecord,
-    pub control: PhaseRecord,
-    /// False when no recall session could start (dry-agent, setup failure).
-    pub recall_attempted: bool,
-    /// `None` only when the recall session never produced a grade.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recall_score: Option<RecallScore>,
-    /// `graded`, `unavailable` or `skipped`. A graded 0/0 (`submitted =
-    /// false`) is different from an unavailable control.
-    pub control_state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub control_score: Option<RecallScore>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub control_error: Option<String>,
+pub struct QuizScore {
+    pub quiz: String,
+    #[serde(flatten)]
+    pub score: RecallScore,
+}
+
+impl QuizScore {
+    /// A submitted, fully correct score.
+    fn full(&self) -> bool {
+        self.score.submitted && self.score.correct == self.score.total
+    }
 }
 
 /// One `mem/note` collected from a finished run.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct NoteEntry {
-    pub id: String,
     pub title: String,
     pub tags: Vec<String>,
     pub text: String,
@@ -242,9 +239,10 @@ pub struct AttemptOutput {
     pub record: RunRecord,
     pub notes: Vec<CollectedNote>,
     pub segments: Vec<ErrorSegment>,
-    /// Tail of the temporary lifecycle logs for recall attempts. `None` for
-    /// legacy attempts, whose `node.log` still lives under the run directory.
+    /// Tail of the temporary node log. The log itself dies with the `TempDir`.
     pub lifecycle_log: Option<String>,
+    /// Control runs that never produced a score, each labeled `<phase>: <why>`.
+    pub control_errors: Vec<String>,
 }
 
 /// Batch-level facts for `batch.json` and the report header.
@@ -262,7 +260,7 @@ pub struct BatchSummary {
 struct Attempt {
     meta: TaskMeta,
     task_dir: PathBuf,
-    dir: PathBuf,
+    /// Run label, never a path.
     name: String,
     attempt: usize,
     http_port: u16,
@@ -275,11 +273,10 @@ struct Ctx {
     system_prompt: Option<String>,
     model: Option<Arc<RigModel>>,
     temperature: Option<f64>,
-    out: PathBuf,
     results: Mutex<tokio::fs::File>,
+    /// Flat trace for every phase in the batch.
+    traces: Mutex<tokio::fs::File>,
     collected: Mutex<Vec<AttemptOutput>>,
-    /// Shared flat trace for recall phases; `None` when no recall task runs.
-    recall_trace: Option<Arc<Mutex<tokio::fs::File>>>,
 }
 
 pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
@@ -316,17 +313,23 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
             args.tasks_dir.display()
         ));
     }
+    // Quiz ids are the batch's business: `meta` does not know the quiz set.
+    for (meta, _) in &scenarios {
+        for phase in &meta.phases {
+            if let Some(quiz) = &phase.quiz {
+                if quiz != recall::QUIZ_ID {
+                    return Err(anyhow!(
+                        "scenario `{}` phase `{}` uses unknown quiz id `{}`",
+                        meta.id,
+                        phase.name,
+                        quiz
+                    ));
+                }
+            }
+        }
+    }
     let mut attempts: Vec<(TaskMeta, PathBuf, usize)> = Vec::new();
     for (meta, dir) in &scenarios {
-        // Every mode needs the prompt (dry-agent included): fail here, not
-        // halfway through the batch.
-        if !dir.join("task.md").is_file() {
-            return Err(anyhow!(
-                "scenario `{}` has no task.md in {}",
-                meta.id,
-                dir.display()
-            ));
-        }
         let runs = args.runs.unwrap_or(meta.runs);
         if runs < 1 {
             return Err(anyhow!("scenario `{}` requests {runs} runs", meta.id));
@@ -382,19 +385,13 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
         .open(out.join("results.jsonl"))
         .await
         .with_context(|| format!("open {}/results.jsonl", out.display()))?;
-    let recall_runs = scenarios.iter().any(|(meta, _)| is_recall(meta));
-    let recall_trace = if recall_runs {
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(out.join(RECALL_TRACE))
-            .await
-            .with_context(|| format!("open {}/{RECALL_TRACE}", out.display()))?;
-        Some(Arc::new(Mutex::new(file)))
-    } else {
-        None
-    };
+    let traces_file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(out.join(TRACES))
+        .await
+        .with_context(|| format!("open {}/{TRACES}", out.display()))?;
 
     let (commit, dirty) = git_state().await;
     let summary = BatchSummary {
@@ -419,12 +416,17 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
         "dry_agent": args.dry_agent,
         "concurrency": args.concurrency,
         "port_base": args.port_base,
-        "recall_trace": recall_runs.then_some(RECALL_TRACE),
-        "recall_timeout_policy": "per session (store, recall, control)",
+        "timeout_policy": "per phase",
         "scenarios": scenarios.iter().map(|(meta, _)| serde_json::json!({
             "id": meta.id,
             "tags": meta.tags,
             "runs": args.runs.unwrap_or(meta.runs),
+            "phases": meta.phases.iter().map(|phase| serde_json::json!({
+                "name": phase.name,
+                "access": phase.access.as_str(),
+                "quiz": phase.quiz,
+                "control": phase.control,
+            })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "started_at": utc_stamp(SystemTime::now()),
     });
@@ -440,17 +442,15 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
         system_prompt,
         model,
         temperature: args.model_opts.temperature,
-        out: out.clone(),
         results: Mutex::new(results_file),
+        traces: Mutex::new(traces_file),
         collected: Mutex::new(Vec::new()),
-        recall_trace,
     });
 
     let batch_started = Instant::now();
     let semaphore = Arc::new(Semaphore::new(args.concurrency));
     let mut pending = tokio::task::JoinSet::new();
     for ((meta, task_dir, attempt), (http_port, mcp_port)) in attempts.into_iter().zip(ports) {
-        let dir = out.join(format!("{}-{attempt}", meta.id));
         let permit_owner = semaphore.clone();
         let ctx = ctx.clone();
         pending.spawn(async move {
@@ -460,7 +460,6 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
                 Attempt {
                     meta,
                     task_dir,
-                    dir,
                     name: String::new(),
                     attempt,
                     http_port,
@@ -483,7 +482,7 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
     let elapsed_ms = batch_started.elapsed().as_millis() as u64;
 
     let outputs = ctx.collected.lock().await.clone();
-    let anomalies = collect_anomalies(&ctx.out, &outputs).await;
+    let anomalies = collect_anomalies(&outputs);
     let summary = BatchSummary {
         elapsed_ms,
         ..summary
@@ -528,178 +527,263 @@ async fn run_one(ctx: &Ctx, mut attempt: Attempt) {
 
 #[allow(clippy::too_many_lines)]
 async fn run_attempt(ctx: &Ctx, attempt: &Attempt) -> AttemptOutput {
-    if is_recall(&attempt.meta) {
-        return run_recall_attempt(ctx, attempt).await;
+    if ctx.model.is_none() {
+        // Honest dry-agent: every phase skipped, no node, no score.
+        return AttemptOutput {
+            record: dry_record(attempt),
+            notes: Vec::new(),
+            segments: Vec::new(),
+            lifecycle_log: None,
+            control_errors: Vec::new(),
+        };
     }
-    let _ = std::fs::create_dir_all(&attempt.dir);
-    let vault = attempt.dir.join("vault");
-
-    // Seed, then start the node.
-    if let Some(seed) = attempt.meta.seed_dir(&attempt.task_dir) {
-        if let Err(error) = import_seed(&ctx.node_bin, &vault, &seed).await {
-            return failed_attempt(
-                attempt,
-                "setup_failed",
-                format!("seed import failed: {error}"),
-            );
+    let temp = match tempfile::tempdir() {
+        Ok(temp) => temp,
+        Err(error) => {
+            return setup_failure(attempt, format!("create temp dir: {error}"), None);
         }
-    }
-    let url = format!("http://127.0.0.1:{}", attempt.http_port);
+    };
+    let root = temp.path();
+    let vault = root.join("vault");
+    let log_path = root.join("node.log");
+
     let mut node = match start_node(
         &ctx.node_bin,
         &vault,
         attempt.http_port,
         attempt.mcp_port,
-        &attempt.dir.join("node.log"),
+        &log_path,
     )
     .await
     {
         Ok(node) => node,
         Err(error) => {
-            return failed_attempt(attempt, "node_start_failed", format!("{error}"));
+            let tail = lifecycle_tail(&[("node", &log_path)]).await;
+            return setup_failure(attempt, format!("start node: {error}"), tail);
         }
     };
-    let host = match HttpToolHost::with_timeout(url, HOST_TIMEOUT) {
+    let url = format!("http://127.0.0.1:{}", attempt.http_port);
+    let http = match HttpToolHost::with_timeout(url, HOST_TIMEOUT) {
         Ok(host) => Arc::new(host),
         Err(error) => {
             stop_node(&mut node).await;
-            return failed_attempt(
-                attempt,
-                "setup_failed",
-                format!("bad node url: {}", error.message),
-            );
+            return setup_failure(attempt, format!("bad node url: {}", error.message), None);
         }
     };
-
-    // Install `mem`.
-    if let Err(message) = install_mem(&host, &ctx.mem_source).await {
+    if let Err(message) = install_mem(&http, &ctx.mem_source).await {
         stop_node(&mut node).await;
-        return failed_attempt(attempt, "setup_failed", message);
+        return setup_failure(attempt, message, None);
+    }
+    let host: Arc<dyn ToolHost> = http;
+
+    let timeout = Duration::from_secs(attempt.meta.timeout_s.max(1));
+    let mut phases = Vec::with_capacity(attempt.meta.phases.len());
+    let mut segments = Vec::new();
+    for phase in &attempt.meta.phases {
+        let prompt = match std::fs::read_to_string(attempt.task_dir.join(&phase.prompt)) {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                phases.push(PhaseInfo::setup_failed(
+                    phase,
+                    format!("read {}: {error}", phase.prompt),
+                ));
+                continue;
+            }
+        };
+        match phase.access {
+            Access::Write => {
+                let agent = Agent::new(
+                    ctx.model.clone().expect("real run has a model"),
+                    host.clone(),
+                    agent_config(
+                        &attempt.meta,
+                        ctx,
+                        ctx.system_prompt.clone().unwrap_or_default(),
+                    ),
+                );
+                let started = Instant::now();
+                let run = session::run_session(&agent, prompt, timeout).await;
+                let elapsed = started.elapsed();
+                write_trace(ctx, &attempt.name, &phase.name, &run.events).await;
+                segments.extend(phase_segments(&phase.name, &run.events));
+                phases.push(PhaseInfo::from_run(phase, &run, elapsed));
+            }
+            Access::Read => {
+                let (info, phase_segments) =
+                    run_read_phase(ctx, attempt, phase, host.clone(), prompt, timeout).await;
+                segments.extend(phase_segments);
+                phases.push(info);
+            }
+        }
     }
 
-    // The agent run, bounded by `timeout_s`.
-    let trace_path = attempt.dir.join("trace.jsonl");
-    let timeout = Duration::from_secs(attempt.meta.timeout_s.max(1));
-    let mut events: Vec<AgentEvent> = Vec::new();
-    let (outcome, agent_error) = if ctx.model.is_some() {
-        run_agent(ctx, attempt, &host, &trace_path, timeout, &mut events).await
-    } else {
-        let run = dry_agent(&host, &trace_path).await;
-        let error = run.error.as_ref().map(ToString::to_string);
-        (run.outcome, error)
-    };
-    let metrics = Metrics::from_events(&events);
-
-    // Teardown. Each step records its result but never stops the rest.
-    let (checked, passed, failed) = if attempt.meta.checker {
-        match tasks::check(&attempt.meta.id, host.as_ref()).await {
-            Ok(failed) => {
-                let passed = failed.is_empty();
-                (true, passed, failed)
-            }
-            Err(message) => (true, false, vec![format!("checker error: {message}")]),
-        }
-    } else {
-        (false, false, Vec::new())
-    };
-
-    let (issues_count, issues_value) = match host.describe().await {
-        Ok(describe) => {
-            let count = describe
-                .get("issues")
-                .and_then(serde_json::Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0);
-            (count, describe.get("issues").cloned().unwrap_or_default())
-        }
-        Err(error) => (0, serde_json::json!({"error": error.message})),
-    };
-    let _ = std::fs::write(
-        attempt.dir.join("issues.json"),
-        serde_json::to_string_pretty(&issues_value).unwrap_or_default(),
-    );
-
+    // Main vault is still up: collect what the write phases left behind.
     let notes = collect_notes(host.as_ref(), attempt).await;
-    let notes_value = serde_json::json!({
-        "friction": notes.iter().filter(|note| note.kind == "friction").map(|note| &note.entry).collect::<Vec<_>>(),
-        "log": notes.iter().filter(|note| note.kind == "log").map(|note| &note.entry).collect::<Vec<_>>(),
-    });
-    let _ = std::fs::write(
-        attempt.dir.join("notes.json"),
-        serde_json::to_string_pretty(&notes_value).unwrap_or_default(),
-    );
-    let frictions = notes.iter().filter(|note| note.kind == "friction").count();
-
+    let issues = match host.describe().await {
+        Ok(describe) => describe
+            .get("issues")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0),
+        Err(_) => 0,
+    };
     let node_crashed = matches!(node.try_wait(), Ok(Some(_)));
     stop_node(&mut node).await;
+    let lifecycle_log = lifecycle_tail(&[("node", &log_path)]).await;
 
-    let reopen_ok = reopen(
-        &ctx.node_bin,
-        &vault,
-        attempt.http_port,
-        attempt.mcp_port,
-        &attempt.dir.join("reopen.log"),
-    )
-    .await;
-    // A failed export keeps its stderr in `export.log`; the report's anomaly
-    // section points at the run directory, the reason stays next to it.
-    let export_ok = match export(&ctx.node_bin, &vault, &attempt.dir.join("export")).await {
-        Ok(()) => true,
-        Err(error) => {
-            let _ = std::fs::write(attempt.dir.join("export.log"), format!("{error}\n"));
-            false
+    // Controls: one fresh empty vault per control phase, same ports, sequentially.
+    let mut control_errors = Vec::new();
+    for (index, phase) in attempt.meta.phases.iter().enumerate() {
+        if !phase.control {
+            continue;
         }
-    };
+        let control_vault = root.join(format!("control-{index}"));
+        let control_log = root.join(format!("control-{index}.log"));
+        match run_control(ctx, attempt, phase, &control_vault, &control_log, timeout).await {
+            Ok(score) => phases[index].control = Some(score),
+            Err(message) => control_errors.push(format!("{}: {message}", phase.name)),
+        }
+    }
 
-    let outcome_name = match &agent_error {
-        // Only the harness's own `timeout_s` message carries this suffix; a
-        // model-level "timed out after Ns" stays `agent_error`.
-        Some(message) if message.contains("(timeout_s)") => "timeout",
-        Some(_) => "agent_error",
-        None => "done",
-    };
-
+    let mut record = assemble_record(attempt, phases, &notes, issues, node_crashed);
+    record.repeated_errors = segments.len();
     AttemptOutput {
-        record: RunRecord {
-            task: attempt.meta.id.clone(),
-            attempt: attempt.attempt,
-            dir: attempt.name.clone(),
-            outcome: outcome_name.to_owned(),
-            agent_error,
-            checked,
-            passed,
-            failed,
-            node_crashed,
-            reopen_ok: Some(reopen_ok),
-            export_ok: Some(export_ok),
-            issues: issues_count,
-            frictions,
-            turns: outcome.turns,
-            tool_calls: outcome.tool_calls,
-            tool_errors: metrics.tool_errors,
-            repeated_errors: metrics.segments.len(),
-            input_tokens: outcome.usage.input_tokens,
-            output_tokens: outcome.usage.output_tokens,
-            duration_ms: 0,
-            recall: None,
-        },
+        record,
         notes,
-        segments: metrics.segments,
-        lifecycle_log: None,
+        segments,
+        lifecycle_log,
+        control_errors,
     }
 }
 
-/// The `memory-recall` fixture uses the three-session flow instead of the
-/// legacy single-agent layout.
-fn is_recall(meta: &TaskMeta) -> bool {
-    meta.id == RECALL_TASK
+/// One graded read phase against the main vault: fresh agent, fresh submission
+/// server, committed main only. The score is graded even when the session
+/// later fails, and returned alongside the phase record in both cases.
+async fn run_read_phase(
+    ctx: &Ctx,
+    attempt: &Attempt,
+    phase: &PhaseMeta,
+    host: Arc<dyn ToolHost>,
+    prompt: String,
+    timeout: Duration,
+) -> (PhaseInfo, Vec<ErrorSegment>) {
+    let submission = match recall::Submission::start().await {
+        Ok(submission) => submission,
+        Err(error) => {
+            return (
+                PhaseInfo::setup_failed(phase, format!("start submission server: {error}")),
+                Vec::new(),
+            )
+        }
+    };
+    let recall_host = Arc::new(RecallHost::new(host, submission.client()));
+    let tools = recall_host.tools();
+    let read_host: Arc<dyn ToolHost> = recall_host;
+    let agent = Agent::new(
+        ctx.model.clone().expect("read phase needs a model"),
+        read_host,
+        agent_config(&attempt.meta, ctx, READ_SYSTEM.to_owned()),
+    )
+    .with_tools(tools);
+    let started = Instant::now();
+    let run = session::run_session(&agent, prompt, timeout).await;
+    let elapsed = started.elapsed();
+    write_trace(ctx, &attempt.name, &phase.name, &run.events).await;
+    let segments = phase_segments(&phase.name, &run.events);
+    let mut info = PhaseInfo::from_run(phase, &run, elapsed);
+    // Grade the phase's own submission, even when the session later failed:
+    // the first valid submission is authoritative and must not be erased by a
+    // model error or timeout. A read phase without a quiz is not graded.
+    if let Some(quiz) = &phase.quiz {
+        info.score = Some(QuizScore {
+            quiz: quiz.clone(),
+            score: submission.grade(),
+        });
+    }
+    (info, segments)
 }
 
-fn agent_config(ctx: &Ctx, attempt: &Attempt, system_prompt: String) -> AgentConfig {
+/// The empty-vault control: same questions and model config as a graded read
+/// phase, one read-only session against a vault that never saw the materials.
+async fn run_control(
+    ctx: &Ctx,
+    attempt: &Attempt,
+    phase: &PhaseMeta,
+    vault: &Path,
+    log: &Path,
+    timeout: Duration,
+) -> Result<QuizScore, String> {
+    let prompt = std::fs::read_to_string(attempt.task_dir.join(&phase.prompt))
+        .map_err(|error| format!("read {}: {error}", phase.prompt))?;
+    let mut node = start_node(
+        &ctx.node_bin,
+        vault,
+        attempt.http_port,
+        attempt.mcp_port,
+        log,
+    )
+    .await
+    .map_err(|error| format!("start node: {error}"))?;
+    let url = format!("http://127.0.0.1:{}", attempt.http_port);
+    let http = match HttpToolHost::with_timeout(url, HOST_TIMEOUT) {
+        Ok(host) => Arc::new(host),
+        Err(error) => {
+            stop_node(&mut node).await;
+            return Err(format!("bad node url: {}", error.message));
+        }
+    };
+    if let Err(message) = install_mem(&http, &ctx.mem_source).await {
+        stop_node(&mut node).await;
+        return Err(message);
+    }
+    let result = run_control_session(ctx, attempt, phase, http, prompt, timeout).await;
+    stop_node(&mut node).await;
+    result
+}
+
+async fn run_control_session(
+    ctx: &Ctx,
+    attempt: &Attempt,
+    phase: &PhaseMeta,
+    host: Arc<HttpToolHost>,
+    prompt: String,
+    timeout: Duration,
+) -> Result<QuizScore, String> {
+    let Some(quiz) = phase.quiz.clone() else {
+        return Err("control phase has no quiz".to_owned());
+    };
+    let submission = recall::Submission::start()
+        .await
+        .map_err(|error| format!("start submission server: {error}"))?;
+    let inner: Arc<dyn ToolHost> = host;
+    let recall_host = Arc::new(RecallHost::new(inner, submission.client()));
+    let tools = recall_host.tools();
+    let read_host: Arc<dyn ToolHost> = recall_host;
+    let agent = Agent::new(
+        ctx.model.clone().expect("control needs a model"),
+        read_host,
+        agent_config(&attempt.meta, ctx, READ_SYSTEM.to_owned()),
+    )
+    .with_tools(tools);
+    let run = session::run_session(&agent, prompt, timeout).await;
+    write_trace(
+        ctx,
+        &attempt.name,
+        &format!("{}:control", phase.name),
+        &run.events,
+    )
+    .await;
+    Ok(QuizScore {
+        quiz,
+        score: submission.grade(),
+    })
+}
+
+fn agent_config(meta: &TaskMeta, ctx: &Ctx, system_prompt: String) -> AgentConfig {
     AgentConfig {
         system_prompt,
-        max_turns: attempt.meta.turns(24),
-        max_tool_calls: attempt.meta.tool_calls(64),
+        max_turns: meta.turns(24),
+        max_tool_calls: meta.tool_calls(64),
         max_tool_output_bytes: 32 * 1024,
         temperature: ctx.temperature,
         model_timeout: Duration::from_secs(120),
@@ -707,35 +791,136 @@ fn agent_config(ctx: &Ctx, attempt: &Attempt, system_prompt: String) -> AgentCon
     }
 }
 
-fn build_agent(
-    ctx: &Ctx,
+/// Aggregate phase records into the attempt's results row. Pass/fail looks
+/// only at non-control graded phases; a phase error after a submission keeps
+/// the score it already produced.
+fn assemble_record(
     attempt: &Attempt,
-    host: Arc<dyn ToolHost>,
-    system_prompt: String,
-    tools: Option<Vec<synap_tools::ToolSpec>>,
-) -> Agent {
-    let agent = Agent::new(
-        ctx.model.clone().expect("recall needs a model"),
-        host,
-        agent_config(ctx, attempt, system_prompt),
-    );
-    match tools {
-        Some(tools) => agent.with_tools(tools),
-        None => agent,
+    phases: Vec<PhaseInfo>,
+    notes: &[CollectedNote],
+    issues: usize,
+    node_crashed: bool,
+) -> RunRecord {
+    let mut checked = false;
+    let mut passed = true;
+    let mut failed = Vec::new();
+    for info in &phases {
+        // Only the phase's own score counts. An empty-vault control is nested
+        // in `control` and never reaches this loop.
+        let Some(score) = &info.score else {
+            continue;
+        };
+        checked = true;
+        if !score.full() {
+            passed = false;
+        }
+        for item in &score.score.items {
+            if item.status != "correct" {
+                failed.push(format!("{}/{}: {}", info.name, item.id, item.status));
+            }
+        }
+    }
+    if !checked {
+        passed = false;
+    }
+    let failing = phases.iter().find(|phase| phase.outcome != "done");
+    let outcome = failing
+        .map(|phase| phase.outcome.clone())
+        .unwrap_or_else(|| "done".to_owned());
+    let agent_error = failing.and_then(|phase| {
+        phase
+            .error
+            .clone()
+            .map(|error| format!("{}: {error}", phase.name))
+    });
+    RunRecord {
+        task: attempt.meta.id.clone(),
+        attempt: attempt.attempt,
+        dir: attempt.name.clone(),
+        outcome,
+        agent_error,
+        checked,
+        passed,
+        failed,
+        issues,
+        frictions: notes.iter().filter(|note| note.kind == "friction").count(),
+        turns: phases.iter().map(|phase| phase.turns).sum(),
+        tool_calls: phases.iter().map(|phase| phase.tool_calls).sum(),
+        tool_errors: phases.iter().map(|phase| phase.tool_errors).sum(),
+        repeated_errors: 0,
+        input_tokens: phases.iter().map(|phase| phase.input_tokens).sum(),
+        output_tokens: phases.iter().map(|phase| phase.output_tokens).sum(),
+        duration_ms: 0,
+        node_crashed,
+        phases,
     }
 }
 
-fn score_passed(score: &RecallScore) -> bool {
-    score.submitted && score.correct == score.total
+/// Every phase skipped, nothing graded: what `--dry-agent` reports.
+fn dry_record(attempt: &Attempt) -> RunRecord {
+    RunRecord {
+        task: attempt.meta.id.clone(),
+        attempt: attempt.attempt,
+        dir: attempt.name.clone(),
+        outcome: "dry_agent".to_owned(),
+        agent_error: None,
+        checked: false,
+        passed: false,
+        failed: Vec::new(),
+        issues: 0,
+        frictions: 0,
+        turns: 0,
+        tool_calls: 0,
+        tool_errors: 0,
+        repeated_errors: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        duration_ms: 0,
+        node_crashed: false,
+        phases: attempt.meta.phases.iter().map(PhaseInfo::skipped).collect(),
+    }
 }
 
-fn score_failures(score: &RecallScore) -> Vec<String> {
-    score
-        .items
+/// Nothing could start: mark every phase `setup_failed` with the same reason.
+fn setup_failure(
+    attempt: &Attempt,
+    message: String,
+    lifecycle_log: Option<String>,
+) -> AttemptOutput {
+    let phases: Vec<PhaseInfo> = attempt
+        .meta
+        .phases
         .iter()
-        .filter(|item| item.status != "correct")
-        .map(|item| format!("{}: {}", item.id, item.status))
-        .collect()
+        .map(|phase| PhaseInfo::setup_failed(phase, message.clone()))
+        .collect();
+    let mut record = assemble_record(attempt, phases, &[], 0, false);
+    record.outcome = "setup_failed".to_owned();
+    AttemptOutput {
+        record,
+        notes: Vec::new(),
+        segments: Vec::new(),
+        lifecycle_log,
+        control_errors: Vec::new(),
+    }
+}
+
+/// Append one phase's events to the batch's flat trace, under one mutex.
+async fn write_trace(ctx: &Ctx, run: &str, phase: &str, events: &[AgentEvent]) {
+    use tokio::io::AsyncWriteExt;
+    let mut file = ctx.traces.lock().await;
+    for event in events {
+        let line = serde_json::json!({
+            "run": run,
+            "phase": phase,
+            "event": event,
+        });
+        let Ok(line) = serde_json::to_string(&line) else {
+            continue;
+        };
+        let _ = file.write_all(line.as_bytes()).await;
+        let _ = file.write_all(b"\n").await;
+    }
+    let _ = file.flush().await;
 }
 
 fn phase_segments(phase: &str, events: &[AgentEvent]) -> Vec<ErrorSegment> {
@@ -747,142 +932,6 @@ fn phase_segments(phase: &str, events: &[AgentEvent]) -> Vec<ErrorSegment> {
             segment
         })
         .collect()
-}
-
-fn recall_output(
-    attempt: &Attempt,
-    recall: RecallRecord,
-    notes: Vec<CollectedNote>,
-    segments: Vec<ErrorSegment>,
-    issues: usize,
-    node_crashed: bool,
-    lifecycle_log: Option<String>,
-) -> AttemptOutput {
-    let (outcome, agent_error) = if recall.recall_attempted {
-        (recall.recall.outcome.clone(), recall.recall.error.clone())
-    } else if recall.store.outcome == "setup_failed" || recall.recall.outcome == "setup_failed" {
-        (
-            "setup_failed".to_owned(),
-            recall
-                .recall
-                .error
-                .clone()
-                .or_else(|| recall.store.error.clone()),
-        )
-    } else if recall.store.outcome == "skipped" {
-        ("dry_agent".to_owned(), None)
-    } else {
-        ("skipped".to_owned(), None)
-    };
-    let score = recall.recall_score.as_ref();
-    let checked = score.is_some();
-    let passed = score.is_some_and(score_passed);
-    let failed = score.map(score_failures).unwrap_or_default();
-    let frictions = notes.iter().filter(|note| note.kind == "friction").count();
-    let turns = recall.store.turns + recall.recall.turns + recall.control.turns;
-    let tool_calls = recall.store.tool_calls + recall.recall.tool_calls + recall.control.tool_calls;
-    let tool_errors =
-        recall.store.tool_errors + recall.recall.tool_errors + recall.control.tool_errors;
-    let input_tokens =
-        recall.store.input_tokens + recall.recall.input_tokens + recall.control.input_tokens;
-    let output_tokens =
-        recall.store.output_tokens + recall.recall.output_tokens + recall.control.output_tokens;
-    AttemptOutput {
-        record: RunRecord {
-            task: attempt.meta.id.clone(),
-            attempt: attempt.attempt,
-            dir: attempt.name.clone(),
-            outcome,
-            agent_error,
-            checked,
-            passed,
-            failed,
-            node_crashed,
-            reopen_ok: None,
-            export_ok: None,
-            issues,
-            frictions,
-            turns,
-            tool_calls,
-            tool_errors,
-            repeated_errors: segments.len(),
-            input_tokens,
-            output_tokens,
-            duration_ms: 0,
-            recall: Some(recall),
-        },
-        notes,
-        segments,
-        lifecycle_log,
-    }
-}
-
-fn recall_setup_failure(
-    attempt: &Attempt,
-    message: String,
-    lifecycle_log: Option<String>,
-) -> AttemptOutput {
-    recall_output(
-        attempt,
-        RecallRecord {
-            store: PhaseRecord::setup_failed(message),
-            recall: PhaseRecord::skipped(),
-            control: PhaseRecord::skipped(),
-            recall_attempted: false,
-            recall_score: None,
-            control_state: "unavailable".to_owned(),
-            control_score: None,
-            control_error: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        0,
-        false,
-        lifecycle_log,
-    )
-}
-
-fn recall_skipped(attempt: &Attempt) -> AttemptOutput {
-    recall_output(
-        attempt,
-        RecallRecord {
-            store: PhaseRecord::skipped(),
-            recall: PhaseRecord::skipped(),
-            control: PhaseRecord::skipped(),
-            recall_attempted: false,
-            recall_score: None,
-            control_state: "skipped".to_owned(),
-            control_score: None,
-            control_error: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        0,
-        false,
-        None,
-    )
-}
-
-/// Append one phase's events to the batch's flat recall trace.
-async fn write_recall_trace(ctx: &Ctx, attempt: &Attempt, phase: &str, events: &[AgentEvent]) {
-    let Some(trace) = &ctx.recall_trace else {
-        return;
-    };
-    use tokio::io::AsyncWriteExt;
-    let mut file = trace.lock().await;
-    for event in events {
-        let line = serde_json::json!({
-            "run": attempt.name,
-            "phase": phase,
-            "event": event,
-        });
-        let Ok(line) = serde_json::to_string(&line) else {
-            continue;
-        };
-        let _ = file.write_all(line.as_bytes()).await;
-        let _ = file.write_all(b"\n").await;
-    }
-    let _ = file.flush().await;
 }
 
 async fn lifecycle_tail(logs: &[(&str, &Path)]) -> Option<String> {
@@ -901,382 +950,12 @@ async fn lifecycle_tail(logs: &[(&str, &Path)]) -> Option<String> {
     }
 }
 
-/// Start a node, point a host at it, install `mem`. On failure the child is
-/// already gone, so callers only need to report the message.
-async fn start_recall_node(
-    ctx: &Ctx,
-    attempt: &Attempt,
-    vault: &Path,
-    log: &Path,
-    label: &str,
-) -> Result<(tokio::process::Child, Arc<HttpToolHost>), String> {
-    let mut node = start_node(
-        &ctx.node_bin,
-        vault,
-        attempt.http_port,
-        attempt.mcp_port,
-        log,
-    )
-    .await
-    .map_err(|error| format!("start {label} node: {error}"))?;
-    let url = format!("http://127.0.0.1:{}", attempt.http_port);
-    let http = match HttpToolHost::with_timeout(url, HOST_TIMEOUT) {
-        Ok(host) => Arc::new(host),
-        Err(error) => {
-            let message = format!("bad {label} node url: {}", error.message);
-            stop_node(&mut node).await;
-            return Err(message);
-        }
-    };
-    if let Err(message) = install_mem(&http, &ctx.mem_source).await {
-        stop_node(&mut node).await;
-        return Err(format!("{label}: {message}"));
-    }
-    Ok((node, http))
-}
-
-/// One read-only session: fresh context, committed main plus the submit tool,
-/// a fresh submission server, and an authoritative grade even if the model
-/// fails after submitting.
-async fn run_read_only_session(
-    ctx: &Ctx,
-    attempt: &Attempt,
-    host: Arc<dyn ToolHost>,
-    phase: &str,
-    timeout: Duration,
-) -> (
-    PhaseRecord,
-    Option<RecallScore>,
-    Option<String>,
-    Vec<ErrorSegment>,
-) {
-    let submission = match recall::Submission::start().await {
-        Ok(submission) => submission,
-        Err(error) => {
-            let message = format!("start {phase} submission server: {error}");
-            return (
-                PhaseRecord::setup_failed(message.clone()),
-                None,
-                Some(message),
-                Vec::new(),
-            );
-        }
-    };
-    let recall_host = Arc::new(RecallHost::new(host, submission.client()));
-    let tools = recall_host.tools();
-    let read_host: Arc<dyn ToolHost> = recall_host;
-    let agent = build_agent(
-        ctx,
-        attempt,
-        read_host,
-        RECALL_SYSTEM.to_owned(),
-        Some(tools),
-    );
-    let started = Instant::now();
-    let run = session::run_session(&agent, recall::QUESTIONS.to_owned(), timeout).await;
-    let elapsed = started.elapsed();
-    write_recall_trace(ctx, attempt, phase, &run.events).await;
-    let record = PhaseRecord::from_run(&run, elapsed);
-    let segments = phase_segments(phase, &run.events);
-    // Grade even when the session later failed: the first valid submission is
-    // authoritative and must not be erased by a model error or timeout.
-    let score = submission.grade();
-    (record, Some(score), None, segments)
-}
-
-/// The empty-vault control: same questions, same model config, one read-only
-/// session against a vault that never saw the materials.
-async fn run_control_session(
-    ctx: &Ctx,
-    attempt: &Attempt,
-    vault: &Path,
-    log: &Path,
-    timeout: Duration,
-) -> (
-    PhaseRecord,
-    Option<RecallScore>,
-    Option<String>,
-    bool,
-    Vec<ErrorSegment>,
-) {
-    let (mut node, http) = match start_recall_node(ctx, attempt, vault, log, "control").await {
-        Ok(started) => started,
-        Err(message) => {
-            return (
-                PhaseRecord::setup_failed(message.clone()),
-                None,
-                Some(message),
-                false,
-                Vec::new(),
-            );
-        }
-    };
-    let (phase, score, error, segments) =
-        run_read_only_session(ctx, attempt, http, "control", timeout).await;
-    let crashed = matches!(node.try_wait(), Ok(Some(_)));
-    stop_node(&mut node).await;
-    (phase, score, error, crashed, segments)
-}
-
-/// Store → recall → control, entirely inside one `TempDir`.
-async fn run_recall_attempt(ctx: &Ctx, attempt: &Attempt) -> AttemptOutput {
-    if ctx.model.is_none() {
-        // Honest dry-agent: no model means no store, recall or control session.
-        return recall_skipped(attempt);
-    }
-    let timeout = Duration::from_secs(attempt.meta.timeout_s.max(1));
-    let temp = match tempfile::tempdir() {
-        Ok(temp) => temp,
-        Err(error) => {
-            return recall_setup_failure(attempt, format!("create temp dir: {error}"), None);
-        }
-    };
-    let root = temp.path();
-    let store_vault = root.join("vault-store");
-    let control_vault = root.join("vault-control");
-    let store_log = root.join("store.log");
-    let control_log = root.join("control.log");
-
-    let (mut node, http) =
-        match start_recall_node(ctx, attempt, &store_vault, &store_log, "store").await {
-            Ok(started) => started,
-            Err(message) => {
-                let tail = lifecycle_tail(&[("store", &store_log)]).await;
-                return recall_setup_failure(attempt, message, tail);
-            }
-        };
-    let host: Arc<dyn ToolHost> = http;
-
-    // Store: the configured system prompt (agent.md by default) plus the
-    // materials. This is the only phase allowed to write.
-    let store_agent = build_agent(
-        ctx,
-        attempt,
-        host.clone(),
-        ctx.system_prompt.clone().unwrap_or_default(),
-        None,
-    );
-    let started = Instant::now();
-    let store_run = session::run_session(&store_agent, recall::MATERIALS.to_owned(), timeout).await;
-    let elapsed = started.elapsed();
-    write_recall_trace(ctx, attempt, "store", &store_run.events).await;
-    let store = PhaseRecord::from_run(&store_run, elapsed);
-    let mut segments = phase_segments("store", &store_run.events);
-
-    let notes = collect_notes(host.as_ref(), attempt).await;
-    let issues = match host.describe().await {
-        Ok(describe) => describe
-            .get("issues")
-            .and_then(serde_json::Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(0),
-        Err(_) => 0,
-    };
-
-    // Recall: fresh agent, fresh submission server, committed main only.
-    let (recall, recall_score, _recall_error, recall_segments) =
-        run_read_only_session(ctx, attempt, host.clone(), "recall", timeout).await;
-    segments.extend(recall_segments);
-    let recall_attempted = recall_score.is_some();
-    let mut node_crashed = matches!(node.try_wait(), Ok(Some(_)));
-    stop_node(&mut node).await;
-
-    // Control: same ports, same questions/config, an independent empty vault.
-    let (control, control_score, control_error, control_crashed, control_segments) =
-        run_control_session(ctx, attempt, &control_vault, &control_log, timeout).await;
-    segments.extend(control_segments);
-    node_crashed |= control_crashed;
-    let control_state = if control_score.is_some() {
-        "graded"
-    } else {
-        "unavailable"
-    };
-
-    let lifecycle_log = lifecycle_tail(&[("store", &store_log), ("control", &control_log)]).await;
-
-    recall_output(
-        attempt,
-        RecallRecord {
-            store,
-            recall,
-            control,
-            recall_attempted,
-            recall_score,
-            control_state: control_state.to_owned(),
-            control_score,
-            control_error,
-        },
-        notes,
-        segments,
-        issues,
-        node_crashed,
-        lifecycle_log,
-    )
-}
-
-fn failed_attempt(attempt: &Attempt, outcome: &str, message: String) -> AttemptOutput {
-    AttemptOutput {
-        record: RunRecord {
-            task: attempt.meta.id.clone(),
-            attempt: attempt.attempt,
-            dir: attempt.name.clone(),
-            outcome: outcome.to_owned(),
-            agent_error: Some(message),
-            checked: false,
-            passed: false,
-            failed: Vec::new(),
-            node_crashed: false,
-            reopen_ok: Some(false),
-            export_ok: Some(false),
-            issues: 0,
-            frictions: 0,
-            turns: 0,
-            tool_calls: 0,
-            tool_errors: 0,
-            repeated_errors: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            duration_ms: 0,
-            recall: None,
-        },
-        notes: Vec::new(),
-        segments: Vec::new(),
-        lifecycle_log: None,
-    }
-}
-
-/// A real model run. Events go to `trace.jsonl` and into `events` for metrics.
-async fn run_agent(
-    ctx: &Ctx,
-    attempt: &Attempt,
-    host: &Arc<HttpToolHost>,
-    trace_path: &Path,
-    timeout: Duration,
-    events: &mut Vec<AgentEvent>,
-) -> (AgentOutcome, Option<String>) {
-    let prompt = match std::fs::read_to_string(attempt.task_dir.join("task.md")) {
-        Ok(prompt) => prompt,
-        Err(error) => {
-            return (
-                AgentOutcome {
-                    text: String::new(),
-                    turns: 0,
-                    tool_calls: 0,
-                    usage: synap_ai::model::Usage::default(),
-                },
-                Some(format!("read task.md: {error}")),
-            );
-        }
-    };
-    let agent = Agent::new(
-        ctx.model.clone().expect("real run has a model"),
-        host.clone(),
-        AgentConfig {
-            system_prompt: ctx.system_prompt.clone().unwrap_or_default(),
-            max_turns: attempt.meta.turns(24),
-            max_tool_calls: attempt.meta.tool_calls(64),
-            max_tool_output_bytes: 32 * 1024,
-            temperature: ctx.temperature,
-            model_timeout: Duration::from_secs(120),
-            tool_timeout: Duration::from_secs(300),
-        },
-    );
-    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
-    let mut trace = match Trace::create(trace_path).await {
-        Ok(trace) => Some(trace),
-        Err(error) => {
-            eprintln!("batch: {}: cannot open trace: {error}", attempt.name);
-            None
-        }
-    };
-    let collector = tokio::spawn(async move {
-        let mut collected = Vec::new();
-        while let Some(event) = events_rx.recv().await {
-            if let Some(trace) = trace.as_mut() {
-                let _ = trace.event(&event).await;
-            }
-            collected.push(event);
-        }
-        collected
-    });
-    let outcome =
-        tokio::time::timeout(timeout, agent.run_with_events(prompt, Some(events_tx))).await;
-    let collected = collector.await.unwrap_or_default();
-    events.extend(collected);
-    match outcome {
-        Ok(run) => {
-            let error = run.error.as_ref().map(ToString::to_string);
-            (run.outcome, error)
-        }
-        Err(_) => {
-            // The trace survived the timeout: count what actually happened
-            // instead of reporting zeros that contradict `trace.jsonl`.
-            let (turns, tool_calls) = count_progress(events);
-            (
-                AgentOutcome {
-                    text: String::new(),
-                    turns,
-                    tool_calls,
-                    usage: synap_ai::model::Usage::default(),
-                },
-                Some(format!(
-                    "run timed out after {}s (timeout_s)",
-                    timeout.as_secs()
-                )),
-            )
-        }
-    }
-}
-
-/// Turns and tool calls visible in the trace so far. Used when a timeout
-/// drops the run before `AgentOutcome` exists.
-fn count_progress(events: &[AgentEvent]) -> (usize, usize) {
-    let turns = events
-        .iter()
-        .filter(|event| matches!(event, AgentEvent::Turn { .. }))
-        .count();
-    let tool_calls = events
-        .iter()
-        .filter(|event| matches!(event, AgentEvent::ToolCall { .. }))
-        .count();
-    (turns, tool_calls)
-}
-
-/// The `--dry-agent` stand-in: one friction note, no model.
-async fn dry_agent(host: &Arc<HttpToolHost>, trace_path: &Path) -> AgentRun {
-    let _ = Trace::create(trace_path).await;
-    let outcome = AgentOutcome {
-        text: "dry-agent".to_owned(),
-        turns: 0,
-        tool_calls: 1,
-        usage: synap_ai::model::Usage::default(),
-    };
-    let error = match host
-        .construct(ConstructArgs {
-            schema: "mem/note@1".to_owned(),
-            args: serde_json::json!({
-                "kind": "friction",
-                "title": "dry-agent 自检：harness 通路",
-                "text": "现象：dry-agent 只验证 harness 通路，不调模型\n期望：起节点、装 mem、写摩擦、收尾全走通\n代价：无",
-                "tags": ["dry-run"],
-            }),
-        })
-        .await
-    {
-        Ok(_) => None,
-        Err(error) => Some(AiError::Stopped(format!("dry-agent note: {}", error.message))),
-    };
-    AgentRun { outcome, error }
-}
-
 struct Metrics {
-    tool_errors: usize,
     segments: Vec<ErrorSegment>,
 }
 
 impl Metrics {
     fn from_events(events: &[AgentEvent]) -> Self {
-        let mut tool_errors = 0;
         let mut segments = Vec::new();
         let mut streak: Option<(String, usize, String)> = None;
         let flush = |streak: &mut Option<(String, usize, String)>,
@@ -1299,7 +978,6 @@ impl Metrics {
                 if *ok {
                     flush(&mut streak, &mut segments);
                 } else {
-                    tool_errors += 1;
                     match streak.as_mut() {
                         Some((tool, count, _)) if tool == name => *count += 1,
                         _ => {
@@ -1311,10 +989,7 @@ impl Metrics {
             }
         }
         flush(&mut streak, &mut segments);
-        Self {
-            tool_errors,
-            segments,
-        }
+        Self { segments }
     }
 }
 
@@ -1323,6 +998,7 @@ async fn install_mem(host: &Arc<HttpToolHost>, source: &str) -> Result<(), Strin
         .plugin(PluginArgs {
             source: source.to_owned(),
             install: true,
+            draft: None,
         })
         .await
         .map_err(|error| format!("install mem plugin: {}", error.message))?;
@@ -1341,10 +1017,11 @@ async fn collect_notes(host: &dyn ToolHost, attempt: &Attempt) -> Vec<CollectedN
                 projection: "mem/by_kind".to_owned(),
                 limit: Some(1000),
                 key: Some(serde_json::json!([kind])),
+                draft: None,
             })
             .await
         {
-            Ok(rows) => crate::tasks::rows_of(rows),
+            Ok(rows) => rows_of(rows),
             Err(_) => continue,
         };
         for row in rows {
@@ -1374,6 +1051,7 @@ async fn collect_notes(host: &dyn ToolHost, attempt: &Attempt) -> Vec<CollectedN
             let text = match host
                 .get(GetArgs {
                     entity: id.to_owned(),
+                    draft: None,
                 })
                 .await
             {
@@ -1383,16 +1061,20 @@ async fn collect_notes(host: &dyn ToolHost, attempt: &Attempt) -> Vec<CollectedN
             notes.push(CollectedNote {
                 dir: attempt.name.clone(),
                 kind: kind.to_owned(),
-                entry: NoteEntry {
-                    id: id.to_owned(),
-                    title,
-                    tags,
-                    text,
-                },
+                entry: NoteEntry { title, tags, text },
             });
         }
     }
     notes
+}
+
+/// Projection rows, tolerating the node's `{ "rows": [...] }` envelope.
+fn rows_of(value: serde_json::Value) -> Vec<serde_json::Value> {
+    match value {
+        serde_json::Value::Array(rows) => rows,
+        serde_json::Value::Object(mut map) => map.remove("rows").map(rows_of).unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 /// Entity id from a projection row: a plain string, or `{"ref": "<id>"}`.
@@ -1424,25 +1106,6 @@ fn note_text(entity: &serde_json::Value) -> Option<String> {
                 .find_map(|component| component.get("body").and_then(serde_json::Value::as_str))
         })
         .map(str::to_owned)
-}
-
-async fn import_seed(node_bin: &Path, vault: &Path, seed: &Path) -> anyhow::Result<()> {
-    let output = tokio::process::Command::new(node_bin)
-        .arg("import")
-        .arg("--data-dir")
-        .arg(vault)
-        .arg("--from")
-        .arg(seed)
-        .output()
-        .await
-        .with_context(|| format!("run {} import", node_bin.display()))?;
-    if !output.status.success() {
-        return Err(anyhow!(
-            "{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(())
 }
 
 async fn start_node(
@@ -1497,67 +1160,11 @@ async fn start_node(
 }
 
 async fn stop_node(child: &mut tokio::process::Child) {
-    // SIGKILL, not SIGINT: the vault is crash-safe per write, and `reopen`
-    // below proves it. A graceful signal would need a platform dependency
-    // for one shutdown that behaves the same.
+    // SIGKILL, not SIGINT: the vault is crash-safe per write, and every vault
+    // here is temporary anyway. A graceful signal would need a platform
+    // dependency for one shutdown that behaves the same.
     let _ = child.start_kill();
     let _ = tokio::time::timeout(STOP_TIMEOUT, child.wait()).await;
-}
-
-/// Restart the same vault, check `status` and `describe` once. `true` only
-/// when the vault reopens cleanly. A failed reopen keeps `reopen.log` so the
-/// reason stays in the run directory next to `node.log`.
-async fn reopen(
-    node_bin: &Path,
-    vault: &Path,
-    http_port: u16,
-    mcp_port: u16,
-    log_path: &Path,
-) -> bool {
-    let mut node = match start_node(node_bin, vault, http_port, mcp_port, log_path).await {
-        Ok(node) => node,
-        Err(error) => {
-            // Append: the log already holds whatever the node printed before dying.
-            use std::io::Write as _;
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log_path)
-            {
-                let _ = writeln!(file, "reopen failed to start: {error}");
-            }
-            return false;
-        }
-    };
-    let ok = match HttpToolHost::with_timeout(format!("http://127.0.0.1:{http_port}"), HOST_TIMEOUT)
-    {
-        Ok(host) => host.status().await.is_ok() && host.describe().await.is_ok(),
-        Err(_) => false,
-    };
-    stop_node(&mut node).await;
-    if ok {
-        let _ = std::fs::remove_file(log_path);
-    }
-    ok
-}
-
-async fn export(node_bin: &Path, vault: &Path, out: &Path) -> anyhow::Result<()> {
-    let output = tokio::process::Command::new(node_bin)
-        .arg("export")
-        .arg("--data-dir")
-        .arg(vault)
-        .arg("--out")
-        .arg(out)
-        .output()
-        .await
-        .with_context(|| format!("run {} export", node_bin.display()))?;
-    if !output.status.success() {
-        return Err(anyhow!(
-            "{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(())
 }
 
 async fn node_version(node_bin: &Path) -> anyhow::Result<String> {
@@ -1668,53 +1275,27 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
-async fn collect_anomalies(out: &Path, outputs: &[AttemptOutput]) -> Vec<Anomaly> {
+/// Runs that need a human: any phase that did not finish, a crashed node, open
+/// issues, or a control run that never produced a score.
+fn collect_anomalies(outputs: &[AttemptOutput]) -> Vec<Anomaly> {
     let mut anomalies = Vec::new();
     for output in outputs {
         let record = &output.record;
         let mut reasons = Vec::new();
-        if record.outcome == "node_start_failed" {
-            reasons.push("node_start_failed".to_owned());
+        for phase in &record.phases {
+            if matches!(
+                phase.outcome.as_str(),
+                "timeout" | "agent_error" | "setup_failed"
+            ) {
+                reasons.push(format!("`{}` = {}", phase.name, phase.outcome));
+            }
         }
-        if record.outcome == "setup_failed" {
-            reasons.push("setup_failed".to_owned());
-        }
+        reasons.extend(output.control_errors.iter().cloned());
         if record.node_crashed {
             reasons.push("node_crashed".to_owned());
         }
-        if record.reopen_ok == Some(false) {
-            reasons.push("reopen_ok = false".to_owned());
-        }
-        if record.export_ok == Some(false) {
-            reasons.push("export_ok = false".to_owned());
-        }
         if record.issues > 0 {
             reasons.push(format!("issues = {}", record.issues));
-        }
-        if let Some(recall) = &record.recall {
-            for (label, phase) in [
-                ("store", &recall.store),
-                ("recall", &recall.recall),
-                ("control", &recall.control),
-            ] {
-                if matches!(
-                    phase.outcome.as_str(),
-                    "timeout" | "agent_error" | "setup_failed"
-                ) {
-                    reasons.push(format!("{label} = {}", phase.outcome));
-                }
-            }
-            if recall.recall_attempted
-                && recall
-                    .recall_score
-                    .as_ref()
-                    .is_some_and(|score| !score.submitted)
-            {
-                reasons.push("recall submission missing".to_owned());
-            }
-            if recall.control_state == "unavailable" {
-                reasons.push("control unavailable".to_owned());
-            }
         }
         if reasons.is_empty() {
             continue;
@@ -1722,24 +1303,10 @@ async fn collect_anomalies(out: &Path, outputs: &[AttemptOutput]) -> Vec<Anomaly
         if let Some(message) = &record.agent_error {
             reasons.push(format!("detail: {message}"));
         }
-        if let Some(recall) = &record.recall {
-            for (label, phase) in [("store", &recall.store), ("recall", &recall.recall)] {
-                if let Some(error) = &phase.error {
-                    reasons.push(format!("{label}: {error}"));
-                }
-            }
-            if let Some(error) = &recall.control_error {
-                reasons.push(format!("control: {error}"));
-            }
-        }
-        let log_tail = match &output.lifecycle_log {
-            Some(tail) => tail.clone(),
-            None => read_tail(&out.join(&record.dir).join("node.log")).await,
-        };
         anomalies.push(Anomaly {
             dir: record.dir.clone(),
             reasons,
-            log_tail,
+            log_tail: output.lifecycle_log.clone().unwrap_or_default(),
         });
     }
     anomalies
@@ -1782,19 +1349,11 @@ mod tests {
     }
 
     #[test]
-    fn timeout_counts_progress_from_trace() {
-        let events = vec![
-            AgentEvent::Turn { turn: 1 },
-            AgentEvent::ToolCall {
-                id: "call".to_owned(),
-                name: "plugin".to_owned(),
-                arguments: serde_json::json!({}),
-            },
-            tool_result("plugin", false, "boom"),
-            AgentEvent::Turn { turn: 2 },
-        ];
-        assert_eq!(count_progress(&events), (2, 1));
-        assert_eq!(count_progress(&[]), (0, 0));
+    fn rows_of_unwraps_the_envelope() {
+        let rows = serde_json::json!({"rows": [{"id": "a"}, {"id": "b"}]});
+        assert_eq!(rows_of(rows).len(), 2);
+        assert_eq!(rows_of(serde_json::json!([{"id": "a"}])).len(), 1);
+        assert!(rows_of(serde_json::json!(null)).is_empty());
     }
 
     #[test]
@@ -1809,7 +1368,6 @@ mod tests {
             tool_result("call", false, "c"),
         ];
         let metrics = Metrics::from_events(&events);
-        assert_eq!(metrics.tool_errors, 6);
         assert_eq!(metrics.segments.len(), 2);
         assert_eq!(metrics.segments[0].tool, "plugin");
         assert_eq!(metrics.segments[0].count, 2);
@@ -1826,7 +1384,6 @@ mod tests {
             tool_result("plugin", false, "y"),
         ];
         let metrics = Metrics::from_events(&events);
-        assert_eq!(metrics.tool_errors, 2);
         assert!(metrics.segments.is_empty());
     }
 
@@ -1838,6 +1395,17 @@ mod tests {
         ];
         let metrics = Metrics::from_events(&events);
         assert!(metrics.segments.is_empty());
+    }
+
+    #[test]
+    fn phase_prefixes_stay_on_segments() {
+        let events = vec![
+            tool_result("plugin", false, "x"),
+            tool_result("plugin", false, "y"),
+        ];
+        let segments = phase_segments("store", &events);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].tool, "store/plugin");
     }
 
     #[test]
@@ -1859,31 +1427,224 @@ mod tests {
         assert_eq!(utc_stamp(SystemTime::UNIX_EPOCH), "19700101T000000Z");
     }
 
+    fn meta_with_phases() -> TaskMeta {
+        TaskMeta {
+            id: "memory-recall".to_owned(),
+            tags: vec!["recall".to_owned()],
+            runs: 1,
+            timeout_s: 1,
+            holdout: false,
+            phases: vec![
+                PhaseMeta {
+                    name: "store".to_owned(),
+                    prompt: "task.md".to_owned(),
+                    access: Access::Write,
+                    quiz: None,
+                    control: false,
+                },
+                PhaseMeta {
+                    name: "recall".to_owned(),
+                    prompt: "questions.md".to_owned(),
+                    access: Access::Read,
+                    quiz: Some("memory-recall".to_owned()),
+                    control: true,
+                },
+            ],
+            max_turns: None,
+            max_tool_calls: None,
+        }
+    }
+
+    fn sample_attempt() -> Attempt {
+        Attempt {
+            meta: meta_with_phases(),
+            task_dir: PathBuf::from("tasks/memory-recall"),
+            name: "memory-recall-1".to_owned(),
+            attempt: 1,
+            http_port: 18800,
+            mcp_port: 18801,
+        }
+    }
+
+    fn info(name: &str, access: Access, outcome: &str) -> PhaseInfo {
+        PhaseInfo {
+            name: name.to_owned(),
+            access: access.as_str().to_owned(),
+            outcome: outcome.to_owned(),
+            error: None,
+            turns: 1,
+            tool_calls: 2,
+            tool_errors: 0,
+            input_tokens: 10,
+            output_tokens: 5,
+            duration_ms: 100,
+            score: None,
+            control: None,
+        }
+    }
+
+    fn score(submitted: bool, correct: usize, total: usize) -> QuizScore {
+        QuizScore {
+            quiz: "memory-recall".to_owned(),
+            score: RecallScore {
+                submitted,
+                correct,
+                total,
+                items: Vec::new(),
+                answers: None,
+            },
+        }
+    }
+
+    fn scored(mut phase: PhaseInfo, correct: usize, total: usize) -> PhaseInfo {
+        phase.score = Some(score(true, correct, total));
+        phase
+    }
+
+    #[test]
+    fn control_never_changes_pass_fail() {
+        let attempt = sample_attempt();
+        let mut recall = scored(info("recall", Access::Read, "done"), 3, 3);
+        recall.control = Some(score(true, 0, 3));
+        let phases = vec![info("store", Access::Write, "done"), recall];
+        let record = assemble_record(&attempt, phases, &[], 0, false);
+        assert!(record.checked);
+        assert!(record.passed);
+        assert!(record.failed.is_empty());
+        let control = record.phases[1].control.as_ref().expect("control score");
+        assert_eq!(control.score.correct, 0);
+        // Control costs stay out of the sums.
+        assert_eq!(record.turns, 2);
+        assert_eq!(record.tool_calls, 4);
+    }
+
+    #[test]
+    fn phase_error_after_submit_keeps_score() {
+        let attempt = sample_attempt();
+        let mut recall = scored(info("recall", Access::Read, "timeout"), 3, 3);
+        recall.error = Some("run timed out after 1s (timeout_s)".to_owned());
+        let phases = vec![info("store", Access::Write, "done"), recall];
+        let record = assemble_record(&attempt, phases, &[], 0, false);
+        assert_eq!(record.outcome, "timeout");
+        assert_eq!(
+            record.agent_error.as_deref(),
+            Some("recall: run timed out after 1s (timeout_s)")
+        );
+        // The already-recorded score still counts.
+        assert!(record.checked);
+        assert!(record.passed);
+        assert_eq!(
+            record.phases[1]
+                .score
+                .as_ref()
+                .expect("score")
+                .score
+                .correct,
+            3
+        );
+    }
+
+    #[test]
+    fn failures_list_phase_and_item() {
+        let attempt = sample_attempt();
+        let mut recall = info("recall", Access::Read, "done");
+        recall.score = Some(QuizScore {
+            quiz: "memory-recall".to_owned(),
+            score: RecallScore {
+                submitted: true,
+                correct: 1,
+                total: 4,
+                items: vec![
+                    recall::RecallItem {
+                        id: "q1".to_owned(),
+                        status: "correct".to_owned(),
+                    },
+                    recall::RecallItem {
+                        id: "q2".to_owned(),
+                        status: "incorrect".to_owned(),
+                    },
+                    recall::RecallItem {
+                        id: "q3".to_owned(),
+                        status: "unknown".to_owned(),
+                    },
+                    recall::RecallItem {
+                        id: "q4".to_owned(),
+                        status: "missing".to_owned(),
+                    },
+                ],
+                answers: None,
+            },
+        });
+        let phases = vec![info("store", Access::Write, "done"), recall];
+        let record = assemble_record(&attempt, phases, &[], 0, false);
+        assert!(record.checked);
+        assert!(!record.passed);
+        assert_eq!(
+            record.failed,
+            vec![
+                "recall/q2: incorrect",
+                "recall/q3: unknown",
+                "recall/q4: missing"
+            ]
+        );
+    }
+
+    #[test]
+    fn unsubmitted_score_is_checked_but_not_passed() {
+        let attempt = sample_attempt();
+        let mut recall = info("recall", Access::Read, "done");
+        recall.score = Some(score(false, 0, 3));
+        let phases = vec![info("store", Access::Write, "done"), recall];
+        let record = assemble_record(&attempt, phases, &[], 0, false);
+        assert!(record.checked);
+        assert!(!record.passed);
+    }
+
+    #[test]
+    fn setup_failure_marks_every_phase_and_carries_the_reason() {
+        let output = setup_failure(
+            &sample_attempt(),
+            "start node: boom".to_owned(),
+            Some("log".to_owned()),
+        );
+        assert_eq!(output.record.outcome, "setup_failed");
+        assert_eq!(
+            output.record.agent_error.as_deref(),
+            Some("store: start node: boom")
+        );
+        assert!(output
+            .record
+            .phases
+            .iter()
+            .all(|phase| phase.outcome == "setup_failed"));
+        assert!(!output.record.checked);
+    }
+
+    #[test]
+    fn dry_agent_is_skipped_and_honest() {
+        let record = dry_record(&sample_attempt());
+        assert_eq!(record.outcome, "dry_agent");
+        assert!(!record.checked);
+        assert!(!record.passed);
+        assert!(record.failed.is_empty());
+        assert_eq!(record.turns, 0);
+        assert!(record
+            .phases
+            .iter()
+            .all(|phase| phase.outcome == "skipped" && phase.score.is_none()));
+        let value = serde_json::to_value(&record).expect("serializes");
+        assert_eq!(value["outcome"], "dry_agent");
+        assert_eq!(value["phases"][0]["outcome"], "skipped");
+        assert!(value["phases"][0].get("score").is_none());
+    }
+
     #[test]
     fn result_row_serializes_with_spec_fields() {
-        let record = RunRecord {
-            task: "grades-basic".to_owned(),
-            attempt: 1,
-            dir: "grades-basic-1".to_owned(),
-            outcome: "done".to_owned(),
-            agent_error: None,
-            checked: true,
-            passed: false,
-            failed: vec!["x".to_owned()],
-            node_crashed: false,
-            reopen_ok: Some(true),
-            export_ok: Some(true),
-            issues: 0,
-            frictions: 2,
-            turns: 18,
-            tool_calls: 41,
-            tool_errors: 7,
-            repeated_errors: 2,
-            input_tokens: 0,
-            output_tokens: 0,
-            duration_ms: 0,
-            recall: None,
-        };
+        let attempt = sample_attempt();
+        let mut recall = scored(info("recall", Access::Read, "done"), 1, 2);
+        recall.control = Some(score(true, 0, 2));
+        let phases = vec![info("store", Access::Write, "done"), recall];
+        let record = assemble_record(&attempt, phases, &[], 0, false);
         let value = serde_json::to_value(&record).expect("serializes");
         for field in [
             "task",
@@ -1894,9 +1655,6 @@ mod tests {
             "checked",
             "passed",
             "failed",
-            "node_crashed",
-            "reopen_ok",
-            "export_ok",
             "issues",
             "frictions",
             "turns",
@@ -1906,198 +1664,19 @@ mod tests {
             "input_tokens",
             "output_tokens",
             "duration_ms",
+            "node_crashed",
+            "phases",
         ] {
             assert!(value.get(field).is_some(), "missing {field}");
         }
-        assert_eq!(value["outcome"], "done");
-        assert_eq!(value["repeated_errors"], 2);
-        assert!(value.get("recall").is_none(), "legacy rows omit recall");
-    }
-
-    fn meta(id: &str, tags: &[&str]) -> TaskMeta {
-        TaskMeta {
-            id: id.to_owned(),
-            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
-            runs: 1,
-            timeout_s: 1,
-            holdout: false,
-            seed: String::new(),
-            checker: false,
-            max_turns: None,
-            max_tool_calls: None,
+        for legacy in ["reopen_ok", "export_ok", "recall"] {
+            assert!(value.get(legacy).is_none(), "legacy field {legacy}");
         }
-    }
-
-    fn score(submitted: bool, correct: usize, total: usize) -> RecallScore {
-        RecallScore {
-            submitted,
-            correct,
-            total,
-            items: Vec::new(),
-            answers: None,
-        }
-    }
-
-    fn sample_attempt(meta: TaskMeta) -> Attempt {
-        Attempt {
-            meta,
-            task_dir: PathBuf::from("tasks/memory-recall"),
-            dir: PathBuf::from("runs/memory-recall-1"),
-            name: "memory-recall-1".to_owned(),
-            attempt: 1,
-            http_port: 18800,
-            mcp_port: 18801,
-        }
-    }
-
-    fn full_recall(
-        recall_score: Option<RecallScore>,
-        control_state: &str,
-        control_score: Option<RecallScore>,
-    ) -> RecallRecord {
-        RecallRecord {
-            store: PhaseRecord::skipped(),
-            recall: PhaseRecord::skipped(),
-            control: PhaseRecord::skipped(),
-            recall_attempted: true,
-            recall_score,
-            control_state: control_state.to_owned(),
-            control_score,
-            control_error: None,
-        }
-    }
-
-    #[test]
-    fn recall_is_selected_by_id_only() {
-        assert!(is_recall(&meta("memory-recall", &[])));
-        assert!(is_recall(&meta("memory-recall", &["something-else"])));
-        assert!(!is_recall(&meta("anything", &["recall", "memory"])));
-        assert!(!is_recall(&meta("grades-basic", &["plugin"])));
-    }
-
-    #[test]
-    fn passed_needs_a_submitted_full_score() {
-        assert!(score_passed(&score(true, 3, 3)));
-        assert!(!score_passed(&score(true, 2, 3)));
-        assert!(!score_passed(&score(false, 0, 3)));
-    }
-
-    #[test]
-    fn failures_list_every_non_correct_item() {
-        let score = RecallScore {
-            submitted: true,
-            correct: 1,
-            total: 4,
-            items: vec![
-                recall::RecallItem {
-                    id: "q1".to_owned(),
-                    status: "correct".to_owned(),
-                },
-                recall::RecallItem {
-                    id: "q2".to_owned(),
-                    status: "incorrect".to_owned(),
-                },
-                recall::RecallItem {
-                    id: "q3".to_owned(),
-                    status: "unknown".to_owned(),
-                },
-                recall::RecallItem {
-                    id: "q4".to_owned(),
-                    status: "missing".to_owned(),
-                },
-            ],
-            answers: None,
-        };
-        assert_eq!(
-            score_failures(&score),
-            vec!["q2: incorrect", "q3: unknown", "q4: missing"]
-        );
-    }
-
-    #[test]
-    fn control_never_changes_pass_fail() {
-        let attempt = sample_attempt(meta("memory-recall", &["recall"]));
-        let output = recall_output(
-            &attempt,
-            full_recall(Some(score(true, 3, 3)), "graded", Some(score(true, 0, 3))),
-            Vec::new(),
-            Vec::new(),
-            0,
-            false,
-            None,
-        );
-        assert!(output.record.checked);
-        assert!(output.record.passed);
-        let recall = output.record.recall.expect("recall record");
-        assert_eq!(recall.control_state, "graded");
-        assert_eq!(recall.control_score.expect("control score").correct, 0);
-    }
-
-    #[test]
-    fn unavailable_control_is_not_a_zero_score() {
-        let attempt = sample_attempt(meta("memory-recall", &["recall"]));
-        let output = recall_output(
-            &attempt,
-            full_recall(Some(score(true, 1, 1)), "unavailable", None),
-            Vec::new(),
-            Vec::new(),
-            0,
-            false,
-            None,
-        );
-        let recall = output.record.recall.as_ref().expect("recall record");
-        assert_eq!(recall.control_state, "unavailable");
-        assert!(recall.control_score.is_none());
-        let value = serde_json::to_value(&output.record).expect("serializes");
-        assert!(value["recall"].get("control_score").is_none());
-        assert_eq!(value["recall"]["control_state"], "unavailable");
-    }
-
-    #[test]
-    fn store_error_keeps_recall_attempt_and_its_metrics() {
-        let attempt = sample_attempt(meta("memory-recall", &["recall"]));
-        let mut recall = full_recall(Some(score(false, 0, 2)), "unavailable", None);
-        recall.store = PhaseRecord {
-            outcome: "timeout".to_owned(),
-            error: Some("run timed out after 600s (timeout_s)".to_owned()),
-            turns: 3,
-            tool_calls: 4,
-            tool_errors: 1,
-            input_tokens: 10,
-            output_tokens: 20,
-            duration_ms: 600_000,
-        };
-        recall.recall = PhaseRecord {
-            outcome: "done".to_owned(),
-            error: None,
-            turns: 2,
-            tool_calls: 2,
-            tool_errors: 0,
-            input_tokens: 5,
-            output_tokens: 6,
-            duration_ms: 100,
-        };
-        let output = recall_output(&attempt, recall, Vec::new(), Vec::new(), 0, false, None);
-        assert_eq!(output.record.outcome, "done");
-        assert_eq!(output.record.turns, 5);
-        assert_eq!(output.record.tool_calls, 6);
-        assert_eq!(output.record.tool_errors, 1);
-        assert!(!output.record.passed);
-        let record = output.record.recall.expect("recall record");
-        assert!(record.recall_attempted);
-        assert_eq!(record.store.outcome, "timeout");
-    }
-
-    #[test]
-    fn skipped_recall_is_ungraded_and_honest() {
-        let output = recall_skipped(&sample_attempt(meta("memory-recall", &["recall"])));
-        assert_eq!(output.record.outcome, "dry_agent");
-        assert!(!output.record.checked);
-        assert!(!output.record.passed);
-        assert!(output.record.failed.is_empty());
-        let recall = output.record.recall.expect("recall record");
-        assert!(!recall.recall_attempted);
-        assert!(recall.recall_score.is_none());
-        assert_eq!(recall.control_state, "skipped");
+        let phase = &value["phases"][1];
+        assert_eq!(phase["name"], "recall");
+        assert_eq!(phase["access"], "read");
+        assert_eq!(phase["score"]["quiz"], "memory-recall");
+        assert_eq!(phase["score"]["correct"], 1);
+        assert_eq!(phase["control"]["correct"], 0);
     }
 }

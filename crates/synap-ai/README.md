@@ -6,7 +6,7 @@ Synap 的 agent 运行时。它把"模型 + 工具"这一层收在一个包里�
 ```
 synap-tools   工具契约：ToolHost trait、七个工具的 DTO 与 JSON Schema
 synap-ai      本轮循环：ChatModel trait、Rig 适配、prompt、事件、轨迹
-synap-eval    评测目录里的二进制：`synap-eval agent` 对着节点跑一个 prompt
+synap-eval    评测二进制：`synap-eval batch` 按场景跑分阶段会话
 ```
 
 ## 边界

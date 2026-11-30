@@ -41,11 +41,8 @@ use tokio::task::JoinHandle;
 /// The one evaluation-only tool; it exists only for a recall session.
 pub const SUBMIT_TOOL: &str = "submit_answers";
 
-/// The ingestion prompt: fictional history with dated, changing decisions.
-pub const MATERIALS: &str = include_str!("../tasks/memory-recall/task.md");
-
-/// The recall questions, asked after the model context is reset.
-pub const QUESTIONS: &str = include_str!("../tasks/memory-recall/questions.md");
+/// The only quiz id a `task.toml` may grade with today.
+pub const QUIZ_ID: &str = "memory-recall";
 
 /// How long the loopback MCP server may take to bind, connect and list tools.
 const START_TIMEOUT: Duration = Duration::from_secs(15);

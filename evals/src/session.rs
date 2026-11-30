@@ -1,9 +1,9 @@
 //! One evaluation session: a bounded agent run whose events stay in memory,
-//! plus the read-only tool host used by the memory-recall eval.
+//! plus the read-only tool host used by graded read phases.
 //!
-//! Legacy runs (`synap-eval agent`, `batch`) keep their own trace files under
-//! `runs/`. A recall session is self-contained: its vault is temporary, its
-//! events are returned to the caller, and nothing is written to disk here.
+//! A session is self-contained: its vault is temporary, its events are
+//! returned to the caller, and the harness writes the batch's single flat
+//! trace. Nothing is written to disk here.
 
 use std::sync::Arc;
 use std::time::Duration;
