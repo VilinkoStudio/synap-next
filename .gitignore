@@ -18,6 +18,10 @@ app/android/.gradle/
 app/android/local.properties
 app/ios/Pods/
 app/macos/Pods/
+web/.dart_tool/
+web/.flutter-plugins
+web/.flutter-plugins-dependencies
+web/build/
 
 # flutter_rust_bridge 运行时下载物，不进仓
 app/android/app/src/main/jniLibs/

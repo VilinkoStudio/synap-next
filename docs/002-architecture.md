@@ -6,14 +6,13 @@
 * **中间窄（薄契约）：** 对上层收束成极窄的一组核心抽象——**读投影（`get` / `range` / `watch`）、通过 Trait 写入**。这不是简单的 CRUD API 转发，而是用概念约束换取上下层的彻底解耦。这条契约**与传输方式无关**：同一组调用可以走进程内的 FFI，也可以走网络。
 * **上层宽（多形态）：** 在这条窄腰之上，长出由组件拼成的各种 Schema、只认 Trait 的视图，以及通过标准接口平等接入的外部工具与 AI Agent。
 
-因为窄腰与传输无关，同一个内核自然有**两种产出**：
-
 | 产出 | 形态 | 用途 |
 | --- | --- | --- |
-| **Synap 客户端** | Flutter 应用。桌面与手机把内核嵌在本地（FFI）；Web 版是浏览器里的薄客户端，经网络连接节点 | 普通用户的日常使用 |
+| **Synap 客户端（原生）** | Flutter 原生应用（桌面与手机），把内核嵌在本地（FFI） | 普通用户的日常使用 |
+| **Web 客户端** | 独立于原生客户端的薄客户端：一组静态文件，由 `synap-node` 托管，经 `synap-http` 连接节点；浏览器里不运行内核，不编译 wasm 后端 | 个人节点的界面 |
 | **`synap-node`** | 无头节点：一个二进制或 Docker 镜像，提供 CLI、App HTTP 与 MCP 两套接入、同步，并托管 Web 客户端的静态文件 | 个人服务器、一直在线的同步对端、AI 的接入点，也可以作为自己其他项目的小型数据后端 |
 
-两者是同一套 Rust 代码的两种装配。节点可以先于客户端独立迭代：存储、同步、类型系统与投影都能在没有任何界面时经 CLI 跑通。
+原生客户端与节点是同一套 Rust 代码的两种装配。Web 客户端不含 Rust 代码，与 `app/` 分开演进。节点可以先于客户端独立迭代：存储、同步、类型系统与投影都能在没有任何界面时经 CLI 跑通。
 
 ```mermaid
 flowchart TB
@@ -55,7 +54,7 @@ flowchart TB
   SY <--> NET
 ```
 
-Rust 侧的核心是三个无头 Crate（`synap-core`、`synap-store`、`synap-runtime`），单向依赖，模块映射见 [004 synap-core](004-synap-core.md)；外围按接入方式各挂一个薄层：`synap-bridge`（FFI）、`synap-http`（App REST）、`synap-mcp`（AI 工具面）、`synap-net`（同步传输）。桌面与手机客户端装配 `synap-bridge` 与 `synap-net`，`synap-node` 装配 `synap-http`、`synap-mcp` 与 `synap-net`，见 [008](008-synap-node.md)。Todo、Wiki、个人记录全部落在数据插件（Schema、组件、Impl）和投影里，内核一行业务代码都不写。
+Rust 侧的核心是三个无头 Crate（`synap-core`、`synap-store`、`synap-runtime`），单向依赖，模块映射见 [004 synap-core](004-synap-core.md)；外围按接入方式各挂一个薄层：`synap-bridge`（FFI）、`synap-http`（App REST）、`synap-mcp`（AI 工具面）、`synap-net`（同步传输）。桌面与手机客户端装配 `synap-bridge` 与 `synap-net`，`synap-node` 装配 `synap-http`、`synap-mcp` 与 `synap-net`，见 [008](008-synap-node.md)。Web 客户端不装配任何 Rust Crate，只经 `synap-http` 连节点。Todo、Wiki、个人记录全部落在数据插件（Schema、组件、Impl）和投影里，内核一行业务代码都不写。
 
 ---
 

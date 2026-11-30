@@ -15,12 +15,15 @@ use synap_surface::NodeState;
 use crate::api::library_routes;
 
 pub fn build_app_router(state: Arc<NodeState>) -> Router {
+    // Web 薄客户端是纯静态文件：同源托管时不需要 CORS，但 `flutter run -d web-server`
+    // 这类开发联调是跨源的；个人节点默认 permissive，公网暴露时靠 HTTPS + 认证守门（见 008）。
     Router::new()
         .route("/healthz", get(healthz))
         .route("/version", get(version))
         .route("/v1/status", get(status))
         .merge(library_routes())
         .with_state(state)
+        .layer(tower_http::cors::CorsLayer::permissive())
 }
 
 #[derive(Serialize)]

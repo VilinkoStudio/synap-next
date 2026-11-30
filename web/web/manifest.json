@@ -1,0 +1,1 @@
+{"name": "synap web", "short_name": "synap", "start_url": ".", "display": "standalone", "background_color": "#ffffff", "theme_color": "#009688", "description": "Synap thin web client for synap-node.", "orientation": "any", "prefer_related_applications": false}
