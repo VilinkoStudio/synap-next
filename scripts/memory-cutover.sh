@@ -54,6 +54,11 @@ live, out = sys.argv[1], sys.argv[2]
 def get(path):
     with urllib.request.urlopen(live + path) as response:
         return json.load(response)
+describe = get("/v1/describe")
+entities = 0
+for schema in describe.get("schemas", []):
+    if schema.get("id") == "mem/note@1":
+        entities = schema.get("entities", 0)
 rows = get("/v1/rows?projection=mem/recent&limit=200")["rows"]
 open_rows = get("/v1/rows?projection=mem/open&limit=200")["rows"]
 notes = []
@@ -66,8 +71,8 @@ for row in rows:
         "deleted": doc["deleted"],
         "fields": doc["fields"],
     })
-json.dump({"recent": len(rows), "open": len(open_rows), "notes": notes}, open(out, "w"), ensure_ascii=False, indent=2)
-print(f"baseline: {len(notes)} notes, {len(open_rows)} open")
+json.dump({"entities": entities, "recent": len(rows), "open": len(open_rows), "notes": notes}, open(out, "w"), ensure_ascii=False, indent=2)
+print(f"baseline: {entities} entities, {len(rows)} recent, {len(open_rows)} open")
 PY
 
 PHASE=stop
@@ -101,7 +106,7 @@ if grep -q '^skipped ' "$SNAP/export.err"; then
   exit 1
 fi
 EXPORTED=$(sed -n 's/^exported \([0-9][0-9]*\) entities.*/\1/p' "$SNAP/export.out")
-BASELINE_N=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["notes"]))' "$SNAP/baseline.json")
+BASELINE_N=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("entities") or len(d["notes"]))' "$SNAP/baseline.json")
 if [[ -z $EXPORTED || $EXPORTED != "$BASELINE_N" ]]; then
   echo "exported ${EXPORTED:-none} entities, baseline has $BASELINE_N" >&2
   exit 1
@@ -130,10 +135,10 @@ for plugin in "$SNAP/text/plugins/"*.lua; do
 done
 shopt -u nullglob
 
-synap-node import --data-dir "$NEXT" --from "$SNAP/text" --dry-run | tee "$SNAP/import-dry.out"
-DRY_CREATED=$(sed -n 's/.* \([0-9][0-9]*\) created.*/\1/p' "$SNAP/import-dry.out")
+synap-node import --data-dir "$NEXT" --from "$SNAP/text" --draft | tee "$SNAP/import-draft.out"
+DRY_CREATED=$(sed -n 's/.* \([0-9][0-9]*\) created.*/\1/p' "$SNAP/import-draft.out")
 if [[ $DRY_CREATED != "$EXPORTED" ]]; then
-  echo "dry-run would create ${DRY_CREATED:-none}, export has $EXPORTED" >&2
+  echo "draft import would create ${DRY_CREATED:-none}, export has $EXPORTED" >&2
   exit 1
 fi
 synap-node import --data-dir "$NEXT" --from "$SNAP/text" | tee "$SNAP/import.out"
@@ -214,6 +219,9 @@ def get(path):
     with urllib.request.urlopen(live + path) as response:
         return json.load(response)
 status = get("/v1/status")
+root = status.get("root") or ""
+if len(root) < 16:
+    raise SystemExit("status did not print a root hash")
 if status.get("data") != __import__("os").path.expanduser("~/.local/share/synap/memory") and "data" in status:
     pass
 describe = get("/v1/describe")
