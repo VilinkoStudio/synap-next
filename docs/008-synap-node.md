@@ -40,7 +40,7 @@ flowchart LR
 
 一个二进制，也发布为 Docker 镜像：
 
-* **CLI：** 建库、装插件、导入导出、查询与写入。插件作者（常常是 AI）可以直接对着 CLI 开发和调试。
+* **CLI：** 建库、装插件、导入导出、查询与写入，以及开草稿、看变更集、应用（`--draft <id>` 与 `draft` 子命令）。插件作者（常常是 AI）可以直接对着 CLI 开发和调试：在草稿里装、试、看，满意了再应用。
 * **App HTTP / WebSocket：** 与客户端相同的窄腰契约，给界面和外部应用取数。
 * **MCP：** 独立 listener 上的 AI 工具面；外部 agent 直接连，或经 `synap-cli` 从 stdio 转发。
 * **同步对端：** 手机与桌面在打开时同它交换块，不再需要两台设备同时在线。
@@ -69,7 +69,7 @@ flowchart LR
 * **中继是一个不持有密钥的同步对端。** 它保存的是 `SyncId → 密文帧` 的集合，并在这组 `SyncId` 上自己维护 Merkle Search Tree。这棵树里没有任何秘密——`SyncId` 本身已经是带密钥的不透明哈希——所以中继能参与对账，却不知道任何一块是什么。
 * **协议与可信节点完全相同。** 设备与中继、设备与设备、设备与可信节点之间，跑的都是 005 的同一个 Sans-IO 状态机。
 * **不再需要租约与确认。** 集合并集是幂等的：块重复推送无害，丢失了下次对账自然补上。邮箱模型里为“恰好送达一次”准备的租约、确认与“最新一格”覆盖语义都可以去掉。
-* **存储换成块存储。** 块集合只增不减、持续增长，不适合放在 Redis 里；盲中继直接复用 `synap-store` 的块表与 Merkle 摘要（以 `SyncId` 为键、只存密文帧），只是不加载 `synap-runtime`。
+* **存储换成块存储。** 块集合只增不减、持续增长，不适合放在 Redis 里；盲中继直接复用 `synap-store` 的块表与块集合树（以 `SyncId` 为键、只存密文帧，树的算法来自 `synap-core`，见 005 §3），只是不加载 `synap-runtime`。
 
 旧中继里仍然值得原样搬过来的部分：
 
@@ -108,7 +108,10 @@ flowchart LR
 两套接口同进程、同一个库，但各有自己的 listener，因为受众和形状不同。
 
 * **`synap-http`（App）：** 直接依赖 `synap-runtime`，把窄腰契约映射成与 `SynapBackend` 一一对应的 HTTP / WebSocket 接口（见 007），供 Flutter Web 客户端、本地脚本、浏览器插件以及未来的 Markdown 文件夹双向桥接器使用。它与 `synap-bridge` 一样只做翻译，不扩展语义。元数据走 UI 自己的目录：`GET /v1/catalog` 启动清单，`GET /v1/schemas?id=`、`GET /v1/traits?id=`、`GET /v1/projections?id=` 按需取详情；AI 的 `describe` 不在这里给界面用。
-* **`synap-mcp`（AI）：** 面向外部 AI Agent，只有几个固定的通用工具（`describe`、`query`、`call`、`construct`、`plugin` 等），能力靠 `describe` 自省发现，不随插件增多而膨胀（见 006 §12）。它不镜像 App REST，也不共享路由形状；节点只把内核的完整上下文安全地暴露出去。
+  投影读取（task1）：`POST /v1/read` 一次性命名查询组，`WS /v1/watch` 同语义的多订阅推送，
+  语义见 006 §10.4。`GET /v1/rows` 保留给 CLI/脚本，形状不变。WS 升级不绕过认证，
+  浏览器连接检查 `Origin`（同源或回环开发源放行）；节点默认只听回环，不因此开放公网。
+* **`synap-mcp`（AI）：** 面向外部 AI Agent，只有几个固定的通用工具（`describe`、`query`、`call`、`construct`、`plugin`、`draft` 等），能力靠 `describe` 自省发现，不随插件增多而膨胀（见 006 §12）。它不镜像 App REST，也不共享路由形状；节点只把内核的完整上下文安全地暴露出去。
 * **`synap-cli`：** 独立的小二进制，把 stdio 上的 MCP JSON-RPC 转发到节点的 MCP listener，让只会 stdio 的 AI 客户端也能用。它不打开库，不成为第二个写入口。
 
 默认 `serve` 起两个 listener：`127.0.0.1:8790` 给 App，`127.0.0.1:8791` 给 AI。`--listen` / `--mcp-listen` 分别改它们；暴露到公网时分开授权。
