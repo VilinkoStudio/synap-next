@@ -5,14 +5,15 @@
 //! synap-node serve  --data-dir <dir>
 //! synap-node describe                          # 库里的定义、实体数与写插件说明
 //! synap-node get    <id>                       # 一条实体
-//! synap-node plugin --file <path> [--install]  # 试插件；装上后重开
-//! synap-node create --schema <name@major> --args <json>
-//! synap-node call   <id> --trait <name@major> --method <name> --args <json>
-//! synap-node rows   --projection <name> [--key '["prefix"]'] [--limit N]
+//! synap-node plugin --file <path> [--install]  # 试插件；--install 时开草稿、装上、应用
+//! synap-node create --schema <name@major> --args <json> [--draft <id>]
+//! synap-node call   <id> --trait <name@major> --method <name> --args <json> [--draft <id>]
+//! synap-node rows   --projection <name> [--key '["prefix"]'] [--limit N] [--draft <id>]
+//! synap-node draft  open|list|changeset|undo|apply|discard
 //! synap-node status
 //! synap-node version
 //! synap-node export --data-dir <dir> --out <dir>      # 节点停着时用
-//! synap-node import --data-dir <dir> --from <dir> [--dry-run] [--delete-missing]
+//! synap-node import --data-dir <dir> --from <dir> [--draft] [--delete-missing]
 //! ```
 //!
 //! `serve` 同时起两个 listener：App HTTP（默认 `127.0.0.1:8790`）与
@@ -31,9 +32,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use synap_http::build_app_router;
+use synap_http::build_app_router_with_watch;
 use synap_mcp::build_router as build_mcp_router;
 use synap_surface::NodeState;
+use crate::library::MainWatcher;
 
 #[derive(Debug, Parser)]
 #[command(name = "synap-node", about = "Headless Synap node", version)]
@@ -56,7 +58,7 @@ enum Commands {
     Describe(RemoteArgs),
     /// 读一条实体：字段、能力值和历史。
     Get(GetArgs),
-    /// 试一个插件源码；`--install` 时试过就装进库并重开。
+    /// 试一个插件源码。`--install` 时开草稿、装上、应用；失败则 main 不变。
     Plugin(PluginArgs),
     /// 让节点新建一条实体。
     Create(CreateArgs),
@@ -64,6 +66,8 @@ enum Commands {
     Call(CallArgs),
     /// 向节点要一页投影行。
     Rows(RowsArgs),
+    /// 开草稿、看变更集、撤销、应用或丢掉。
+    Draft(DraftArgs),
     /// 把库导出成明文目录：一个实体一个 Markdown 文件，加上插件源码。节点停着时用。
     Export(ExportArgs),
     /// 从明文目录按差异导入：没变的不写，改了的接新版本。节点停着时用。
@@ -86,9 +90,9 @@ struct ImportArgs {
     /// 之前导出（可能被改过）的目录。
     #[arg(long)]
     from: PathBuf,
-    /// 只报告会发生什么，不写入。
+    /// 写进一份新草稿，打印变更集，不应用到 main。
     #[arg(long)]
-    dry_run: bool,
+    draft: bool,
     /// 目录里没有的实体写删除标记。默认关闭。
     #[arg(long)]
     delete_missing: bool,
@@ -139,7 +143,7 @@ struct PluginArgs {
     /// 一个插件的完整 Lua 源码文件。
     #[arg(long)]
     file: PathBuf,
-    /// 试过没问题就装进库并重开。
+    /// 试过没问题就开草稿、装上、应用。失败则 main 不变。
     #[arg(long)]
     install: bool,
 }
@@ -189,6 +193,28 @@ struct RemoteArgs {
     /// 正在跑的节点，例如 `http://127.0.0.1:8790`。
     #[arg(long, env = "SYNAP_NODE_URL", default_value = "http://127.0.0.1:8790")]
     url: String,
+    /// 读写落在这份草稿上。不给就用 main。
+    #[arg(long)]
+    draft: Option<String>,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct DraftArgs {
+    #[clap(flatten)]
+    remote: RemoteArgs,
+    /// `open`、`list`、`changeset`、`undo`、`apply`、`discard`。
+    action: String,
+    /// 草稿 id。`open` 和 `list` 不用。
+    #[arg(long)]
+    id: Option<String>,
+    /// `undo` 退回的步数。
+    #[arg(long, default_value_t = 1)]
+    n: u32,
+    /// `apply` 时 main 已经往前走了是否重放。默认重放。
+    #[arg(long, default_value_t = true)]
+    rebase: bool,
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
 }
 
 #[allow(non_camel_case_types)]
@@ -222,12 +248,16 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Describe(args) => {
-            let body = client::get_json(&args.url, "/v1/describe")?;
+            let path = with_draft("/v1/describe", &args.draft);
+            let body = client::get_json(&args.url, &path)?;
             println!("{}", serde_json::to_string_pretty(&body)?);
             Ok(())
         }
         Commands::Get(args) => {
-            let path = format!("/v1/entities/{}", encode_query(&args.id));
+            let path = with_draft(
+                &format!("/v1/entities/{}", encode_query(&args.id)),
+                &args.remote.draft,
+            );
             let body = client::get_json(&args.remote.url, &path)?;
             println!("{}", serde_json::to_string_pretty(&body)?);
             Ok(())
@@ -247,7 +277,8 @@ async fn main() -> anyhow::Result<()> {
                 "schema": args.schema,
                 "args": parse_args(&args.args)?,
             });
-            let body = client::send_json(&args.remote.url, "POST", "/v1/entities", Some(&payload))?;
+            let path = with_draft("/v1/entities", &args.remote.draft);
+            let body = client::send_json(&args.remote.url, "POST", &path, Some(&payload))?;
             println!("{}", body["id"].as_str().unwrap_or(""));
             Ok(())
         }
@@ -257,7 +288,10 @@ async fn main() -> anyhow::Result<()> {
                 "method": args.method,
                 "args": parse_args(&args.args)?,
             });
-            let path = format!("/v1/entities/{}/calls", args.id);
+            let path = with_draft(
+                &format!("/v1/entities/{}/calls", args.id),
+                &args.remote.draft,
+            );
             let body = client::send_json(&args.remote.url, "POST", &path, Some(&payload))?;
             println!("{}", body["id"].as_str().unwrap_or(""));
             Ok(())
@@ -271,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
             if let Some(key) = &args.key {
                 path.push_str(&format!("&key={}", encode_query(key)));
             }
+            let path = with_draft(&path, &args.remote.draft);
             let body = client::get_json(&args.remote.url, &path)?;
             println!("{}", serde_json::to_string_pretty(&body["rows"])?);
             Ok(())
@@ -291,22 +326,44 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Commands::Draft(args) => draft_command(args),
         Commands::Import(args) => {
             let from = args.from.clone();
-            let options = synap_runtime::ImportOptions {
-                delete_missing: args.delete_missing,
-                dry_run: args.dry_run,
-            };
-            let report = library::with_engine(&args.data_dir, move |engine| {
-                engine
-                    .import_text(&from, options)
-                    .map_err(|err| err.to_string())
+            let delete_missing = args.delete_missing;
+            let into_draft = args.draft;
+            let (report, changeset) = library::with_engine(&args.data_dir, move |engine| {
+                let (root, id) = if into_draft {
+                    let id = engine.open_draft().map_err(|err| err.to_string())?;
+                    (
+                        Some(synap_store::Volume::draft_root_name(&id)),
+                        Some(id),
+                    )
+                } else {
+                    (None, None)
+                };
+                let report = engine
+                    .import_text(
+                        &from,
+                        synap_runtime::ImportOptions {
+                            delete_missing,
+                            root,
+                        },
+                    )
+                    .map_err(|err| err.to_string())?;
+                let changeset = match &id {
+                    Some(id) => Some(engine.changeset(id, 20).map_err(|err| err.to_string())?),
+                    None => None,
+                };
+                Ok((report, changeset))
             })?;
-            let verb = if args.dry_run { "would write" } else { "wrote" };
+            let verb = if into_draft { "draft" } else { "wrote" };
             println!(
                 "{verb}: {} updated, {} created, {} deleted; {} unchanged",
                 report.updated, report.created, report.deleted, report.unchanged
             );
+            if let Some(changeset) = changeset {
+                println!("{}", serde_json::to_string_pretty(&changeset)?);
+            }
             for (path, reason) in &report.errors {
                 eprintln!("error {}: {reason}", path.display());
             }
@@ -316,6 +373,68 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+fn with_draft(path: &str, draft: &Option<String>) -> String {
+    let Some(id) = draft else {
+        return path.to_owned();
+    };
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{sep}draft={}", encode_query(id))
+}
+
+fn draft_command(args: DraftArgs) -> anyhow::Result<()> {
+    let action = args.action.as_str();
+    let id = args.id.as_deref().unwrap_or("");
+    let body = match action {
+        "open" => client::send_json(&args.remote.url, "POST", "/v1/drafts", None)?,
+        "list" => client::get_json(&args.remote.url, "/v1/drafts")?,
+        "changeset" => {
+            if id.is_empty() {
+                return Err("changeset needs --id".into());
+            }
+            client::get_json(
+                &args.remote.url,
+                &format!("/v1/drafts/{id}?limit={}", args.limit),
+            )?
+        }
+        "undo" => {
+            if id.is_empty() {
+                return Err("undo needs --id".into());
+            }
+            client::send_json(
+                &args.remote.url,
+                "POST",
+                &format!("/v1/drafts/{id}/undo"),
+                Some(&serde_json::json!({ "n": args.n })),
+            )?
+        }
+        "apply" => {
+            if id.is_empty() {
+                return Err("apply needs --id".into());
+            }
+            client::send_json(
+                &args.remote.url,
+                "POST",
+                &format!("/v1/drafts/{id}/apply"),
+                Some(&serde_json::json!({ "rebase": args.rebase })),
+            )?
+        }
+        "discard" => {
+            if id.is_empty() {
+                return Err("discard needs --id".into());
+            }
+            client::send_json(
+                &args.remote.url,
+                "DELETE",
+                &format!("/v1/drafts/{id}"),
+                None,
+            )?
+        }
+        other => return Err(format!("unknown draft action `{other}`").into()),
+    };
+    println!("{}", serde_json::to_string_pretty(&body)?);
+    Ok(())
 }
 
 fn parse_args(text: &str) -> anyhow::Result<serde_json::Value> {
@@ -347,6 +466,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         .ok_or("data-dir is not valid UTF-8")?
         .to_owned();
     let sync_library = session.library.clone();
+    let watch_rx = session.library.subscribe_main();
     let state =
         Arc::new(NodeState::new(session.server_name, data_dir).with_library(session.library));
     let app_listener = tokio::net::TcpListener::bind(args.listen)
@@ -382,7 +502,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             sync::run_sync(library, config, sync_stop).await;
         });
     }
-    let app = axum::serve(app_listener, build_app_router(state.clone()))
+    let app = axum::serve(app_listener, build_app_router_with_watch(state.clone(), Some(watch_rx)))
         .with_graceful_shutdown(wait_stop(stop_rx.clone()));
     let mcp = axum::serve(mcp_listener, build_mcp_router(state))
         .with_graceful_shutdown(wait_stop(stop_rx));
@@ -393,8 +513,8 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
 fn print_status(body: &serde_json::Value) {
     println!("server: {}", body["server_name"].as_str().unwrap_or(""));
     println!("data: {}", body["data_dir"].as_str().unwrap_or(""));
-    if let Some(tip) = body["tip"].as_u64() {
-        println!("tip: {tip}");
+    if let Some(root) = body["root"].as_str() {
+        println!("root: {root}");
     }
     if let Some(custody) = body["custody"].as_str() {
         println!("custody: {custody}");
@@ -412,6 +532,7 @@ async fn wait_stop(mut stop: tokio::sync::watch::Receiver<()>) {
 mod tests {
     use std::time::Duration;
 
+    use synap_surface::Library;
     use super::*;
 
     #[tokio::test]
@@ -432,7 +553,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = axum::serve(listener, build_app_router(state)).await;
+            let _ = axum::serve(listener, synap_http::build_app_router(state)).await;
         });
 
         let url = format!("http://{addr}");
@@ -450,8 +571,8 @@ mod tests {
         }
         let body = body.expect("status");
         assert_eq!(body["server_name"], "n1");
-        // 标准库按定义逐条写成定义块，空库打开后 tip 就不是 0；具体条数随标准库变。
-        assert!(body["tip"].as_u64().is_some_and(|tip| tip > 0), "{body}");
+        // 标准库按定义逐条写成定义块，空库打开后就有主根：64 位 hex。
+        assert!(body["root"].as_str().is_some_and(|root| root.len() == 64), "{body}");
         assert_eq!(body["custody"], "embedded");
         let version_url = url.clone();
         let version =
@@ -534,7 +655,7 @@ projection "vilinko.todo/open_by_due" {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = axum::serve(listener, build_app_router(state)).await;
+            let _ = axum::serve(listener, synap_http::build_app_router(state)).await;
         });
         let url = format!("http://{addr}");
 
@@ -619,6 +740,327 @@ projection "vilinko.todo/open_by_due" {
         .unwrap()
         .unwrap();
         assert_eq!(after["rows"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- task1 `/v1/read` + `/v1/watch` ----
+
+    async fn watch_server(
+        dir: &std::path::Path,
+        server: &str,
+    ) -> (String, std::sync::Arc<library::EngineLibrary>) {
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::write(dir.join("plugins/todo.lua"), TODO).unwrap();
+        let session = library::open_session(dir, server).unwrap();
+        let watch_rx = session.library.subscribe_main();
+        let data_dir = dir.to_str().unwrap().to_owned();
+        let library = session.library.clone();
+        let state = Arc::new(
+            NodeState::new(session.server_name, data_dir).with_library(session.library),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_app_router_with_watch(state, Some(watch_rx)),
+            )
+            .await;
+        });
+        (format!("http://{addr}"), library)
+    }
+
+    fn mk_todo(title: &str, due_ms: u64, status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "vilinko.todo/item@1",
+            "args": {
+                "title": title,
+                "status": status,
+                "priority": 1,
+                "due": { "$hlc": [due_ms, 0, 7] },
+            },
+        })
+    }
+
+    async fn ws_connect(
+        addr: &str,
+    ) -> (
+        futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            tokio_tungstenite::tungstenite::Message,
+        >,
+        futures_util::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        >,
+    ) {
+        let url = addr.replacen("http://", "ws://", 1) + "/v1/watch";
+        let (stream, _) = tokio_tungstenite::connect_async(&url).await.expect("ws dial");
+        futures_util::StreamExt::split(stream)
+    }
+
+    async fn ws_send(
+        write: &mut futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            tokio_tungstenite::tungstenite::Message,
+        >,
+        value: &serde_json::Value,
+    ) {
+        use futures_util::SinkExt;
+        write
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(value).unwrap().into(),
+            ))
+            .await
+            .expect("ws send");
+    }
+
+    async fn ws_next(
+        read: &mut futures_util::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        >,
+    ) -> serde_json::Value {
+        use futures_util::StreamExt;
+        let msg = tokio::time::timeout(Duration::from_secs(5), read.next())
+            .await
+            .expect("ws frame in time")
+            .expect("stream open")
+            .expect("ws ok");
+        match msg {
+            tokio_tungstenite::tungstenite::Message::Text(text) => {
+                serde_json::from_str(&text).expect("json frame")
+            }
+            other => panic!("unexpected ws message: {other:?}"),
+        }
+    }
+
+    fn unique_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "synap-node-watch-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn read_body(queries: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "queries": queries })
+    }
+
+    async fn post_read(url: &str, body: &serde_json::Value) -> serde_json::Value {
+        let u = url.to_owned();
+        let b = body.clone();
+        tokio::task::spawn_blocking(move || client::send_json(&u, "POST", "/v1/read", Some(&b)))
+            .await
+            .expect("join")
+            .expect("read ok")
+    }
+
+    /// 首帧 + 并发写入不漏；前 N 行补位；无关变化不推送；取消不串；重连恢复。
+    #[tokio::test]
+    async fn watch_page_backfills_and_ignores_unrelated() {
+        let dir = unique_dir("page");
+        let (url, library) = watch_server(&dir, "n1").await;
+        for i in 0..3 {
+            library
+                .create_entity("vilinko.todo/item@1", mk_todo(&format!("t{i}"), 10 + i as u64 * 10, "open")["args"].clone())
+                .unwrap();
+        }
+        let (mut write, mut read) = ws_connect(&url).await;
+        let sub = serde_json::json!({
+            "type": "subscribe",
+            "id": "a",
+            "queries": { "main": {
+                "projection": "vilinko.todo/open_by_due",
+                "window": { "kind": "page", "limit": 2 },
+            }},
+        });
+        ws_send(&mut write, &sub).await;
+        let first = ws_next(&mut read).await;
+        assert_eq!(first["type"], "snapshot");
+        assert_eq!(first["id"], "a");
+        assert_eq!(first["results"]["main"]["rows"].as_array().unwrap().len(), 2);
+        assert!(first["snapshot"].as_str().unwrap().len() == 64);
+
+        // 发起写入的客户端不手工刷新：同一连接直接收到含新行的整组快照。
+        post_read(&url, &read_body(serde_json::json!({ "x": {
+            "projection": "vilinko.todo/open_by_due",
+            "window": { "kind": "page", "limit": 2 },
+        }})))
+        .await;
+        library
+            .create_entity("vilinko.todo/item@1", mk_todo("top", 1, "open")["args"].clone())
+            .unwrap();
+        let pushed = ws_next(&mut read).await;
+        assert_eq!(pushed["id"], "a");
+        let rows = pushed["results"]["main"]["rows"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["value"]["title"], "top");
+
+        // 无关变化（被过滤掉的行）不推送。
+        library
+            .create_entity("vilinko.todo/item@1", mk_todo("done-early", 2, "done")["args"].clone())
+            .unwrap();
+        {
+            use futures_util::StreamExt;
+            let quiet = tokio::time::timeout(Duration::from_millis(400), read.next()).await;
+            assert!(quiet.is_err(), "unrelated change must not push");
+        }
+
+        // 视口里的行被勾掉：前 N 行补位，还是 2 行，不断流。
+        let victim = rows[0]["value"]["id"]["$ref"].as_str().unwrap().to_owned();
+        library
+            .call_entity(&victim, "std/Checkable@1", "set_done", serde_json::json!({ "done": true }))
+            .unwrap();
+        let backfilled = ws_next(&mut read).await;
+        let rows2 = backfilled["results"]["main"]["rows"].as_array().unwrap().clone();
+        assert_eq!(rows2.len(), 2);
+        assert!(rows2.iter().all(|r| r["key"] != rows[0]["key"]));
+
+        // 取消不串订阅：退订后写不再收到该 id 的帧。
+        ws_send(&mut write, &serde_json::json!({ "type": "unsubscribe", "id": "a" })).await;
+        library
+            .create_entity("vilinko.todo/item@1", mk_todo("later", 99, "open")["args"].clone())
+            .unwrap();
+        {
+            use futures_util::StreamExt;
+            let quiet = tokio::time::timeout(Duration::from_millis(400), read.next()).await;
+            assert!(quiet.is_err(), "cancelled subscription must stay quiet");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 固定区间不补位；草稿写入不推送，应用后推送；重连恢复最新。
+    #[tokio::test]
+    async fn watch_span_freezes_and_draft_apply_pushes() {
+        let dir = unique_dir("span");
+        let (url, library) = watch_server(&dir, "n1").await;
+        for i in 0..3 {
+            library
+                .create_entity("vilinko.todo/item@1", mk_todo(&format!("s{i}"), 10 + i as u64 * 10, "open")["args"].clone())
+                .unwrap();
+        }
+        let out = post_read(&url, &read_body(serde_json::json!({ "main": {
+            "projection": "vilinko.todo/open_by_due",
+            "window": { "kind": "page", "limit": 3 },
+        }})))
+        .await;
+        let rows = out["results"]["main"]["rows"].as_array().unwrap().clone();
+        let lower = rows.first().unwrap()["key"].as_str().unwrap();
+        let upper = rows.last().unwrap()["key"].as_str().unwrap();
+
+        let (mut write, mut read) = ws_connect(&url).await;
+        ws_send(&mut write, &serde_json::json!({
+            "type": "subscribe",
+            "id": "span",
+            "queries": { "main": {
+                "projection": "vilinko.todo/open_by_due",
+                "window": { "kind": "span", "lower": lower, "upper": upper },
+            }},
+        }))
+        .await;
+        let first = ws_next(&mut read).await;
+        assert_eq!(first["results"]["main"]["rows"].as_array().unwrap().len(), 3);
+
+        // 区间里删掉一条：固定区间不补位，变 2 行。
+        let victim = rows[1]["value"]["id"]["$ref"].as_str().unwrap().to_owned();
+        library
+            .call_entity(&victim, "std/Checkable@1", "set_done", serde_json::json!({ "done": true }))
+            .unwrap();
+        let shrunk = ws_next(&mut read).await;
+        assert_eq!(shrunk["id"], "span");
+        assert_eq!(shrunk["results"]["main"]["rows"].as_array().unwrap().len(), 2);
+
+        // 草稿里写不推送到 main 的订阅。
+        let draft = library.draft("open", None, None, true, 20).unwrap();
+        let draft_id = draft["id"].as_str().unwrap().to_owned();
+        library
+            .create_in(
+                "vilinko.todo/item@1",
+                mk_todo("drafted", 15, "open")["args"].clone(),
+                Some(&draft_id),
+            )
+            .unwrap();
+        {
+            use futures_util::StreamExt;
+            let quiet = tokio::time::timeout(Duration::from_millis(400), read.next()).await;
+            assert!(quiet.is_err(), "draft-only write must not push main");
+        }
+        // 草稿应用（快进）改变 main：推送带上新行…若新行落在区间里。
+        // `drafted`(due=15) 插在 s0(10) 与 s2(30) 之间，原区间 [s0,s2] 含它。
+        library.draft("apply", Some(&draft_id), None, true, 20).unwrap();
+        let grown = ws_next(&mut read).await;
+        assert_eq!(grown["id"], "span");
+        let rows3 = grown["results"]["main"]["rows"].as_array().unwrap().clone();
+        assert_eq!(rows3.len(), 3);
+        assert!(rows3.iter().any(|r| r["value"]["title"] == "drafted"));
+
+        // 断开再连：重新订阅同一窗口，首帧就是最新结果。
+        let (mut write2, mut read2) = ws_connect(&url).await;
+        ws_send(&mut write2, &serde_json::json!({
+            "type": "subscribe",
+            "id": "span",
+            "queries": { "main": {
+                "projection": "vilinko.todo/open_by_due",
+                "window": { "kind": "span", "lower": lower, "upper": upper },
+            }},
+        }))
+        .await;
+        let again = ws_next(&mut read2).await;
+        assert_eq!(again["results"], grown["results"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 错误只终止该订阅：未知投影报错，别的不受影响。
+    #[tokio::test]
+    async fn watch_errors_end_only_their_subscription() {
+        let dir = unique_dir("err");
+        let (url, library) = watch_server(&dir, "n1").await;
+        library
+            .create_entity("vilinko.todo/item@1", mk_todo("only", 10, "open")["args"].clone())
+            .unwrap();
+        let (mut write, mut read) = ws_connect(&url).await;
+        ws_send(&mut write, &serde_json::json!({
+            "type": "subscribe", "id": "bad",
+            "queries": { "main": {
+                "projection": "no/such",
+                "window": { "kind": "page" },
+            }},
+        }))
+        .await;
+        let err = ws_next(&mut read).await;
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["id"], "bad");
+        assert_eq!(err["error"]["code"], "unknown_projection");
+
+        // 健康订阅不受影响。
+        ws_send(&mut write, &serde_json::json!({
+            "type": "subscribe", "id": "good",
+            "queries": { "main": {
+                "projection": "vilinko.todo/open_by_due",
+                "window": { "kind": "page", "limit": 10 },
+            }},
+        }))
+        .await;
+        let first = ws_next(&mut read).await;
+        assert_eq!(first["type"], "snapshot");
+        library
+            .create_entity("vilinko.todo/item@1", mk_todo("second", 20, "open")["args"].clone())
+            .unwrap();
+        let pushed = ws_next(&mut read).await;
+        assert_eq!(pushed["id"], "good");
+        assert_eq!(pushed["results"]["main"]["rows"].as_array().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

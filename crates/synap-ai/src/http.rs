@@ -7,7 +7,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use reqwest::Url;
 use serde_json::Value;
-use synap_tools::{CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost};
+use synap_tools::{
+    CallArgs, ConstructArgs, DraftArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost,
+};
 
 /// A node reachable over HTTP.
 #[derive(Debug, Clone)]
@@ -53,8 +55,20 @@ impl HttpToolHost {
         Ok(url)
     }
 
+    fn url(&self, path: &str, draft: Option<&str>) -> Result<Url, ToolError> {
+        let mut url = Url::parse(&format!("{}{}", self.base, path))
+            .map_err(|error| ToolError::new(error.to_string()))?;
+        if let Some(draft) = draft {
+            url.query_pairs_mut().append_pair("draft", draft);
+        }
+        Ok(url)
+    }
+
     async fn get_json(&self, path: &str) -> Result<Value, ToolError> {
-        let url = format!("{}{}", self.base, path);
+        self.get_url(self.url(path, None)?).await
+    }
+
+    async fn get_url(&self, url: Url) -> Result<Value, ToolError> {
         let response = self
             .client
             .get(url)
@@ -112,6 +126,9 @@ impl ToolHost for HttpToolHost {
             if let Some(key) = &args.key {
                 query.append_pair("key", &serde_json::to_string(key).unwrap_or_default());
             }
+            if let Some(draft) = &args.draft {
+                query.append_pair("draft", draft);
+            }
         }
         let response = self
             .client
@@ -124,13 +141,21 @@ impl ToolHost for HttpToolHost {
     }
 
     async fn get(&self, args: GetArgs) -> Result<Value, ToolError> {
-        self.get_json(&format!("/v1/entities/{}", args.entity))
+        self.get_url(self.url(&format!("/v1/entities/{}", args.entity), args.draft.as_deref())?)
             .await
     }
 
     async fn construct(&self, args: ConstructArgs) -> Result<Value, ToolError> {
         let body = serde_json::json!({ "schema": args.schema, "args": args.args });
-        self.post_json("/v1/entities", &body).await
+        let url = self.url("/v1/entities", args.draft.as_deref())?;
+        let response = self
+            .client
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| ToolError::new(format!("cannot reach node: {error}")))?;
+        self.decode(response).await
     }
 
     async fn call(&self, args: CallArgs) -> Result<Value, ToolError> {
@@ -139,7 +164,10 @@ impl ToolHost for HttpToolHost {
             "method": args.method,
             "args": args.args,
         });
-        let url = self.entity_url(&args.entity, Some("calls"))?;
+        let mut url = self.entity_url(&args.entity, Some("calls"))?;
+        if let Some(draft) = &args.draft {
+            url.query_pairs_mut().append_pair("draft", draft);
+        }
         let response = self
             .client
             .post(url)
@@ -152,6 +180,55 @@ impl ToolHost for HttpToolHost {
 
     async fn plugin(&self, args: PluginArgs) -> Result<Value, ToolError> {
         let body = serde_json::json!({ "source": args.source, "install": args.install });
-        self.post_json("/v1/plugins", &body).await
+        let url = self.url("/v1/plugins", args.draft.as_deref())?;
+        let response = self
+            .client
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| ToolError::new(format!("cannot reach node: {error}")))?;
+        self.decode(response).await
+    }
+
+    async fn draft(&self, args: DraftArgs) -> Result<Value, ToolError> {
+        let limit = args.limit.unwrap_or(20);
+        match args.action.as_str() {
+            "open" => self.post_json("/v1/drafts", &serde_json::json!({})).await,
+            "list" => self.get_json("/v1/drafts").await,
+            "changeset" => {
+                let id = args.id.ok_or_else(|| ToolError::new("draft id is required"))?;
+                self.get_url(self.url(&format!("/v1/drafts/{id}?limit={limit}"), None)?)
+                    .await
+            }
+            "undo" => {
+                let id = args.id.ok_or_else(|| ToolError::new("draft id is required"))?;
+                self.post_json(
+                    &format!("/v1/drafts/{id}/undo"),
+                    &serde_json::json!({ "n": args.n }),
+                )
+                .await
+            }
+            "apply" => {
+                let id = args.id.ok_or_else(|| ToolError::new("draft id is required"))?;
+                self.post_json(
+                    &format!("/v1/drafts/{id}/apply"),
+                    &serde_json::json!({ "rebase": args.rebase }),
+                )
+                .await
+            }
+            "discard" => {
+                let id = args.id.ok_or_else(|| ToolError::new("draft id is required"))?;
+                let url = self.url(&format!("/v1/drafts/{id}"), None)?;
+                let response = self
+                    .client
+                    .delete(url)
+                    .send()
+                    .await
+                    .map_err(|error| ToolError::new(format!("cannot reach node: {error}")))?;
+                self.decode(response).await
+            }
+            other => Err(ToolError::new(format!("unknown draft action `{other}`"))),
+        }
     }
 }

@@ -147,8 +147,8 @@ mod tests {
         let opened = open_or_create(&dir.path, "other").unwrap();
         assert!(!opened.created);
         assert_eq!(opened.config.server_name, "n1");
-        let tip = opened.volume().snapshot().unwrap().tip().unwrap().get();
-        assert_eq!(tip, 0);
+        let root = opened.volume().root(synap_store::MAIN_ROOT).unwrap();
+        assert_eq!(root, None);
         assert_eq!(opened.volume().custody().unwrap(), MasterCustody::Embedded);
         assert!(matches!(
             create(&dir.path, "n1"),

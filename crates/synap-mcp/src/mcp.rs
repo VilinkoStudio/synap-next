@@ -19,7 +19,7 @@ use rmcp::{
 
 use synap_tools::descriptions;
 use synap_tools::{
-    CallArgs, ConstructArgs, DescribeArgs, GetArgs, PluginArgs, QueryArgs, StatusArgs,
+    CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs, PluginArgs, QueryArgs, StatusArgs,
 };
 
 use synap_surface::{Library, LibraryError, NodeState};
@@ -66,7 +66,7 @@ impl NodeMcp {
     #[tool(description = descriptions::DESCRIBE)]
     async fn describe(
         &self,
-        Parameters(DescribeArgs {}): Parameters<DescribeArgs>,
+        Parameters(DescribeArgs { draft: _ }): Parameters<DescribeArgs>,
     ) -> Result<String, String> {
         self.with_library(|library| library.describe()).await
     }
@@ -74,9 +74,9 @@ impl NodeMcp {
     #[tool(description = descriptions::GET)]
     async fn get(
         &self,
-        Parameters(GetArgs { entity }): Parameters<GetArgs>,
+        Parameters(GetArgs { entity, draft }): Parameters<GetArgs>,
     ) -> Result<String, String> {
-        self.with_library(move |library| library.get_entity(&entity))
+        self.with_library(move |library| library.get_in(&entity, draft.as_deref()))
             .await
     }
 
@@ -87,21 +87,22 @@ impl NodeMcp {
             projection,
             limit,
             key,
+            draft,
         }): Parameters<QueryArgs>,
     ) -> Result<String, String> {
         let limit = limit.unwrap_or(50).clamp(1, 1000);
-        self.with_library(move |library| library.rows(&projection, key, limit))
+        self.with_library(move |library| library.rows_in(&projection, key, limit, draft.as_deref()))
             .await
     }
 
     #[tool(description = descriptions::CONSTRUCT)]
     async fn construct(
         &self,
-        Parameters(ConstructArgs { schema, args }): Parameters<ConstructArgs>,
+        Parameters(ConstructArgs { schema, args, draft }): Parameters<ConstructArgs>,
     ) -> Result<String, String> {
         self.with_library(move |library| {
             library
-                .create_entity(&schema, args)
+                .create_in(&schema, args, draft.as_deref())
                 .map(|id| serde_json::json!({ "id": id }))
         })
         .await
@@ -115,11 +116,12 @@ impl NodeMcp {
             trait_id,
             method,
             args,
+            draft,
         }): Parameters<CallArgs>,
     ) -> Result<String, String> {
         self.with_library(move |library| {
             library
-                .call_entity(&entity, &trait_id, &method, args)
+                .call_in(&entity, &trait_id, &method, args, draft.as_deref())
                 .map(|()| serde_json::json!({ "ok": true }))
         })
         .await
@@ -128,9 +130,29 @@ impl NodeMcp {
     #[tool(description = descriptions::PLUGIN)]
     async fn plugin(
         &self,
-        Parameters(PluginArgs { source, install }): Parameters<PluginArgs>,
+        Parameters(PluginArgs {
+            source,
+            install,
+            draft: _,
+        }): Parameters<PluginArgs>,
     ) -> Result<String, String> {
         self.with_library(move |library| library.plugin(&source, install))
+            .await
+    }
+
+    #[tool(description = descriptions::DRAFT)]
+    async fn draft(
+        &self,
+        Parameters(DraftArgs {
+            action,
+            id,
+            n,
+            rebase,
+            limit,
+        }): Parameters<DraftArgs>,
+    ) -> Result<String, String> {
+        let limit = limit.unwrap_or(20);
+        self.with_library(move |library| library.draft(&action, id.as_deref(), n, rebase, limit))
             .await
     }
 
@@ -144,9 +166,9 @@ impl NodeMcp {
             "uptime_ms": synap_surface::uptime_ms(&self.state),
         });
         if let Some(vault) = &self.state.library {
-            match (vault.tip(), vault.custody()) {
-                (Ok(tip), Ok(custody)) => {
-                    body["tip"] = serde_json::json!(tip);
+            match (vault.root(), vault.custody()) {
+                (Ok(root), Ok(custody)) => {
+                    body["root"] = serde_json::json!(root);
                     body["custody"] = serde_json::json!(custody);
                 }
                 (Err(err), _) | (_, Err(err)) => {
