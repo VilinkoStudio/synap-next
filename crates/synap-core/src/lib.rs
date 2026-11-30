@@ -7,6 +7,7 @@ mod error;
 mod id;
 mod key;
 mod sync;
+mod tree;
 mod value;
 
 pub use block::{Block, BlockHeader};
@@ -18,4 +19,5 @@ pub use key::{
     KeyScalar,
 };
 pub use sync::{sync_bucket_hash, MerkleDigest, SyncId};
+pub use tree::{build, diff, get, hash_node, insert, range, remove, Change, NodeHash, NodeSink, NodeSource, TreeError};
 pub use value::{CanonicalValue, VALUE_ENCODING_VERSION};
