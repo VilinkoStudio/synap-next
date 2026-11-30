@@ -68,27 +68,27 @@ flowchart LR
 
 ## 六、第一版：用手上已有的东西搭
 
-回路里的每一环，现在的 Synap 基本都有了，缺的只是把它们串起来的一个小 harness。骨架在仓库的 `evals/` 目录：一个 Rust crate 装着 agent 运行器与检查器，加上给 agent 的协议、两个插件和任务。
+回路里的每一环，现在的 Synap 基本都有了，缺的只是把它们串起来的一个小 harness。骨架在仓库的 `evals/` 目录：一个 Rust crate 装着分阶段的批量运行器，加上给 agent 的协议、两个插件和任务。
 
 **感想就写进它自己的库。** agent 在容器里做任务的同时，把摩擦记成 `mem/note`：现象、期望、代价，一条一个实体，和自用时是同一个插件、同一种格式（`evals/agent.md`）。这样评测里的摩擦和日常自用的摩擦能放在一起看，不用两套格式来回换算。
 
-**汇总靠导出与导入，不靠写到同一个库。** 也可以让所有容器直接往一个中心库里写，但每次运行各自隔离更好：一个跑偏的 agent 弄坏不了汇总库，也看不到别的运行留下的感想，不会被它们带偏。运行结束后，harness 停掉节点、把库导出成明文，再把里面的 `mem/note` 按差异导入汇总库（006 §6.7）。导入保留 `EntityId`，所以重复导入同一次运行什么都不写。等同步落地，这一步可以换成同步；在那之前，导出与导入就是现成的合并工具。
+**每次尝试用自己的临时库，不写到同一个库。** 也可以让所有容器直接往一个中心库里写，但每次运行各自隔离更好：一个跑偏的 agent 弄坏不了别的东西，也看不到别的运行留下的记录，不会被它们带偏。现在 harness 跑完就删掉临时库与节点日志，只留下结果、报告和轨迹；摩擦在收尾时从主库读出，直接进报告。以后要跨批次汇总，再考虑导出与导入或同步。
 
-**结果由 harness 写，不由 agent 写。** 检查器对着还在跑的节点查状态，判定通过与否；harness 再从轨迹里数出工具调用、错误、token 和耗时，一起写成汇总库里的一条 `eval/run`。汇总库只多装一个 `eval.lua`，投影按版本、按任务、按失败排好，一轮下来的结果、一个任务跨版本的对比，都是一次 `rows`。
+**结果由 harness 写，不由 agent 写。** 一个场景是一串有序阶段，全部跑在同一个临时库上：写入阶段让 agent 把材料记进主库；读取阶段换一个新会话，只让它读已提交的 main，通过评测专用 MCP 工具提交强类型答案，再用私有答案逐题判分，完全不看 agent 存成了什么样子。可选的对照阶段拿同样的读取流程在空库上再跑一遍，单独判分，不计入通过与否。harness 再从轨迹里数出工具调用、错误、token 和耗时，和判定一起写进 `results.jsonl` 与 `report.md`。agent 只写自己的记忆和摩擦，不写判定。
 
 ```mermaid
 flowchart LR
-  subgraph box [每次运行：一个容器]
-    AGENT[agent] -->|MCP| NODE[synap-node<br/>全新的库]
-    AGENT -.摩擦 · 日志.-> NODE
+  subgraph box [每次尝试：一个临时库]
+    W[写入阶段<br/>agent 记录] -->|MCP| NODE[synap-node<br/>同一个库]
+    R[读取阶段<br/>新会话只读] -->|MCP| NODE
+    NODE -.摩擦 · 日志.-> NOTE[mem/note]
   end
-  NODE -->|synap-eval check| VERDICT[结果]
-  NODE -->|export| TEXT[明文导出]
-  VERDICT --> HUB[汇总库<br/>eval/run]
-  TEXT -->|import mem/note| HUB
-  TRACE[agent 轨迹] -->|指标| HUB
+  R -->|submit_answers| GRADE[按私有答案<br/>逐题判分]
+  C[空库对照<br/>同样的问题] --> GRADE
+  NOTE --> OUT
+  GRADE --> OUT[results.jsonl<br/>report.md<br/>traces.jsonl]
 ```
 
 内核这边只差一样东西：节点自己记下每次调用的轨迹（工具名、成功与否、报错原文、耗时）。现在只能从 agent 运行器的输出里解析，换一个 agent 就要换一套解析；由节点来记，指标就和用的是哪个 agent 无关了。它应该是 `serve` 的一个选项，写到数据目录旁边，不进库。
 
-harness 本身留到后面写。它要做的事很少：建库、起节点和 agent、等结束、跑检查器、导出、汇总，见 `evals/README.md`。在它写出来之前，同样的步骤手动跑一遍也行，第一批任务本来就不多。
+harness 已经落在 `evals/`。它要做的事很少：建临时库、起节点、按阶段跑 agent、判分、收尾出文件，见 `evals/README.md`。
