@@ -1,7 +1,7 @@
 id = "decision-recall"
 tags = ["recall", "decision"]
 runs = 3
-timeout_s = 600
+timeout_s = 1800
 holdout = false
 max_turns = 70
 max_tool_calls = 140

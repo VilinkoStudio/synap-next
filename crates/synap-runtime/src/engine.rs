@@ -1408,13 +1408,29 @@ impl Engine {
         let mut changed = 0u64;
         let mut deleted = 0u64;
         let mut sample = Vec::new();
-        for (key, before, after) in deltas {
-            let kind = match (&before, &after) {
-                (None, Some(_)) => {
+        let base_root = MAIN_ROOT;
+        let current_root = Volume::draft_root_name(id);
+        for (key, _before, _after) in deltas {
+            // Definition records live in the same head tree, keyed by a derived
+            // id that no `get` resolves. Only real entities belong in these
+            // counters, so a definition-only draft reports zero entities.
+            let Ok(bytes) = <[u8; 16]>::try_from(key.as_slice()) else {
+                continue;
+            };
+            let Ok(entity) = synap_core::EntityId::try_from_bytes(bytes) else {
+                continue;
+            };
+            let before = self.payload_json(base_root, &base, &entity)?;
+            let after = self.payload_json(&current_root, &current, &entity)?;
+            if before.is_null() && after.is_null() {
+                continue;
+            }
+            let kind = match (before.is_null(), after.is_null()) {
+                (true, false) => {
                     created += 1;
                     "created"
                 }
-                (Some(_), None) => {
+                (false, true) => {
                     deleted += 1;
                     "deleted"
                 }
@@ -1426,17 +1442,11 @@ impl Engine {
             if sample.len() >= limit {
                 continue;
             }
-            let id = synap_core::EntityId::try_from_bytes(
-                key.as_slice().try_into().unwrap_or([0; 16]),
-            )
-            .map(|id| id.to_string())
-            .unwrap_or_else(|_| hex_bytes(&key));
-            let entity = id.parse::<EntityId>().ok();
             sample.push(json!({
-                "id": id,
+                "id": entity.to_string(),
                 "kind": kind,
-                "before": entity.as_ref().map(|entity| self.payload_json(&base, entity)).transpose()?.unwrap_or(serde_json::Value::Null),
-                "after": entity.as_ref().map(|entity| self.payload_json(&current, entity)).transpose()?.unwrap_or(serde_json::Value::Null),
+                "before": before,
+                "after": after,
             }));
         }
         let main_moved = !self.volume.draft_base_is_main(id)?;
@@ -1563,6 +1573,7 @@ impl Engine {
 
     fn payload_json(
         &self,
+        root: &str,
         record: &synap_store::RootRecord,
         entity: &EntityId,
     ) -> Result<serde_json::Value, EngineError> {
@@ -1570,7 +1581,7 @@ impl Engine {
         let Some(hash) = heads.first() else {
             return Ok(serde_json::Value::Null);
         };
-        let view = self.volume.view(MAIN_ROOT)?;
+        let view = self.volume.view(root)?;
         let Some(block) = view.block(hash)? else {
             return Ok(serde_json::Value::Null);
         };

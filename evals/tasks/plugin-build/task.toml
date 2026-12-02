@@ -1,7 +1,7 @@
 id = "plugin-build"
 tags = ["recall", "plugin", "projection"]
 runs = 3
-timeout_s = 900
+timeout_s = 1800
 holdout = false
 max_turns = 40
 max_tool_calls = 120

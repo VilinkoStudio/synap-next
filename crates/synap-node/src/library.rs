@@ -323,16 +323,15 @@ fn engine_thread(
             } => {
                 let result = match (draft.as_deref(), install) {
                     // Installing into the caller's draft changes only that draft.
-                    (Some(id), true) => {
-                        engine
-                            .stage_plugin(id, source.as_bytes())
-                            .map(|mut report| {
-                                if let Some(map) = report.as_object_mut() {
-                                    map.insert("draft".to_owned(), serde_json::json!(id));
-                                }
-                                report
-                            })
-                    }
+                    // Answer with its changeset, so the caller reviews what it
+                    // is about to apply instead of guessing from the request.
+                    (Some(id), true) => engine.stage_plugin(id, source.as_bytes()).and_then(|_| {
+                        let mut report = engine.changeset(id, 20)?;
+                        if let Some(map) = report.as_object_mut() {
+                            map.insert("draft".to_owned(), serde_json::json!(id));
+                        }
+                        Ok(report)
+                    }),
                     _ => engine.plugin_via_draft(source.as_bytes(), install),
                 };
                 let _ = reply.send(result.map_err(engine_error));
@@ -1127,6 +1126,26 @@ mod tests {
             .plugin(synap_runtime::AUTHORING_GUIDE, true, Some(&id))
             .expect("stage into draft");
         assert_eq!(report["draft"], serde_json::json!(id));
+        assert_eq!(
+            report["entities"]["created"], 0,
+            "definitions are not entities: {report}"
+        );
+        assert!(
+            !report["definitions"].as_array().unwrap().is_empty(),
+            "the caller gets the changeset to review: {report}"
+        );
+
+        let staged = library
+            .draft("changeset", Some(&id), None, true, 20)
+            .expect("changeset after staging");
+        assert_eq!(
+            staged["entities"]["created"], 0,
+            "definitions are not entities: {staged}"
+        );
+        assert!(
+            !staged["definitions"].as_array().unwrap().is_empty(),
+            "{staged}"
+        );
 
         let in_draft = library.describe_in(Some(&id)).expect("describe draft");
         assert!(
@@ -1154,6 +1173,18 @@ mod tests {
                 Some(&id),
             )
             .expect("create against the draft-only schema");
+
+        let with_entity = library
+            .draft("changeset", Some(&id), None, true, 20)
+            .expect("changeset after create");
+        assert_eq!(
+            with_entity["entities"]["created"], 1,
+            "one real entity was created: {with_entity}"
+        );
+        assert_eq!(
+            with_entity["entities"]["sample"][0]["after"]["$self"]["score"], 42.0,
+            "{with_entity}"
+        );
 
         library
             .draft("apply", Some(&id), None, true, 20)
