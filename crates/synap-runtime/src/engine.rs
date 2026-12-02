@@ -1385,7 +1385,6 @@ impl Engine {
             // handle that no longer exists.
             if let Some(map) = report.as_object_mut() {
                 map.insert("draft".to_owned(), serde_json::Value::Null);
-                map.insert("check_only".to_owned(), serde_json::json!(true));
             }
             return Ok(report);
         }

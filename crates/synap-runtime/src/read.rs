@@ -178,7 +178,15 @@ fn parse_prefix(value: Option<&Value>) -> Result<Vec<KeyComponent>, QueryError> 
         return Ok(Vec::new());
     }
     let Value::Array(items) = value else {
-        return Err(QueryError::invalid("prefix must be an array of scalars"));
+        let hint = match value {
+            Value::String(text) if text.trim_start().starts_with('[') => {
+                " (key arrived as text; send the array itself, not a JSON string)"
+            }
+            _ => " (send `key` as a JSON array, e.g. [\"fact\"])",
+        };
+        return Err(QueryError::invalid(format!(
+            "prefix must be an array of scalars{hint}"
+        )));
     };
     // 首期沿用 `/v1/rows` 的约定：前缀标量一律升序分量。
     items

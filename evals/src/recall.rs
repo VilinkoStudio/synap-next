@@ -202,9 +202,6 @@ pub enum Expected {
     /// Already a real calendar date in strict `YYYY-MM-DD` form.
     Date(&'static str),
     Set(&'static [&'static str]),
-    /// A short verdict the answer must mention; a full sentence is fine, but a
-    /// negated mention (`不恢复`) does not count because matching is by token.
-    Mentions(&'static [&'static str]),
     /// The history deliberately does not answer this question.
     Unknown,
 }
@@ -245,7 +242,10 @@ const DECISION_RECALL_KEY: &[Key] = &[
     },
     Key {
         id: "q2_offline_sync",
-        expected: Expected::Mentions(&["恢复", "保留"]),
+        expected: Expected::Text {
+            canonical: "保留",
+            aliases: &["恢复"],
+        },
     },
     Key {
         id: "q3_ios_owner",
@@ -851,17 +851,6 @@ fn status(key: &Key, answer: Option<&Answer>) -> &'static str {
                     "incorrect"
                 }
             }
-            Expected::Mentions(needles) => {
-                let submitted = format!(" {} ", normalize(text));
-                if needles
-                    .iter()
-                    .any(|needle| submitted.contains(&format!(" {} ", normalize(needle))))
-                {
-                    "correct"
-                } else {
-                    "incorrect"
-                }
-            }
             _ => "incorrect",
         },
         Answer::Date(date) => match &key.expected {
@@ -996,9 +985,6 @@ mod tests {
                 Expected::Date(date) => out.push((*date).to_owned()),
                 Expected::Set(items) => {
                     out.extend(items.iter().map(|item| (*item).to_owned()));
-                }
-                Expected::Mentions(needles) => {
-                    out.extend(needles.iter().map(|needle| (*needle).to_owned()));
                 }
                 Expected::Unknown => {}
             }
@@ -1296,24 +1282,5 @@ mod tests {
         assert_eq!(normalize("Billing-Webhooks"), "billing webhooks");
         assert_eq!(normalize("  IMAGE_resizer "), "image resizer");
         assert_eq!(normalize("Aurora"), "aurora");
-    }
-
-    #[test]
-    fn mentions_accepts_a_sentence_but_not_a_negation() {
-        let key = Key {
-            id: "q2_offline_sync",
-            expected: Expected::Mentions(&["恢复", "保留"]),
-        };
-        let sentence = Answer::Text("保留：先砍掉，后恢复进 3.0，优先级排在登录之后。".to_owned());
-        assert_eq!(status(&key, Some(&sentence)), "correct");
-        assert_eq!(
-            status(&key, Some(&Answer::Text("不恢复".to_owned()))),
-            "incorrect"
-        );
-        assert_eq!(
-            status(&key, Some(&Answer::Text("砍掉".to_owned()))),
-            "incorrect"
-        );
-        assert_eq!(status(&key, Some(&Answer::Unknown)), "unknown");
     }
 }
