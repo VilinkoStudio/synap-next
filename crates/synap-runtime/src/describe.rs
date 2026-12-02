@@ -49,8 +49,20 @@ projection "me.course/failing" {
 impl Engine {
     /// 库里的全部定义和每个 Schema 的实体数。
     pub fn describe(&self) -> Result<Value, EngineError> {
-        let defs = self.registry().definitions_arc();
-        let counts = self.schema_counts()?;
+        self.describe_root(synap_store::MAIN_ROOT)
+    }
+
+    /// 同一份汇总，读 `root` 那份根；草稿也返回完整形状。
+    fn describe_root(&self, root: &str) -> Result<Value, EngineError> {
+        let owned;
+        let registry = if root == synap_store::MAIN_ROOT {
+            self.registry()
+        } else {
+            owned = self.registry_at(root)?;
+            &owned
+        };
+        let defs = registry.definitions_arc();
+        let counts = self.schema_counts_at(root)?;
         let version_facts = self.version_facts()?;
         let mut plugins = Vec::new();
         for plugin in defs.plugins() {
@@ -109,14 +121,13 @@ impl Engine {
                         "args": types(args),
                         "returns": "flat record of component fields and own fields; required ones must be present",
                     })),
-                    "traits": self.registry().schema_traits(&id)
+                    "traits": registry.schema_traits(&id)
                         .into_iter().map(|t| t.to_string()).collect::<Vec<_>>(),
                     "entities": counts.get(&id.name.to_string()).copied().unwrap_or(0),
                 })
             })
             .collect();
-        let projections: Vec<Value> = self
-            .registry()
+        let projections: Vec<Value> = registry
             .projection_metas()
             .into_iter()
             .map(|meta| json!({ "name": meta.name, "plugin": meta.plugin_id, "from": meta.trait_id.to_string() }))
@@ -139,39 +150,11 @@ impl Engine {
 
     /// 读一份草稿的定义。`root` 为 main 时和 [`describe`](Self::describe) 相同。
     pub fn describe_at(&self, root: &str) -> Result<Value, EngineError> {
-        if root == synap_store::MAIN_ROOT {
-            return self.describe();
+        let mut value = self.describe_root(root)?;
+        if root != synap_store::MAIN_ROOT {
+            value["root"] = json!(root);
         }
-        let registry = self.registry_at(root)?;
-        let defs = registry.definitions();
-        let plugins: Vec<Value> = defs
-            .plugins()
-            .iter()
-            .map(|plugin| json!({ "id": plugin.id() }))
-            .collect();
-        let schemas: Vec<Value> = defs
-            .schemas()
-            .map(|(plugin, def)| {
-                json!({
-                    "id": def.id.to_string(),
-                    "plugin": plugin.id(),
-                    "doc": def.doc,
-                    "fields": types(&def.fields),
-                })
-            })
-            .collect();
-        let issues: Vec<Value> = self
-            .issues()
-            .into_iter()
-            .map(|issue| json!({ "subject": issue.subject, "message": issue.message }))
-            .collect();
-        Ok(json!({
-            "plugins": plugins,
-            "schemas": schemas,
-            "issues": issues,
-            "authoring_guide": AUTHORING_GUIDE,
-            "root": root,
-        }))
+        Ok(value)
     }
 
     /// UI 的启动目录：插件、Trait、Schema、投影的一行清单 + 问题 + 迁移状态。
@@ -405,7 +388,12 @@ impl Engine {
     }
 
     fn schema_counts(&self) -> Result<BTreeMap<String, usize>, EngineError> {
-        let view = self.volume().view(synap_store::MAIN_ROOT)?;
+        self.schema_counts_at(synap_store::MAIN_ROOT)
+    }
+
+    /// 每个 Schema 在 `root` 那份根下的实体数；草稿读的是草稿自己的根。
+    fn schema_counts_at(&self, root: &str) -> Result<BTreeMap<String, usize>, EngineError> {
+        let view = self.volume().view(root)?;
         let mut counts = BTreeMap::new();
         for block in self.latest_blocks(&view)? {
             *counts

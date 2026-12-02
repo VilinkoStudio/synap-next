@@ -791,7 +791,9 @@ fn agent_config(meta: &TaskMeta, ctx: &Ctx, system_prompt: String) -> AgentConfi
         max_tool_calls: meta.tool_calls(64),
         max_tool_output_bytes: 32 * 1024,
         temperature: ctx.temperature,
-        model_timeout: Duration::from_secs(120),
+        // A slow gateway routinely takes tens of seconds per turn; 120s turns
+        // ordinary hiccups into `model: timed out` failures.
+        model_timeout: Duration::from_secs(300),
         tool_timeout: Duration::from_secs(300),
     }
 }
