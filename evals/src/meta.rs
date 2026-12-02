@@ -119,9 +119,9 @@ impl TaskMeta {
                     phase.name
                 ));
             }
-            if phase.control && phase.quiz.is_none() {
+            if phase.access == Access::Read && phase.quiz.is_none() {
                 return Err(anyhow!(
-                    "scenario `{}` phase `{}` is a control but has no quiz",
+                    "scenario `{}` phase `{}` is read access but has no quiz",
                     self.id,
                     phase.name
                 ));
@@ -329,14 +329,14 @@ control = true
     }
 
     #[test]
-    fn control_without_quiz_is_invalid() {
+    fn read_without_quiz_is_invalid() {
         let dir = task_dir(&["questions.md"]);
         let mut meta = parse("id = \"x\"");
         let mut read = phase("recall", "questions.md", Access::Read);
         read.control = true;
         meta.phases.push(read);
-        let error = meta.validate(dir.path()).expect_err("control without quiz");
-        assert!(error.to_string().contains("control but has no quiz"));
+        let error = meta.validate(dir.path()).expect_err("read without quiz");
+        assert!(error.to_string().contains("read access but has no quiz"));
     }
 
     #[test]

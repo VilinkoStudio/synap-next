@@ -26,7 +26,7 @@ use anyhow::{anyhow, Context};
 use clap::Args;
 use serde::Serialize;
 use synap_ai::{agent::AgentEvent, Agent, AgentConfig, HttpToolHost, RigModel};
-use synap_tools::{GetArgs, PluginArgs, QueryArgs, ToolHost};
+use synap_tools::{DraftArgs, GetArgs, PluginArgs, QueryArgs, ToolHost};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::meta::{self, Access, PhaseMeta, TaskMeta};
@@ -317,7 +317,7 @@ pub async fn run(args: BatchArgs) -> anyhow::Result<()> {
     for (meta, _) in &scenarios {
         for phase in &meta.phases {
             if let Some(quiz) = &phase.quiz {
-                if quiz != recall::QUIZ_ID {
+                if recall::quiz(quiz).is_none() {
                     return Err(anyhow!(
                         "scenario `{}` phase `{}` uses unknown quiz id `{}`",
                         meta.id,
@@ -667,7 +667,14 @@ async fn run_read_phase(
     prompt: String,
     timeout: Duration,
 ) -> (PhaseInfo, Vec<ErrorSegment>) {
-    let submission = match recall::Submission::start().await {
+    let Some(quiz) = phase.quiz.as_deref().and_then(recall::quiz) else {
+        let message = match &phase.quiz {
+            Some(id) => format!("unknown quiz id `{id}`"),
+            None => "read phase has no quiz id".to_owned(),
+        };
+        return (PhaseInfo::setup_failed(phase, message), Vec::new());
+    };
+    let submission = match recall::Submission::start(quiz).await {
         Ok(submission) => submission,
         Err(error) => {
             return (
@@ -693,13 +700,11 @@ async fn run_read_phase(
     let mut info = PhaseInfo::from_run(phase, &run, elapsed);
     // Grade the phase's own submission, even when the session later failed:
     // the first valid submission is authoritative and must not be erased by a
-    // model error or timeout. A read phase without a quiz is not graded.
-    if let Some(quiz) = &phase.quiz {
-        info.score = Some(QuizScore {
-            quiz: quiz.clone(),
-            score: submission.grade(),
-        });
-    }
+    // model error or timeout.
+    info.score = Some(QuizScore {
+        quiz: quiz.id().to_owned(),
+        score: submission.grade(),
+    });
     (info, segments)
 }
 
@@ -749,10 +754,10 @@ async fn run_control_session(
     prompt: String,
     timeout: Duration,
 ) -> Result<QuizScore, String> {
-    let Some(quiz) = phase.quiz.clone() else {
+    let Some(quiz) = phase.quiz.as_deref().and_then(recall::quiz) else {
         return Err("control phase has no quiz".to_owned());
     };
-    let submission = recall::Submission::start()
+    let submission = recall::Submission::start(quiz)
         .await
         .map_err(|error| format!("start submission server: {error}"))?;
     let inner: Arc<dyn ToolHost> = host;
@@ -774,7 +779,7 @@ async fn run_control_session(
     )
     .await;
     Ok(QuizScore {
-        quiz,
+        quiz: quiz.id().to_owned(),
         score: submission.grade(),
     })
 }
@@ -1011,58 +1016,86 @@ async fn install_mem(host: &Arc<HttpToolHost>, source: &str) -> Result<(), Strin
 /// Read `mem/by_kind` for `friction` and `log`, fetching full bodies with `get`.
 async fn collect_notes(host: &dyn ToolHost, attempt: &Attempt) -> Vec<CollectedNote> {
     let mut notes = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // An agent that works in a draft keeps its friction notes there; read main
+    // first, then every open draft, and dedupe by entity id.
+    let mut scopes: Vec<Option<String>> = vec![None];
+    if let Ok(list) = host
+        .draft(DraftArgs {
+            action: "list".to_owned(),
+            id: None,
+            n: None,
+            rebase: true,
+            limit: None,
+        })
+        .await
+    {
+        if let Some(drafts) = list.get("drafts").and_then(serde_json::Value::as_array) {
+            scopes.extend(
+                drafts
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|id| Some(id.to_owned())),
+            );
+        }
+    }
     for kind in ["friction", "log"] {
-        let rows = match host
-            .query(QueryArgs {
-                projection: "mem/by_kind".to_owned(),
-                limit: Some(1000),
-                key: Some(serde_json::json!([kind])),
-                draft: None,
-            })
-            .await
-        {
-            Ok(rows) => rows_of(rows),
-            Err(_) => continue,
-        };
-        for row in rows {
-            let Some(id) = row_id(&row) else {
-                continue;
-            };
-            let title = row
-                .get("title")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let tags = row
-                .get("tags")
-                .and_then(serde_json::Value::as_array)
-                .map(|tags| {
-                    tags.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let excerpt = row
-                .get("excerpt")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let text = match host
-                .get(GetArgs {
-                    entity: id.to_owned(),
-                    draft: None,
+        for scope in &scopes {
+            let rows = match host
+                .query(QueryArgs {
+                    projection: "mem/by_kind".to_owned(),
+                    limit: Some(1000),
+                    key: Some(serde_json::json!([kind])),
+                    draft: scope.clone(),
                 })
                 .await
             {
-                Ok(entity) => note_text(&entity).unwrap_or(excerpt),
-                Err(_) => excerpt,
+                Ok(rows) => rows_of(rows),
+                Err(_) => continue,
             };
-            notes.push(CollectedNote {
-                dir: attempt.name.clone(),
-                kind: kind.to_owned(),
-                entry: NoteEntry { title, tags, text },
-            });
+            for row in rows {
+                let Some(id) = row_id(&row) else {
+                    continue;
+                };
+                if !seen.insert(format!("{kind}:{id}")) {
+                    continue;
+                }
+                let title = row
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let tags = row
+                    .get("tags")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|tags| {
+                        tags.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let excerpt = row
+                    .get("excerpt")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let text = match host
+                    .get(GetArgs {
+                        entity: id.to_owned(),
+                        draft: scope.clone(),
+                    })
+                    .await
+                {
+                    Ok(entity) => note_text(&entity).unwrap_or(excerpt),
+                    Err(_) => excerpt,
+                };
+                notes.push(CollectedNote {
+                    dir: attempt.name.clone(),
+                    kind: kind.to_owned(),
+                    entry: NoteEntry { title, tags, text },
+                });
+            }
         }
     }
     notes
@@ -1081,8 +1114,11 @@ fn rows_of(value: serde_json::Value) -> Vec<serde_json::Value> {
 fn row_id(row: &serde_json::Value) -> Option<String> {
     match row.get("id") {
         Some(serde_json::Value::String(id)) => Some(id.clone()),
+        // The node wraps a reference as `{"$ref": "<id>"}`; older shapes used
+        // `{"ref": ...}`. Accept both, or every row is silently dropped.
         Some(serde_json::Value::Object(map)) => map
-            .get("ref")
+            .get("$ref")
+            .or_else(|| map.get("ref"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
         _ => None,
@@ -1339,11 +1375,13 @@ mod tests {
     }
 
     #[test]
-    fn row_id_accepts_both_shapes() {
+    fn row_id_accepts_every_reference_shape() {
         let plain = serde_json::json!({"id": "abc", "title": "t"});
         assert_eq!(row_id(&plain).as_deref(), Some("abc"));
-        let reference = serde_json::json!({"id": {"ref": "abc"}, "title": "t"});
+        let reference = serde_json::json!({"id": {"$ref": "abc"}, "title": "t"});
         assert_eq!(row_id(&reference).as_deref(), Some("abc"));
+        let legacy = serde_json::json!({"id": {"ref": "abc"}, "title": "t"});
+        assert_eq!(row_id(&legacy).as_deref(), Some("abc"));
         let missing = serde_json::json!({"title": "t"});
         assert_eq!(row_id(&missing), None);
     }
@@ -1418,8 +1456,14 @@ mod tests {
 
     #[test]
     fn port_allocation_pairs_up_from_base() {
-        let ports = allocate_ports(18800, 3).expect("free high ports");
-        assert_eq!(ports, vec![(18800, 18801), (18802, 18803), (18804, 18805)]);
+        // Derive the base from an OS-assigned port so the test does not depend
+        // on 18800 being free while a real batch is running.
+        let base = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral port");
+            listener.local_addr().expect("addr").port()
+        };
+        let ports = allocate_ports(base, 2).expect("free high ports");
+        assert_eq!(ports, vec![(base, base + 1), (base + 2, base + 3)]);
     }
 
     #[test]

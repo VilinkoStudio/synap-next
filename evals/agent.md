@@ -15,7 +15,7 @@
 
 ## 怎么记
 
-一条摩擦一个实体，库里已经装好了 `mem/note`，用 `construct` 工具记（schema `mem/note@1`）：
+一条摩擦一个实体，库里已经装好了 `mem/note`，用 `construct` 工具记（schema `mem/note@1`）。**摩擦笔记写到 main（不传 `draft`）**：草稿会被丢弃，写进去的笔记会跟着消失：
 
 ```json
 {

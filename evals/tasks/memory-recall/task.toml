@@ -4,6 +4,8 @@ tags = ["recall"]
 runs = 3
 timeout_s = 600
 holdout = false
+max_turns = 60
+max_tool_calls = 120
 
 [[phases]]
 name = "store"
