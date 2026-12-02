@@ -1,0 +1,19 @@
+id = "plugin-build"
+tags = ["recall", "plugin", "projection"]
+runs = 3
+timeout_s = 900
+holdout = false
+max_turns = 40
+max_tool_calls = 120
+
+[[phases]]
+name = "build"
+prompt = "task.md"
+access = "write"
+
+[[phases]]
+name = "recall"
+prompt = "questions.md"
+access = "read"
+quiz = "plugin-build"
+control = true

@@ -93,7 +93,6 @@ cargo run -p synap-eval -- batch --task memory-recall --runs 1 \
   traces.jsonl     所有轨迹合并成一条平面流，每行 `{run, phase, event}`
 ```
 
-`report.md` 怎么看：头部是 commit、模型、运行数与耗时；"各场景"表每场景一行（无检查器的通过列写"—"）；"异常"列出崩溃、重开失败、导出失败、有 issue、起节点失败的运行（含 `node.log` 尾）；"摩擦"按场景分组列出标题、标签与正文；"重复报错"列出同一工具连续失败的段与第一条报错。
 不保留每次尝试的目录：库和节点日志只存在于运行期间，跑完即删。
 
 `report.md` 的摩擦来自每次尝试的主库：读 `mem/by_kind` 取 `friction` 与 `log`，再用 `get` 取正文，按场景分组列出标题、标签与正文。异常段列出起节点失败、超时、崩溃等不完整尝试。

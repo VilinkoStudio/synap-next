@@ -326,7 +326,10 @@ mod tests {
 
     #[tokio::test]
     async fn recall_host_exposes_only_reads_and_refuses_drafts() {
-        let submission = Submission::start().await.expect("submission");
+        let submission =
+            Submission::start(crate::recall::quiz("memory-recall").expect("registered"))
+                .await
+                .expect("submission");
         let inner = Arc::new(MockHost::default());
         let host = RecallHost::new(inner.clone(), submission.client());
         let exposed: Vec<_> = host.tools().into_iter().map(|spec| spec.name).collect();

@@ -1,0 +1,19 @@
+id = "decision-recall"
+tags = ["recall", "decision"]
+runs = 3
+timeout_s = 600
+holdout = false
+max_turns = 70
+max_tool_calls = 140
+
+[[phases]]
+name = "store"
+prompt = "task.md"
+access = "write"
+
+[[phases]]
+name = "recall"
+prompt = "questions.md"
+access = "read"
+quiz = "decision-recall"
+control = true
