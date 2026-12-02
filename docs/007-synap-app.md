@@ -105,7 +105,7 @@ abstract class View {
 
 * **数据来源：** 视图通过 `host` 拿到基于公共投影的 `RangeStore`，只能看到 Trait 值，看不到 Schema 私有字段。视图可以声明自己需要的投影管道，也可以复用标准库已有的投影（如 `std/tree_children`）。
 * **写回：** 一律 `host.call(entityId, 'std/Checkable@1', 'set_done', {done: true})`，或 `host.construct(schemaId, args)`。
-* **通用 Trait 视图（`GenericTraitView`）** 就是 bound 最宽松、五种形态都支持的那个视图，不是特殊机制。标准 Trait 的写方法是公开的，所以它在任何设备上都提供基础编辑。
+* **通用 Trait 视图（`GenericTraitView`）** 就是 bound 最宽松、五种形态都支持的那个视图，不是特殊机制。基础编辑走实体实际可用的 Trait 写方法；具体的渲染、表单和降级规则见 [011 默认视图](011-default-view.md)。
 
 ### 3. 组合：`host.embed`
 
