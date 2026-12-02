@@ -141,6 +141,7 @@ Synap 是 [旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重
 | [008](docs/008-synap-node.md) | 个人节点 |
 | [009](docs/009-evaluation.md) | 用 AI 评测与迭代 |
 | [010](docs/010-plugin-quickstart.md) | 插件语法快速入门 |
+| [011](docs/011-default-view.md) | 没有 UI 插件时的默认视图：组织与渲染规则 |
 
 ## 参与
 
