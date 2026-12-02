@@ -70,7 +70,8 @@ trait "std/Checkable@1" {
 ## 3. Impl：显式声明，名义匹配
 
 ```lua
-impl "std/Checkable@1" for "vilinko.todo/item" {
+impl "std/Checkable@1" {
+  schema   = "vilinko.todo/item",
   extract  = function(s) return { done = s.status == "done" } end,
   set_done = function(s, a) s.status = a.done and "done" or "open"; return s end,
 }
@@ -208,9 +209,10 @@ schema "me.course/grade@2" {
   fields  = { score = "float", credits = "float", term = "text" },
   upgrade = function(r) r.term = "unknown"; return r end,
 }
-impl("me.course/Graded@1", "me.course/grade@2", {
+impl "me.course/Graded@1" {
+  schema = "me.course/grade@2",
   extract = function(r) return { score = r.score } end,
-})
+}
 ```
 
 版本因此分成两种：
@@ -417,15 +419,15 @@ schema "mem/note" {
 
 ```lua
 projection "todo/open_by_due" {
-  from("std/Checkable@1")
-    :filter(function(t) return not t.Checkable.done end)
-    :map(function(t) return { t.Temporal and t.Temporal.due or MAX, t.Titled.title },
-                            { title = t.Titled.title } end)
-    :index()
+  from   = "std/Checkable@1",
+  filter = function(t) return not t.Checkable.done end,
+  map    = function(t) return { t.Temporal and t.Temporal.due or MAX, t.Titled.title },
+                              { title = t.Titled.title } end,
+  index  = true,
 }
 ```
 
-写起来就是 Rust 的 iterator adapter 或 LINQ，但 runtime **不是在整个集合上跑它，而是在 Delta 上跑它**：一条待办变了，只有这一条的新旧值流过 `filter` 和 `map`，得出 `-1/+1`。
+写起来就是一张声明式的表，逐条记录经过 `filter` 与 `map`；runtime **不是在整个集合上跑它，而是在 Delta 上跑它**：一条待办变了，只有这一条的新旧值流过这两级，得出 `-1/+1`。
 
 这一切只依赖一条约束：
 
