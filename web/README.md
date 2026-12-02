@@ -16,7 +16,7 @@ Synap 的 Web 薄客户端，与 `app/`（Flutter 原生：桌面与手机，经
 
 | 页签 | 接口 | 用途 |
 | --- | --- | --- |
-| 浏览 | `WS /v1/watch` + `POST /v1/read` | 投影窗口：分页/双向续扫/固定 span；行上有勾选时写回 `std/Checkable@1 set_done`；「新建」按 schema `construct` |
+| 浏览 | `WS /v1/watch` + `POST /v1/read` + `GET /v1/entities/{id}` | 投影窗口（分页/续扫/固定 span，见下）；行只展示覆盖值，有类型化 `id` 才进详情；详情按实体实际返回的 Trait 值组织（标题/正文/状态/关系），不猜字段名；「新建」按所选 Schema 的 `construct.args` 生成表单，无签名时明确提示不可建；编辑只走宿主认识的标准动作（完成/标题/正文/标签） |
 | 查询 | `POST /v1/read` | 裸 JSON 查询组，看 `snapshot`/`definition`/`next`、耗时与错误码 |
 | 订阅 | `WS /v1/watch` | 手工订阅，按到达顺序记录首帧与后续帧的完整 JSON |
 | 目录 | `GET /v1/catalog` 与按需详情 | 投影 / Schema / Trait / 插件一览，点开看完整定义 |

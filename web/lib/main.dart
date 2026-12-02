@@ -1,8 +1,9 @@
-import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
 import 'backend.dart';
+import 'create_form.dart';
+import 'fallback_view.dart';
 import 'lab_pages.dart';
 import 'window_controller.dart';
 
@@ -134,110 +135,15 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
     }
   }
 
-  void _snack(String text, {bool error = false}) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text(text),
-      backgroundColor: error ? Colors.red.shade700 : null,
-    ));
-  }
-
-  String? _entityId(dynamic value) {
-    if (value is! Map) return null;
-    final id = value['id'];
-    if (id is String) return id;
-    if (id is Map && id[r'$ref'] is String) return id[r'$ref'] as String;
-    return null;
-  }
-
-  Future<void> _setDone(String id, bool done) async {
-    try {
-      await _backend.callEntity(
-          id, 'std/Checkable@1', 'set_done', {'done': done});
-      _snack('已提交 set_done($done)，等 watch 推送');
-    } catch (e) {
-      _snack('写入失败：$e', error: true);
-    }
-  }
-
   Future<void> _openCreateDialog() async {
-    final schemas = <String>[
-      for (final s in (_catalog?['schemas'] as List? ?? const []))
-        if (s is Map && s['id'] is String) s['id'] as String,
-    ];
-    if (schemas.isEmpty) {
-      _snack('目录里没有可用的 schema', error: true);
-      return;
+    final id = await openCreateForm(context, _backend, _catalog);
+    // 新实体未必在当前投影里：成功就直接打开详情不依赖列表出现它。
+    if (id != null && mounted) {
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+            builder: (_) => EntityPage(backend: _backend, id: id)),
+      );
     }
-    var schema = schemas.firstWhere(
-      (s) => s.startsWith('lab/'),
-      orElse: () => schemas.first,
-    );
-    final args = TextEditingController(text: '{"title": "新的实验条目"}');
-    String? error;
-    final created = await showDialog<String>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) => AlertDialog(
-          title: const Text('新建实体'),
-          content: SizedBox(
-            width: 560,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                DropdownButtonFormField<String>(
-                  initialValue: schema,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                      labelText: 'schema', border: OutlineInputBorder()),
-                  items: [
-                    for (final s in schemas)
-                      DropdownMenuItem(value: s, child: Text(s)),
-                  ],
-                  onChanged: (v) {
-                    if (v != null) setLocal(() => schema = v);
-                  },
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: args,
-                  maxLines: 6,
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-                  decoration: const InputDecoration(
-                      labelText: 'args（JSON）',
-                      border: OutlineInputBorder()),
-                ),
-                if (error != null) ...[
-                  const SizedBox(height: 8),
-                  Text(error!, style: const TextStyle(color: Colors.red)),
-                ],
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-            FilledButton(
-              onPressed: () async {
-                try {
-                  final parsed = jsonDecode(args.text);
-                  if (parsed is! Map) throw const FormatException('args 必须是 JSON 对象');
-                  final id = await _backend.createEntity(
-                      schema, parsed.cast<String, dynamic>());
-                  if (ctx.mounted) Navigator.pop(ctx, id);
-                } catch (e) {
-                  setLocal(() => error = '$e');
-                }
-              },
-              child: const Text('创建'),
-            ),
-          ],
-        ),
-      ),
-    );
-    args.dispose();
-    if (created != null) _snack('已创建 $created');
   }
 
   @override
@@ -417,48 +323,7 @@ class _HomePageState extends State<HomePage> with SingleTickerProviderStateMixin
   }
 
   Widget _rowTile(WindowRow row) {
-    final value = row.value;
-    if (value is Map) {
-      final id = _entityId(value);
-      final title = value['title'] ?? value['name'] ?? value['excerpt'] ?? row.key;
-      final parts = <String>[
-        if (value['kind'] != null) '${value['kind']}',
-        if (value['subject'] != null) '${value['subject']}',
-        if (value['excerpt'] != null && value['title'] != null)
-          '${value['excerpt']}',
-      ];
-      final done = value['done'];
-      return ListTile(
-        key: ValueKey<String>(row.key),
-        dense: true,
-        leading: id != null && done is bool
-            ? Checkbox(
-                value: done,
-                onChanged: (next) => _setDone(id, next ?? false),
-              )
-            : null,
-        title: Text('$title', maxLines: 1, overflow: TextOverflow.ellipsis),
-        subtitle: parts.isEmpty
-            ? null
-            : Text(parts.join(' · '),
-                maxLines: 1, overflow: TextOverflow.ellipsis),
-        trailing: Tooltip(
-          message: row.key,
-          child: Text(
-            row.key.length <= 12
-                ? row.key
-                : '…${row.key.substring(row.key.length - 8)}',
-            style: const TextStyle(
-                fontFamily: 'monospace', fontSize: 11, color: Colors.grey),
-          ),
-        ),
-      );
-    }
-    return ListTile(
-      key: ValueKey<String>(row.key),
-      dense: true,
-      title: SelectableText('$value',
-          style: const TextStyle(fontFamily: 'monospace', fontSize: 12)),
-    );
+    return FallbackRowTile(
+        backend: _backend, rowKey: row.key, value: row.value);
   }
 }
