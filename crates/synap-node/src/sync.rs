@@ -701,7 +701,7 @@ mod live_tests {
         let library = session.library.clone();
         tokio::task::spawn_blocking(move || {
             library
-                .plugin(synap_runtime::AUTHORING_GUIDE, true)
+                .plugin(synap_runtime::AUTHORING_GUIDE, true, None)
                 .expect("install guide");
             library
                 .create_entity(

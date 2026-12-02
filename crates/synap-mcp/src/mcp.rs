@@ -66,9 +66,10 @@ impl NodeMcp {
     #[tool(description = descriptions::DESCRIBE)]
     async fn describe(
         &self,
-        Parameters(DescribeArgs { draft: _ }): Parameters<DescribeArgs>,
+        Parameters(DescribeArgs { draft }): Parameters<DescribeArgs>,
     ) -> Result<String, String> {
-        self.with_library(|library| library.describe()).await
+        self.with_library(move |library| library.describe_in(draft.as_deref()))
+            .await
     }
 
     #[tool(description = descriptions::GET)]
@@ -133,10 +134,10 @@ impl NodeMcp {
         Parameters(PluginArgs {
             source,
             install,
-            draft: _,
+            draft,
         }): Parameters<PluginArgs>,
     ) -> Result<String, String> {
-        self.with_library(move |library| library.plugin(&source, install))
+        self.with_library(move |library| library.plugin(&source, install, draft.as_deref()))
             .await
     }
 

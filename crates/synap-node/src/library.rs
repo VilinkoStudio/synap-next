@@ -93,6 +93,7 @@ enum Job {
     Plugin {
         source: String,
         install: bool,
+        draft: Option<String>,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
     SyncRoot(mpsc::Sender<Result<Option<NodeHash>, LibraryError>>),
@@ -317,14 +318,25 @@ fn engine_thread(
             Job::Plugin {
                 source,
                 install,
+                draft,
                 reply,
             } => {
-                let _ = reply.send(
-                    engine
-                        .plugin_via_draft(source.as_bytes(), install)
-                        .map_err(engine_error),
-                );
-                if install {
+                let result = match (draft.as_deref(), install) {
+                    // Installing into the caller's draft changes only that draft.
+                    (Some(id), true) => {
+                        engine
+                            .stage_plugin(id, source.as_bytes())
+                            .map(|mut report| {
+                                if let Some(map) = report.as_object_mut() {
+                                    map.insert("draft".to_owned(), serde_json::json!(id));
+                                }
+                                report
+                            })
+                    }
+                    _ => engine.plugin_via_draft(source.as_bytes(), install),
+                };
+                let _ = reply.send(result.map_err(engine_error));
+                if install && draft.is_none() {
                     broadcast_main(&engine, &watch_tx);
                 }
             }
@@ -730,12 +742,18 @@ impl Library for EngineLibrary {
         self.ask(Job::Get { entity, draft: None, reply }, rx)
     }
 
-    fn plugin(&self, source: &str, install: bool) -> Result<serde_json::Value, LibraryError> {
+    fn plugin(
+        &self,
+        source: &str,
+        install: bool,
+        draft: Option<&str>,
+    ) -> Result<serde_json::Value, LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(
             Job::Plugin {
                 source: source.to_owned(),
                 install,
+                draft: draft.map(str::to_owned),
                 reply,
             },
             rx,
@@ -1051,13 +1069,13 @@ mod tests {
         let library = session.library;
         let guide = synap_runtime::AUTHORING_GUIDE;
 
-        let checked = library.plugin(guide, false).expect("check");
+        let checked = library.plugin(guide, false, None).expect("check");
         assert!(checked["steps"].as_array().unwrap().iter().any(|step| step["tool"] == "plugin" && step["ok"] == true), "{checked}");
         assert!(library
             .create_entity("me.course/grade@1", serde_json::json!({}))
             .is_err());
 
-        let installed = library.plugin(guide, true).expect("install");
+        let installed = library.plugin(guide, true, None).expect("install");
         assert!(installed["steps"].as_array().unwrap().iter().any(|step| step["ok"] == true), "{installed}");
         let id = library
             .create_entity(
@@ -1081,7 +1099,7 @@ mod tests {
 
         // 同 id 再装一次覆盖同一个文件。
         let edited = guide.replace("note = \"text?\"", "note = \"text?\", room = \"text?\"");
-        library.plugin(&edited, true).expect("additive install");
+        library.plugin(&edited, true, None).expect("additive install");
         drop(library);
 
         let session = open_session(&dir.0, "test").expect("reopen");
@@ -1098,12 +1116,66 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_installed_into_a_draft_stays_out_of_main_until_applied() {
+        let dir = temp_dir();
+        let session = open_session(&dir.0, "test").expect("open");
+        let library = session.library;
+        let opened = library.draft("open", None, None, true, 20).expect("open draft");
+        let id = opened["id"].as_str().unwrap().to_owned();
+
+        let report = library
+            .plugin(synap_runtime::AUTHORING_GUIDE, true, Some(&id))
+            .expect("stage into draft");
+        assert_eq!(report["draft"], serde_json::json!(id));
+
+        let in_draft = library.describe_in(Some(&id)).expect("describe draft");
+        assert!(
+            in_draft["schemas"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|schema| schema["id"] == "me.course/grade@1"),
+            "draft sees its own schema"
+        );
+        let main = library.describe().expect("describe main");
+        assert!(
+            !main["schemas"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|schema| schema["id"] == "me.course/grade@1"),
+            "main must be untouched before apply"
+        );
+
+        library
+            .create_in(
+                "me.course/grade@1",
+                serde_json::json!({ "title": "algebra", "score": 42, "credits": 3 }),
+                Some(&id),
+            )
+            .expect("create against the draft-only schema");
+
+        library
+            .draft("apply", Some(&id), None, true, 20)
+            .expect("apply");
+        let main = library.describe().expect("describe main after apply");
+        assert!(
+            main["schemas"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|schema| schema["id"] == "me.course/grade@1"),
+            "apply moves the definition to main"
+        );
+    }
+
+    #[test]
     fn a_draft_construct_is_queried_then_applied() {
         let dir = temp_dir();
         let session = open_session(&dir.0, "test").expect("open");
         let library = session.library;
         library
-            .plugin(synap_runtime::AUTHORING_GUIDE, true)
+            .plugin(synap_runtime::AUTHORING_GUIDE, true, None)
             .expect("install");
         let opened = library.draft("open", None, None, true, 20).expect("open draft");
         let id = opened["id"].as_str().unwrap().to_owned();

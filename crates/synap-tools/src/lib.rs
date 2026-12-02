@@ -228,6 +228,16 @@ pub trait ToolHost: Send + Sync {
     async fn status(&self) -> Result<Value, ToolError>;
     /// The vault's definitions and counts.
     async fn describe(&self) -> Result<Value, ToolError>;
+    /// The same summary, read from `draft`'s root. `None` is main.
+    ///
+    /// Hosts that cannot see drafts keep the default: main works, a draft is
+    /// a tool error rather than a silent fallback to main.
+    async fn describe_in(&self, draft: Option<&str>) -> Result<Value, ToolError> {
+        match draft {
+            None => self.describe().await,
+            Some(_) => Err(ToolError::new("this host cannot describe a draft")),
+        }
+    }
     /// Rows of a projection.
     async fn query(&self, args: QueryArgs) -> Result<Value, ToolError>;
     /// One entity.
@@ -276,8 +286,12 @@ pub trait ToolHost: Send + Sync {
                 self.status().await
             }
             names::DESCRIBE => {
-                no_args(&args, name)?;
-                self.describe().await
+                let parsed: DescribeArgs = if args.is_null() {
+                    DescribeArgs { draft: None }
+                } else {
+                    parse(args, name)?
+                };
+                self.describe_in(parsed.draft.as_deref()).await
             }
             names::QUERY => self.query(parse(args, name)?).await,
             names::GET => self.get(parse(args, name)?).await,
