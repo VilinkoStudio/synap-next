@@ -293,11 +293,7 @@ pub trait ToolHost: Send + Sync {
                 };
                 self.describe_in(parsed.draft.as_deref()).await
             }
-            names::QUERY => {
-                let mut parsed: QueryArgs = parse(args, name)?;
-                parsed.key = decode_key_prefix(parsed.key);
-                self.query(parsed).await
-            }
+            names::QUERY => self.query(parse(args, name)?).await,
             names::GET => self.get(parse(args, name)?).await,
             names::CONSTRUCT => self.construct(parse(args, name)?).await,
             names::CALL => self.call(parse(args, name)?).await,
@@ -313,33 +309,9 @@ pub fn value_preview(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| json!({"error": "unserializable"}).to_string())
 }
 
-/// Models sometimes send `key` as JSON text (`"[\"fact\"]"`) instead of an
-/// array. A string that decodes to an array is unambiguous, so accept it
-/// rather than failing with "prefix must be an array of scalars".
-fn decode_key_prefix(key: Option<Value>) -> Option<Value> {
-    match key {
-        Some(Value::String(raw)) => match serde_json::from_str::<Value>(&raw) {
-            Ok(inner @ Value::Array(_)) => Some(inner),
-            _ => Some(Value::String(raw)),
-        },
-        other => other,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn json_text_key_prefixes_are_decoded() {
-        let decoded = decode_key_prefix(Some(json!("[\"fact\"]"))).expect("key");
-        assert_eq!(decoded, json!(["fact"]));
-        let passthrough = decode_key_prefix(Some(json!("friction"))).expect("key");
-        assert_eq!(passthrough, json!("friction"));
-        let array = decode_key_prefix(Some(json!(["fact", 1]))).expect("key");
-        assert_eq!(array, json!(["fact", 1]));
-        assert!(decode_key_prefix(None).is_none());
-    }
 
     #[test]
     fn catalog_names_are_unique_and_complete() {
