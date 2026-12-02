@@ -26,6 +26,7 @@ schema "mem/note" {
     kind    = "text?",
     subject = "text?",
     tags    = "[text]?",
+    source  = "text?",
   },
   construct = function(args, ctx)
     local kind = args.kind or "fact"
@@ -35,6 +36,7 @@ schema "mem/note" {
       kind    = kind,
       at_ms   = ctx.now.physical_ms,
       subject = args.subject,
+      source  = args.source,
     }
     if args.tags ~= nil then
       record.tags = args.tags
@@ -46,7 +48,7 @@ schema "mem/note" {
     end
     return record
   end,
-  doc = "一条记忆：类别 + 主题 + 标题 + 正文 + 可选标签与勾选。kind 建议取 fact/decision/pref/log/friction/todo/idea；只有 todo 与 friction 会带勾选，因而只有它们出现在 mem/open，其它类别照样进 mem/recent、mem/by_kind、mem/by_subject。",
+  doc = "一条记忆：类别 + 主题 + 标题 + 正文 + 可选标签与勾选。kind 建议取 fact/decision/pref/log/friction/todo/idea；只有 todo 与 friction 会带勾选，因而只有它们出现在 mem/open，其它类别照样进 mem/recent、mem/by_kind、mem/by_subject。source 可选，记这条来自哪（对话、文件、链接）。",
 }
 
 impl("mem/Recall@1", "mem/note@1", {
