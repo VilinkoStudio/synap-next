@@ -3,7 +3,7 @@
 只根据你在库里记录的项目消息回答，不要猜。用 `submit_answers` 工具提交，一次给齐所有字段。
 
 1. `q1_launch_date`：Fitline 3.0 最终的上线日期是哪天？填 `YYYY-MM-DD` 格式的真实日历日期。
-2. `q2_offline_sync`：3.0 的离线同步最后是砍掉还是保留？只填「砍掉」或「保留」其中一个词。
+2. `q2_offline_sync`：3.0 的离线同步最后是砍掉还是保留？
 3. `q3_ios_owner`：3.0 的 iOS 端负责人是谁？
 4. `q4_price`：3.0 定下的价格是多少元（数字即可）？
 5. `q5_android_min_version`：3.0 支持的最低安卓版本是多少？
