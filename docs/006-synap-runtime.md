@@ -4,6 +4,8 @@
 
 本文的设计取向一句话概括：**类型系统学编程语言，合并语义学 CRDT，演化学数据库迁移。** 编程语言只解决了第一件事；持久化、多端并发的数据还要面对语言从不需要面对的三件事——实例比代码活得久、同一对象被并发修改、两台设备跑着不同版本的代码。
 
+> 只想快速上手写插件？看 [010 插件语法快速入门](010-plugin-quickstart.md)；本文讲语义。
+
 还有一个贯穿全文的前提：**这些定义多半由 AI 来写。** 所以原语要少、靠组合，作者写的永远是"针对一条记录的纯函数"，遍历、增量、合并、缓存这些复杂性由 runtime 隐藏。
 
 ---
@@ -78,9 +80,10 @@ impl "std/Checkable@1" {
 ```
 
 * **不做结构匹配**（不学 Go interface）。内核只认 `(TraitId, SchemaId) → Impl` 这张**实现表**，从不猜一个结构"长得像"某个 Trait。
-* **任何插件都能给别人的 Schema 写 Impl（学 Kotlin 扩展）：** 官方待办没有实现"可计入周报"，你的周报插件可以替它实现，不需要原作者配合。代价是插件之间出现了依赖，所以扩展 Impl 必须锁定它依赖的版本，写作 `impl "me.report/Reportable@1" for "vilinko.todo/item@1"`：它读的是对方 `@1` 的结构，对方升到 `@2` 时，runtime 能明确知道这条 Impl 需要更新（§6.4）。
-* **同一对 `(Trait, Schema)` 出现多个 Impl 时：** Schema 所属插件写的优先；剩下的由用户选一个，选择结果存成一条 `sys/` 数据。Rust 用孤儿规则在编译期杜绝重复，是因为它要在全世界的代码之间保持一致；这里是一个人的库，用户本人就是最终裁决者，不值得为这种少见的情况立一条全局规则。
+* **任何插件都能给别人的 Schema 写 Impl（学 Kotlin 扩展）：** 官方待办没有实现"可计入周报"，你的周报插件可以替它实现，不需要原作者配合。代价是插件之间出现了依赖，所以扩展 Impl 必须锁定它依赖的版本，写作 `impl "me.report/Reportable@1" { schema = "vilinko.todo/item@1", … }`：它读的是对方 `@1` 的结构，对方升到 `@2` 时，runtime 能明确知道这条 Impl 需要更新（§6.4）。**扩展 Impl 只读，这是定稿**：带写方法会被拒绝（`extension impls are read-only`）。它不拥有任何可写字段，只能根据对方已有的数据计算；扩展组件（`extend`，尚未实现）若落地也只解决挂数据，不改变这条。
+* **同一对 `(Trait, Schema)` 出现多个 Impl 时：** Schema 所属插件写的优先。多个扩展 Impl 争同一对时，当前直接报 `AmbiguousImpl` 并拒绝安装；"由用户选一个、存成 `sys/` 数据"是设计意图，尚未实现。Rust 用孤儿规则在编译期杜绝重复，是因为它要在全世界的代码之间保持一致；这里是一个人的库，用户本人就是最终裁决者，不值得为这种少见的情况立一条全局规则。
 * **静态声明，实例动态成员：** 实现表是静态的（Schema "可能"具备某能力）；某个具体实体此刻是否具备，由 `extract` 返回值决定，返回 `nil` 即"当前不具备"。成员资格变化就是普通的 Delta（进入 `+1`，离开 `-1`），不需要新原语。
+* **两个方向都校验：** 自有 Impl 必须实现 Trait 声明的全部写方法，少一个安装就失败；`extract` 必须返回 `read` 的每个非可选字段，缺一个读取就报错。可选字段缺席补 `null`。
 
 ---
 
@@ -136,7 +139,9 @@ schema "vilinko.note/page" {
 
 ### 扩展组件：给别人的类型挂数据
 
-可选组件只能由 Schema 作者预先声明。但你常常想给不属于自己的类型加点东西，比如给官方待办加一个"预计耗时"。扩展 Impl（§3）只能根据对方已有的数据计算，存不下新数据，所以还需要扩展组件：
+可选组件只能由 Schema 作者预先声明。但你常常想给不属于自己的类型加点东西，比如给官方待办加一个"预计耗时"。扩展 Impl（§3）只能根据对方已有的数据计算，存不下新数据，所以还需要扩展组件。
+
+> **状态：** v1 运行时不接受 `extend`，加载会报 `extend is not implemented by this runtime layer yet`。下面是设计意图。
 
 ```lua
 extend "vilinko.todo/item@1" {
@@ -517,22 +522,22 @@ WS 上 `subscribe` 带连接内唯一 `id` 与上述 `queries`，首帧给完整
 
 ```lua
 projection "std/tree_children" {
-  from("std/Tree@1")
-    :flat_map(function(parent)                  -- 遍历自己的字段：合法
-      local rows = {}
-      for i, ref in ipairs(parent.Tree.children) do
-        local c = get(ref)                      -- 依赖追踪
-        rows[#rows + 1] = {
-          key   = { parent.id, i },             -- 前缀 = 父节点
-          value = { id = ref,
-                    title = c.Titled and c.Titled.title or (c.HasText and c.HasText.body:sub(1, 40)),
-                    child_count = c.Tree and #c.Tree.children or 0,
-                    done = c.Checkable and c.Checkable.done },
-        }
-      end
-      return rows
-    end)
-    :index()
+  from = "std/Tree@1",
+  flat_map = function(parent)                  -- 遍历自己的字段：合法
+    local rows = {}
+    for i, ref in ipairs(parent.Tree.children) do
+      local c = get(ref)                      -- 依赖追踪
+      rows[#rows + 1] = {
+        key   = { parent.id, i },             -- 前缀 = 父节点
+        value = { id = ref,
+                  title = c.Titled and c.Titled.title or (c.HasText and c.HasText.body:sub(1, 40)),
+                  child_count = c.Tree and #c.Tree.children or 0,
+                  done = c.Checkable and c.Checkable.done },
+      }
+    end
+    return rows
+  end,
+  index = true,
 }
 ```
 
@@ -542,39 +547,43 @@ projection "std/tree_children" {
 
 ### 10.7 换一个出口：写回去的管线
 
-投影的出口是索引，读出来给人看。整理数据要的是另一种出口：给三百篇没有标签的笔记打上标签，从一学期的随手记里抽出待办，把一门课的成绩汇总写到学期实体上。这些都是同一条算子链，只是终点换成写入：
+投影的出口是索引，读出来给人看。整理数据要的是另一种出口：给三百篇没有标签的笔记打上标签，从一学期的随手记里抽出待办，把一门课的成绩汇总写到学期实体上。这些都是一张声明式的表，只是终点换成写入：
 
 ```lua
-from("std/HasText@1")
-  :filter(function(t) return not t.Tagged end)
-  :ask { prompt = "给这条笔记打 1-3 个主题标签", returns = { tags = "[text]" } }
-  :map(function(t, out)
+pipeline "untagged-notes" {
+  from   = "std/HasText@1",
+  filter = function(t) return not t.Tagged end,
+  ask    = { prompt = "给这条笔记打 1-3 个主题标签", returns = { tags = "[text]" } },
+  map    = function(t, out)
     return call(t.id, "std/Tagged@1", "set_tags", { tags = out.tags })
-  end)
+  end,
+}
 ```
 
 不需要新原语。`from`、`filter`、`map` 照旧是只看一条记录的纯函数；`map` 返回的不是索引行，而是想做的写入：`call(...)` 或 `construct(...)`，只是一份描述，不会当场执行。
 
-**`:ask` 让模型成为算子。** 它不是 Lua 函数，是 runtime 的一级：把记录批量送给模型，按 `returns` 声明的类型校验输出，再交给下一级。前后的 Lua 照旧是纯函数，沙箱里依然没有网络。AI 写的是这十行，而不是把三千条笔记读进上下文；数据不动，只在需要判断的地方调用模型。这是结构化数据比一堆 Markdown 更适合 AI 的地方：读的是投影，写的是有类型的方法，格式坏不了。
+**`ask` 让模型成为算子。** 它不是 Lua 函数，是 runtime 的一级：把记录批量送给模型，按 `returns` 声明的类型校验输出，再交给下一级。前后的 Lua 照旧是纯函数，沙箱里依然没有网络。AI 写的是这十行，而不是把三千条笔记读进上下文；数据不动，只在需要判断的地方调用模型。这是结构化数据比一堆 Markdown 更适合 AI 的地方：读的是投影，写的是有类型的方法，格式坏不了。
 
 #### 外面的一级：模型、脚本、人
 
-模型只是“这一步要请外面帮忙”的一种情况。扫描件要 OCR，PDF 要解析，一批数字要交给 pandas，这些都在沙箱之外，而且不该进沙箱。所以 `:ask` 不限定是模型，`to` 写明由谁来做：
+模型只是“这一步要请外面帮忙”的一种情况。扫描件要 OCR，PDF 要解析，一批数字要交给 pandas，这些都在沙箱之外，而且不该进沙箱。所以 `ask` 不限定是模型，`to` 写明由谁来做：
 
 ```lua
-from("me.docs/Scanned@1")
-  :filter(function(t) return not t.HasText end)
-  :ask {
+pipeline "ocr-scans" {
+  from   = "me.docs/Scanned@1",
+  filter = function(t) return not t.HasText end,
+  ask    = {
     to      = "ocr",                                        -- model、某个外部工具的名字，或 human
     sends   = function(t) return { image = t.Scanned.blob } end,  -- 只送出这些字段
     returns = { text = "text", lang = "text?" },
-  }
-  :map(function(t, out)
+  },
+  map    = function(t, out)
     return call(t.id, "std/HasText@1", "set_body", { body = out.text })
-  end)
+  end,
+}
 ```
 
-管线跑到 `:ask` 就停下，成为一个**作业**：每条记录经 `sends` 算出一个待办项，等外面交回结果。`to = "model"` 时 runtime 自己调模型；`to = "human"` 时交给宿主的审阅界面，由人来填；其他名字等外部客户端来领。领取和提交是几个通用接口（§12）：
+管线跑到 `ask` 就停下，成为一个**作业**：每条记录经 `sends` 算出一个待办项，等外面交回结果。`to = "model"` 时 runtime 自己调模型；`to = "human"` 时交给宿主的审阅界面，由人来填；其他名字等外部客户端来领。领取和提交是几个通用接口（§12）：
 
 | 接口 | 作用 |
 | --- | --- |
@@ -594,7 +603,7 @@ from("me.docs/Scanned@1")
 * **大文件不进待办项。** `sends` 里放 blob 引用，外部工具凭引用另取，作业本身保持很小。
 * **能取消，也能部分应用。** 作业随时可以取消；已经交回的那部分可以先写进草稿。
 
-**确定性的界线由此画清。** 投影与迁移要在每台设备上各自重算，结果必须一样，所以不能有 `:ask`，写了就加载报错。写回去的管线只跑一次，结果冻结成块再同步出去，块本身就是真相，没有人需要重算它，所以可以包含不确定的步骤，无论这一步是模型、脚本还是人。
+**确定性的界线由此画清。** 投影与迁移要在每台设备上各自重算，结果必须一样，所以不能有 `ask`，写了就加载报错。写回去的管线只跑一次，结果冻结成块再同步出去，块本身就是真相，没有人需要重算它，所以可以包含不确定的步骤，无论这一步是模型、脚本还是人。
 
 #### 结果先进草稿
 
@@ -604,7 +613,7 @@ from("me.docs/Scanned@1")
 
 ## 11. 插件运行环境
 
-* **纯函数沙箱：** LuaJIT（`mlua`），屏蔽时间、随机数、文件 IO 等非确定性接口；需要时间的地方由 runtime 以参数注入（写入时的 `Hlc`）。整理数据时真正缺的通常不是 Python，而是几个纯函数：正则、日期解析、分词、数值统计，它们作为宿主函数加进沙箱。沙箱之外的计算（模型、外部脚本、人）经 `:ask` 接进一次性管线，它是 runtime 的一级，不是沙箱里的函数（§10.7）。
+* **纯函数沙箱：** LuaJIT（`mlua`），屏蔽时间、随机数、文件 IO 等非确定性接口；需要时间的地方由 runtime 以参数注入（写入时的 `Hlc`）。整理数据时真正缺的通常不是 Python，而是几个纯函数：正则、日期解析、分词、数值统计，它们作为宿主函数加进沙箱。沙箱之外的计算（模型、外部脚本、人）经 `ask` 接进一次性管线，它是 runtime 的一级，不是沙箱里的函数（§10.7）。
 * **宿主 API 带版本：** LuaJIT 停在 Lua 5.1 语义上多年，语言本身不会再变；会变的是本文定义的写法（`schema`、`component`、`impl`、`from`、`get`……）。插件声明自己依赖的宿主 API 版本，引擎为旧版本保留兼容层，或者明确拒绝加载并说明原因，不能悄悄出错。原型期 API 有破坏性修改时，走 §6.7 的导出、改写、导入。
 * **作者要写的东西，汇总：**
 
@@ -683,7 +692,7 @@ flowchart LR
 | 工具与参数 | 重放靠它（§13.3） |
 | 成功，或报错原文 | 报错的那一步不改变根，草稿照常能接着用 |
 | 新建实体的 id | 后面的步骤会引用它，重放时沿用同一个 |
-| `:ask` 交回的结果 | 模型、脚本、人的输出不能重新要一遍 |
+| `ask` 交回的结果 | 模型、脚本、人的输出不能重新要一遍 |
 | 读过、写过的实体，读过的投影 | 重放时判断要不要提醒（§13.3） |
 | 这一步之后的根 | 退回任意一步只是换一个根，不用重算 |
 
@@ -718,7 +727,7 @@ flowchart LR
   C -->|有提醒或报错| BACK[停下，交回给 AI 或人]
 ```
 
-重放的不是差异，而是操作本身：`construct`、`call`、`plugin`。每一条在新的 main 上重新走一遍构造函数、写方法、兼容性检查与迁移，所以结果在语义上一定成立；草稿开出之后 main 上新建的实体，也会被重放的那次插件安装一起迁移。新实体的 id 与 `:ask` 的结果沿用日志里的，时间戳重新取。
+重放的不是差异，而是操作本身：`construct`、`call`、`plugin`。每一条在新的 main 上重新走一遍构造函数、写方法、兼容性检查与迁移，所以结果在语义上一定成立；草稿开出之后 main 上新建的实体，也会被重放的那次插件安装一起迁移。新实体的 id 与 `ask` 的结果沿用日志里的，时间戳重新取。
 
 重放的结果分三种：
 

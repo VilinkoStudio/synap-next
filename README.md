@@ -140,6 +140,7 @@ Synap 是 [旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重
 | [004](docs/004-synap-core.md) – [007](docs/007-synap-app.md) | 各模块规格 |
 | [008](docs/008-synap-node.md) | 个人节点 |
 | [009](docs/009-evaluation.md) | 用 AI 评测与迭代 |
+| [010](docs/010-plugin-quickstart.md) | 插件语法快速入门 |
 
 ## 参与
 
