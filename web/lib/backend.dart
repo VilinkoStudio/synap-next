@@ -4,8 +4,8 @@ import 'package:http/http.dart' as http;
 
 /// `SynapBackend` 的远端实现：与 002 窄腰一一对应，只做翻译，不扩展语义。
 ///
-/// 对应 `crates/synap-http/src/api.rs` 的路由表。`watch` 的 WebSocket
-/// 还没实现，调用方用轮询（见 `main.dart`）代替，接口留好以后直接换。
+/// 对应 `crates/synap-http/src/api.rs` 的路由表。读取原语是 `read`（HTTP，
+/// 一次性整组快照）与 `watchUrl`（`WS /v1/watch`，首帧与后续帧同形）。
 class SynapBackend {
   SynapBackend({required this.baseUrl, http.Client? client})
       : _client = client ?? http.Client();
@@ -88,6 +88,40 @@ class SynapBackend {
     final res = await _client.get(Uri.parse('$_base/v1/describe'));
     _check(res);
     return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  /// 元数据目录：插件、Schema、Trait、投影的一行清单（对应 007 §1.5）。
+  Future<Map<String, dynamic>> catalog() async {
+    final res = await _client.get(Uri.parse('$_base/v1/catalog'));
+    _check(res);
+    return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> schemaInfo(String id) =>
+      _detail('schemas', id);
+
+  Future<Map<String, dynamic>> traitInfo(String id) => _detail('traits', id);
+
+  Future<Map<String, dynamic>> projectionInfo(String id) =>
+      _detail('projections', id);
+
+  Future<Map<String, dynamic>> _detail(String kind, String id) async {
+    final uri = Uri.parse('$_base/v1/$kind')
+        .replace(queryParameters: {'id': id});
+    final res = await _client.get(uri);
+    _check(res);
+    return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  /// `WS /v1/watch` 的地址；http(s) 自动换成 ws(s)。
+  String get watchUrl {
+    if (_base.startsWith('https://')) {
+      return 'wss://${_base.substring('https://'.length)}/v1/watch';
+    }
+    if (_base.startsWith('http://')) {
+      return 'ws://${_base.substring('http://'.length)}/v1/watch';
+    }
+    return '$_base/v1/watch';
   }
 
   void _check(http.Response res) {

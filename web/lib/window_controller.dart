@@ -71,17 +71,7 @@ class WindowController extends ChangeNotifier {
   bool get canLoadBefore =>
       _rows.isNotEmpty && !loadingMore && _pendingId == null && !_topExhausted;
 
-  String get _wsUrl {
-    var base = backend.baseUrl;
-    if (base.endsWith('/')) base = base.substring(0, base.length - 1);
-    if (base.startsWith('https://')) {
-      return 'wss://${base.substring('https://'.length)}/v1/watch';
-    }
-    if (base.startsWith('http://')) {
-      return 'ws://${base.substring('http://'.length)}/v1/watch';
-    }
-    return '$base/v1/watch';
-  }
+  String get _wsUrl => backend.watchUrl;
 
   Map<String, dynamic> _pageQuery({String? after, String direction = 'forward'}) {
     return {
