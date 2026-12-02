@@ -114,6 +114,13 @@ impl ToolHost for HttpToolHost {
         self.get_json("/v1/describe").await
     }
 
+    async fn describe_in(&self, draft: Option<&str>) -> Result<Value, ToolError> {
+        match draft {
+            Some(id) => self.get_url(self.url("/v1/describe", Some(id))?).await,
+            None => self.describe().await,
+        }
+    }
+
     async fn query(&self, args: QueryArgs) -> Result<Value, ToolError> {
         let mut url = Url::parse(&format!("{}/v1/rows", self.base))
             .map_err(|error| ToolError::new(error.to_string()))?;

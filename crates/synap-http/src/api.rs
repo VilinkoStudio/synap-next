@@ -271,11 +271,12 @@ async fn get_entity(
 
 async fn plugin(
     State(state): State<Arc<NodeState>>,
+    Query(query): Query<DraftQuery>,
     Json(body): Json<PluginBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let library = state.library.as_ref().ok_or_else(closed)?;
     library
-        .plugin(&body.source, body.install)
+        .plugin(&body.source, body.install, draft_of(&query))
         .map(Json)
         .map_err(fail)
 }

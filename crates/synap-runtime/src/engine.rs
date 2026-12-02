@@ -1378,9 +1378,15 @@ impl Engine {
             let _ = self.discard_draft(&id);
             return Err(err);
         }
-        let report = self.changeset(&id, 20)?;
+        let mut report = self.changeset(&id, 20)?;
         if !install {
             self.discard_draft(&id)?;
+            // The draft is gone: reporting its id would hand the caller a
+            // handle that no longer exists.
+            if let Some(map) = report.as_object_mut() {
+                map.insert("draft".to_owned(), serde_json::Value::Null);
+                map.insert("check_only".to_owned(), serde_json::json!(true));
+            }
             return Ok(report);
         }
         match self.apply_draft(&id, true)? {

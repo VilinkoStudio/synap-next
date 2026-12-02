@@ -60,7 +60,16 @@ pub trait Library: VaultFacts {
 
     /// 试一个插件源码。不带 `install` 时装进临时草稿，返回变更集后丢掉。
     /// 带 `install` 时开草稿、装上、应用。失败则 main 不变。
-    fn plugin(&self, source: &str, install: bool) -> Result<serde_json::Value, LibraryError>;
+    ///
+    /// `draft` 指向一份已开的草稿时，`install = true` 把定义装进这份草稿并
+    /// 记一步，main 不变；那份草稿随后可以 `describe_in`、`create_in` 验证，
+    /// 再 `apply`。`install = false` 与 `draft` 无关，只在临时草稿里检查。
+    fn plugin(
+        &self,
+        source: &str,
+        install: bool,
+        draft: Option<&str>,
+    ) -> Result<serde_json::Value, LibraryError>;
 
     /// 在草稿里造实体。`draft` 为空就是 main。
     fn create_in(
