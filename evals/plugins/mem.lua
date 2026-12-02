@@ -9,7 +9,7 @@ plugin "mem" { api = 1 }
 trait "mem/Recall@1" {
   read = { kind = "text", at_ms = "i64", subject = "text?" },
   write = { set_subject = { args = { subject = "text?" } } },
-  doc = "可按类别与主题检索的记忆条目",
+  doc = "可按类别与主题检索的记忆条目；类别是开放文本，未列出的类别不会报错，只是不会被 mem/open 收录。",
 }
 
 schema "mem/note" {
@@ -46,7 +46,7 @@ schema "mem/note" {
     end
     return record
   end,
-  doc = "一条记忆：类别 + 主题 + 标题 + 正文 + 可选标签与勾选",
+  doc = "一条记忆：类别 + 主题 + 标题 + 正文 + 可选标签与勾选。kind 建议取 fact/decision/pref/log/friction/todo/idea；只有 todo 与 friction 会带勾选，因而只有它们出现在 mem/open，其它类别照样进 mem/recent、mem/by_kind、mem/by_subject。",
 }
 
 impl("mem/Recall@1", "mem/note@1", {
