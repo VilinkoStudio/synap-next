@@ -38,21 +38,22 @@ schema "vilinko.todo/item" {
   end,
 }
 
-impl("std/Checkable@1", "vilinko.todo/item@1", {
+impl "std/Checkable@1" {
+  schema = "vilinko.todo/item@1",
   extract = function(r) return { done = r.status == "done" } end,
   set_done = function(r, a) r.status = a.done and "done" or "open"; return r end,
-})
+}
 
 projection "vilinko.todo/open_by_due" {
-  from("std/Checkable@1")
-    :filter(function(t) return not t.Checkable.done end)
-    :map(function(t)
-      local due = t.Temporal and t.Temporal.due
-      local title = t.Titled and t.Titled.title or ""
-      return { due and due.physical_ms or 0, title },
-             { id = t.id, title = title, due = due and due.physical_ms or nil }
-    end)
-    :index()
+  from = "std/Checkable@1",
+  filter = function(t) return not t.Checkable.done end,
+  map = function(t)
+    local due = t.Temporal and t.Temporal.due
+    local title = t.Titled and t.Titled.title or ""
+    return { due and due.physical_ms or 0, title },
+           { id = t.id, title = title, due = due and due.physical_ms or nil }
+  end,
+  index = true,
 }
 "#;
 
@@ -431,14 +432,14 @@ schema "test.board/card" {
   construct = function(args) return { title = args.title, lane = args.lane } end,
 }
 projection "test.board/by_title" {
-  from("std/Titled@1")
-    :map(function(t) return { t.Titled.title }, { id = t.id } end)
-    :index()
+  from = "std/Titled@1",
+  map = function(t) return { t.Titled.title }, { id = t.id } end,
+  index = true,
 }
 projection "test.board/by_lane" {
-  from("std/Titled@1")
-    :map(function(t) return { t.Titled.title }, { id = t.id, lane = "a" } end)
-    :index()
+  from = "std/Titled@1",
+  map = function(t) return { t.Titled.title }, { id = t.id, lane = "a" } end,
+  index = true,
 }
 "#;
 
@@ -451,14 +452,14 @@ schema "test.board/card" {
   construct = function(args) return { title = args.title, lane = args.lane } end,
 }
 projection "test.board/by_title" {
-  from("std/Titled@1")
-    :map(function(t) return { t.Titled.title }, { id = t.id } end)
-    :index()
+  from = "std/Titled@1",
+  map = function(t) return { t.Titled.title }, { id = t.id } end,
+  index = true,
 }
 projection "test.board/by_lane" {
-  from("std/Titled@1")
-    :map(function(t) return { t.Titled.title }, { id = t.id, lane = "b" } end)
-    :index()
+  from = "std/Titled@1",
+  map = function(t) return { t.Titled.title }, { id = t.id, lane = "b" } end,
+  index = true,
 }
 "#;
 
@@ -696,13 +697,14 @@ schema "test.listed/item" {
   args = { name = "text" },
   construct = function(args) return { name = args.name } end,
 }
-impl("test.listed/Named@1", "test.listed/item@1", {
+impl "test.listed/Named@1" {
+  schema = "test.listed/item@1",
   extract = function(t) return { name = t.name } end,
-})
+}
 projection "test.listed/by_name" {
-  from("test.listed/Named@1")
-    :map(function(t) return { t.name }, { name = t.name } end)
-    :index()
+  from = "test.listed/Named@1",
+  map = function(t) return { t.name }, { name = t.name } end,
+  index = true,
 }
 "#;
 
@@ -1018,9 +1020,10 @@ fn a_failing_install_leaves_the_draft_untouched() {
     let broken = r#"
 plugin "test.broken" { api = 1 }
 trait "test.broken/Broken@1" { read = { name = "text" } }
-impl("test.broken/Broken@1", "test.broken/missing@1", {
+impl "test.broken/Broken@1" {
+  schema = "test.broken/missing@1",
   extract = function(r) return { name = r.name } end,
-})
+}
 "#;
     let error = engine
         .stage_plugin(&draft, broken.as_bytes())
@@ -1052,9 +1055,9 @@ schema "test.draftonly/note" {
 }
 
 projection "test.draftonly/by_title" {
-  from("std/Titled@1")
-    :map(function(t) return { t.Titled.title }, { id = t.id, title = t.Titled.title } end)
-    :index()
+  from = "std/Titled@1",
+  map = function(t) return { t.Titled.title }, { id = t.id, title = t.Titled.title } end,
+  index = true,
 }
 "#;
     engine.stage_plugin(&draft, source.as_bytes()).unwrap();

@@ -36,7 +36,8 @@ schema "vilinko.todo/item" {
   end,
 }
 
-impl("std/Checkable@1", "vilinko.todo/item@1", {
+impl "std/Checkable@1" {
+  schema = "vilinko.todo/item@1",
   extract = function(r)
     return { done = r.status == "done" }
   end,
@@ -44,7 +45,7 @@ impl("std/Checkable@1", "vilinko.todo/item@1", {
     r.status = a.done and "done" or "open"
     return r
   end,
-})
+}
 
 schema "vilinko.note/page" {
   compose = {
@@ -709,10 +710,11 @@ schema "test.memo/note" {
     return record
   end,
 }
-impl("test.memo/Stamped@1", "test.memo/note@1", {
+impl "test.memo/Stamped@1" {
+  schema = "test.memo/note@1",
   extract = function(r) return { at_ms = r.at_ms } end,
   stamp = function(r, a, ctx) r.at_ms = ctx.now.physical_ms; return r end,
-})
+}
 "#;
 
 fn clock(ms: u64) -> Hlc {
@@ -865,4 +867,105 @@ fn shipped_plugins_do_not_capture_file_locals() {
     let eval = include_str!("../../../evals/plugins/eval.lua");
     Registry::load([STDLIB.as_bytes(), mem.as_bytes(), eval.as_bytes()])
         .expect("mem and eval load on their own");
+}
+
+#[test]
+fn impl_must_implement_every_declared_write_method() {
+    const PARTIAL_WRITES: &str = r#"
+plugin "test.writes" { api = 1 }
+trait "test.writes/Kind@1" {
+  read = { kind = "text" },
+  write = {
+    set_kind = { args = { kind = "text" } },
+    reset_kind = { args = {} },
+  },
+}
+schema "test.writes/item" {
+  fields = { kind = "text" },
+  args = { kind = "text" },
+  construct = function(args) return { kind = args.kind } end,
+}
+impl "test.writes/Kind@1" {
+  schema = "test.writes/item@1",
+  extract = function(r) return { kind = r.kind } end,
+  set_kind = function(r, a) r.kind = a.kind; return r end,
+}
+"#;
+    let error = Registry::load([STDLIB.as_bytes(), PARTIAL_WRITES.as_bytes()])
+        .expect_err("partial impl is rejected at install");
+    let message = error.to_string();
+    assert!(message.contains("missing write method `reset_kind`"), "{message}");
+}
+
+#[test]
+fn extract_must_return_every_required_read_field() {
+    const MISSING: &str = r#"
+plugin "test.reads" { api = 1 }
+trait "test.reads/Shown@1" {
+  read = { left = "text", right = "text" },
+}
+schema "test.reads/item" {
+  fields = { left = "text", right = "text" },
+  args = { left = "text", right = "text" },
+  construct = function(args) return { left = args.left, right = args.right } end,
+}
+impl "test.reads/Shown@1" {
+  schema = "test.reads/item@1",
+  extract = function(r) return { left = r.left } end,
+}
+"#;
+    let registry = registry(MISSING);
+    let payload = registry
+        .construct(
+            &name("test.reads/item@1"),
+            &map(&[("left", text("a")), ("right", text("b"))]),
+        )
+        .expect("construct");
+    let error = registry
+        .extract(
+            &name("test.reads/item@1"),
+            &trait_id("test.reads/Shown@1"),
+            &payload,
+        )
+        .expect_err("missing read field");
+    assert!(
+        error.to_string().contains("extract returned no `right`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn extract_fills_absent_optional_read_fields_with_null() {
+    const OPTIONAL: &str = r#"
+plugin "test.optional" { api = 1 }
+trait "test.optional/Shown@1" {
+  read = { left = "text", right = "text?" },
+}
+schema "test.optional/item" {
+  fields = { left = "text", right = "text?" },
+  args = { left = "text", right = "text?" },
+  construct = function(args) return { left = args.left, right = args.right } end,
+}
+impl "test.optional/Shown@1" {
+  schema = "test.optional/item@1",
+  extract = function(r) return { left = r.left } end,
+}
+"#;
+    let registry = registry(OPTIONAL);
+    let payload = registry
+        .construct(&name("test.optional/item@1"), &map(&[("left", text("a"))]))
+        .expect("construct");
+    let value = registry
+        .extract(
+            &name("test.optional/item@1"),
+            &trait_id("test.optional/Shown@1"),
+            &payload,
+        )
+        .expect("extract")
+        .expect("trait present");
+    let CanonicalValue::Map(fields) = value else {
+        panic!("trait value is a map")
+    };
+    assert_eq!(fields.get("left"), Some(&text("a")));
+    assert_eq!(fields.get("right"), Some(&CanonicalValue::Null));
 }

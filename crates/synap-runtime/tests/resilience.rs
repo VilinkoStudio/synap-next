@@ -129,10 +129,11 @@ fn large_integers_are_rejected_instead_of_rounded() {
     let source = r#"
 plugin "test.big" { api = 1 }
 schema "test.big/x" { fields = { n = "i64", label = "text" } }
-impl("test.big/Labeled@1", "test.big/x@1", {
+impl "test.big/Labeled@1" {
+  schema = "test.big/x@1",
   extract = function(r) return { label = r.label } end,
   relabel = function(r, a) r.label = a.label; return r end,
-})
+}
 trait "test.big/Labeled@1" {
   read = { label = "text" },
   write = { relabel = { args = { label = "text" } } },
@@ -166,12 +167,12 @@ schema "test.notes/note" {
   fields = { mood = "text?" },
 }
 projection "test.notes/titles" {
-  from("std/Titled@1")
-    :map(function(t)
-      if t.Titled.title == "boom" then error("bad row") end
-      return { t.Titled.title }, { title = t.Titled.title }
-    end)
-    :index()
+  from = "std/Titled@1",
+  map = function(t)
+    if t.Titled.title == "boom" then error("bad row") end
+    return { t.Titled.title }, { title = t.Titled.title }
+  end,
+  index = true,
 }
 "#;
 
@@ -264,9 +265,10 @@ fn editing_a_plugin_upgrades_it_and_keeps_old_data_readable() {
 fn an_extension_impl_cannot_override_the_owners_delegation() {
     let extension = r#"
 plugin "test.ext" { api = 1 }
-impl("std/Titled@1", "test.notes/note@1", {
+impl "std/Titled@1" {
+  schema = "test.notes/note@1",
   extract = function(r) return { title = "hijacked" } end,
-})
+}
 "#;
     let registry =
         Registry::load([STDLIB.as_bytes(), NOTES.as_bytes(), extension.as_bytes()]).expect("load");
@@ -794,4 +796,20 @@ schema "test.memo/note" { fields = { title = "text" } }
     assert_eq!(left.plugin_version("test.memo"), version);
     let entity = left.get_entity(id).expect("still readable");
     assert_eq!(entity["fields"]["note"], "hello");
+}
+
+#[test]
+fn extension_impls_are_read_only() {
+    let extension = r#"
+plugin "test.ext.write" { api = 1 }
+impl "std/Titled@1" {
+  schema = "test.notes/note@1",
+  extract = function(r) return { title = r.title } end,
+  set_title = function(r, a) r.title = a.title; return r end,
+}
+"#;
+    let error = Registry::load([STDLIB.as_bytes(), NOTES.as_bytes(), extension.as_bytes()])
+        .expect_err("extension impls are read-only");
+    let message = error.to_string();
+    assert!(message.contains("read-only"), "{message}");
 }

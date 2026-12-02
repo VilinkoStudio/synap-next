@@ -40,7 +40,8 @@ schema "eval/run" {
   doc = "一次评测运行：标题是摘要，正文是没通过的检查",
 }
 
-impl("eval/Run@1", "eval/run@1", {
+impl "eval/Run@1" {
+  schema = "eval/run@1",
   extract = function(r)
     return {
       task = r.task, attempt = r.attempt, version = r.version, agent = r.agent,
@@ -49,50 +50,50 @@ impl("eval/Run@1", "eval/run@1", {
       tokens = r.tokens, duration_ms = r.duration_ms,
     }
   end,
-})
+}
 
 -- 按版本看一轮：`rows --key '["<commit>"]'`，同一版本下按任务排。
 projection "eval/by_version" {
-  from("eval/Run@1")
-    :map(function(t)
-      local r = t.Run
-      return { r.version, r.task, r.attempt }, {
-        id = t.id, task = r.task, attempt = r.attempt, version = r.version, agent = r.agent,
-        passed = r.passed, tool_calls = r.tool_calls, tool_errors = r.tool_errors,
-        tokens = r.tokens, duration_ms = r.duration_ms,
-        failed = t.HasText and t.HasText.body or "",
-      }
-    end)
-    :index()
+  from = "eval/Run@1",
+  map = function(t)
+    local r = t.Run
+    return { r.version, r.task, r.attempt }, {
+      id = t.id, task = r.task, attempt = r.attempt, version = r.version, agent = r.agent,
+      passed = r.passed, tool_calls = r.tool_calls, tool_errors = r.tool_errors,
+      tokens = r.tokens, duration_ms = r.duration_ms,
+      failed = t.HasText and t.HasText.body or "",
+    }
+  end,
+  index = true,
 }
 
 -- 按任务看历史：`rows --key '["grades-basic"]'`，新到旧，版本之间直接对比。
 projection "eval/by_task" {
-  from("eval/Run@1")
-    :map(function(t)
-      local r = t.Run
-      return { r.task, -r.at_ms }, {
-        id = t.id, task = r.task, attempt = r.attempt, version = r.version, agent = r.agent,
-        passed = r.passed, tool_calls = r.tool_calls, tool_errors = r.tool_errors,
-        tokens = r.tokens, duration_ms = r.duration_ms,
-        failed = t.HasText and t.HasText.body or "",
-      }
-    end)
-    :index()
+  from = "eval/Run@1",
+  map = function(t)
+    local r = t.Run
+    return { r.task, -r.at_ms }, {
+      id = t.id, task = r.task, attempt = r.attempt, version = r.version, agent = r.agent,
+      passed = r.passed, tool_calls = r.tool_calls, tool_errors = r.tool_errors,
+      tokens = r.tokens, duration_ms = r.duration_ms,
+      failed = t.HasText and t.HasText.body or "",
+    }
+  end,
+  index = true,
 }
 
 -- 没通过的运行，新到旧。
 projection "eval/failures" {
-  from("eval/Run@1")
-    :filter(function(t) return not t.Run.passed end)
-    :map(function(t)
-      local r = t.Run
-      return { -r.at_ms }, {
-        id = t.id, task = r.task, attempt = r.attempt, version = r.version, agent = r.agent,
-        passed = r.passed, tool_calls = r.tool_calls, tool_errors = r.tool_errors,
-        tokens = r.tokens, duration_ms = r.duration_ms,
-        failed = t.HasText and t.HasText.body or "",
-      }
-    end)
-    :index()
+  from = "eval/Run@1",
+  filter = function(t) return not t.Run.passed end,
+  map = function(t)
+    local r = t.Run
+    return { -r.at_ms }, {
+      id = t.id, task = r.task, attempt = r.attempt, version = r.version, agent = r.agent,
+      passed = r.passed, tool_calls = r.tool_calls, tool_errors = r.tool_errors,
+      tokens = r.tokens, duration_ms = r.duration_ms,
+      failed = t.HasText and t.HasText.body or "",
+    }
+  end,
+  index = true,
 }

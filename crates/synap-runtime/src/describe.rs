@@ -15,7 +15,8 @@ use crate::text::to_json;
 use crate::types::TypeSpec;
 
 /// 写插件的最小说明，随 `describe` 一起给 AI。它本身就是一个能加载的插件（测试保证）。
-pub const AUTHORING_GUIDE: &str = r#"-- A plugin is one Lua file. Every function is a pure function of one record.
+pub const AUTHORING_GUIDE: &str = r#"-- A plugin is one Lua file. Every declaration is `keyword "id" { fields }`; ids are nominal.
+-- Every function is a pure function of one record.
 -- The only injected value is `ctx.now`: the write's Hlc, passed to construct and write methods.
 plugin "me.course" { api = 1 }                       -- id; names you declare must not use std/ or sys/
 schema "me.course/grade" {                            -- entity type, default major @1
@@ -34,15 +35,16 @@ schema "me.course/grade" {                            -- entity type, default ma
 -- before Lua runs, and the returned record is checked for required components and fields.
 -- Without `construct`, required components are built from args by their own constructors (permissive).
 trait "me.course/Graded@1" { read = { score = "float" }, write = { rescore = { args = { score = "float" } } } }
-impl("me.course/Graded@1", "me.course/grade@1", {
-  extract = function(r) return { score = r.score } end,
+impl "me.course/Graded@1" {                          -- the capability the record can be used as
+  schema = "me.course/grade@1",                      -- which schema gets this impl
+  extract = function(r) return { score = r.score } end,   -- every non-optional `read` field
   rescore = function(r, a, ctx) r.score = a.score; return r end,   -- ctx may be ignored
-})
+}
 projection "me.course/failing" {
-  from("me.course/Graded@1")                                     -- source is a trait, never a schema
-    :filter(function(t) return t.Graded.score < 60 end)          -- t.<TraitShortName>, t.id
-    :map(function(t) return { t.Graded.score }, { id = t.id, title = t.Titled and t.Titled.title } end)
-    :index()                                                     -- key tuple (scalars only), covering value
+  from = "me.course/Graded@1",                       -- source is a trait, never a schema
+  filter = function(t) return t.Graded.score < 60 end,          -- t.<TraitShortName>, t.id
+  map = function(t) return { t.Graded.score }, { id = t.id, title = t.Titled and t.Titled.title } end,
+  index = true,                                      -- key tuple (scalars only), covering value
 }
 -- No os/io/time/random/coroutine; pairs() is sorted. Errors in one entity never block the vault."#;
 

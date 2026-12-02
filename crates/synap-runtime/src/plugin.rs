@@ -170,12 +170,6 @@ function pairs(t)
     return key, t[key]
   end
 end
-local pipeline = {}
-pipeline.__index = pipeline
-function pipeline:filter(fn) self.filter = fn; return self end
-function pipeline:map(fn) self.map = fn; return self end
-function pipeline:index() self.indexed = true; return self end
-function from(trait) return setmetatable({ trait = trait }, pipeline) end
 "#,
             )
             .set_name("sandbox")

@@ -42,21 +42,22 @@ schema "vilinko.todo/item" {
   end,
 }
 
-impl("std/Checkable@1", "vilinko.todo/item@1", {
+impl "std/Checkable@1" {
+  schema = "vilinko.todo/item@1",
   extract = function(r) return { done = r.status == "done" } end,
   set_done = function(r, a) r.status = a.done and "done" or "open"; return r end,
-})
+}
 
 projection "vilinko.todo/open_by_due" {
-  from("std/Checkable@1")
-    :filter(function(t) return not t.Checkable.done end)
-    :map(function(t)
-      local due = t.Temporal and t.Temporal.due
-      local title = t.Titled and t.Titled.title or ""
-      return { due and due.physical_ms or 0, title },
-             { id = t.id, title = title, due = due and due.physical_ms or nil }
-    end)
-    :index()
+  from = "std/Checkable@1",
+  filter = function(t) return not t.Checkable.done end,
+  map = function(t)
+    local due = t.Temporal and t.Temporal.due
+    local title = t.Titled and t.Titled.title or ""
+    return { due and due.physical_ms or 0, title },
+           { id = t.id, title = title, due = due and due.physical_ms or nil }
+  end,
+  index = true,
 }
 "#;
 
@@ -94,21 +95,22 @@ schema "vilinko.todo/item" {
   end,
 }
 
-impl("std/Checkable@1", "vilinko.todo/item@1", {
+impl "std/Checkable@1" {
+  schema = "vilinko.todo/item@1",
   extract = function(r) return { done = r.status == "done" } end,
   set_done = function(r, a) r.status = a.done and "done" or "open"; return r end,
-})
+}
 
 projection "vilinko.todo/open_by_due" {
-  from("std/Checkable@1")
-    :filter(function(t) return not t.Checkable.done end)
-    :map(function(t)
-      local due = t.Temporal and t.Temporal.due
-      local title = t.Titled and t.Titled.title or "?"
-      return { due and due.physical_ms or 0, title },
-             { id = t.id, title = title, due = due and due.physical_ms or nil }
-    end)
-    :index()
+  from = "std/Checkable@1",
+  filter = function(t) return not t.Checkable.done end,
+  map = function(t)
+    local due = t.Temporal and t.Temporal.due
+    local title = t.Titled and t.Titled.title or "?"
+    return { due and due.physical_ms or 0, title },
+           { id = t.id, title = title, due = due and due.physical_ms or nil }
+  end,
+  index = true,
 }
 "#;
 

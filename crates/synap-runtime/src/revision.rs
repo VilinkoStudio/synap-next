@@ -589,19 +589,7 @@ fn body_of<'a>(key: &str, source: &'a str) -> &'a str {
     body
 }
 
-// 去掉 `:filter(...)` / `:map(...)` 调用式包裹，取里面的函数体。
-fn call_body<'a>(key: &str, source: &'a str) -> &'a str {
-    let mut body = source.trim();
-    let prefix = format!(":{key}(");
-    if let Some(stripped) = body.strip_prefix(&prefix) {
-        body = stripped;
-    }
-    if let Some(stripped) = body.strip_suffix(')') {
-        body = stripped.trim_end();
-    }
-    body
-}
-
+// 去掉 `key =` 前缀与行尾逗号，取函数体原文。
 fn emit(record: &DefinitionRecord) -> String {
     match &record.shape {
         Shape::Trait {
@@ -735,7 +723,7 @@ fn emit(record: &DefinitionRecord) -> String {
             schema,
             doc,
         } => {
-            let mut out = format!("impl(\"{trait_id}\", \"{schema}\", {{\n");
+            let mut out = format!("impl \"{trait_id}\" {{\n  schema = \"{schema}\",\n");
             if let Some(extract) = record.functions.get("extract") {
                 out.push_str(&format!("  extract = {},\n", body_of("extract", extract)));
             }
@@ -747,18 +735,18 @@ fn emit(record: &DefinitionRecord) -> String {
             if !doc.is_empty() {
                 out.push_str(&format!("  doc = {},\n", lua_string(doc)));
             }
-            out.push_str("})");
+            out.push('}');
             out
         }
         Shape::Projection { name, trait_id } => {
-            let mut out = format!("projection \"{name}\" {{\n  from(\"{trait_id}\")\n");
+            let mut out = format!("projection \"{name}\" {{\n  from = \"{trait_id}\",\n");
             if let Some(filter) = record.functions.get("filter") {
-                out.push_str(&format!("    :filter({})\n", call_body("filter", filter)));
+                out.push_str(&format!("  filter = {},\n", body_of("filter", filter)));
             }
             if let Some(map) = record.functions.get("map") {
-                out.push_str(&format!("    :map({})\n", call_body("map", map)));
+                out.push_str(&format!("  map = {},\n", body_of("map", map)));
             }
-            out.push_str("    :index()\n}");
+            out.push_str("  index = true,\n}");
             out
         }
     }
@@ -1205,16 +1193,17 @@ schema "test.proj/item" {
   args = { name = "text" },
   construct = function(args) return { name = args.name } end,
 }
-impl("test.proj/Named@1", "test.proj/item@1", {
+impl "test.proj/Named@1" {
+  schema = "test.proj/item@1",
   extract = function(t) return { name = t.name } end,
-})
+}
 projection "test.proj/by_name" {
-  from("test.proj/Named@1")
-    :filter(function(t) return t.name ~= "" end)
-    :map(function(t)
-      return { t.name }, { name = t.name }
-    end)
-    :index()
+  from = "test.proj/Named@1",
+  filter = function(t) return t.name ~= "" end,
+  map = function(t)
+    return { t.name }, { name = t.name }
+  end,
+  index = true,
 }
 "#;
 
@@ -1234,8 +1223,8 @@ projection "test.proj/by_name" {
     #[test]
     fn filter_and_map_roundtrip() {
         let out = roundtrip(WITH_PROJECTION);
-        assert!(out.contains(":filter(function(t)"), "{out}");
-        assert!(out.contains(":map(function(t)"), "{out}");
-        assert!(!out.contains(":filter(    :filter"), "{out}");
+        assert!(out.contains("filter = function(t)"), "{out}");
+        assert!(out.contains("map = function(t)"), "{out}");
+        assert!(!out.contains("filter = filter ="), "{out}");
     }
 }

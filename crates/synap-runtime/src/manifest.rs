@@ -22,13 +22,15 @@
 //!   fields = { priority = "u8" },
 //! }
 //!
-//! impl("std/Checkable@1", "vilinko.todo/item@1", {
+//! impl "std/Checkable@1" {
+//!   schema = "vilinko.todo/item@1",
 //!   extract = function(r) return { done = r.status == "done" } end,
 //!   set_done = function(r, a) r.status = a.done and "done" or "open"; return r end,
-//! })
+//! }
 //! ```
 //!
-//! `schema "x" { ... }` 是 `schema("x")({ ... })` 的糖；`impl` 需要三个参数。
+//! 每条声明都是 `keyword "id" { ... }`，即 `keyword("id")({ ... })` 的柯里化糖；
+//! `impl` 的第二个名义 id（Schema）放在表里的 `schema` 字段。
 //! 声明结果只保存 [`FnId`]；函数句柄留在解释器里，定义可以跨线程共享。
 
 use std::cell::RefCell;
@@ -211,7 +213,6 @@ pub(crate) fn collect(lua: &Lua, env: Table, source: &str) -> Result<Parsed, Plu
         "impl",
         "extend",
         "projection",
-        "from",
     ] {
         lua.globals().raw_set(name, Value::Nil)?;
     }
@@ -252,11 +253,19 @@ fn install(lua: &Lua, sink: &Sink) -> mlua::Result<()> {
         let sink = sink.clone();
         globals.set(
             "impl",
-            lua.create_function(
-                move |lua, (trait_id, schema, spec): (String, String, Table)| {
+            lua.create_function(move |lua, trait_id: String| {
+                let sink = sink.clone();
+                lua.create_function(move |lua, spec: Table| {
+                    let schema: String = spec
+                        .raw_get::<Option<String>>("schema")?
+                        .ok_or_else(|| {
+                            mlua::Error::RuntimeError(
+                                "impl block needs `schema = \"<ns/name@major>\"`".to_owned(),
+                            )
+                        })?;
                     declare_impl(lua, &sink, &trait_id, &schema, &spec)
-                },
-            )?,
+                })
+            })?,
         )?;
     }
 
@@ -552,7 +561,7 @@ fn declare_impl(
     let mut methods = BTreeMap::new();
     for pair in spec.clone().pairs::<String, Value>() {
         let (name, value) = pair?;
-        if name == "extract" || name == "doc" {
+        if name == "schema" || name == "extract" || name == "doc" {
             continue;
         }
         let Value::Function(function) = value else {
@@ -587,30 +596,30 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
             "projection `{name}` must be namespace/name"
         )));
     }
-    let descriptor = match spec.raw_get::<Value>(1)? {
-        Value::Table(descriptor) => descriptor,
-        other => {
-            return Err(PluginError::manifest(format!(
-                "projection `{name}` needs a `from(...)` pipeline, got `{}`",
-                other.type_name()
-            )));
-        }
-    };
-    let trait_id = match descriptor.raw_get::<Option<String>>("trait")? {
+    let trait_id = match spec.raw_get::<Option<String>>("from")? {
         Some(text) => parse_trait(&text)?,
         None => {
             return Err(PluginError::manifest(format!(
-                "projection `{name}` has no `from(trait)`"
+                "projection `{name}` needs `from = \"<trait@major>\"`"
             )));
         }
     };
-    if descriptor.raw_get::<Option<bool>>("indexed")? != Some(true) {
+    if spec.raw_get::<Option<bool>>("index")? != Some(true) {
         return Err(PluginError::manifest(format!(
-            "projection `{name}` must end with `:index()`"
+            "projection `{name}` needs `index = true`"
         )));
     }
+    // 只认这几个键：拼错的 `fitler` 必须当场报错，不能悄悄变成没人读的字段。
+    for pair in spec.clone().pairs::<String, Value>() {
+        let (key, _) = pair?;
+        if !matches!(key.as_str(), "from" | "filter" | "map" | "index") {
+            return Err(PluginError::manifest(format!(
+                "projection `{name}`: unknown field `{key}`"
+            )));
+        }
+    }
     let index = sink.borrow().declarations.projections.len();
-    let filter = match descriptor.raw_get::<Option<Function>>("filter")? {
+    let filter = match spec.raw_get::<Option<Function>>("filter")? {
         Some(function) => Some(required_registered(
             lua,
             sink,
@@ -619,7 +628,7 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
         )?),
         None => None,
     };
-    let map = match descriptor.raw_get::<Option<Function>>("map")? {
+    let map = match spec.raw_get::<Option<Function>>("map")? {
         Some(function) => required_registered(
             lua,
             sink,
@@ -628,7 +637,7 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
         )?,
         None => {
             return Err(PluginError::manifest(format!(
-                "projection `{name}` needs `:map(function ... end)`"
+                "projection `{name}` needs `map = function ... end`"
             )));
         }
     };

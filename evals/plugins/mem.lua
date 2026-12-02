@@ -51,7 +51,8 @@ schema "mem/note" {
   doc = "一条记忆：类别 + 主题 + 标题 + 正文 + 可选标签与勾选。kind 建议取 fact/decision/pref/log/friction/todo/idea；只有 todo 与 friction 会带勾选，因而只有它们出现在 mem/open，其它类别照样进 mem/recent、mem/by_kind、mem/by_subject。source 可选，记这条来自哪（对话、文件、链接）。",
 }
 
-impl("mem/Recall@1", "mem/note@1", {
+impl "mem/Recall@1" {
+  schema = "mem/note@1",
   extract = function(r)
     return { kind = r.kind, at_ms = r.at_ms, subject = r.subject }
   end,
@@ -59,128 +60,128 @@ impl("mem/Recall@1", "mem/note@1", {
     r.subject = a.subject
     return r
   end,
-})
+}
 
 -- 定义不能捕获文件顶层的 local，所以索引行的形状写在每个投影函数里面。
 -- 截断停在 UTF-8 边界，避免索引里出现半个字符。
 
 -- 全库最新。key 取负时间，升序读出来就是新到旧。
 projection "mem/recent" {
-  from("mem/Recall@1")
-    :map(function(t)
-      local function clip(text, max)
-        if not text then return "" end
-        if #text <= max then return text end
-        local cut = max
-        while cut > 0 do
-          local byte = string.byte(text, cut + 1)
-          if byte == nil or byte < 0x80 or byte >= 0xC0 then break end
-          cut = cut - 1
-        end
-        return string.sub(text, 1, cut)
+  from = "mem/Recall@1",
+  map = function(t)
+    local function clip(text, max)
+      if not text then return "" end
+      if #text <= max then return text end
+      local cut = max
+      while cut > 0 do
+        local byte = string.byte(text, cut + 1)
+        if byte == nil or byte < 0x80 or byte >= 0xC0 then break end
+        cut = cut - 1
       end
-      local body = t.HasText and t.HasText.body or ""
-      return { -t.Recall.at_ms }, {
-        id = t.id,
-        kind = t.Recall.kind,
-        subject = t.Recall.subject,
-        at_ms = t.Recall.at_ms,
-        title = t.Titled and t.Titled.title or "",
-        tags = t.Tagged and t.Tagged.tags,
-        excerpt = clip(body, 160),
-        done = t.Checkable and t.Checkable.done,
-      }
-    end)
-    :index()
+      return string.sub(text, 1, cut)
+    end
+    local body = t.HasText and t.HasText.body or ""
+    return { -t.Recall.at_ms }, {
+      id = t.id,
+      kind = t.Recall.kind,
+      subject = t.Recall.subject,
+      at_ms = t.Recall.at_ms,
+      title = t.Titled and t.Titled.title or "",
+      tags = t.Tagged and t.Tagged.tags,
+      excerpt = clip(body, 160),
+      done = t.Checkable and t.Checkable.done,
+    }
+  end,
+  index = true,
 }
 
 -- 按类别：`rows --key '["fact"]'` 就是所有事实，新到旧。
 projection "mem/by_kind" {
-  from("mem/Recall@1")
-    :map(function(t)
-      local function clip(text, max)
-        if not text then return "" end
-        if #text <= max then return text end
-        local cut = max
-        while cut > 0 do
-          local byte = string.byte(text, cut + 1)
-          if byte == nil or byte < 0x80 or byte >= 0xC0 then break end
-          cut = cut - 1
-        end
-        return string.sub(text, 1, cut)
+  from = "mem/Recall@1",
+  map = function(t)
+    local function clip(text, max)
+      if not text then return "" end
+      if #text <= max then return text end
+      local cut = max
+      while cut > 0 do
+        local byte = string.byte(text, cut + 1)
+        if byte == nil or byte < 0x80 or byte >= 0xC0 then break end
+        cut = cut - 1
       end
-      local body = t.HasText and t.HasText.body or ""
-      return { t.Recall.kind, -t.Recall.at_ms }, {
-        id = t.id,
-        kind = t.Recall.kind,
-        subject = t.Recall.subject,
-        at_ms = t.Recall.at_ms,
-        title = t.Titled and t.Titled.title or "",
-        tags = t.Tagged and t.Tagged.tags,
-        excerpt = clip(body, 160),
-        done = t.Checkable and t.Checkable.done,
-      }
-    end)
-    :index()
+      return string.sub(text, 1, cut)
+    end
+    local body = t.HasText and t.HasText.body or ""
+    return { t.Recall.kind, -t.Recall.at_ms }, {
+      id = t.id,
+      kind = t.Recall.kind,
+      subject = t.Recall.subject,
+      at_ms = t.Recall.at_ms,
+      title = t.Titled and t.Titled.title or "",
+      tags = t.Tagged and t.Tagged.tags,
+      excerpt = clip(body, 160),
+      done = t.Checkable and t.Checkable.done,
+    }
+  end,
+  index = true,
 }
 
 -- 按主题（项目、仓库、人）：`rows --key '["synap-next"]'`。
 projection "mem/by_subject" {
-  from("mem/Recall@1")
-    :map(function(t)
-      local function clip(text, max)
-        if not text then return "" end
-        if #text <= max then return text end
-        local cut = max
-        while cut > 0 do
-          local byte = string.byte(text, cut + 1)
-          if byte == nil or byte < 0x80 or byte >= 0xC0 then break end
-          cut = cut - 1
-        end
-        return string.sub(text, 1, cut)
+  from = "mem/Recall@1",
+  map = function(t)
+    local function clip(text, max)
+      if not text then return "" end
+      if #text <= max then return text end
+      local cut = max
+      while cut > 0 do
+        local byte = string.byte(text, cut + 1)
+        if byte == nil or byte < 0x80 or byte >= 0xC0 then break end
+        cut = cut - 1
       end
-      local body = t.HasText and t.HasText.body or ""
-      return { t.Recall.subject or "", -t.Recall.at_ms }, {
-        id = t.id,
-        kind = t.Recall.kind,
-        subject = t.Recall.subject,
-        at_ms = t.Recall.at_ms,
-        title = t.Titled and t.Titled.title or "",
-        tags = t.Tagged and t.Tagged.tags,
-        excerpt = clip(body, 160),
-        done = t.Checkable and t.Checkable.done,
-      }
-    end)
-    :index()
+      return string.sub(text, 1, cut)
+    end
+    local body = t.HasText and t.HasText.body or ""
+    return { t.Recall.subject or "", -t.Recall.at_ms }, {
+      id = t.id,
+      kind = t.Recall.kind,
+      subject = t.Recall.subject,
+      at_ms = t.Recall.at_ms,
+      title = t.Titled and t.Titled.title or "",
+      tags = t.Tagged and t.Tagged.tags,
+      excerpt = clip(body, 160),
+      done = t.Checkable and t.Checkable.done,
+    }
+  end,
+  index = true,
 }
 
 -- 还开着的线：带了勾选组件且没勾上的记忆。
 projection "mem/open" {
-  from("mem/Recall@1")
-    :filter(function(t) return t.Checkable and not t.Checkable.done end)
-    :map(function(t)
-      local function clip(text, max)
-        if not text then return "" end
-        if #text <= max then return text end
-        local cut = max
-        while cut > 0 do
-          local byte = string.byte(text, cut + 1)
-          if byte == nil or byte < 0x80 or byte >= 0xC0 then break end
-          cut = cut - 1
-        end
-        return string.sub(text, 1, cut)
+  from = "mem/Recall@1",
+  filter = function(t) return t.Checkable and not t.Checkable.done end,
+  map = function(t)
+    local function clip(text, max)
+      if not text then return "" end
+      if #text <= max then return text end
+      local cut = max
+      while cut > 0 do
+        local byte = string.byte(text, cut + 1)
+        if byte == nil or byte < 0x80 or byte >= 0xC0 then break end
+        cut = cut - 1
       end
-      local body = t.HasText and t.HasText.body or ""
-      return { -t.Recall.at_ms }, {
-        id = t.id,
-        kind = t.Recall.kind,
-        subject = t.Recall.subject,
-        at_ms = t.Recall.at_ms,
-        title = t.Titled and t.Titled.title or "",
-        tags = t.Tagged and t.Tagged.tags,
-        excerpt = clip(body, 160),
-        done = t.Checkable and t.Checkable.done,
-      }
-    end)
-    :index()
+      return string.sub(text, 1, cut)
+    end
+    local body = t.HasText and t.HasText.body or ""
+    return { -t.Recall.at_ms }, {
+      id = t.id,
+      kind = t.Recall.kind,
+      subject = t.Recall.subject,
+      at_ms = t.Recall.at_ms,
+      title = t.Titled and t.Titled.title or "",
+      tags = t.Tagged and t.Tagged.tags,
+      excerpt = clip(body, 160),
+      done = t.Checkable and t.Checkable.done,
+    }
+  end,
+  index = true,
 }

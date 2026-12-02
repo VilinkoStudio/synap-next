@@ -141,7 +141,8 @@ schema "std/context" {
 }
 
 -- 成员增删需要去重，显式实现覆盖组件委托。
-impl("std/Context@1", "std/context@1", {
+impl "std/Context@1" {
+  schema = "std/context@1",
   extract = function(r)
     return { members = r.members }
   end,
@@ -171,4 +172,4 @@ impl("std/Context@1", "std/context@1", {
     r.members = kept
     return r
   end,
-})
+}

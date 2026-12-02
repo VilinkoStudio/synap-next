@@ -411,11 +411,15 @@ impl Definitions {
                 let owns_schema =
                     self.schemas.get(&def.schema).expect("checked above").site.0 == plugin_index;
                 // 扩展 Impl 只读，不要求实现写方法；作者自己的 Impl 要实现全部写方法。
-                if owns_schema && !trait_def.write.is_empty() && def.methods.is_empty() {
-                    return Err(PluginError::manifest(format!(
-                        "impl `{}` for `{}` implements no write method",
-                        def.trait_id, def.schema
-                    )));
+                if owns_schema {
+                    for method in trait_def.write.keys() {
+                        if !def.methods.contains_key(method) {
+                            return Err(PluginError::manifest(format!(
+                                "impl `{}` for `{}` is missing write method `{method}`",
+                                def.trait_id, def.schema
+                            )));
+                        }
+                    }
                 }
                 grouped
                     .entry((def.trait_id.clone(), def.schema.clone()))
@@ -432,14 +436,14 @@ impl Definitions {
                 .copied()
                 .filter(|site| site.0 == owner)
                 .collect();
-            // 扩展 Impl（别的插件写的）还没有自己的存储，写方法会改到原插件的字段。
-            // 在扩展组件落地之前，扩展 Impl 只能读。
+            // 扩展 Impl（别的插件写的）只读：它没有自己的存储，写方法只能改到原插件的字段。
+            // 这是定稿，不是临时限制；要挂数据走扩展组件（尚未实现）。
             for site in sites.iter().filter(|site| site.0 != owner) {
                 let (plugin, def) = self.impl_def(site);
                 if !def.methods.is_empty() {
                     return Err(PluginError::manifest(format!(
                         "plugin `{}` implements `{trait_id}` for `{schema}`, which it does not own; \
-                         extension impls cannot have write methods yet",
+                         extension impls are read-only",
                         plugin.id()
                     )));
                 }
@@ -1216,6 +1220,20 @@ impl Registry {
                             lua_value::take(value, spec, &format!("{trait_id}.{field}"))?
                         },
                     );
+                }
+                // read 声明了就必须交：可选字段缺席补 null，必填字段缺席当场报错，
+                // 不留到投影里变成一句 nil 索引。
+                for (field, spec) in &trait_def.read {
+                    if out.contains_key(field) {
+                        continue;
+                    }
+                    if matches!(spec, TypeSpec::Optional(_) | TypeSpec::Any) {
+                        out.insert(field.clone(), CanonicalValue::Null);
+                    } else {
+                        return Err(PluginError::manifest(format!(
+                            "impl `{trait_id}` for `{schema}`: extract returned no `{field}`, but read declares it"
+                        )));
+                    }
                 }
                 Ok(Some(CanonicalValue::Map(out)))
             }
