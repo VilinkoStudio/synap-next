@@ -115,6 +115,10 @@ pub trait Library: VaultFacts {
         rebase: bool,
         limit: usize,
     ) -> Result<serde_json::Value, LibraryError>;
+
+    /// 原子批量写入一份草稿（006 §13.5）：`ops` 是操作数组的 JSON，
+    /// 后一步可用 `{"$batch": name}` 引用前面 `bind` 的实体；整批记一步。
+    fn batch(&self, draft: &str, ops: serde_json::Value) -> Result<serde_json::Value, LibraryError>;
 }
 
 /// 库拒绝了这次调用。`status` 是 surface 要回给客户端的 HTTP 状态码。

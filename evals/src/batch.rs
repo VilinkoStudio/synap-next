@@ -1029,6 +1029,7 @@ async fn collect_notes(host: &dyn ToolHost, attempt: &Attempt) -> Vec<CollectedN
             n: None,
             rebase: true,
             limit: None,
+            ops: None,
         })
         .await
     {

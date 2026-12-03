@@ -150,9 +150,21 @@ impl NodeMcp {
             n,
             rebase,
             limit,
+            ops,
         }): Parameters<DraftArgs>,
     ) -> Result<String, String> {
         let limit = limit.unwrap_or(20);
+        if action == "batch" {
+            let Some(id) = id else {
+                return Err("draft batch needs id".to_owned());
+            };
+            let Some(ops) = ops else {
+                return Err("draft batch needs ops".to_owned());
+            };
+            return self
+                .with_library(move |library| library.batch(&id, ops))
+                .await;
+        }
         self.with_library(move |library| library.draft(&action, id.as_deref(), n, rebase, limit))
             .await
     }

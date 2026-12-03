@@ -43,7 +43,7 @@ pub mod descriptions {
     /// `plugin`.
     pub const PLUGIN: &str = "Install a plugin by opening a draft. Without install, return the changeset and discard the draft. With install, apply it; main is unchanged if that fails.";
     /// `draft`.
-    pub const DRAFT: &str = "Open a draft, read its changeset, undo steps, apply (fast-forward, replay when main moved), discard, or list open drafts.";
+    pub const DRAFT: &str = "Open a draft, read its changeset, undo steps, apply (fast-forward, replay when main moved), discard, list open drafts, or atomically write a batch of operations (`batch`, later steps can bind earlier results with `{\"$batch\": name}`).";
     /// `status`.
     pub const STATUS: &str = "Node status: server name, version, data dir, uptime, open vault.";
 }
@@ -166,7 +166,7 @@ pub struct PluginArgs {
 /// Arguments of `draft`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DraftArgs {
-    /// `open`, `changeset`, `undo`, `apply`, `discard`, or `list`.
+    /// `open`, `changeset`, `undo`, `apply`, `discard`, `list`, or `batch`.
     pub action: String,
     /// Draft id. Not used by `open` and `list`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +180,11 @@ pub struct DraftArgs {
     /// How many entity samples the changeset includes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// Batch operations for action `batch`. `construct` steps can `bind` a
+    /// name; later steps reference it with `{"$batch": name}`, which resolves
+    /// to the created entity's id string (use `synap.ref` in Lua to reference it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops: Option<Value>,
 }
 
 fn default_rebase() -> bool {

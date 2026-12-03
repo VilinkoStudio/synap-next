@@ -22,7 +22,7 @@ mod text;
 mod types;
 
 pub use describe::AUTHORING_GUIDE;
-pub use engine::{DraftApply, Engine, EngineError, Issue};
+pub use engine::{BatchOp, DraftApply, Engine, EngineError, Issue, BATCH_OP_LIMIT};
 pub use error::PluginError;
 pub use fnid::FnId;
 pub use manifest::{

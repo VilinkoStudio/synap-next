@@ -114,4 +114,6 @@ flowchart LR
 * **`synap-mcp`（AI）：** 面向外部 AI Agent，只有几个固定的通用工具（`describe`、`query`、`call`、`construct`、`plugin`、`draft` 等），能力靠 `describe` 自省发现，不随插件增多而膨胀（见 006 §12）。它不镜像 App REST，也不共享路由形状；节点只把内核的完整上下文安全地暴露出去。
 * **`synap-cli`：** 独立的小二进制，把 stdio 上的 MCP JSON-RPC 转发到节点的 MCP listener，让只会 stdio 的 AI 客户端也能用。它不打开库，不成为第二个写入口。
 
+**外部批量写入：** Python 走 App HTTP，Bash 通过 CLI 从 stdin 提交同形 JSON，Agent 使用 `draft` 工具的 `batch` 操作。三者共享 [006 §13.5](006-synap-runtime.md#135-批量写入draftbatch) 的原子草稿语义；节点不执行调用方脚本，也不主动回调。
+
 默认 `serve` 起两个 listener：`127.0.0.1:8790` 给 App，`127.0.0.1:8791` 给 AI。`--listen` / `--mcp-listen` 分别改它们；暴露到公网时分开授权。

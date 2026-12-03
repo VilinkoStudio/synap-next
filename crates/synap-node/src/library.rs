@@ -90,6 +90,11 @@ enum Job {
         limit: usize,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
+    Batch {
+        draft: String,
+        ops: serde_json::Value,
+        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
+    },
     Plugin {
         source: String,
         install: bool,
@@ -315,6 +320,9 @@ fn engine_thread(
                     broadcast_main(&engine, &watch_tx);
                 }
             }
+            Job::Batch { draft, ops, reply } => {
+                let _ = reply.send(batch_in(&mut engine, &draft, ops));
+            }
             Job::Plugin {
                 source,
                 install,
@@ -487,6 +495,25 @@ fn draft_action(
             message: format!("unknown draft action `{other}`"),
         }),
     }
+}
+fn batch_in(
+    engine: &mut Engine,
+    draft: &str,
+    ops: serde_json::Value,
+) -> Result<serde_json::Value, LibraryError> {
+    let ops: Vec<synap_runtime::BatchOp> = match ops {
+        serde_json::Value::Array(_) => serde_json::from_value(ops).map_err(|err| LibraryError {
+            status: 400,
+            message: format!("batch ops must be an array of operations: {err}"),
+        })?,
+        _ => {
+            return Err(LibraryError {
+                status: 400,
+                message: "batch ops must be an array of operations".to_owned(),
+            })
+        }
+    };
+    engine.batch_in_draft(draft, ops).map_err(engine_error)
 }
 
 fn read_rows(
@@ -948,6 +975,18 @@ impl Library for EngineLibrary {
                 n,
                 rebase,
                 limit,
+                reply,
+            },
+            rx,
+        )
+    }
+
+    fn batch(&self, draft: &str, ops: serde_json::Value) -> Result<serde_json::Value, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::Batch {
+                draft: draft.to_owned(),
+                ops,
                 reply,
             },
             rx,

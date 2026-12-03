@@ -235,6 +235,15 @@ impl ToolHost for HttpToolHost {
                     .map_err(|error| ToolError::new(format!("cannot reach node: {error}")))?;
                 self.decode(response).await
             }
+            "batch" => {
+                let id = args.id.ok_or_else(|| ToolError::new("draft id is required"))?;
+                let ops = args.ops.ok_or_else(|| ToolError::new("draft batch needs ops"))?;
+                self.post_json(
+                    &format!("/v1/drafts/{id}/batch"),
+                    &serde_json::json!({ "ops": ops }),
+                )
+                .await
+            }
             other => Err(ToolError::new(format!("unknown draft action `{other}`"))),
         }
     }

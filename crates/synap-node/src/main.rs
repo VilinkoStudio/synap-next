@@ -202,11 +202,14 @@ struct RemoteArgs {
 struct DraftArgs {
     #[clap(flatten)]
     remote: RemoteArgs,
-    /// `open`、`list`、`changeset`、`undo`、`apply`、`discard`。
+    /// `open`、`list`、`changeset`、`undo`、`apply`、`discard`、`batch`。
     action: String,
     /// 草稿 id。`open` 和 `list` 不用。
     #[arg(long)]
     id: Option<String>,
+    /// `batch` 的操作数组：JSON、`@文件` 或 `-`（stdin）。
+    #[arg(long)]
+    ops: Option<String>,
     /// `undo` 退回的步数。
     #[arg(long, default_value_t = 1)]
     n: u32,
@@ -429,6 +432,27 @@ fn draft_command(args: DraftArgs) -> anyhow::Result<()> {
                 "DELETE",
                 &format!("/v1/drafts/{id}"),
                 None,
+            )?
+        }
+        "batch" => {
+            if id.is_empty() {
+                return Err("batch needs --id".into());
+            }
+            let source = args.ops.as_deref().unwrap_or("");
+            let text = if source == "-" {
+                std::io::read_to_string(std::io::stdin())?
+            } else if let Some(path) = source.strip_prefix('@') {
+                std::fs::read_to_string(path).map_err(|err| err.to_string())?
+            } else {
+                source.to_owned()
+            };
+            let ops: serde_json::Value =
+                serde_json::from_str(&text).map_err(|err| err.to_string())?;
+            client::send_json(
+                &args.remote.url,
+                "POST",
+                &format!("/v1/drafts/{id}/batch"),
+                Some(&serde_json::json!({ "ops": ops })),
             )?
         }
         other => return Err(format!("unknown draft action `{other}`").into()),

@@ -9,6 +9,7 @@
 //! 这样 Lua 状态不需要跨线程，也不会有 `ingest -> driver -> Lua` 的回环。
 
 use std::collections::{BTreeMap, BTreeSet};
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -214,6 +215,38 @@ fn unhex(text: &str) -> Result<Vec<u8>, EngineError> {
     Ok(out)
 }
 
+/// 把参数里的 `{"$batch": name}` 换成该步骤新建实体的 id 字符串。
+/// 拿到 id 后怎么用由构造/写方法决定，通常是 `synap.ref(id)` 转成引用；
+/// 其它形状原样保留，交给 `from_json` 按 `$ref` 等标签校验。
+fn resolve_batch_refs(
+    value: &serde_json::Value,
+    bound: &BTreeMap<String, EntityId>,
+) -> Result<serde_json::Value, String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.len() == 1 {
+                if let Some(name) = map.get("$batch").and_then(|name| name.as_str()) {
+                    let Some(id) = bound.get(name) else {
+                        return Err(format!("unknown batch name `{name}`"));
+                    };
+                    return Ok(serde_json::Value::String(id.to_string()));
+                }
+            }
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, item) in map {
+                out.insert(key.clone(), resolve_batch_refs(item, bound)?);
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| resolve_batch_refs(item, bound))
+            .collect::<Result<Vec<_>, _>>()
+            .map(serde_json::Value::Array),
+        _ => Ok(value.clone()),
+    }
+}
+
 fn hex_val(byte: u8) -> Result<u8, EngineError> {
     match byte {
         b'0'..=b'9' => Ok(byte - b'0'),
@@ -283,6 +316,132 @@ fn migration_summary(steps: &[DraftStep]) -> serde_json::Value {
     json!({ "migrated": migrated, "failed": failed })
 }
 
+/// `draft.batch` 单次接受的操作上限。批量是把循环搬进运行时，
+/// 不是放大单次写入；超限就拆成多批。
+pub const BATCH_OP_LIMIT: usize = 256;
+
+/// `batch_in_draft` 的一个操作。JSON 形态见 006 §13.5。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchOp {
+    /// `construct` 或 `call`。
+    pub op: String,
+    /// 构造目标（`call` 不用）。
+    #[serde(default)]
+    pub schema: Option<String>,
+    /// `call` 的目标：实体 id，或本批前面 `bind` 的名字。
+    #[serde(default)]
+    pub entity: Option<String>,
+    /// `call` 用，形如 `std/Checkable@1`。
+    #[serde(default, rename = "trait")]
+    pub trait_id: Option<String>,
+    /// `call` 的写方法名。
+    #[serde(default)]
+    pub method: Option<String>,
+    /// 构造参数或写方法参数。`{"$batch": name}` 引用本批前面绑定的实体。
+    #[serde(default)]
+    pub args: serde_json::Value,
+    /// 只允许 `construct`。后继步骤用这个名字引用新建的实体。
+    #[serde(default)]
+    pub bind: Option<String>,
+}
+
+/// 回放用的已解析操作：实体 id 已固定，参数是规范字节。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ResolvedBatchOp {
+    tool: String,
+    schema: Option<String>,
+    entity: String,
+    trait_id: Option<String>,
+    method: Option<String>,
+    args_hex: String,
+}
+
+/// 读某实体的当前头块。Tombstone 与多 Head 的处理与写入路径一致。
+fn head_block(
+    volume: &Volume,
+    root: &str,
+    entity: EntityId,
+) -> Result<(BlockHash, Block), EngineError> {
+    let view = volume.view(root)?;
+    let heads = view.heads(&entity)?;
+    match heads.as_slice() {
+        [] => Err(EngineError::EntityNotFound(entity)),
+        [hash] => {
+            let block = view
+                .block(hash)?
+                .ok_or(EngineError::EntityNotFound(entity))?;
+            if block.header.is_tombstone {
+                return Err(EngineError::EntityNotFound(entity));
+            }
+            Ok((*hash, block))
+        }
+        _ => Err(EngineError::MultipleHeads {
+            entity,
+            heads: heads.len(),
+        }),
+    }
+}
+
+/// 按构造参数算出创世块。不落盘。
+fn build_construct_block(
+    registry: &Registry,
+    entity: EntityId,
+    schema: &VersionedName,
+    args: &CanonicalValue,
+    now: Hlc,
+) -> Result<Block, EngineError> {
+    let payload = registry.construct_at(schema, args, now)?;
+    let version = registry
+        .schema_revision(schema)
+        .ok_or_else(|| EngineError::UnknownSchema(schema.to_string()))?;
+    Ok(Block {
+        header: BlockHeader {
+            entity_id: entity,
+            parents: Vec::new(),
+            schema_id: schema.name.clone(),
+            schema_version: version,
+            hlc: now,
+            is_tombstone: false,
+        },
+        payload: payload.encode(),
+    })
+}
+
+/// 按当前头块算出一次 Trait 调用的新块。不落盘。
+#[allow(clippy::too_many_arguments)]
+fn build_call_block(
+    registry: &Registry,
+    entity: EntityId,
+    head_hash: BlockHash,
+    head: &Block,
+    trait_id: &TraitId,
+    method: &str,
+    args: &CanonicalValue,
+    now: Hlc,
+) -> Result<Block, EngineError> {
+    if head.header.is_tombstone {
+        return Err(EngineError::EntityNotFound(entity));
+    }
+    let schema = registry
+        .sole_schema(&head.header.schema_id)
+        .ok_or_else(|| EngineError::UnknownSchema(head.header.schema_id.to_string()))?;
+    let old = CanonicalValue::decode(&head.payload)?;
+    let new = registry.call_at(&schema, trait_id, method, &old, args, now)?;
+    let version = registry
+        .schema_revision(&schema)
+        .unwrap_or(head.header.schema_version);
+    Ok(Block {
+        header: BlockHeader {
+            entity_id: entity,
+            parents: vec![head_hash],
+            schema_id: head.header.schema_id.clone(),
+            schema_version: version,
+            hlc: now,
+            is_tombstone: false,
+        },
+        payload: new.encode(),
+    })
+}
 impl Engine {
     /// 打开一个库。`sources` 里是随包发行/用户安装的插件源码，它们是各插件的当前版本：
     /// 与库里一致就复用，不一致就写入新版本块。`node_id` 传 0 表示从设备身份派生。
@@ -649,6 +808,226 @@ impl Engine {
         result
     }
 
+    /// 原子批量写入一份草稿：按顺序执行，后一步可用前一步 `bind` 的实体；
+    /// 整批成功记一步，任一步失败则根不动，只记一步失败日志。
+    ///
+    /// 成功返回各步的目标实体 id；失败返回失败操作的位置和原因。
+    /// 重放（`apply` 时 main 动过）沿用已分配的实体 id，整批重跑。
+    pub fn batch_in_draft(
+        &mut self,
+        draft: &str,
+        ops: Vec<BatchOp>,
+    ) -> Result<serde_json::Value, EngineError> {
+        if ops.is_empty() {
+            return Err(EngineError::Draft("batch needs at least one op".to_owned()));
+        }
+        if ops.len() > BATCH_OP_LIMIT {
+            return Err(EngineError::Draft(format!(
+                "batch has {} ops, limit is {BATCH_OP_LIMIT}",
+                ops.len()
+            )));
+        }
+        let _ = self.volume.draft_steps(draft)?;
+        let root = Volume::draft_root_name(draft);
+        self.install_driver_for(&root)?;
+        let registry = self.registry_at(&root)?;
+        let outcome = self.execute_batch(draft, &root, &registry, &ops);
+        self.install_driver_for(MAIN_ROOT)?;
+        match outcome {
+            Ok(report) => Ok(report),
+            Err((index, err)) if index < ops.len() => {
+                let message = format!("batch op {index}: {err}");
+                let logged: Result<(), EngineError> =
+                    Err(EngineError::Draft(message.clone()));
+                let _ = self.record_step(
+                    draft,
+                    "batch",
+                    json!({ "ops": ops.len(), "failed_op": index }),
+                    &logged,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                );
+                Err(EngineError::Draft(message))
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    /// 按顺序算出整批的块，一次提交。返回的索引是失败操作的位置；
+    /// 等于操作数时表示所有操作都算出来了、提交本身失败。
+    fn execute_batch(
+        &mut self,
+        draft: &str,
+        root: &str,
+        registry: &Registry,
+        ops: &[BatchOp],
+    ) -> Result<serde_json::Value, (usize, EngineError)> {
+        let mut bound: BTreeMap<String, EntityId> = BTreeMap::new();
+        let mut pending: BTreeMap<EntityId, (BlockHash, Block)> = BTreeMap::new();
+        let mut blocks = Vec::with_capacity(ops.len());
+        let mut resolved = Vec::with_capacity(ops.len());
+        let mut created = Vec::new();
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        let mut results = Vec::new();
+        for (index, op) in ops.iter().enumerate() {
+            let at = |msg: String| (index, EngineError::Draft(msg));
+            if let Some(name) = op.bind.as_deref() {
+                if name.is_empty() {
+                    return Err(at("empty bind name".to_owned()));
+                }
+                if op.op.as_str() != "construct" {
+                    return Err(at("only construct can bind a name".to_owned()));
+                }
+                if bound.contains_key(name) {
+                    return Err(at(format!("duplicate bind name `{name}`")));
+                }
+            }
+            match op.op.as_str() {
+                "construct" => {
+                    let Some(schema_text) = op.schema.as_deref() else {
+                        return Err(at("construct needs `schema`".to_owned()));
+                    };
+                    let schema = VersionedName::parse(schema_text)
+                        .map_err(|err| at(err.to_string()))?;
+                    let args_json = resolve_batch_refs(&op.args, &bound).map_err(at)?;
+                    let args = crate::text::from_json(&args_json).map_err(at)?;
+                    let entity = EntityId::new();
+                    let now = self.clock.next();
+                    let block = build_construct_block(registry, entity, &schema, &args, now)
+                        .map_err(|err| (index, err))?;
+                    let hash =
+                        block.hash().map_err(|err| (index, EngineError::Codec(err)))?;
+                    resolved.push(ResolvedBatchOp {
+                        tool: "construct".to_owned(),
+                        schema: Some(schema.to_string()),
+                        entity: entity.to_string(),
+                        trait_id: None,
+                        method: None,
+                        args_hex: hex_bytes(&args.encode()),
+                    });
+                    if let Some(name) = op.bind.as_deref() {
+                        bound.insert(name.to_owned(), entity);
+                    }
+                    pending.insert(entity, (hash, block.clone()));
+                    blocks.push(block);
+                    created.push(entity.to_string());
+                    writes.push(entity.to_string());
+                    results.push(json!({ "index": index, "entity": entity.to_string() }));
+                }
+                "call" => {
+                    let Some(entity_text) = op.entity.as_deref() else {
+                        return Err(at("call needs `entity`".to_owned()));
+                    };
+                    let entity = match bound.get(entity_text) {
+                        Some(id) => *id,
+                        None => entity_text.parse::<EntityId>().map_err(|_| {
+                            at(format!(
+                                "`{entity_text}` is neither a bound name nor an entity id"
+                            ))
+                        })?,
+                    };
+                    let Some(trait_text) = op.trait_id.as_deref() else {
+                        return Err(at("call needs `trait`".to_owned()));
+                    };
+                    let trait_id = crate::types::parse_trait(trait_text)
+                        .map_err(|err| (index, EngineError::Plugin(err)))?;
+                    let Some(method) = op.method.as_deref() else {
+                        return Err(at("call needs `method`".to_owned()));
+                    };
+                    let args_json = resolve_batch_refs(&op.args, &bound).map_err(at)?;
+                    let args = crate::text::from_json(&args_json).map_err(at)?;
+                    let (head_hash, head) = if let Some((hash, block)) = pending.get(&entity) {
+                        (*hash, block.clone())
+                    } else {
+                        head_block(&self.volume, root, entity)
+                            .map_err(|err| (index, err))?
+                    };
+                    let now = self.clock.after(&[head.header.hlc]);
+                    let block = build_call_block(
+                        registry, entity, head_hash, &head, &trait_id, method, &args, now,
+                    )
+                    .map_err(|err| (index, err))?;
+                    let hash =
+                        block.hash().map_err(|err| (index, EngineError::Codec(err)))?;
+                    resolved.push(ResolvedBatchOp {
+                        tool: "call".to_owned(),
+                        schema: None,
+                        entity: entity.to_string(),
+                        trait_id: Some(trait_id.to_string()),
+                        method: Some(method.to_owned()),
+                        args_hex: hex_bytes(&args.encode()),
+                    });
+                    pending.insert(entity, (hash, block.clone()));
+                    blocks.push(block);
+                    reads.push(entity.to_string());
+                    writes.push(entity.to_string());
+                    results.push(json!({ "index": index, "entity": entity.to_string() }));
+                }
+                other => {
+                    return Err(at(format!(
+                        "unknown op `{other}`, want construct or call"
+                    )));
+                }
+            }
+        }
+        let step = DraftStepCommit {
+            draft: draft.to_owned(),
+            step: DraftStep {
+                tool: "batch".to_owned(),
+                args: json!({ "ops": resolved }),
+                ok: true,
+                error: None,
+                created,
+                reads,
+                writes,
+                queries: Vec::new(),
+                root_after: None,
+            },
+            now_ms: now_ms(),
+        };
+        self.volume
+            .commit_draft_step(None, CommitBatch::of_blocks(blocks), step)
+            .map_err(|err| (ops.len(), EngineError::from(err)))?;
+        Ok(json!({ "results": results }))
+    }
+
+    /// 重放一批已解析操作：实体 id 沿用日志里的，时间戳重新取。
+    fn replay_batch(&mut self, root: &str, ops: &[ResolvedBatchOp]) -> Result<(), EngineError> {
+        let registry = self.registry_at(root)?;
+        for op in ops {
+            let entity: EntityId = op.entity.parse().map_err(|_| {
+                EngineError::Draft(format!(
+                    "cannot replay batch: `{}` is not an entity id",
+                    op.entity
+                ))
+            })?;
+            let value = CanonicalValue::decode(&unhex(&op.args_hex)?)?;
+            match op.tool.as_str() {
+                "construct" => {
+                    let schema = VersionedName::parse(op.schema.as_deref().unwrap_or(""))
+                        .map_err(EngineError::Plugin)?;
+                    self.insert_with(&registry, root, entity, &schema, &value, None)?;
+                }
+                "call" => {
+                    let trait_id =
+                        crate::types::parse_trait(op.trait_id.as_deref().unwrap_or(""))
+                            .map_err(EngineError::Plugin)?;
+                    let method = op.method.as_deref().unwrap_or("");
+                    self.write_with(&registry, root, entity, &trait_id, method, &value, None)?;
+                }
+                other => {
+                    return Err(EngineError::Draft(format!(
+                        "cannot replay batch op `{other}`"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 开一份草稿。
     pub fn open_draft(&self) -> Result<String, EngineError> {
         Ok(self.volume.open_draft(now_ms())?)
@@ -919,6 +1298,13 @@ impl Engine {
                     .commit(root, None, CommitBatch::of_blocks(blocks))?;
                 Ok(())
             }
+            "batch" => {
+                let ops: Vec<ResolvedBatchOp> = serde_json::from_value(args["ops"].clone())
+                    .map_err(|err| {
+                        EngineError::Draft(format!("cannot replay batch: {err}"))
+                    })?;
+                self.replay_batch(root, &ops)
+            }
             other => Err(EngineError::Draft(format!("cannot replay `{other}`"))),
         }
     }
@@ -1077,6 +1463,7 @@ impl Engine {
             .collect())
     }
 
+
     fn insert_with(
         &mut self,
         registry: &Registry,
@@ -1087,21 +1474,7 @@ impl Engine {
         step: Option<DraftStepCommit>,
     ) -> Result<(), EngineError> {
         let now = self.clock.next();
-        let payload = registry.construct_at(schema, args, now)?;
-        let version = registry
-            .schema_revision(schema)
-            .ok_or_else(|| EngineError::UnknownSchema(schema.to_string()))?;
-        let block = Block {
-            header: BlockHeader {
-                entity_id: entity,
-                parents: Vec::new(),
-                schema_id: schema.name.clone(),
-                schema_version: version,
-                hlc: now,
-                is_tombstone: false,
-            },
-            payload: payload.encode(),
-        };
+        let block = build_construct_block(registry, entity, schema, args, now)?;
         let batch = CommitBatch::of_blocks(vec![block]);
         match step {
             Some(step) => {
@@ -1124,44 +1497,11 @@ impl Engine {
         args: &CanonicalValue,
         step: Option<DraftStepCommit>,
     ) -> Result<(), EngineError> {
-        let view = self.volume.view(root)?;
-        let heads = view.heads(&entity)?;
-        let head = match heads.as_slice() {
-            [] => return Err(EngineError::EntityNotFound(entity)),
-            [hash] => view
-                .block(hash)?
-                .ok_or(EngineError::EntityNotFound(entity))?,
-            _ => {
-                return Err(EngineError::MultipleHeads {
-                    entity,
-                    heads: heads.len(),
-                });
-            }
-        };
-        drop(view);
-        if head.header.is_tombstone {
-            return Err(EngineError::EntityNotFound(entity));
-        }
-        let schema = registry
-            .sole_schema(&head.header.schema_id)
-            .ok_or_else(|| EngineError::UnknownSchema(head.header.schema_id.to_string()))?;
-        let old = CanonicalValue::decode(&head.payload)?;
+        let (head_hash, head) = head_block(&self.volume, root, entity)?;
         let now = self.clock.after(&[head.header.hlc]);
-        let new = registry.call_at(&schema, trait_id, method, &old, args, now)?;
-        let version = registry
-            .schema_revision(&schema)
-            .unwrap_or(head.header.schema_version);
-        let block = Block {
-            header: BlockHeader {
-                entity_id: entity,
-                parents: heads,
-                schema_id: head.header.schema_id,
-                schema_version: version,
-                hlc: now,
-                is_tombstone: false,
-            },
-            payload: new.encode(),
-        };
+        let block = build_call_block(
+            registry, entity, head_hash, &head, trait_id, method, args, now,
+        )?;
         let batch = CommitBatch::of_blocks(vec![block]);
         match step {
             Some(step) => {

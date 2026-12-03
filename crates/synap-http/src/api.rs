@@ -30,6 +30,7 @@ pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
         .route("/v1/drafts/{id}", get(changeset).delete(discard_draft))
         .route("/v1/drafts/{id}/undo", post(undo_draft))
         .route("/v1/drafts/{id}/apply", post(apply_draft))
+        .route("/v1/drafts/{id}/batch", post(draft_batch))
 }
 
 /// 单项元数据查询：`?id=ns/name@major`（投影用名字）。
@@ -95,6 +96,11 @@ struct UndoBody {
 struct ApplyBody {
     #[serde(default = "yes")]
     rebase: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchBody {
+    ops: serde_json::Value,
 }
 
 fn yes() -> bool {
@@ -346,6 +352,15 @@ async fn apply_draft(
         .draft("apply", Some(&id), None, body.rebase, 20)
         .map(Json)
         .map_err(fail)
+}
+
+async fn draft_batch(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(body): Json<BatchBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    library.batch(&id, body.ops).map(Json).map_err(fail)
 }
 
 fn closed() -> (StatusCode, String) {
