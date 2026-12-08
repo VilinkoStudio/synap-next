@@ -6,7 +6,7 @@
 
 这个库可以通过两条路访问，语义完全一样：
 
-- **MCP（首选）**：`mcp__synap_describe`、`mcp__synap_query`、`mcp__synap_get`、`mcp__synap_construct`、`mcp__synap_call`、`mcp__synap_plugin`、`mcp__synap_status`。在 omp 里它们挂在 bash 里当普通命令用，不会出现在工具列表；`--help` 看参数。`mcp__synap_query` 的 `key` 参数就是下面 CLI 的 `--key`。
+- **MCP（首选）**：`mcp__synap_describe`、`mcp__synap_query`、`mcp__synap_get`、`mcp__synap_construct`、`mcp__synap_call`、`mcp__synap_plugin`、`mcp__synap_draft`、`mcp__synap_status`。在 omp 里它们挂在 bash 里当普通命令用；`--help` 看参数。改动先在草稿做，操作顺序见 [006 §13.4](docs/006-synap-runtime.md#134-怎么用)；找能力用 [006 §12](docs/006-synap-runtime.md#12-对外几个通用工具加上自省)。
 - **CLI（MCP 没连上、或在脚本里时）**：`synap-node` 是同一个 node 的 HTTP 客户端，行为和 MCP 一一对应。
 
 MCP 配置在 `~/.omp/agent/mcp.json`（`http://127.0.0.1:8791/mcp`）。node 是 systemd user service `synap-memory`（`~/.config/systemd/user/synap-memory.service`，已 enable，Linger=yes，崩溃自动重启）；会话重启不需要再手动拉。node 没起来时 `mcp__synap_*` 会报 `ECONNREFUSED`，先 `systemctl --user start synap-memory`，再重试。改过 `mcp.json` 的端点后，已经在跑的 agent 会话要重开才会连新地址。
@@ -72,7 +72,7 @@ $N create --url $U --schema mem/note@1 --args '{
 }'
 ```
 
-- `construct` 是普通构造函数：只收 `title` / `text` / `kind` / `subject` / `tags`；多给一个键会被拒绝（`constructor does not take …`）。
+- `construct` 只收当前 Schema 的 `construct.args` 里声明的参数；写入前看目标库（或目标草稿）的 `describe`，不要把实体的存储字段当成构造参数。
 - `at_ms` 由写入时钟注入，调用方不填；`todo` 与 `friction` 会自动带上未完成的勾选，其他 kind 没有勾选，也不能事后补挂。
 - `subject` 是粗粒度主题：`synap-next`、`agent-memory`，或别的项目名。
 - 改记忆：`$N call --url $U <id> --trait std/Titled@1 --method set_title --args '{"title":"…"}'`，正文用 `std/HasText@1 / set_body`，标签用 `std/Tagged@1 / set_tags`，主题用 `mem/Recall@1 / set_subject`。

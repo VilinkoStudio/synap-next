@@ -46,6 +46,32 @@ async fn mcp_status_tool_round_trip() {
         );
     }
 
+    let draft = tools
+        .tools
+        .iter()
+        .find(|t| t.name == "draft")
+        .expect("draft tool listed");
+    let action = &draft.input_schema["properties"]["action"];
+    let allowed: Vec<&str> = action["enum"]
+        .as_array()
+        .expect("action enum")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        allowed,
+        vec![
+            "open",
+            "list",
+            "changeset",
+            "undo",
+            "apply",
+            "discard",
+            "batch"
+        ],
+        "the tool list publishes the canonical action vocabulary"
+    );
+
     let closed = client
         .call_tool(CallToolRequestParams::new("describe"))
         .await

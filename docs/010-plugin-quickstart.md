@@ -117,18 +117,23 @@ impl "demo/Priority@1" {
 
 ## 试装、安装、使用
 
+下面的 `U` 指向你自己的**测试库**的 App HTTP；不要拿日常使用的库做写入实验。
+
 ```bash
-# 只解析和校验，不落盘
-synap-node plugin --url http://127.0.0.1:8790 --file demo.lua
+# 开一份草稿，把插件暂存在里面。下面每条读写都显式带上同一个 ID。
+D=$(synap-node draft open --url "$U" | jq -r .id)
+synap-node plugin --url "$U" --draft "$D" --install --file demo.lua
+synap-node describe --url "$U" --draft "$D"
+ID=$(synap-node create --url "$U" --draft "$D" --schema demo/task@1 --args '{"title":"买咖啡"}')
+synap-node rows --url "$U" --draft "$D" --projection demo/open
+synap-node call --url "$U" --draft "$D" "$ID" --trait std/Checkable@1 --method set_done --args '{"done":true}'
+synap-node draft changeset --url "$U" --id "$D"
 
-# 装上（失败则 main 不变）
-synap-node plugin --url http://127.0.0.1:8790 --file demo.lua --install
-
-# 建一条、写一次、查一次
-synap-node create --url http://127.0.0.1:8790 --schema demo/task@1 --args '{"title":"买咖啡"}'
-synap-node call   --url http://127.0.0.1:8790 <id> --trait std/Checkable@1 --method set_done --args '{"done":true}'
-synap-node rows   --url http://127.0.0.1:8790 --projection demo/open
+# 满意才发布；不要这次修改就用 discard 代替 apply。
+synap-node draft apply --url "$U" --id "$D"
 ```
+
+如果只想检查源码，`plugin --file demo.lua` 不加 `--install`：它会建临时草稿，返回变更集后丢弃。不带 `--draft` 的 `plugin --install` 则会直接发布到 main。
 
 `plugins/*.lua` 是收件箱：节点每次开库会把目录里的插件装一遍。
 

@@ -146,11 +146,7 @@ impl LoopState {
 
     /// 拿住当前登记的驱动。提交里调。
     pub(crate) fn driver(&self) -> Result<Option<Arc<dyn ProjectionDriver>>, StoreError> {
-        Ok(self
-            .driver
-            .lock()
-            .map_err(|_| StoreError::Poison)?
-            .clone())
+        Ok(self.driver.lock().map_err(|_| StoreError::Poison)?.clone())
     }
 
     /// 占住提交位：同一次提交里重入会把 redb 写事务卡死，先拦下来。
@@ -240,10 +236,13 @@ mod tests {
     use crate::roots::{RootRecord, MAIN_ROOT};
     use crate::testing::{block, eid, key, ns, TempDir};
 
+    /// `plan` 看到的一批实体写入：实体、读集、写集。
+    type SeenWrites = Vec<(EntityId, Vec<BlockHash>, Vec<BlockHash>)>;
+
     /// 记下每次 `plan` 看到的变化，不写任何行。
     #[derive(Default)]
     struct Capture {
-        seen: Mutex<Vec<Vec<(EntityId, Vec<BlockHash>, Vec<BlockHash>)>>>,
+        seen: Mutex<Vec<SeenWrites>>,
     }
 
     impl ProjectionDriver for Capture {
@@ -310,7 +309,11 @@ mod tests {
         // 第一轮：两个实体各一块。
         let (a, b, c) = (eid(1), eid(2), eid(3));
         let first = volume
-            .commit(MAIN_ROOT, None, batch(vec![block(a, vec![], b"a1"), block(b, vec![], b"b1")]))
+            .commit(
+                MAIN_ROOT,
+                None,
+                batch(vec![block(a, vec![], b"a1"), block(b, vec![], b"b1")]),
+            )
             .unwrap();
         assert_eq!(first.accepted, 2);
 
@@ -348,19 +351,39 @@ mod tests {
         let dir = TempDir::new("round");
         let volume = dir.volume();
         let a = eid(1);
-        let first = volume.commit(MAIN_ROOT, None, batch(vec![block(a, vec![], b"a1")])).unwrap();
-        let a1 = volume.view(MAIN_ROOT).unwrap().heads(&a).unwrap().pop().unwrap();
+        let first = volume
+            .commit(MAIN_ROOT, None, batch(vec![block(a, vec![], b"a1")]))
+            .unwrap();
+        let a1 = volume
+            .view(MAIN_ROOT)
+            .unwrap()
+            .heads(&a)
+            .unwrap()
+            .pop()
+            .unwrap();
         let second = volume
-            .commit(MAIN_ROOT, Some(first.root), batch(vec![block(a, vec![a1], b"a2")]))
+            .commit(
+                MAIN_ROOT,
+                Some(first.root),
+                batch(vec![block(a, vec![a1], b"a2")]),
+            )
             .unwrap();
         // 拿着旧期望再提交，被拒绝。
         let err = volume
-            .commit(MAIN_ROOT, Some(first.root), batch(vec![block(a, vec![a1], b"a3")]))
+            .commit(
+                MAIN_ROOT,
+                Some(first.root),
+                batch(vec![block(a, vec![a1], b"a3")]),
+            )
             .unwrap_err();
         assert!(matches!(err, StoreError::ExpectedRootMismatch { .. }));
         // 拿着最新的根，重试成功。
         let report = volume
-            .commit(MAIN_ROOT, Some(second.root), batch(vec![block(a, vec![a1], b"a3")]))
+            .commit(
+                MAIN_ROOT,
+                Some(second.root),
+                batch(vec![block(a, vec![a1], b"a3")]),
+            )
             .unwrap();
         assert_eq!((report.accepted, report.skipped), (1, 0));
         assert_ne!(report.root, second.root);
@@ -385,7 +408,9 @@ mod tests {
             .unwrap();
         assert!(watch.try_recv().is_none());
 
-        volume.commit(MAIN_ROOT, None, batch(vec![block(eid(1), vec![], b"a1")])).unwrap();
+        volume
+            .commit(MAIN_ROOT, None, batch(vec![block(eid(1), vec![], b"a1")]))
+            .unwrap();
         let event = watch.try_recv().expect("watch must fire");
         assert_eq!(event.namespace, namespace);
         assert_eq!(event.changes.len(), 1);
@@ -398,12 +423,16 @@ mod tests {
         let dir = TempDir::new("round");
         let volume = dir.volume();
         // 空库上空提交：把空记录写下去。
-        let first = volume.commit(MAIN_ROOT, None, CommitBatch::default()).unwrap();
+        let first = volume
+            .commit(MAIN_ROOT, None, CommitBatch::default())
+            .unwrap();
         assert_eq!(first.accepted, 0);
         assert_eq!(first.root, RootRecord::empty().hash());
         assert_eq!(volume.root(MAIN_ROOT).unwrap(), Some(first.root));
         // 再来一次：根已存在，原样返回。
-        let second = volume.commit(MAIN_ROOT, None, CommitBatch::default()).unwrap();
+        let second = volume
+            .commit(MAIN_ROOT, None, CommitBatch::default())
+            .unwrap();
         assert_eq!(second.root, first.root);
     }
 }

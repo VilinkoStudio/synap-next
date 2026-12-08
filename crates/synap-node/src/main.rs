@@ -9,7 +9,7 @@
 //! synap-node create --schema <name@major> --args <json> [--draft <id>]
 //! synap-node call   <id> --trait <name@major> --method <name> --args <json> [--draft <id>]
 //! synap-node rows   --projection <name> [--key '["prefix"]'] [--limit N] [--draft <id>]
-//! synap-node draft  open|list|changeset|undo|apply|discard
+//! synap-node draft  open|list|changeset|undo|apply|discard|batch
 //! synap-node status
 //! synap-node version
 //! synap-node export --data-dir <dir> --out <dir>      # 节点停着时用
@@ -31,11 +31,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::library::MainWatcher;
 use clap::{Parser, Subcommand};
 use synap_http::build_app_router_with_watch;
 use synap_mcp::build_router as build_mcp_router;
-use synap_surface::NodeState;
-use crate::library::MainWatcher;
+use synap_surface::{DraftAction, DraftCommand, NodeState};
 
 #[derive(Debug, Parser)]
 #[command(name = "synap-node", about = "Headless Synap node", version)]
@@ -58,7 +58,7 @@ enum Commands {
     Describe(RemoteArgs),
     /// 读一条实体：字段、能力值和历史。
     Get(GetArgs),
-    /// 试一个插件源码。`--install` 时开草稿、装上、应用；失败则 main 不变。
+    /// 试一个插件源码。不带 `--install` 只检查不落盘；`--install` 加 `--draft` 暂存进那份草稿，不带 `--draft` 则装上并应用；失败则 main 不变。
     Plugin(PluginArgs),
     /// 让节点新建一条实体。
     Create(CreateArgs),
@@ -143,7 +143,7 @@ struct PluginArgs {
     /// 一个插件的完整 Lua 源码文件。
     #[arg(long)]
     file: PathBuf,
-    /// 试过没问题就开草稿、装上、应用。失败则 main 不变。
+    /// 暂存进 `--draft` 那份草稿（不应用），或不带草稿时直接装上并应用。失败则 main 不变。
     #[arg(long)]
     install: bool,
 }
@@ -198,12 +198,29 @@ struct RemoteArgs {
     draft: Option<String>,
 }
 
+impl RemoteArgs {
+    /// 一次数据操作的路径。给了 `--draft` 就带上它，没给才是 main；
+    /// 空字符串是打错了，不会悄悄落到 main。
+    fn data_path(&self, path: &str) -> anyhow::Result<String> {
+        match self.draft.as_deref() {
+            None => Ok(path.to_owned()),
+            Some("") => Err("--draft must not be empty; omit it to use main".into()),
+            Some(id) => Ok(with_draft(path, id)),
+        }
+    }
+}
+
+fn parse_draft_action(text: &str) -> Result<DraftAction, String> {
+    DraftAction::parse(text).ok_or_else(|| format!("unknown draft action `{text}`"))
+}
+
 #[derive(Debug, Clone, clap::Args)]
 struct DraftArgs {
     #[clap(flatten)]
     remote: RemoteArgs,
     /// `open`、`list`、`changeset`、`undo`、`apply`、`discard`、`batch`。
-    action: String,
+    #[arg(value_parser = parse_draft_action)]
+    action: DraftAction,
     /// 草稿 id。`open` 和 `list` 不用。
     #[arg(long)]
     id: Option<String>,
@@ -213,8 +230,14 @@ struct DraftArgs {
     /// `undo` 退回的步数。
     #[arg(long, default_value_t = 1)]
     n: u32,
-    /// `apply` 时 main 已经往前走了是否重放。默认重放。
-    #[arg(long, default_value_t = true)]
+    /// `apply` 时 main 已经往前走了是否重放。默认重放；`--rebase false` 直接拒绝。
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+    )]
     rebase: bool,
     #[arg(long, default_value_t = 20)]
     limit: usize,
@@ -251,16 +274,15 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Describe(args) => {
-            let path = with_draft("/v1/describe", &args.draft);
+            let path = args.data_path("/v1/describe")?;
             let body = client::get_json(&args.url, &path)?;
             println!("{}", serde_json::to_string_pretty(&body)?);
             Ok(())
         }
         Commands::Get(args) => {
-            let path = with_draft(
-                &format!("/v1/entities/{}", encode_query(&args.id)),
-                &args.remote.draft,
-            );
+            let path = args
+                .remote
+                .data_path(&format!("/v1/entities/{}", encode_query(&args.id)))?;
             let body = client::get_json(&args.remote.url, &path)?;
             println!("{}", serde_json::to_string_pretty(&body)?);
             Ok(())
@@ -271,7 +293,9 @@ async fn main() -> anyhow::Result<()> {
                 "source": source,
                 "install": args.install,
             });
-            let body = client::send_json(&args.remote.url, "POST", "/v1/plugins", Some(&payload))?;
+            // `--draft` 对 `--install` 同样生效：装进那份草稿暂存，而不是装到 main。
+            let path = args.remote.data_path("/v1/plugins")?;
+            let body = client::send_json(&args.remote.url, "POST", &path, Some(&payload))?;
             println!("{}", serde_json::to_string_pretty(&body)?);
             Ok(())
         }
@@ -280,7 +304,7 @@ async fn main() -> anyhow::Result<()> {
                 "schema": args.schema,
                 "args": parse_args(&args.args)?,
             });
-            let path = with_draft("/v1/entities", &args.remote.draft);
+            let path = args.remote.data_path("/v1/entities")?;
             let body = client::send_json(&args.remote.url, "POST", &path, Some(&payload))?;
             println!("{}", body["id"].as_str().unwrap_or(""));
             Ok(())
@@ -291,10 +315,9 @@ async fn main() -> anyhow::Result<()> {
                 "method": args.method,
                 "args": parse_args(&args.args)?,
             });
-            let path = with_draft(
-                &format!("/v1/entities/{}/calls", args.id),
-                &args.remote.draft,
-            );
+            let path = args
+                .remote
+                .data_path(&format!("/v1/entities/{}/calls", args.id))?;
             let body = client::send_json(&args.remote.url, "POST", &path, Some(&payload))?;
             println!("{}", body["id"].as_str().unwrap_or(""));
             Ok(())
@@ -308,7 +331,7 @@ async fn main() -> anyhow::Result<()> {
             if let Some(key) = &args.key {
                 path.push_str(&format!("&key={}", encode_query(key)));
             }
-            let path = with_draft(&path, &args.remote.draft);
+            let path = args.remote.data_path(&path)?;
             let body = client::get_json(&args.remote.url, &path)?;
             println!("{}", serde_json::to_string_pretty(&body["rows"])?);
             Ok(())
@@ -337,10 +360,7 @@ async fn main() -> anyhow::Result<()> {
             let (report, changeset) = library::with_engine(&args.data_dir, move |engine| {
                 let (root, id) = if into_draft {
                     let id = engine.open_draft().map_err(|err| err.to_string())?;
-                    (
-                        Some(synap_store::Volume::draft_root_name(&id)),
-                        Some(id),
-                    )
+                    (Some(synap_store::Volume::draft_root_name(&id)), Some(id))
                 } else {
                     (None, None)
                 };
@@ -378,87 +398,77 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-fn with_draft(path: &str, draft: &Option<String>) -> String {
-    let Some(id) = draft else {
-        return path.to_owned();
-    };
+fn with_draft(path: &str, draft: &str) -> String {
     let sep = if path.contains('?') { '&' } else { '?' };
-    format!("{path}{sep}draft={}", encode_query(id))
+    format!("{path}{sep}draft={}", encode_query(draft))
 }
 
 fn draft_command(args: DraftArgs) -> anyhow::Result<()> {
-    let action = args.action.as_str();
-    let id = args.id.as_deref().unwrap_or("");
-    let body = match action {
-        "open" => client::send_json(&args.remote.url, "POST", "/v1/drafts", None)?,
-        "list" => client::get_json(&args.remote.url, "/v1/drafts")?,
-        "changeset" => {
-            if id.is_empty() {
-                return Err("changeset needs --id".into());
-            }
-            client::get_json(
-                &args.remote.url,
-                &format!("/v1/drafts/{id}?limit={}", args.limit),
-            )?
+    // 命令的校验（哪些动作要 id、`batch` 要 ops）只在 surface 那一处；
+    // CLI 只负责把已经合法的命令翻成 HTTP 请求。
+    // 只有 `batch` 的 `--ops` 会被读（可能来自 stdin），别的动作给不给都不读。
+    let ops = match args.action {
+        DraftAction::Batch => read_ops(args.ops.as_deref())?,
+        _ => None,
+    };
+    let command = DraftCommand::from_parts(
+        args.action,
+        args.id.as_deref(),
+        Some(args.n),
+        args.rebase,
+        args.limit,
+        ops,
+    )
+    .map_err(|err| err.message)?;
+    let body = match command {
+        DraftCommand::Open => client::send_json(&args.remote.url, "POST", "/v1/drafts", None)?,
+        DraftCommand::List => client::get_json(&args.remote.url, "/v1/drafts")?,
+        DraftCommand::Changeset { id, limit } => {
+            client::get_json(&args.remote.url, &format!("/v1/drafts/{id}?limit={limit}"))?
         }
-        "undo" => {
-            if id.is_empty() {
-                return Err("undo needs --id".into());
-            }
-            client::send_json(
-                &args.remote.url,
-                "POST",
-                &format!("/v1/drafts/{id}/undo"),
-                Some(&serde_json::json!({ "n": args.n })),
-            )?
-        }
-        "apply" => {
-            if id.is_empty() {
-                return Err("apply needs --id".into());
-            }
-            client::send_json(
-                &args.remote.url,
-                "POST",
-                &format!("/v1/drafts/{id}/apply"),
-                Some(&serde_json::json!({ "rebase": args.rebase })),
-            )?
-        }
-        "discard" => {
-            if id.is_empty() {
-                return Err("discard needs --id".into());
-            }
-            client::send_json(
-                &args.remote.url,
-                "DELETE",
-                &format!("/v1/drafts/{id}"),
-                None,
-            )?
-        }
-        "batch" => {
-            if id.is_empty() {
-                return Err("batch needs --id".into());
-            }
-            let source = args.ops.as_deref().unwrap_or("");
-            let text = if source == "-" {
-                std::io::read_to_string(std::io::stdin())?
-            } else if let Some(path) = source.strip_prefix('@') {
-                std::fs::read_to_string(path).map_err(|err| err.to_string())?
-            } else {
-                source.to_owned()
-            };
-            let ops: serde_json::Value =
-                serde_json::from_str(&text).map_err(|err| err.to_string())?;
-            client::send_json(
-                &args.remote.url,
-                "POST",
-                &format!("/v1/drafts/{id}/batch"),
-                Some(&serde_json::json!({ "ops": ops })),
-            )?
-        }
-        other => return Err(format!("unknown draft action `{other}`").into()),
+        DraftCommand::Undo { id, n } => client::send_json(
+            &args.remote.url,
+            "POST",
+            &format!("/v1/drafts/{id}/undo"),
+            Some(&serde_json::json!({ "n": n })),
+        )?,
+        DraftCommand::Apply { id, rebase } => client::send_json(
+            &args.remote.url,
+            "POST",
+            &format!("/v1/drafts/{id}/apply"),
+            Some(&serde_json::json!({ "rebase": rebase })),
+        )?,
+        DraftCommand::Discard { id } => client::send_json(
+            &args.remote.url,
+            "DELETE",
+            &format!("/v1/drafts/{id}"),
+            None,
+        )?,
+        DraftCommand::Batch { id, ops } => client::send_json(
+            &args.remote.url,
+            "POST",
+            &format!("/v1/drafts/{id}/batch"),
+            Some(&serde_json::json!({ "ops": ops })),
+        )?,
     };
     println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
+}
+
+/// `--ops` 的三种写法：JSON 字面量、`@文件`、`-`（stdin）。
+fn read_ops(source: Option<&str>) -> anyhow::Result<Option<serde_json::Value>> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let text = if source == "-" {
+        std::io::read_to_string(std::io::stdin())?
+    } else if let Some(path) = source.strip_prefix('@') {
+        std::fs::read_to_string(path).map_err(|err| err.to_string())?
+    } else {
+        source.to_owned()
+    };
+    let ops: serde_json::Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+    Ok(Some(ops))
 }
 
 fn parse_args(text: &str) -> anyhow::Result<serde_json::Value> {
@@ -526,8 +536,11 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             sync::run_sync(library, config, sync_stop).await;
         });
     }
-    let app = axum::serve(app_listener, build_app_router_with_watch(state.clone(), Some(watch_rx)))
-        .with_graceful_shutdown(wait_stop(stop_rx.clone()));
+    let app = axum::serve(
+        app_listener,
+        build_app_router_with_watch(state.clone(), Some(watch_rx)),
+    )
+    .with_graceful_shutdown(wait_stop(stop_rx.clone()));
     let mcp = axum::serve(mcp_listener, build_mcp_router(state))
         .with_graceful_shutdown(wait_stop(stop_rx));
     tokio::try_join!(app, mcp).map_err(|err| err.to_string())?;
@@ -556,8 +569,8 @@ async fn wait_stop(mut stop: tokio::sync::watch::Receiver<()>) {
 mod tests {
     use std::time::Duration;
 
-    use synap_surface::Library;
     use super::*;
+    use synap_surface::Library;
 
     #[tokio::test]
     async fn status_comes_from_the_running_node() {
@@ -596,7 +609,10 @@ mod tests {
         let body = body.expect("status");
         assert_eq!(body["server_name"], "n1");
         // 标准库按定义逐条写成定义块，空库打开后就有主根：64 位 hex。
-        assert!(body["root"].as_str().is_some_and(|root| root.len() == 64), "{body}");
+        assert!(
+            body["root"].as_str().is_some_and(|root| root.len() == 64),
+            "{body}"
+        );
         assert_eq!(body["custody"], "embedded");
         let version_url = url.clone();
         let version =
@@ -780,17 +796,12 @@ projection "vilinko.todo/open_by_due" {
         let watch_rx = session.library.subscribe_main();
         let data_dir = dir.to_str().unwrap().to_owned();
         let library = session.library.clone();
-        let state = Arc::new(
-            NodeState::new(session.server_name, data_dir).with_library(session.library),
-        );
+        let state =
+            Arc::new(NodeState::new(session.server_name, data_dir).with_library(session.library));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                build_app_router_with_watch(state, Some(watch_rx)),
-            )
-            .await;
+            let _ = axum::serve(listener, build_app_router_with_watch(state, Some(watch_rx))).await;
         });
         (format!("http://{addr}"), library)
     }
@@ -823,7 +834,9 @@ projection "vilinko.todo/open_by_due" {
         >,
     ) {
         let url = addr.replacen("http://", "ws://", 1) + "/v1/watch";
-        let (stream, _) = tokio_tungstenite::connect_async(&url).await.expect("ws dial");
+        let (stream, _) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("ws dial");
         futures_util::StreamExt::split(stream)
     }
 
@@ -899,7 +912,10 @@ projection "vilinko.todo/open_by_due" {
         let (url, library) = watch_server(&dir, "n1").await;
         for i in 0..3 {
             library
-                .create_entity("vilinko.todo/item@1", mk_todo(&format!("t{i}"), 10 + i as u64 * 10, "open")["args"].clone())
+                .create_entity(
+                    "vilinko.todo/item@1",
+                    mk_todo(&format!("t{i}"), 10 + i as u64 * 10, "open")["args"].clone(),
+                )
                 .unwrap();
         }
         let (mut write, mut read) = ws_connect(&url).await;
@@ -915,27 +931,42 @@ projection "vilinko.todo/open_by_due" {
         let first = ws_next(&mut read).await;
         assert_eq!(first["type"], "snapshot");
         assert_eq!(first["id"], "a");
-        assert_eq!(first["results"]["main"]["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            first["results"]["main"]["rows"].as_array().unwrap().len(),
+            2
+        );
         assert!(first["snapshot"].as_str().unwrap().len() == 64);
 
         // 发起写入的客户端不手工刷新：同一连接直接收到含新行的整组快照。
-        post_read(&url, &read_body(serde_json::json!({ "x": {
-            "projection": "vilinko.todo/open_by_due",
-            "window": { "kind": "page", "limit": 2 },
-        }})))
+        post_read(
+            &url,
+            &read_body(serde_json::json!({ "x": {
+                "projection": "vilinko.todo/open_by_due",
+                "window": { "kind": "page", "limit": 2 },
+            }})),
+        )
         .await;
         library
-            .create_entity("vilinko.todo/item@1", mk_todo("top", 1, "open")["args"].clone())
+            .create_entity(
+                "vilinko.todo/item@1",
+                mk_todo("top", 1, "open")["args"].clone(),
+            )
             .unwrap();
         let pushed = ws_next(&mut read).await;
         assert_eq!(pushed["id"], "a");
-        let rows = pushed["results"]["main"]["rows"].as_array().unwrap().clone();
+        let rows = pushed["results"]["main"]["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["value"]["title"], "top");
 
         // 无关变化（被过滤掉的行）不推送。
         library
-            .create_entity("vilinko.todo/item@1", mk_todo("done-early", 2, "done")["args"].clone())
+            .create_entity(
+                "vilinko.todo/item@1",
+                mk_todo("done-early", 2, "done")["args"].clone(),
+            )
             .unwrap();
         {
             use futures_util::StreamExt;
@@ -946,17 +977,32 @@ projection "vilinko.todo/open_by_due" {
         // 视口里的行被勾掉：前 N 行补位，还是 2 行，不断流。
         let victim = rows[0]["value"]["id"]["$ref"].as_str().unwrap().to_owned();
         library
-            .call_entity(&victim, "std/Checkable@1", "set_done", serde_json::json!({ "done": true }))
+            .call_entity(
+                &victim,
+                "std/Checkable@1",
+                "set_done",
+                serde_json::json!({ "done": true }),
+            )
             .unwrap();
         let backfilled = ws_next(&mut read).await;
-        let rows2 = backfilled["results"]["main"]["rows"].as_array().unwrap().clone();
+        let rows2 = backfilled["results"]["main"]["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
         assert_eq!(rows2.len(), 2);
         assert!(rows2.iter().all(|r| r["key"] != rows[0]["key"]));
 
         // 取消不串订阅：退订后写不再收到该 id 的帧。
-        ws_send(&mut write, &serde_json::json!({ "type": "unsubscribe", "id": "a" })).await;
+        ws_send(
+            &mut write,
+            &serde_json::json!({ "type": "unsubscribe", "id": "a" }),
+        )
+        .await;
         library
-            .create_entity("vilinko.todo/item@1", mk_todo("later", 99, "open")["args"].clone())
+            .create_entity(
+                "vilinko.todo/item@1",
+                mk_todo("later", 99, "open")["args"].clone(),
+            )
             .unwrap();
         {
             use futures_util::StreamExt;
@@ -973,42 +1019,62 @@ projection "vilinko.todo/open_by_due" {
         let (url, library) = watch_server(&dir, "n1").await;
         for i in 0..3 {
             library
-                .create_entity("vilinko.todo/item@1", mk_todo(&format!("s{i}"), 10 + i as u64 * 10, "open")["args"].clone())
+                .create_entity(
+                    "vilinko.todo/item@1",
+                    mk_todo(&format!("s{i}"), 10 + i as u64 * 10, "open")["args"].clone(),
+                )
                 .unwrap();
         }
-        let out = post_read(&url, &read_body(serde_json::json!({ "main": {
-            "projection": "vilinko.todo/open_by_due",
-            "window": { "kind": "page", "limit": 3 },
-        }})))
+        let out = post_read(
+            &url,
+            &read_body(serde_json::json!({ "main": {
+                "projection": "vilinko.todo/open_by_due",
+                "window": { "kind": "page", "limit": 3 },
+            }})),
+        )
         .await;
         let rows = out["results"]["main"]["rows"].as_array().unwrap().clone();
         let lower = rows.first().unwrap()["key"].as_str().unwrap();
         let upper = rows.last().unwrap()["key"].as_str().unwrap();
 
         let (mut write, mut read) = ws_connect(&url).await;
-        ws_send(&mut write, &serde_json::json!({
-            "type": "subscribe",
-            "id": "span",
-            "queries": { "main": {
-                "projection": "vilinko.todo/open_by_due",
-                "window": { "kind": "span", "lower": lower, "upper": upper },
-            }},
-        }))
+        ws_send(
+            &mut write,
+            &serde_json::json!({
+                "type": "subscribe",
+                "id": "span",
+                "queries": { "main": {
+                    "projection": "vilinko.todo/open_by_due",
+                    "window": { "kind": "span", "lower": lower, "upper": upper },
+                }},
+            }),
+        )
         .await;
         let first = ws_next(&mut read).await;
-        assert_eq!(first["results"]["main"]["rows"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            first["results"]["main"]["rows"].as_array().unwrap().len(),
+            3
+        );
 
         // 区间里删掉一条：固定区间不补位，变 2 行。
         let victim = rows[1]["value"]["id"]["$ref"].as_str().unwrap().to_owned();
         library
-            .call_entity(&victim, "std/Checkable@1", "set_done", serde_json::json!({ "done": true }))
+            .call_entity(
+                &victim,
+                "std/Checkable@1",
+                "set_done",
+                serde_json::json!({ "done": true }),
+            )
             .unwrap();
         let shrunk = ws_next(&mut read).await;
         assert_eq!(shrunk["id"], "span");
-        assert_eq!(shrunk["results"]["main"]["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            shrunk["results"]["main"]["rows"].as_array().unwrap().len(),
+            2
+        );
 
         // 草稿里写不推送到 main 的订阅。
-        let draft = library.draft("open", None, None, true, 20).unwrap();
+        let draft = library.draft(DraftCommand::Open).unwrap();
         let draft_id = draft["id"].as_str().unwrap().to_owned();
         library
             .create_in(
@@ -1024,7 +1090,12 @@ projection "vilinko.todo/open_by_due" {
         }
         // 草稿应用（快进）改变 main：推送带上新行…若新行落在区间里。
         // `drafted`(due=15) 插在 s0(10) 与 s2(30) 之间，原区间 [s0,s2] 含它。
-        library.draft("apply", Some(&draft_id), None, true, 20).unwrap();
+        library
+            .draft(DraftCommand::Apply {
+                id: draft_id.clone(),
+                rebase: true,
+            })
+            .unwrap();
         let grown = ws_next(&mut read).await;
         assert_eq!(grown["id"], "span");
         let rows3 = grown["results"]["main"]["rows"].as_array().unwrap().clone();
@@ -1033,14 +1104,17 @@ projection "vilinko.todo/open_by_due" {
 
         // 断开再连：重新订阅同一窗口，首帧就是最新结果。
         let (mut write2, mut read2) = ws_connect(&url).await;
-        ws_send(&mut write2, &serde_json::json!({
-            "type": "subscribe",
-            "id": "span",
-            "queries": { "main": {
-                "projection": "vilinko.todo/open_by_due",
-                "window": { "kind": "span", "lower": lower, "upper": upper },
-            }},
-        }))
+        ws_send(
+            &mut write2,
+            &serde_json::json!({
+                "type": "subscribe",
+                "id": "span",
+                "queries": { "main": {
+                    "projection": "vilinko.todo/open_by_due",
+                    "window": { "kind": "span", "lower": lower, "upper": upper },
+                }},
+            }),
+        )
         .await;
         let again = ws_next(&mut read2).await;
         assert_eq!(again["results"], grown["results"]);
@@ -1053,16 +1127,22 @@ projection "vilinko.todo/open_by_due" {
         let dir = unique_dir("err");
         let (url, library) = watch_server(&dir, "n1").await;
         library
-            .create_entity("vilinko.todo/item@1", mk_todo("only", 10, "open")["args"].clone())
+            .create_entity(
+                "vilinko.todo/item@1",
+                mk_todo("only", 10, "open")["args"].clone(),
+            )
             .unwrap();
         let (mut write, mut read) = ws_connect(&url).await;
-        ws_send(&mut write, &serde_json::json!({
-            "type": "subscribe", "id": "bad",
-            "queries": { "main": {
-                "projection": "no/such",
-                "window": { "kind": "page" },
-            }},
-        }))
+        ws_send(
+            &mut write,
+            &serde_json::json!({
+                "type": "subscribe", "id": "bad",
+                "queries": { "main": {
+                    "projection": "no/such",
+                    "window": { "kind": "page" },
+                }},
+            }),
+        )
         .await;
         let err = ws_next(&mut read).await;
         assert_eq!(err["type"], "error");
@@ -1070,22 +1150,31 @@ projection "vilinko.todo/open_by_due" {
         assert_eq!(err["error"]["code"], "unknown_projection");
 
         // 健康订阅不受影响。
-        ws_send(&mut write, &serde_json::json!({
-            "type": "subscribe", "id": "good",
-            "queries": { "main": {
-                "projection": "vilinko.todo/open_by_due",
-                "window": { "kind": "page", "limit": 10 },
-            }},
-        }))
+        ws_send(
+            &mut write,
+            &serde_json::json!({
+                "type": "subscribe", "id": "good",
+                "queries": { "main": {
+                    "projection": "vilinko.todo/open_by_due",
+                    "window": { "kind": "page", "limit": 10 },
+                }},
+            }),
+        )
         .await;
         let first = ws_next(&mut read).await;
         assert_eq!(first["type"], "snapshot");
         library
-            .create_entity("vilinko.todo/item@1", mk_todo("second", 20, "open")["args"].clone())
+            .create_entity(
+                "vilinko.todo/item@1",
+                mk_todo("second", 20, "open")["args"].clone(),
+            )
             .unwrap();
         let pushed = ws_next(&mut read).await;
         assert_eq!(pushed["id"], "good");
-        assert_eq!(pushed["results"]["main"]["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            pushed["results"]["main"]["rows"].as_array().unwrap().len(),
+            2
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

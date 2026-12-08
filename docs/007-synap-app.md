@@ -24,7 +24,7 @@ flowchart LR
 2. `get / range / range_many / watch`：读取原语（语义见 006 §10.4）。`range` 一次调用返回一整批行和下一个游标；`range_many` 把多个前缀的 `range` 合成一次调用（导图逐层展开用）；`watch(index, key_range) -> Stream<DeltaBatch>` 只推送落入该区间的 Delta。临时投影也走这一入口，只算一次。
 3. `dispatch(WriteReq)`：唯一写入口。`WriteReq` 只有两种形态——`TraitCall { entity_id, trait_id, method, args }` 与 `Construct { schema_id, args }`；插件管理（信任升级、归档）走保留的 `sys/*` Trait。
 4. `inspect_entity(entity_id)`：拉取实体的 `SchemaId`、当前具备的 Trait 列表、Heads、历史版本链与字段级冲突详情（用于 Lens 切换、时间轴和冲突 Diff 界面）。
-5. 元数据目录：`catalog`（插件/Schema/Trait/投影的一行清单，不带写作指南）与 `schema/trait/projection` 的按需详情。UI 启动与 Lens/`embed` 解析走这里，不读 AI 的 `describe`。
+5. 元数据目录：`catalog`（插件/Schema/Trait/投影的一行清单，不带写作指南）与 `schema/trait/projection` 的按需详情。草稿审阅页把同一草稿 ID 传给目录和详情，看到未发布的定义；普通页面省略 ID，读 main。UI 与 Agent 的 `describe` 使用同一份元数据，但 UI 不请求整份 `describe`。
 6. `sync_trigger / export_trigger`：触发同步或文件导入导出。
 
 视图、`RangeStore` 与宿主只依赖这个接口，从不判断数据在本地还是远端。

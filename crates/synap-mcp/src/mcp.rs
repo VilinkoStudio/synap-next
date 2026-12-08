@@ -22,7 +22,7 @@ use synap_tools::{
     CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs, PluginArgs, QueryArgs, StatusArgs,
 };
 
-use synap_surface::{Library, LibraryError, NodeState};
+use synap_surface::{Library, LibraryError, MetadataQuery, NodeState};
 
 #[derive(Debug, Clone)]
 pub struct NodeMcp {
@@ -68,8 +68,10 @@ impl NodeMcp {
         &self,
         Parameters(DescribeArgs { draft }): Parameters<DescribeArgs>,
     ) -> Result<String, String> {
-        self.with_library(move |library| library.describe_in(draft.as_deref()))
-            .await
+        self.with_library(move |library| {
+            library.metadata(MetadataQuery::Describe, draft.as_deref())
+        })
+        .await
     }
 
     #[tool(description = descriptions::GET)]
@@ -99,7 +101,11 @@ impl NodeMcp {
     #[tool(description = descriptions::CONSTRUCT)]
     async fn construct(
         &self,
-        Parameters(ConstructArgs { schema, args, draft }): Parameters<ConstructArgs>,
+        Parameters(ConstructArgs {
+            schema,
+            args,
+            draft,
+        }): Parameters<ConstructArgs>,
     ) -> Result<String, String> {
         self.with_library(move |library| {
             library
@@ -142,30 +148,9 @@ impl NodeMcp {
     }
 
     #[tool(description = descriptions::DRAFT)]
-    async fn draft(
-        &self,
-        Parameters(DraftArgs {
-            action,
-            id,
-            n,
-            rebase,
-            limit,
-            ops,
-        }): Parameters<DraftArgs>,
-    ) -> Result<String, String> {
-        let limit = limit.unwrap_or(20);
-        if action == "batch" {
-            let Some(id) = id else {
-                return Err("draft batch needs id".to_owned());
-            };
-            let Some(ops) = ops else {
-                return Err("draft batch needs ops".to_owned());
-            };
-            return self
-                .with_library(move |library| library.batch(&id, ops))
-                .await;
-        }
-        self.with_library(move |library| library.draft(&action, id.as_deref(), n, rebase, limit))
+    async fn draft(&self, Parameters(args): Parameters<DraftArgs>) -> Result<String, String> {
+        let command = args.command().map_err(|err| err.message)?;
+        self.with_library(move |library| library.draft(command))
             .await
     }
 

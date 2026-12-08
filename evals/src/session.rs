@@ -13,9 +13,10 @@ use serde_json::Value;
 use synap_ai::agent::{AgentEvent, AgentOutcome};
 use synap_ai::model::Usage;
 use synap_ai::Agent;
+use synap_surface::DraftCommand;
 use synap_tools::{
-    names, specs, CallArgs, ConstructArgs, DraftArgs, GetArgs, PluginArgs, QueryArgs, ToolError,
-    ToolHost, ToolSpec,
+    names, specs, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost,
+    ToolSpec,
 };
 use tokio::sync::mpsc;
 
@@ -230,7 +231,7 @@ impl ToolHost for RecallHost {
         Err(read_only(names::PLUGIN))
     }
 
-    async fn draft(&self, _: DraftArgs) -> Result<Value, ToolError> {
+    async fn draft(&self, _: DraftCommand) -> Result<Value, ToolError> {
         Err(read_only(names::DRAFT))
     }
 
@@ -319,7 +320,7 @@ mod tests {
             unreachable!("write tool reached the wrapped host")
         }
 
-        async fn draft(&self, _: DraftArgs) -> Result<Value, ToolError> {
+        async fn draft(&self, _: DraftCommand) -> Result<Value, ToolError> {
             unreachable!("draft tool reached the wrapped host")
         }
     }

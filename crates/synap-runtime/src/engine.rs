@@ -8,8 +8,8 @@
 //! store 的 `ProjectionDriver` 仍然不登记——Engine 在每次写入后自己算一轮，
 //! 这样 Lua 状态不需要跨线程，也不会有 `ingest -> driver -> Lua` 的回环。
 
-use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -200,7 +200,7 @@ fn hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Result<Vec<u8>, EngineError> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(EngineError::Draft("bad hex".into()));
     }
     let mut out = Vec::with_capacity(text.len() / 2);
@@ -562,8 +562,15 @@ impl Engine {
                 Ok(_) => {
                     let plugin = Plugin::load(source)?;
                     // 这个插件不再声明的定义撤下，否则不带源码重开时会被合成回来。
-                    for previous in stored.values().filter(|record| record.owner() == plugin.id()) {
-                        if !plugin.records().iter().any(|record| record.key() == previous.key()) {
+                    for previous in stored
+                        .values()
+                        .filter(|record| record.owner() == plugin.id())
+                    {
+                        if !plugin
+                            .records()
+                            .iter()
+                            .any(|record| record.key() == previous.key())
+                        {
                             install.defs.push((previous.key().encode(), None));
                         }
                     }
@@ -571,7 +578,9 @@ impl Engine {
                         let current = stored.get(record.key()).map(DefinitionRecord::revision);
                         if current != Some(record.revision()) {
                             let block = revision::definition_block(record);
-                            install.defs.push((record.key().encode(), Some(block.hash()?)));
+                            install
+                                .defs
+                                .push((record.key().encode(), Some(block.hash()?)));
                             install.blocks.push(block);
                         }
                         if record.schema_name().is_some() {
@@ -608,10 +617,14 @@ impl Engine {
             issues: Arc::clone(&issues),
         };
         // 登记驱动：之后每次提交都在同一个事务里算好投影。
-        engine.volume.set_driver(Some(Arc::new(EngineDriver::new(&engine))))?;
+        engine
+            .volume
+            .set_driver(Some(Arc::new(EngineDriver::new(&engine))))?;
         // 回填：库里已有的数据（驱动注册之前落盘的）在这里一次性追上投影；
         // 已经追上的话就是一次空转，不写新根。
-        engine.volume.commit(MAIN_ROOT, None, CommitBatch::default())?;
+        engine
+            .volume
+            .commit(MAIN_ROOT, None, CommitBatch::default())?;
         // 收件箱：每个源码开草稿、装、应用。失败记 issue，main 的 defs 不动。
         engine.accept_sources(sources);
         Ok(engine)
@@ -837,8 +850,7 @@ impl Engine {
             Ok(report) => Ok(report),
             Err((index, err)) if index < ops.len() => {
                 let message = format!("batch op {index}: {err}");
-                let logged: Result<(), EngineError> =
-                    Err(EngineError::Draft(message.clone()));
+                let logged: Result<(), EngineError> = Err(EngineError::Draft(message.clone()));
                 let _ = self.record_step(
                     draft,
                     "batch",
@@ -890,16 +902,17 @@ impl Engine {
                     let Some(schema_text) = op.schema.as_deref() else {
                         return Err(at("construct needs `schema`".to_owned()));
                     };
-                    let schema = VersionedName::parse(schema_text)
-                        .map_err(|err| at(err.to_string()))?;
+                    let schema =
+                        VersionedName::parse(schema_text).map_err(|err| at(err.to_string()))?;
                     let args_json = resolve_batch_refs(&op.args, &bound).map_err(at)?;
                     let args = crate::text::from_json(&args_json).map_err(at)?;
                     let entity = EntityId::new();
                     let now = self.clock.next();
                     let block = build_construct_block(registry, entity, &schema, &args, now)
                         .map_err(|err| (index, err))?;
-                    let hash =
-                        block.hash().map_err(|err| (index, EngineError::Codec(err)))?;
+                    let hash = block
+                        .hash()
+                        .map_err(|err| (index, EngineError::Codec(err)))?;
                     resolved.push(ResolvedBatchOp {
                         tool: "construct".to_owned(),
                         schema: Some(schema.to_string()),
@@ -942,16 +955,16 @@ impl Engine {
                     let (head_hash, head) = if let Some((hash, block)) = pending.get(&entity) {
                         (*hash, block.clone())
                     } else {
-                        head_block(&self.volume, root, entity)
-                            .map_err(|err| (index, err))?
+                        head_block(&self.volume, root, entity).map_err(|err| (index, err))?
                     };
                     let now = self.clock.after(&[head.header.hlc]);
                     let block = build_call_block(
                         registry, entity, head_hash, &head, &trait_id, method, &args, now,
                     )
                     .map_err(|err| (index, err))?;
-                    let hash =
-                        block.hash().map_err(|err| (index, EngineError::Codec(err)))?;
+                    let hash = block
+                        .hash()
+                        .map_err(|err| (index, EngineError::Codec(err)))?;
                     resolved.push(ResolvedBatchOp {
                         tool: "call".to_owned(),
                         schema: None,
@@ -967,9 +980,7 @@ impl Engine {
                     results.push(json!({ "index": index, "entity": entity.to_string() }));
                 }
                 other => {
-                    return Err(at(format!(
-                        "unknown op `{other}`, want construct or call"
-                    )));
+                    return Err(at(format!("unknown op `{other}`, want construct or call")));
                 }
             }
         }
@@ -1012,9 +1023,8 @@ impl Engine {
                     self.insert_with(&registry, root, entity, &schema, &value, None)?;
                 }
                 "call" => {
-                    let trait_id =
-                        crate::types::parse_trait(op.trait_id.as_deref().unwrap_or(""))
-                            .map_err(EngineError::Plugin)?;
+                    let trait_id = crate::types::parse_trait(op.trait_id.as_deref().unwrap_or(""))
+                        .map_err(EngineError::Plugin)?;
                     let method = op.method.as_deref().unwrap_or("");
                     self.write_with(&registry, root, entity, &trait_id, method, &value, None)?;
                 }
@@ -1211,6 +1221,10 @@ impl Engine {
 
     /// 只写日志、不动根的一步：`get`/`query` 的读记录，或者失败的一步。
     /// 成功且改了根的步骤由提交自己追加（`Volume::commit_draft_step`），不走这里。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "草稿步骤的完整记录就是这些字段，调用方都是同一层封装"
+    )]
     fn record_step(
         &self,
         draft: &str,
@@ -1300,9 +1314,7 @@ impl Engine {
             }
             "batch" => {
                 let ops: Vec<ResolvedBatchOp> = serde_json::from_value(args["ops"].clone())
-                    .map_err(|err| {
-                        EngineError::Draft(format!("cannot replay batch: {err}"))
-                    })?;
+                    .map_err(|err| EngineError::Draft(format!("cannot replay batch: {err}")))?;
                 self.replay_batch(root, &ops)
             }
             other => Err(EngineError::Draft(format!("cannot replay `{other}`"))),
@@ -1408,7 +1420,11 @@ impl Engine {
             if record.owner() != plugin.id() || record.key().encode() != key {
                 continue;
             }
-            let Some(next) = plugin.records().iter().find(|item| item.key() == record.key()) else {
+            let Some(next) = plugin
+                .records()
+                .iter()
+                .find(|item| item.key() == record.key())
+            else {
                 return false;
             };
             if next.revision() != record.revision() {
@@ -1424,45 +1440,25 @@ impl Engine {
 
     /// 每个插件版本的实体数：谁还是当前版本，谁只剩旧数据。
     pub fn version_facts(&self) -> Result<Vec<serde_json::Value>, EngineError> {
-        let view = self.volume.view(MAIN_ROOT)?;
-        let mut counts: BTreeMap<(String, BlockHash, bool), u64> = BTreeMap::new();
-        for entity in view.entities()? {
-            for hash in view.heads(&entity)? {
-                let Some(block) = view.block(&hash)? else {
-                    continue;
-                };
-                if block.header.schema_version.is_zero() {
-                    continue;
-                }
-                let Some(plugin) = self.versions.get(&block.header.schema_version) else {
-                    continue;
-                };
-                let Some(schema) =
-                    self.schema_for_block(&block.header.schema_id, block.header.schema_version)?
-                else {
-                    continue;
-                };
-                let current =
-                    self.registry.schema_revision(&schema) == Some(block.header.schema_version);
-                *counts
-                    .entry((plugin.clone(), block.header.schema_version, current))
-                    .or_default() += 1;
-            }
-        }
-        Ok(counts
-            .into_iter()
-            .map(|((plugin, version, current), entities)| {
-                json!({
-                    "plugin": plugin,
-                    "version": version.to_string(),
-                    "entities": entities,
-                    "current": current,
-                    "deprecated": !current && entities > 0,
-                })
-            })
-            .collect())
+        self.version_facts_at(MAIN_ROOT)
     }
 
+    /// [`version_facts`](Self::version_facts) 的按根版本：定义、实体与归属都按 `root` 解释。
+    /// 草稿里新增的插件与实体在这里可见；main 推进后，已开出的草稿仍按它自己的根解释。
+    pub fn version_facts_at(&self, root: &str) -> Result<Vec<serde_json::Value>, EngineError> {
+        self.metadata_at(root)?.version_facts()
+    }
+
+    /// 元数据与点查先确认草稿存在：未知 id 直接报缺失，不返回空库样子的结果。
+    pub(crate) fn check_draft_root(&self, root: &str) -> Result<(), EngineError> {
+        if root == MAIN_ROOT {
+            return Ok(());
+        }
+        let id = root
+            .strip_prefix("draft/")
+            .ok_or_else(|| EngineError::Draft(format!("unknown root `{root}`")))?;
+        self.volume.draft_record(id).map(|_| ()).map_err(Into::into)
+    }
 
     fn insert_with(
         &mut self,
@@ -1487,6 +1483,10 @@ impl Engine {
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "写入一次调用的参数就是这些，与 build_call_block 同形"
+    )]
     fn write_with(
         &mut self,
         registry: &Registry,
@@ -1625,16 +1625,27 @@ impl Engine {
             }
         }
         let mut batch = CommitBatch::default();
-        for previous in stored.values().filter(|record| record.owner() == plugin.id()) {
-            if !plugin.records().iter().any(|record| record.key() == previous.key()) {
+        for previous in stored
+            .values()
+            .filter(|record| record.owner() == plugin.id())
+        {
+            if !plugin
+                .records()
+                .iter()
+                .any(|record| record.key() == previous.key())
+            {
                 batch.defs.push((previous.key().encode(), None));
             }
         }
         for record in plugin.records() {
-            let current = stored.get(record.key()).map(crate::revision::DefinitionRecord::revision);
+            let current = stored
+                .get(record.key())
+                .map(crate::revision::DefinitionRecord::revision);
             if current != Some(record.revision()) {
                 let block = revision::definition_block(record);
-                let hash = block.hash().map_err(|err| EngineError::Draft(format!("hash {}: {err}", record.key())))?;
+                let hash = block
+                    .hash()
+                    .map_err(|err| EngineError::Draft(format!("hash {}: {err}", record.key())))?;
                 batch.defs.push((record.key().encode(), Some(hash)));
                 batch.blocks.push(block);
             }
@@ -1688,7 +1699,11 @@ impl Engine {
     }
 
     /// 在草稿里装插件，并记一步日志。成功的一步和它的新根在同一个事务里落盘。
-    pub fn stage_plugin(&mut self, draft: &str, source: &[u8]) -> Result<serde_json::Value, EngineError> {
+    pub fn stage_plugin(
+        &mut self,
+        draft: &str,
+        source: &[u8],
+    ) -> Result<serde_json::Value, EngineError> {
         let _ = self.volume.draft_steps(draft)?;
         let root = Volume::draft_root_name(draft);
         let result = self.install_plugin_step(&root, source, Some(draft));
@@ -1712,7 +1727,11 @@ impl Engine {
     }
 
     /// 不带 install：装进临时草稿，返回变更集，然后丢掉。带 install：装上并应用。
-    pub fn plugin_via_draft(&mut self, source: &[u8], install: bool) -> Result<serde_json::Value, EngineError> {
+    pub fn plugin_via_draft(
+        &mut self,
+        source: &[u8],
+        install: bool,
+    ) -> Result<serde_json::Value, EngineError> {
         let id = self.open_draft()?;
         if let Err(err) = self.stage_plugin(&id, source) {
             let _ = self.discard_draft(&id);
@@ -1833,9 +1852,8 @@ impl Engine {
         let mut schemas: Vec<SchemaBump> = Vec::new();
         let mut other = Vec::new();
         for change in changes {
-            let key = String::from_utf8(change.key.clone()).map_err(|_| {
-                EngineError::Draft("definition key is not utf-8".into())
-            })?;
+            let key = String::from_utf8(change.key.clone())
+                .map_err(|_| EngineError::Draft("definition key is not utf-8".into()))?;
             if let Some((name, major)) = schema_key(&key) {
                 schemas.push(SchemaBump {
                     name,
@@ -1877,7 +1895,11 @@ impl Engine {
                 continue;
             }
             for item in group {
-                out.push(def_entry(&item.key, item.before.clone(), item.after.clone())?);
+                out.push(def_entry(
+                    &item.key,
+                    item.before.clone(),
+                    item.after.clone(),
+                )?);
             }
         }
         Ok(out)
@@ -1931,17 +1953,21 @@ impl Engine {
     }
 
     /// 新定义读不了这条记录时，返回原因。字段和 extract 都要过。
-fn unreadable(registry: &Registry, schema: &VersionedName, payload: &CanonicalValue) -> Option<String> {
-    if let Err(error) = registry.fields(schema, payload) {
-        return Some(error.to_string());
-    }
-    for trait_id in registry.schema_traits(schema) {
-        if let Err(error) = registry.extract(schema, &trait_id, payload) {
+    fn unreadable(
+        registry: &Registry,
+        schema: &VersionedName,
+        payload: &CanonicalValue,
+    ) -> Option<String> {
+        if let Err(error) = registry.fields(schema, payload) {
             return Some(error.to_string());
         }
+        for trait_id in registry.schema_traits(schema) {
+            if let Err(error) = registry.extract(schema, &trait_id, payload) {
+                return Some(error.to_string());
+            }
+        }
+        None
     }
-    None
-}
 
     /// 迁移块：按 `registry` 把根上旧的实体记录升到当前修订。只算不提交。
     fn migration_blocks(
@@ -2033,10 +2059,7 @@ fn unreadable(registry: &Registry, schema: &VersionedName, payload: &CanonicalVa
     }
 
     /// 按一份根记录上的定义建注册表。块表是全局的，视图只用来取定义块。
-    fn registry_in(
-        &self,
-        record: &synap_store::RootRecord,
-    ) -> Result<Registry, EngineError> {
+    fn registry_in(&self, record: &synap_store::RootRecord) -> Result<Registry, EngineError> {
         let view = self.volume.view(MAIN_ROOT)?;
         let mut records = Vec::new();
         for (key, hash) in self.volume.defs_in(record)? {
@@ -2092,7 +2115,8 @@ fn unreadable(registry: &Registry, schema: &VersionedName, payload: &CanonicalVa
                 let Some(block) = view.block(&hash)? else {
                     continue;
                 };
-                if is_runtime_block(&block.header.schema_id) || block.header.schema_version.is_zero()
+                if is_runtime_block(&block.header.schema_id)
+                    || block.header.schema_version.is_zero()
                 {
                     continue;
                 }
@@ -2134,7 +2158,10 @@ fn unreadable(registry: &Registry, schema: &VersionedName, payload: &CanonicalVa
         let mut plugins = BTreeMap::new();
         let mut versions = BTreeMap::new();
         for plugin in registry.definitions().plugins() {
-            plugins.insert(plugin.id().to_owned(), revision::fingerprint(plugin.records()));
+            plugins.insert(
+                plugin.id().to_owned(),
+                revision::fingerprint(plugin.records()),
+            );
             for record in plugin.records() {
                 if record.schema_name().is_some() {
                     versions.insert(
@@ -2165,7 +2192,8 @@ fn unreadable(registry: &Registry, schema: &VersionedName, payload: &CanonicalVa
                 let Some(block) = view.block(&hash)? else {
                     continue;
                 };
-                if is_runtime_block(&block.header.schema_id) || block.header.schema_version.is_zero()
+                if is_runtime_block(&block.header.schema_id)
+                    || block.header.schema_version.is_zero()
                 {
                     continue;
                 }
@@ -2203,7 +2231,12 @@ fn unreadable(registry: &Registry, schema: &VersionedName, payload: &CanonicalVa
         schema_id: &SchemaId,
         version: BlockHash,
     ) -> Result<Option<VersionedName>, EngineError> {
-        schema_for_block(&self.versions, self.registry.definitions(), schema_id, version)
+        schema_for_block(
+            &self.versions,
+            self.registry.definitions(),
+            schema_id,
+            version,
+        )
     }
 }
 
@@ -2251,10 +2284,7 @@ pub(crate) fn is_runtime_block(schema: &SchemaId) -> bool {
 }
 
 /// 同号定义的结构被改坏时，拒绝这份源码，库里的旧定义继续用。
-fn incompatible(
-    stored: &BTreeMap<DefKey, DefinitionRecord>,
-    candidate: &Plugin,
-) -> Option<String> {
+fn incompatible(stored: &BTreeMap<DefKey, DefinitionRecord>, candidate: &Plugin) -> Option<String> {
     for record in candidate.records() {
         let Some(previous) = stored.get(record.key()) else {
             continue;
@@ -2337,7 +2367,10 @@ impl EngineDriver {
 
 impl ProjectionDriver for EngineDriver {
     fn namespaces(&self) -> BTreeSet<ProjNamespace> {
-        self.live().into_iter().map(|(_, namespace)| namespace).collect()
+        self.live()
+            .into_iter()
+            .map(|(_, namespace)| namespace)
+            .collect()
     }
 
     fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
@@ -2455,7 +2488,7 @@ fn note(notes: &Mutex<Vec<Issue>>, subject: String, message: String) {
 }
 
 /// 按修订找到 Schema。只读内存里的注册表，不碰存储。
-fn schema_for_block(
+pub(crate) fn schema_for_block(
     versions: &BTreeMap<BlockHash, String>,
     defs: &Definitions,
     schema_id: &SchemaId,
@@ -2510,7 +2543,12 @@ fn state_for(
     if block.header.is_tombstone {
         return Ok(None);
     }
-    let Some(schema) = schema_for_block(versions, defs, &block.header.schema_id, block.header.schema_version)?
+    let Some(schema) = schema_for_block(
+        versions,
+        defs,
+        &block.header.schema_id,
+        block.header.schema_version,
+    )?
     else {
         return Ok(None);
     };

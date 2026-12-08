@@ -11,6 +11,7 @@ reqwest = { version = "0.13", features = ["json"] }
 rig-core = { version = "=0.44.0", features = ["reqwest"] }
 serde.workspace = true
 serde_json.workspace = true
+synap-surface = { path = "../synap-surface" }
 synap-tools = { path = "../synap-tools" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

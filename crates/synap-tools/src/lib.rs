@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use synap_surface::{DraftAction, DraftCommand};
 
 /// Tool names. Keep in sync with `specs()`.
 pub mod names {
@@ -29,7 +30,7 @@ pub mod names {
 /// endpoint so external agents and `synap-eval` see the same wording.
 pub mod descriptions {
     /// `describe`.
-    pub const DESCRIBE: &str = "Start here. Everything the vault knows: plugins, schemas (fields, components, traits, entity counts), traits (read shape, write methods), projections, current issues, and a short guide to writing plugins.";
+    pub const DESCRIBE: &str = "Start here. Everything the vault at one explicit target knows: plugins, schemas (fields, components, traits, entity counts), traits (read shape, write methods), projections, current issues, and a short guide to writing plugins. Pass `draft` to read that draft; omit it for main.";
     /// `get`.
     pub const GET: &str =
         "One entity: schema, flat fields, the value of every trait it has, and recent history.";
@@ -41,9 +42,9 @@ pub mod descriptions {
     pub const CALL: &str =
         "Change an entity through a trait's write method. The only way to edit data.";
     /// `plugin`.
-    pub const PLUGIN: &str = "Install a plugin by opening a draft. Without install, return the changeset and discard the draft. With install, apply it; main is unchanged if that fails.";
+    pub const PLUGIN: &str = "Check or install one plugin. Without install, check it in a throwaway draft and return the changeset; the draft you name is untouched. With install and a draft id, stage the definitions in that draft only, returning its changeset so you can apply later. With install and no draft, check, install and apply; main is unchanged if anything fails.";
     /// `draft`.
-    pub const DRAFT: &str = "Open a draft, read its changeset, undo steps, apply (fast-forward, replay when main moved), discard, list open drafts, or atomically write a batch of operations (`batch`, later steps can bind earlier results with `{\"$batch\": name}`).";
+    pub const DRAFT: &str = "Draft lifecycle. `open` returns an id; `list` lists open ids. `changeset`, `undo`, `apply`, `discard` and `batch` act only on the `id` you name, never on a session current draft. `apply` fast-forwards, or replays when main moved; an `applied: false` warning is not a publish. `batch` writes an ordered `construct`/`call` list atomically as one step, and later steps bind earlier results with `{\"$batch\": name}`.";
     /// `status`.
     pub const STATUS: &str = "Node status: server name, version, data dir, uptime, open vault.";
 }
@@ -162,12 +163,14 @@ pub struct PluginArgs {
     pub draft: Option<String>,
 }
 
-
 /// Arguments of `draft`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DraftArgs {
-    /// `open`, `changeset`, `undo`, `apply`, `discard`, `list`, or `batch`.
-    pub action: String,
+    /// The lifecycle action: `open`, `list`, `changeset`, `undo`, `apply`,
+    /// `discard`, or `batch`. The allowed strings are published in this
+    /// schema from [`DraftAction::ALL`].
+    #[schemars(schema_with = "draft_action_schema")]
+    pub action: DraftAction,
     /// Draft id. Not used by `open` and `list`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -189,6 +192,33 @@ pub struct DraftArgs {
 
 fn default_rebase() -> bool {
     true
+}
+
+/// The `action` property: one string out of the canonical lifecycle list.
+fn draft_action_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let allowed: Vec<Value> = DraftAction::ALL
+        .iter()
+        .map(|action| Value::String(action.as_str().to_owned()))
+        .collect();
+    schemars::json_schema!({ "type": "string", "enum": allowed })
+}
+
+impl DraftArgs {
+    /// Validate these arguments into the one lifecycle command every host runs.
+    ///
+    /// The action vocabulary and the id requirements live in
+    /// [`DraftCommand::from_parts`], so this adds no second rule table.
+    pub fn command(&self) -> Result<DraftCommand, ToolError> {
+        DraftCommand::from_parts(
+            self.action,
+            self.id.as_deref(),
+            self.n,
+            self.rebase,
+            self.limit.unwrap_or(20),
+            self.ops.clone(),
+        )
+        .map_err(|err| ToolError::status(err.status, err.message))
+    }
 }
 
 /// One tool as the model sees it.
@@ -253,9 +283,9 @@ pub trait ToolHost: Send + Sync {
     async fn call(&self, args: CallArgs) -> Result<Value, ToolError>;
     /// Check or install a plugin.
     async fn plugin(&self, args: PluginArgs) -> Result<Value, ToolError>;
-    /// Draft lifecycle.
-    async fn draft(&self, args: DraftArgs) -> Result<Value, ToolError> {
-        let _ = args;
+    /// Draft lifecycle: open, list, changeset, undo, apply, discard, batch.
+    async fn draft(&self, command: DraftCommand) -> Result<Value, ToolError> {
+        let _ = command;
         Err(ToolError::new("this host has no draft tool"))
     }
 
@@ -303,7 +333,10 @@ pub trait ToolHost: Send + Sync {
             names::CONSTRUCT => self.construct(parse(args, name)?).await,
             names::CALL => self.call(parse(args, name)?).await,
             names::PLUGIN => self.plugin(parse(args, name)?).await,
-            names::DRAFT => self.draft(parse(args, name)?).await,
+            names::DRAFT => {
+                let parsed: DraftArgs = parse(args, name)?;
+                self.draft(parsed.command()?).await
+            }
             other => Err(ToolError::new(format!("unknown tool `{other}`"))),
         }
     }
@@ -352,6 +385,77 @@ mod tests {
             .expect("properties object");
         assert!(properties.contains_key("trait"), "{properties:?}");
         assert!(!properties.contains_key("trait_id"));
+    }
+
+    #[test]
+    fn draft_schema_publishes_the_canonical_actions() {
+        let spec = specs()
+            .into_iter()
+            .find(|spec| spec.name == names::DRAFT)
+            .expect("draft spec");
+        assert_eq!(spec.parameters["type"], "object", "{spec:?}");
+        let action = &spec.parameters["properties"]["action"];
+        assert_eq!(action["type"], "string");
+        let allowed: Vec<&str> = action["enum"]
+            .as_array()
+            .expect("enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let canonical: Vec<&str> = DraftAction::ALL.iter().map(|a| a.as_str()).collect();
+        assert_eq!(allowed, canonical);
+    }
+
+    #[test]
+    fn draft_arguments_validate_before_any_host_sees_them() {
+        let parse = |value: Value| serde_json::from_value::<DraftArgs>(value);
+        assert!(
+            parse(json!({ "action": "open" }))
+                .unwrap()
+                .command()
+                .is_ok(),
+            "open needs no id"
+        );
+        let error = parse(json!({ "action": "changeset" }))
+            .unwrap()
+            .command()
+            .expect_err("changeset needs an id");
+        assert_eq!(error.status, Some(400));
+        let error = parse(json!({ "action": "apply", "id": "" }))
+            .unwrap()
+            .command()
+            .expect_err("an empty id is not main");
+        assert_eq!(error.status, Some(400));
+        let error = parse(json!({ "action": "batch", "id": "d1" }))
+            .unwrap()
+            .command()
+            .expect_err("batch needs ops");
+        assert_eq!(error.status, Some(400));
+        assert!(
+            parse(json!({ "action": "rewind" })).is_err(),
+            "the action vocabulary is closed"
+        );
+    }
+
+    #[test]
+    fn draft_arguments_keep_their_wire_shape() {
+        let args = DraftArgs {
+            action: DraftAction::Apply,
+            id: Some("d1".to_owned()),
+            n: None,
+            rebase: false,
+            limit: None,
+            ops: None,
+        };
+        let wire = serde_json::to_value(&args).expect("serializes");
+        assert_eq!(wire["action"], "apply");
+        assert_eq!(wire["id"], "d1");
+        assert_eq!(wire["rebase"], false);
+        assert_eq!(wire.get("ops"), None, "absent options stay absent");
+        assert_eq!(
+            serde_json::from_value::<DraftAction>(json!("discard")).unwrap(),
+            DraftAction::Discard
+        );
     }
 
     #[test]

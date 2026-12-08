@@ -20,6 +20,9 @@ use std::ops::Bound;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeHash([u8; 32]);
 
+/// 树里的一条键值。`range` 与节点编解码共用这一形状。
+pub type Entry = (Vec<u8>, Vec<u8>);
+
 impl NodeHash {
     /// 从已有的 32 字节还原。
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
@@ -108,8 +111,13 @@ pub fn hash_node(encoding: &[u8], key: Option<&[u8; 32]>) -> NodeHash {
 }
 
 enum Node {
-    Leaf { entries: Vec<(Vec<u8>, Vec<u8>)> },
-    Internal { level: u8, children: Vec<(Vec<u8>, NodeHash)> },
+    Leaf {
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+    },
+    Internal {
+        level: u8,
+        children: Vec<(Vec<u8>, NodeHash)>,
+    },
 }
 
 impl Node {
@@ -190,10 +198,7 @@ fn decode(bytes: &[u8]) -> Result<Node, TreeError> {
         if !rest.is_empty() {
             return Err(bad("trailing bytes"));
         }
-        Ok(Node::Internal {
-            level,
-            children,
-        })
+        Ok(Node::Internal { level, children })
     }
 }
 
@@ -370,10 +375,18 @@ fn cut_pieces(
     let mut current = Vec::new();
     let mut iter = items.into_iter().peekable();
     while let Some(item) = iter.next() {
-        let cut = item.last.as_deref().is_some_and(|key| is_boundary(key, level));
+        let cut = item
+            .last
+            .as_deref()
+            .is_some_and(|key| is_boundary(key, level));
         current.push(item);
         if cut || iter.peek().is_none() {
-            out.push(internal_piece(sink, level, std::mem::take(&mut current), stored)?);
+            out.push(internal_piece(
+                sink,
+                level,
+                std::mem::take(&mut current),
+                stored,
+            )?);
         }
     }
     Ok(out)
@@ -444,7 +457,7 @@ pub fn range(
     to: Bound<&[u8]>,
     reverse: bool,
     limit: usize,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>, TreeError> {
+) -> Result<Vec<Entry>, TreeError> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -728,11 +741,12 @@ impl Cursor {
                     .extend(entries.into_iter().rev().map(|(k, v)| Item::Entry(k, v)));
             }
             Node::Internal { level, children } => {
-                self.stack.extend(children.into_iter().rev().map(|(first, hash)| Item::Node {
-                    level: level - 1,
-                    first,
-                    hash,
-                }));
+                self.stack
+                    .extend(children.into_iter().rev().map(|(first, hash)| Item::Node {
+                        level: level - 1,
+                        first,
+                        hash,
+                    }));
             }
         }
         Ok(())
@@ -817,6 +831,9 @@ enum Op {
     Delete,
 }
 
+/// 子树更新的结果：替换它的同层段与被替换掉的旧值。
+type UpdateResult = (Option<Vec<Piece>>, Option<Vec<u8>>);
+
 /// 对整棵树做一次更新，返回新根与旧值。
 ///
 /// 规范树是条目集合的纯函数：第 L 层的节点恰好在第 L 层边界键之后结束
@@ -860,7 +877,7 @@ fn update(
     key: &[u8],
     op: Op,
     stored: &mut usize,
-) -> Result<(Option<Vec<Piece>>, Option<Vec<u8>>), TreeError> {
+) -> Result<UpdateResult, TreeError> {
     let node = match hash {
         None => Node::Leaf {
             entries: Vec::new(),
@@ -906,8 +923,7 @@ fn update(
                 }
             }
             let was_final = target + 1 == children.len();
-            let (replacement, old) =
-                update(sink, Some(children[target].1), key, op, stored)?;
+            let (replacement, old) = update(sink, Some(children[target].1), key, op, stored)?;
             let Some(replacement) = replacement else {
                 return Ok((None, old));
             };
@@ -972,10 +988,9 @@ fn merge(
             entries.extend(tail);
             Ok(leaf_piece(entries))
         }
-        (
-            Node::Internal { children: lc, .. },
-            Node::Internal { children: rc, .. },
-        ) if level >= 1 && !lc.is_empty() && !rc.is_empty() => {
+        (Node::Internal { children: lc, .. }, Node::Internal { children: rc, .. })
+            if level >= 1 && !lc.is_empty() && !rc.is_empty() =>
+        {
             let mut items: Vec<Piece> = lc.into_iter().map(Piece::unchanged).collect();
             let mut tail = rc.into_iter().map(Piece::unchanged);
             if is_boundary(&left_last, level - 1) {
@@ -1054,9 +1069,9 @@ fn subtree_max(source: &impl NodeSource, hash: &NodeHash) -> Result<Option<Vec<u
         match load_node(source, &hash)? {
             Node::Leaf { entries } => return Ok(entries.last().map(|(key, _)| key.clone())),
             Node::Internal { children, .. } => {
-                let (_, child) = children.last().ok_or_else(|| {
-                    TreeError::BadNode("empty internal node".to_owned())
-                })?;
+                let (_, child) = children
+                    .last()
+                    .ok_or_else(|| TreeError::BadNode("empty internal node".to_owned()))?;
                 hash = *child;
             }
         }
@@ -1181,7 +1196,7 @@ mod tests {
             let mut root = None;
             for step in 0..1200 {
                 let (key, value) = &pool[(rng.next() as usize) % pool.len()];
-                if rng.next() % 3 == 0 {
+                if rng.next().is_multiple_of(3) {
                     let report = remove(&mut store, root, key).unwrap();
                     assert_eq!(report.old, model.remove(key));
                     root = report.root;
@@ -1215,14 +1230,22 @@ mod tests {
         // 层级最高的先测，再加上全局首尾键。
         boundary.sort_by_key(|(key, _)| std::cmp::Reverse(key_height(key)));
         boundary.truncate(12);
-        for (key, value) in [model.iter().next(), model.iter().next_back()].into_iter().flatten() {
+        for (key, value) in [model.iter().next(), model.iter().next_back()]
+            .into_iter()
+            .flatten()
+        {
             boundary.push((key.clone(), value.clone()));
         }
         for (key, value) in &boundary {
             let removed = remove(&mut store, root, key).unwrap();
             let mut without = model.clone();
             without.remove(key);
-            assert_eq!(removed.root, build_of(&without), "remove h={}", key_height(key));
+            assert_eq!(
+                removed.root,
+                build_of(&without),
+                "remove h={}",
+                key_height(key)
+            );
             let back = insert(&mut store, removed.root, key.clone(), value.clone()).unwrap();
             assert_eq!(back.root, root, "reinsert h={}", key_height(key));
         }
@@ -1244,7 +1267,11 @@ mod tests {
             let before = levels(&store, &root).unwrap();
             let report = remove(&mut store, root, key).unwrap();
             // 每层至多写一个新节点（合并或重写）。
-            assert!(report.stored <= before, "step {step} wrote {}", report.stored);
+            assert!(
+                report.stored <= before,
+                "step {step} wrote {}",
+                report.stored
+            );
             model.remove(key);
             root = report.root;
             if step % 100 == 0 {
@@ -1341,13 +1368,7 @@ mod tests {
         for (key, value) in entries.iter().take(20) {
             let removed = remove(&mut store, root, key).unwrap();
             assert_eq!(removed.old.as_deref(), Some(value.as_slice()));
-            let restored = insert(
-                &mut store,
-                removed.root,
-                key.clone(),
-                value.clone(),
-            )
-            .unwrap();
+            let restored = insert(&mut store, removed.root, key.clone(), value.clone()).unwrap();
             assert_eq!(restored.root, root, "key {key:?}");
         }
     }
@@ -1406,10 +1427,21 @@ mod tests {
         let root = insert_all(&mut store, None, &entries);
         let model: BTreeMap<Vec<u8>, Vec<u8>> = entries.into_iter().collect();
         for (key, value) in model.iter().take(30) {
-            assert_eq!(get(&store, root, key).unwrap().as_deref(), Some(value.as_slice()));
+            assert_eq!(
+                get(&store, root, key).unwrap().as_deref(),
+                Some(value.as_slice())
+            );
         }
         assert_eq!(get(&store, root, b"missing").unwrap(), None);
-        let all = range(&store, root, Bound::Unbounded, Bound::Unbounded, false, usize::MAX).unwrap();
+        let all = range(
+            &store,
+            root,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            false,
+            usize::MAX,
+        )
+        .unwrap();
         let expected: Vec<(Vec<u8>, Vec<u8>)> = model.clone().into_iter().collect();
         assert_eq!(all, expected);
         // 有界 + 降序。
@@ -1444,7 +1476,8 @@ mod tests {
         // limit 生效（正反都只取前 N 个）。
         let got_lim = range(&store, root, Bound::Unbounded, Bound::Unbounded, false, 7).unwrap();
         assert_eq!(got_lim, expected[..7]);
-        let got_lim_desc = range(&store, root, Bound::Unbounded, Bound::Unbounded, true, 7).unwrap();
+        let got_lim_desc =
+            range(&store, root, Bound::Unbounded, Bound::Unbounded, true, 7).unwrap();
         let mut tail = expected[expected.len() - 7..].to_vec();
         tail.reverse();
         assert_eq!(got_lim_desc, tail);

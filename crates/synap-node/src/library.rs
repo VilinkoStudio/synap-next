@@ -2,16 +2,15 @@
 //!
 //! `Engine` 里的 Lua 状态不能跨线程。它住在自己的线程上，请求排队进去，做完再回来。
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use synap_core::{
-    CanonicalValue, EntityId, KeyComponent, KeyScalar, NodeHash, SyncId, TraitId,
-};
+use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar, NodeHash, SyncId, TraitId};
 use synap_runtime::{Engine, VersionedName, STDLIB};
 use synap_store::{KeyWindow, ScanDir, StoreError, Volume, MAIN_HISTORY};
-use synap_surface::{Library, LibraryError, VaultFacts};
+use synap_surface::{DraftAction, DraftCommand, Library, LibraryError, MetadataQuery, VaultFacts};
 
 use crate::vault::{self, VaultError};
 
@@ -31,6 +30,11 @@ pub struct EngineLibrary {
 pub trait MainWatcher: Send + Sync {
     fn subscribe_main(&self) -> tokio::sync::watch::Receiver<Option<String>>;
 }
+
+/// 节点哈希配密文帧：同步对账里搬运的最小单位。
+type NodeBlobs = Vec<(NodeHash, Vec<u8>)>;
+/// 同步身份配密文帧：中继与对端之间交换的最小单位。
+type SyncBlobs = Vec<(SyncId, Vec<u8>)>;
 
 enum Job {
     Root(mpsc::Sender<Result<Option<String>, String>>),
@@ -56,25 +60,13 @@ enum Job {
         draft: Option<String>,
         reply: mpsc::Sender<Result<Vec<serde_json::Value>, LibraryError>>,
     },
-    Describe {
+    Metadata {
+        query: MetadataQuery,
         draft: Option<String>,
-        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
-    },
-    Catalog(mpsc::Sender<Result<serde_json::Value, LibraryError>>),
-    SchemaInfo {
-        name: String,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
     ReadGroup {
         queries: serde_json::Value,
-        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
-    },
-    TraitInfo {
-        name: String,
-        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
-    },
-    ProjectionInfo {
-        name: String,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
     Get {
@@ -83,16 +75,7 @@ enum Job {
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
     Draft {
-        action: String,
-        id: Option<String>,
-        n: Option<u32>,
-        rebase: bool,
-        limit: usize,
-        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
-    },
-    Batch {
-        draft: String,
-        ops: serde_json::Value,
+        command: DraftCommand,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
     Plugin {
@@ -104,12 +87,12 @@ enum Job {
     SyncRoot(mpsc::Sender<Result<Option<NodeHash>, LibraryError>>),
     SyncNodes {
         hashes: Vec<NodeHash>,
-        reply: mpsc::Sender<Result<Vec<(NodeHash, Vec<u8>)>, LibraryError>>,
+        reply: mpsc::Sender<Result<NodeBlobs, LibraryError>>,
     },
     SyncLeaves(mpsc::Sender<Result<Vec<SyncId>, LibraryError>>),
     SyncFrames {
         ids: Vec<SyncId>,
-        reply: mpsc::Sender<Result<Vec<(SyncId, Vec<u8>)>, LibraryError>>,
+        reply: mpsc::Sender<Result<SyncBlobs, LibraryError>>,
     },
     IngestFrames {
         frames: Vec<(SyncId, Vec<u8>)>,
@@ -228,7 +211,7 @@ fn engine_thread(
                 draft,
                 reply,
             } => {
-                let is_main = draft.as_deref().is_none_or(|s| s.is_empty());
+                let is_main = draft.is_none();
                 let _ = reply.send(create_entity(&mut engine, &schema, &args, draft.as_deref()));
                 if is_main {
                     broadcast_main(&engine, &watch_tx);
@@ -242,7 +225,7 @@ fn engine_thread(
                 draft,
                 reply,
             } => {
-                let is_main = draft.as_deref().is_none_or(|s| s.is_empty());
+                let is_main = draft.is_none();
                 let _ = reply.send(call_entity(
                     &mut engine,
                     entity,
@@ -273,30 +256,27 @@ fn engine_thread(
             Job::ReadGroup { queries, reply } => {
                 let _ = reply.send(read_group(&engine, &queries));
             }
-            Job::Describe { draft, reply } => {
-                let root = match draft.as_deref() {
-                    Some(id) => synap_store::Volume::draft_root_name(id),
-                    None => synap_store::MAIN_ROOT.to_owned(),
+            Job::Metadata {
+                query,
+                draft,
+                reply,
+            } => {
+                let root = root_name(draft.as_deref());
+                let result = match query {
+                    MetadataQuery::Catalog => engine.catalog_at(&root),
+                    MetadataQuery::Schema(name) => engine.schema_info_at(&root, &name),
+                    MetadataQuery::Trait(name) => engine.trait_info_at(&root, &name),
+                    MetadataQuery::Projection(name) => engine.projection_info_at(&root, &name),
+                    MetadataQuery::Describe => engine.describe_at(&root),
                 };
-                let _ = reply.send(engine.describe_at(&root).map_err(engine_error));
+                let _ = reply.send(result.map_err(engine_error));
             }
-            Job::Catalog(reply) => {
-                let _ = reply.send(engine.catalog().map_err(engine_error));
-            }
-            Job::SchemaInfo { name, reply } => {
-                let _ = reply.send(engine.schema_info(&name).map_err(engine_error));
-            }
-            Job::TraitInfo { name, reply } => {
-                let _ = reply.send(engine.trait_info(&name).map_err(engine_error));
-            }
-            Job::ProjectionInfo { name, reply } => {
-                let _ = reply.send(engine.projection_info(&name).map_err(engine_error));
-            }
-            Job::Get { entity, draft, reply } => {
-                let root = match draft.as_deref() {
-                    Some(id) => synap_store::Volume::draft_root_name(id),
-                    None => synap_store::MAIN_ROOT.to_owned(),
-                };
+            Job::Get {
+                entity,
+                draft,
+                reply,
+            } => {
+                let root = root_name(draft.as_deref());
                 let result = (|| {
                     let value = engine.get_entity_at(&root, entity)?;
                     if let Some(id) = draft.as_deref() {
@@ -306,22 +286,13 @@ fn engine_thread(
                 })();
                 let _ = reply.send(result.map_err(engine_error));
             }
-            Job::Draft {
-                action,
-                id,
-                n,
-                rebase,
-                limit,
-                reply,
-            } => {
-                let _ = reply.send(draft_action(&mut engine, &action, id.as_deref(), n, rebase, limit));
-                // 草稿应用（快进）会改变 main；其余草稿动作只动草稿，不唤醒 main 订阅。
-                if action == "apply" {
+            Job::Draft { command, reply } => {
+                // 应用可能改变 main；其余草稿动作只动草稿，不唤醒 main 订阅。
+                let applied = command.action() == DraftAction::Apply;
+                let _ = reply.send(draft_command(&mut engine, command));
+                if applied {
                     broadcast_main(&engine, &watch_tx);
                 }
-            }
-            Job::Batch { draft, ops, reply } => {
-                let _ = reply.send(batch_in(&mut engine, &draft, ops));
             }
             Job::Plugin {
                 source,
@@ -403,10 +374,15 @@ fn broadcast_main(engine: &Engine, watch_tx: &tokio::sync::watch::Sender<Option<
     });
 }
 
-fn read_group(engine: &Engine, queries: &serde_json::Value) -> Result<serde_json::Value, LibraryError> {
-    synap_runtime::read_group(engine, &serde_json::json!({ "queries": queries })).map_err(|err| LibraryError {
-        status: err.status,
-        message: err.message,
+fn read_group(
+    engine: &Engine,
+    queries: &serde_json::Value,
+) -> Result<serde_json::Value, LibraryError> {
+    synap_runtime::read_group(engine, &serde_json::json!({ "queries": queries })).map_err(|err| {
+        LibraryError {
+            status: err.status,
+            message: err.message,
+        }
     })
 }
 
@@ -445,57 +421,40 @@ fn call_entity(
     result.map_err(engine_error)
 }
 
-fn draft_action(
+fn draft_command(
     engine: &mut Engine,
-    action: &str,
-    id: Option<&str>,
-    n: Option<u32>,
-    rebase: bool,
-    limit: usize,
+    command: DraftCommand,
 ) -> Result<serde_json::Value, LibraryError> {
-    let missing = || LibraryError {
-        status: 400,
-        message: "draft id is required".to_owned(),
-    };
-    match action {
-        "open" => engine
+    match command {
+        DraftCommand::Open => engine
             .open_draft()
             .map(|id| serde_json::json!({ "id": id }))
             .map_err(engine_error),
-        "list" => engine
+        DraftCommand::List => engine
             .list_drafts()
             .map(|ids| serde_json::json!({ "drafts": ids }))
             .map_err(engine_error),
-        "discard" => {
-            let id = id.ok_or_else(missing)?;
-            engine.discard_draft(id).map(|()| serde_json::json!({ "ok": true })).map_err(engine_error)
-        }
-        "undo" => {
-            let id = id.ok_or_else(missing)?;
-            engine
-                .undo_draft(id, n.unwrap_or(1))
-                .map(|()| serde_json::json!({ "ok": true }))
-                .map_err(engine_error)
-        }
-        "changeset" => {
-            let id = id.ok_or_else(missing)?;
-            engine.changeset(id, limit).map_err(engine_error)
-        }
-        "apply" => {
-            let id = id.ok_or_else(missing)?;
-            match engine.apply_draft(id, rebase).map_err(engine_error)? {
+        DraftCommand::Discard { id } => engine
+            .discard_draft(&id)
+            .map(|()| serde_json::json!({ "ok": true }))
+            .map_err(engine_error),
+        DraftCommand::Undo { id, n } => engine
+            .undo_draft(&id, n.unwrap_or(1))
+            .map(|()| serde_json::json!({ "ok": true }))
+            .map_err(engine_error),
+        DraftCommand::Changeset { id, limit } => engine.changeset(&id, limit).map_err(engine_error),
+        DraftCommand::Apply { id, rebase } => {
+            match engine.apply_draft(&id, rebase).map_err(engine_error)? {
                 synap_runtime::DraftApply::Applied => Ok(serde_json::json!({ "applied": true })),
                 synap_runtime::DraftApply::Warning { entities } => {
                     Ok(serde_json::json!({ "applied": false, "warning": entities }))
                 }
             }
         }
-        other => Err(LibraryError {
-            status: 400,
-            message: format!("unknown draft action `{other}`"),
-        }),
+        DraftCommand::Batch { id, ops } => batch_in(engine, &id, ops),
     }
 }
+
 fn batch_in(
     engine: &mut Engine,
     draft: &str,
@@ -516,6 +475,25 @@ fn batch_in(
     engine.batch_in_draft(draft, ops).map_err(engine_error)
 }
 
+/// 显式点名草稿时，空 id 是调用错误，绝不悄悄退回 main。
+fn draft_target(draft: Option<&str>) -> Result<Option<String>, LibraryError> {
+    match draft {
+        None => Ok(None),
+        Some("") => Err(LibraryError {
+            status: 400,
+            message: "draft id must not be empty".to_owned(),
+        }),
+        Some(id) => Ok(Some(id.to_owned())),
+    }
+}
+
+fn root_name(draft: Option<&str>) -> Cow<'static, str> {
+    match draft {
+        Some(id) => Cow::Owned(Volume::draft_root_name(id)),
+        None => Cow::Borrowed(synap_store::MAIN_ROOT),
+    }
+}
+
 fn read_rows(
     engine: &Engine,
     projection: &str,
@@ -523,10 +501,14 @@ fn read_rows(
     limit: usize,
     draft: Option<&str>,
 ) -> Result<Vec<serde_json::Value>, LibraryError> {
-    let root = match draft {
-        Some(id) => synap_store::Volume::draft_root_name(id),
-        None => synap_store::MAIN_ROOT.to_owned(),
-    };
+    // 不知道的草稿先报草稿不存在，别让下一条查询说成“投影不存在”。
+    if let Some(id) = draft {
+        engine
+            .volume()
+            .draft_steps(id)
+            .map_err(|err| engine_error(err.into()))?;
+    }
+    let root = root_name(draft);
     let namespace = engine
         .projection_namespace_at(&root, projection)
         .ok_or_else(|| LibraryError {
@@ -546,9 +528,7 @@ fn read_rows(
     let page = engine
         .volume()
         .view(&root)
-        .and_then(|view| {
-            view.projection_range(&namespace, &window, ScanDir::Forward, None, limit)
-        })
+        .and_then(|view| view.projection_range(&namespace, &window, ScanDir::Forward, None, limit))
         .map_err(|err| LibraryError {
             status: 500,
             message: err.to_string(),
@@ -653,10 +633,7 @@ impl EngineLibrary {
     }
 
     /// 按身份取密文帧（relay 只见不透明字节）。
-    pub fn sync_frames(
-        &self,
-        ids: &[SyncId],
-    ) -> Result<Vec<(SyncId, Vec<u8>)>, LibraryError> {
+    pub fn sync_frames(&self, ids: &[SyncId]) -> Result<Vec<(SyncId, Vec<u8>)>, LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(
             Job::SyncFrames {
@@ -668,10 +645,7 @@ impl EngineLibrary {
     }
 
     /// 存对端帧。解密→重算身份→自证，失败整批拒绝，由调用方按小批重试。
-    pub fn ingest_frames(
-        &self,
-        frames: &[(SyncId, Vec<u8>)],
-    ) -> Result<usize, LibraryError> {
+    pub fn ingest_frames(&self, frames: &[(SyncId, Vec<u8>)]) -> Result<usize, LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(
             Job::IngestFrames {
@@ -689,7 +663,10 @@ impl EngineLibrary {
     ) -> Result<serde_json::Value, LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(
-            Job::ReadGroup { queries: queries.clone(), reply },
+            Job::ReadGroup {
+                queries: queries.clone(),
+                reply,
+            },
             rx,
         )
     }
@@ -709,53 +686,17 @@ fn store_error(err: StoreError) -> LibraryError {
 }
 
 impl Library for EngineLibrary {
-    fn describe(&self) -> Result<serde_json::Value, LibraryError> {
-        self.describe_in(None)
-    }
-
-    fn describe_in(&self, draft: Option<&str>) -> Result<serde_json::Value, LibraryError> {
+    fn metadata(
+        &self,
+        query: MetadataQuery,
+        draft: Option<&str>,
+    ) -> Result<serde_json::Value, LibraryError> {
+        let draft = draft_target(draft)?;
         let (reply, rx) = mpsc::channel();
         self.ask(
-            Job::Describe {
-                draft: draft.map(str::to_owned),
-                reply,
-            },
-            rx,
-        )
-    }
-
-    fn catalog(&self) -> Result<serde_json::Value, LibraryError> {
-        let (reply, rx) = mpsc::channel();
-        self.ask(Job::Catalog(reply), rx)
-    }
-
-    fn schema_info(&self, name: &str) -> Result<serde_json::Value, LibraryError> {
-        let (reply, rx) = mpsc::channel();
-        self.ask(
-            Job::SchemaInfo {
-                name: name.to_owned(),
-                reply,
-            },
-            rx,
-        )
-    }
-
-    fn trait_info(&self, name: &str) -> Result<serde_json::Value, LibraryError> {
-        let (reply, rx) = mpsc::channel();
-        self.ask(
-            Job::TraitInfo {
-                name: name.to_owned(),
-                reply,
-            },
-            rx,
-        )
-    }
-
-    fn projection_info(&self, name: &str) -> Result<serde_json::Value, LibraryError> {
-        let (reply, rx) = mpsc::channel();
-        self.ask(
-            Job::ProjectionInfo {
-                name: name.to_owned(),
+            Job::Metadata {
+                query,
+                draft,
                 reply,
             },
             rx,
@@ -765,7 +706,14 @@ impl Library for EngineLibrary {
     fn get_entity(&self, entity: &str) -> Result<serde_json::Value, LibraryError> {
         let entity = parse_entity(entity)?;
         let (reply, rx) = mpsc::channel();
-        self.ask(Job::Get { entity, draft: None, reply }, rx)
+        self.ask(
+            Job::Get {
+                entity,
+                draft: None,
+                reply,
+            },
+            rx,
+        )
     }
 
     fn plugin(
@@ -779,7 +727,7 @@ impl Library for EngineLibrary {
             Job::Plugin {
                 source: source.to_owned(),
                 install,
-                draft: draft.map(str::to_owned),
+                draft: draft_target(draft)?,
                 reply,
             },
             rx,
@@ -875,7 +823,7 @@ impl Library for EngineLibrary {
             Job::Create {
                 schema,
                 args,
-                draft: draft.map(str::to_owned),
+                draft: draft_target(draft)?,
                 reply,
             },
             rx,
@@ -911,7 +859,7 @@ impl Library for EngineLibrary {
                 trait_id,
                 method: method.to_owned(),
                 args,
-                draft: draft.map(str::to_owned),
+                draft: draft_target(draft)?,
                 reply,
             },
             rx,
@@ -932,17 +880,14 @@ impl Library for EngineLibrary {
                 projection: projection.to_owned(),
                 key,
                 limit,
-                draft: draft.map(str::to_owned),
+                draft: draft_target(draft)?,
                 reply,
             },
             rx,
         )
     }
 
-    fn read_group(
-        &self,
-        queries: serde_json::Value,
-    ) -> Result<serde_json::Value, LibraryError> {
+    fn read_group(&self, queries: serde_json::Value) -> Result<serde_json::Value, LibraryError> {
         EngineLibrary::read_group(self, &queries)
     }
 
@@ -952,45 +897,16 @@ impl Library for EngineLibrary {
         self.ask(
             Job::Get {
                 entity,
-                draft: draft.map(str::to_owned),
+                draft: draft_target(draft)?,
                 reply,
             },
             rx,
         )
     }
 
-    fn draft(
-        &self,
-        action: &str,
-        id: Option<&str>,
-        n: Option<u32>,
-        rebase: bool,
-        limit: usize,
-    ) -> Result<serde_json::Value, LibraryError> {
+    fn draft(&self, command: DraftCommand) -> Result<serde_json::Value, LibraryError> {
         let (reply, rx) = mpsc::channel();
-        self.ask(
-            Job::Draft {
-                action: action.to_owned(),
-                id: id.map(str::to_owned),
-                n,
-                rebase,
-                limit,
-                reply,
-            },
-            rx,
-        )
-    }
-
-    fn batch(&self, draft: &str, ops: serde_json::Value) -> Result<serde_json::Value, LibraryError> {
-        let (reply, rx) = mpsc::channel();
-        self.ask(
-            Job::Batch {
-                draft: draft.to_owned(),
-                ops,
-                reply,
-            },
-            rx,
-        )
+        self.ask(Job::Draft { command, reply }, rx)
     }
 }
 
@@ -1028,9 +944,11 @@ fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
     let status = match &err {
         synap_runtime::EngineError::EntityNotFound(_)
         | synap_runtime::EngineError::UnknownSchema(_)
-        | synap_runtime::EngineError::UnknownProjection(_) => 404,
+        | synap_runtime::EngineError::UnknownProjection(_)
+        | synap_runtime::EngineError::Store(StoreError::DraftMissing(_)) => 404,
         synap_runtime::EngineError::MultipleHeads { .. }
-        | synap_runtime::EngineError::PluginConflict(_) => 409,
+        | synap_runtime::EngineError::PluginConflict(_)
+        | synap_runtime::EngineError::Store(StoreError::DraftStale) => 409,
         synap_runtime::EngineError::AmbiguousSchema(_)
         | synap_runtime::EngineError::Plugin(_)
         | synap_runtime::EngineError::Draft(_)
@@ -1108,13 +1026,27 @@ mod tests {
         let guide = synap_runtime::AUTHORING_GUIDE;
 
         let checked = library.plugin(guide, false, None).expect("check");
-        assert!(checked["steps"].as_array().unwrap().iter().any(|step| step["tool"] == "plugin" && step["ok"] == true), "{checked}");
+        assert!(
+            checked["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| step["tool"] == "plugin" && step["ok"] == true),
+            "{checked}"
+        );
         assert!(library
             .create_entity("me.course/grade@1", serde_json::json!({}))
             .is_err());
 
         let installed = library.plugin(guide, true, None).expect("install");
-        assert!(installed["steps"].as_array().unwrap().iter().any(|step| step["ok"] == true), "{installed}");
+        assert!(
+            installed["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| step["ok"] == true),
+            "{installed}"
+        );
         let id = library
             .create_entity(
                 "me.course/grade@1",
@@ -1137,11 +1069,16 @@ mod tests {
 
         // 同 id 再装一次覆盖同一个文件。
         let edited = guide.replace("note = \"text?\"", "note = \"text?\", room = \"text?\"");
-        library.plugin(&edited, true, None).expect("additive install");
+        library
+            .plugin(&edited, true, None)
+            .expect("additive install");
         drop(library);
 
         let session = open_session(&dir.0, "test").expect("reopen");
-        let described = session.library.describe().unwrap();
+        let described = session
+            .library
+            .metadata(MetadataQuery::Describe, None)
+            .unwrap();
         let grade = described["schemas"]
             .as_array()
             .unwrap()
@@ -1158,7 +1095,7 @@ mod tests {
         let dir = temp_dir();
         let session = open_session(&dir.0, "test").expect("open");
         let library = session.library;
-        let opened = library.draft("open", None, None, true, 20).expect("open draft");
+        let opened = library.draft(DraftCommand::Open).expect("open draft");
         let id = opened["id"].as_str().unwrap().to_owned();
 
         let report = library
@@ -1175,7 +1112,10 @@ mod tests {
         );
 
         let staged = library
-            .draft("changeset", Some(&id), None, true, 20)
+            .draft(DraftCommand::Changeset {
+                id: id.clone(),
+                limit: 20,
+            })
             .expect("changeset after staging");
         assert_eq!(
             staged["entities"]["created"], 0,
@@ -1186,7 +1126,9 @@ mod tests {
             "{staged}"
         );
 
-        let in_draft = library.describe_in(Some(&id)).expect("describe draft");
+        let in_draft = library
+            .metadata(MetadataQuery::Describe, Some(&id))
+            .expect("describe draft");
         assert!(
             in_draft["schemas"]
                 .as_array()
@@ -1195,7 +1137,9 @@ mod tests {
                 .any(|schema| schema["id"] == "me.course/grade@1"),
             "draft sees its own schema"
         );
-        let main = library.describe().expect("describe main");
+        let main = library
+            .metadata(MetadataQuery::Describe, None)
+            .expect("describe main");
         assert!(
             !main["schemas"]
                 .as_array()
@@ -1214,7 +1158,10 @@ mod tests {
             .expect("create against the draft-only schema");
 
         let with_entity = library
-            .draft("changeset", Some(&id), None, true, 20)
+            .draft(DraftCommand::Changeset {
+                id: id.clone(),
+                limit: 20,
+            })
             .expect("changeset after create");
         assert_eq!(
             with_entity["entities"]["created"], 1,
@@ -1226,9 +1173,14 @@ mod tests {
         );
 
         library
-            .draft("apply", Some(&id), None, true, 20)
+            .draft(DraftCommand::Apply {
+                id: id.clone(),
+                rebase: true,
+            })
             .expect("apply");
-        let main = library.describe().expect("describe main after apply");
+        let main = library
+            .metadata(MetadataQuery::Describe, None)
+            .expect("describe main after apply");
         assert!(
             main["schemas"]
                 .as_array()
@@ -1247,7 +1199,7 @@ mod tests {
         library
             .plugin(synap_runtime::AUTHORING_GUIDE, true, None)
             .expect("install");
-        let opened = library.draft("open", None, None, true, 20).expect("open draft");
+        let opened = library.draft(DraftCommand::Open).expect("open draft");
         let id = opened["id"].as_str().unwrap().to_owned();
         library
             .create_in(
@@ -1257,7 +1209,10 @@ mod tests {
             )
             .expect("construct in draft");
         assert!(
-            library.rows("me.course/failing", None, 10).unwrap().is_empty(),
+            library
+                .rows("me.course/failing", None, 10)
+                .unwrap()
+                .is_empty(),
             "main does not see the draft"
         );
         assert_eq!(
@@ -1268,9 +1223,124 @@ mod tests {
             1
         );
         let applied = library
-            .draft("apply", Some(&id), None, true, 20)
+            .draft(DraftCommand::Apply {
+                id: id.clone(),
+                rebase: true,
+            })
             .expect("apply");
         assert_eq!(applied["applied"], true, "{applied}");
-        assert_eq!(library.rows("me.course/failing", None, 10).unwrap().len(), 1);
+        assert_eq!(
+            library.rows("me.course/failing", None, 10).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn batch_runs_as_one_draft_command_and_lands_only_on_apply() {
+        let dir = temp_dir();
+        let session = open_session(&dir.0, "test").expect("open");
+        let library = session.library;
+        library
+            .plugin(synap_runtime::AUTHORING_GUIDE, true, None)
+            .expect("install");
+        let id = library.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let ops = serde_json::json!([
+            { "op": "construct", "bind": "first", "schema": "me.course/grade@1",
+              "args": { "title": "algebra", "score": 42, "credits": 3 } },
+            { "op": "construct", "schema": "me.course/grade@1",
+              "args": { "title": "geometry", "score": 11, "credits": 3 } },
+        ]);
+        let report = library
+            .draft(DraftCommand::Batch {
+                id: id.clone(),
+                ops,
+            })
+            .expect("batch into the draft");
+        assert_eq!(report["results"].as_array().unwrap().len(), 2, "{report}");
+        assert!(
+            library
+                .rows("me.course/failing", None, 10)
+                .unwrap()
+                .is_empty(),
+            "a batch never publishes on its own"
+        );
+        assert_eq!(
+            library
+                .rows_in("me.course/failing", None, 10, Some(&id))
+                .unwrap()
+                .len(),
+            2,
+            "both constructed grades fail"
+        );
+        let staged = library
+            .draft(DraftCommand::Changeset {
+                id: id.clone(),
+                limit: 20,
+            })
+            .expect("changeset");
+        assert_eq!(staged["entities"]["created"], 2, "{staged}");
+        library
+            .draft(DraftCommand::Apply {
+                id: id.clone(),
+                rebase: true,
+            })
+            .expect("apply");
+        assert_eq!(
+            library.rows("me.course/failing", None, 10).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn an_unknown_draft_is_an_error_and_an_empty_id_never_means_main() {
+        let dir = temp_dir();
+        let session = open_session(&dir.0, "test").expect("open");
+        let library = session.library;
+
+        let missing = library
+            .draft(DraftCommand::Changeset {
+                id: "no-such-draft".to_owned(),
+                limit: 20,
+            })
+            .expect_err("unknown draft");
+        assert_eq!(missing.status, 404, "{missing:?}");
+
+        let unknown = library
+            .draft(DraftCommand::Discard {
+                id: "no-such-draft".to_owned(),
+            })
+            .expect_err("unknown draft");
+        assert_eq!(unknown.status, 404, "{unknown:?}");
+
+        let empty = library
+            .create_in("me.course/grade@1", serde_json::json!({}), Some(""))
+            .expect_err("an empty id is not main");
+        assert_eq!(empty.status, 400, "{empty:?}");
+
+        // 草稿开着也照常报错：不是所有“不认识的 id”都能变成 main。
+        let opened = library.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let unknown = library
+            .draft(DraftCommand::Undo {
+                id: "missing".to_owned(),
+                n: Some(1),
+            })
+            .expect_err("unknown draft");
+        assert_eq!(unknown.status, 404, "{unknown:?}");
+        assert!(
+            library
+                .draft(DraftCommand::Changeset {
+                    id: opened,
+                    limit: 20,
+                })
+                .is_ok(),
+            "the real draft is still usable"
+        );
     }
 }

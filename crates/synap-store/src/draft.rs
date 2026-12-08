@@ -12,6 +12,9 @@ use crate::roots::{load_root, store_root, RootHash, RootRecord, MAIN_ROOT};
 use crate::tables::{DRAFTS, ROOTS};
 use crate::volume::Volume;
 
+/// 两份根记录的 heads 差异项：实体 id 文本、前后 Head（缺席为 `None`）。
+pub type HeadDelta = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// 一个投影在两个根之间的行变化。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionDelta {
@@ -360,7 +363,7 @@ impl Volume {
         &self,
         before: &RootRecord,
         after: &RootRecord,
-    ) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)>, StoreError> {
+    ) -> Result<Vec<HeadDelta>, StoreError> {
         let txn = self.database().begin_read()?;
         let nodes = crate::nodes::ReadNodes::new(&txn, self.sealing());
         let changes = synap_core::tree::diff(&nodes, before.heads, after.heads)?;
@@ -570,7 +573,10 @@ pub(crate) fn append_step_in_txn(
     drop(guard);
     meta.touched_ms = now_ms;
     meta.steps.push(step);
-    drafts.insert(draft.as_bytes(), serde_json::to_vec(&meta).unwrap().as_slice())?;
+    drafts.insert(
+        draft.as_bytes(),
+        serde_json::to_vec(&meta).unwrap().as_slice(),
+    )?;
     Ok(())
 }
 
@@ -605,7 +611,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Result<Vec<u8>, StoreError> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(StoreError::CorruptValue);
     }
     let mut out = Vec::with_capacity(text.len() / 2);

@@ -10,4 +10,5 @@ async-trait = "0.1"
 schemars = "1.2.3"
 serde.workspace = true
 serde_json.workspace = true
+synap-surface = { path = "../synap-surface" }
 thiserror.workspace = true

@@ -26,6 +26,7 @@ schemars = "1.2.3"
 serde.workspace = true
 serde_json.workspace = true
 synap-ai = { path = "../crates/synap-ai" }
+synap-surface = { path = "../crates/synap-surface" }
 synap-tools = { path = "../crates/synap-tools" }
 tempfile = "3"
 tokio = { workspace = true, features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal"] }

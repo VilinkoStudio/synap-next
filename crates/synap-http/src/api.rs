@@ -10,7 +10,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use synap_surface::{LibraryError, NodeState};
+use synap_surface::{DraftCommand, LibraryError, MetadataQuery, NodeState};
 
 pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
     Router::new()
@@ -37,6 +37,7 @@ pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
 #[derive(Debug, Deserialize)]
 struct InfoQuery {
     id: String,
+    draft: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,8 +108,11 @@ fn yes() -> bool {
     true
 }
 
+/// `?draft=` is an explicit (invalid) target, not a request for main: the
+/// empty string reaches the library, which answers 400. Only a missing
+/// parameter means main.
 fn draft_of(query: &DraftQuery) -> Option<&str> {
-    query.draft.as_deref().filter(|text| !text.is_empty())
+    query.draft.as_deref()
 }
 
 async fn create_entity(
@@ -131,7 +135,13 @@ async fn call_entity(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let library = state.library.as_ref().ok_or_else(closed)?;
     library
-        .call_in(&id, &body.trait_name, &body.method, body.args, draft_of(&query))
+        .call_in(
+            &id,
+            &body.trait_name,
+            &body.method,
+            body.args,
+            draft_of(&query),
+        )
         .map_err(fail)?;
     Ok(Json(serde_json::json!({ "id": id })))
 }
@@ -158,7 +168,8 @@ async fn rows(
         _ => serde_json::Value::Null,
     };
     // 草稿读仍走旧的 `rows_in`；main 读走新的整组快照读，保证同一套窗口语义。
-    let draft = query.draft.as_deref().filter(|text| !text.is_empty());
+    // `?draft=` 是显式写错的目标，交给库报 400，不在这里悄悄当 main。
+    let draft = query.draft.as_deref();
     if draft.is_some() {
         let key = if prefix.is_null() { None } else { Some(prefix) };
         let rows = state
@@ -198,17 +209,20 @@ async fn read_group(
     State(state): State<Arc<NodeState>>,
     Json(body): Json<ReadBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let request_bytes = serde_json::to_vec(&body.queries).map(|b| b.len()).unwrap_or(usize::MAX);
+    let request_bytes = serde_json::to_vec(&body.queries)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
     if request_bytes > 64 * 1024 {
         return Err(group_fail(413, "request exceeds 64 KiB"));
     }
-    let library = state.library.as_ref().ok_or_else(|| group_fail(503, "library is not open"))?;
-    library.read_group(body.queries).map(Json).map_err(|err| {
-        group_fail(
-            err.status,
-            err.message,
-        )
-    })
+    let library = state
+        .library
+        .as_ref()
+        .ok_or_else(|| group_fail(503, "library is not open"))?;
+    library
+        .read_group(body.queries)
+        .map(Json)
+        .map_err(|err| group_fail(err.status, err.message))
 }
 
 fn group_fail(status: u16, message: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
@@ -224,43 +238,57 @@ async fn describe(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<DraftQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let library = state.library.as_ref().ok_or_else(closed)?;
-    library
-        .describe_in(draft_of(&query))
-        .map(Json)
-        .map_err(fail)
+    metadata(&state, MetadataQuery::Describe, query.draft.as_deref())
 }
 
 /// UI 的启动目录：轻量清单，不带写作指南。
 async fn catalog(
     State(state): State<Arc<NodeState>>,
+    Query(query): Query<DraftQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let library = state.library.as_ref().ok_or_else(closed)?;
-    library.catalog().map(Json).map_err(fail)
+    metadata(&state, MetadataQuery::Catalog, query.draft.as_deref())
 }
 
 async fn schema_info(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<InfoQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let library = state.library.as_ref().ok_or_else(closed)?;
-    library.schema_info(&query.id).map(Json).map_err(fail)
+    metadata(
+        &state,
+        MetadataQuery::Schema(query.id),
+        query.draft.as_deref(),
+    )
 }
 
 async fn trait_info(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<InfoQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let library = state.library.as_ref().ok_or_else(closed)?;
-    library.trait_info(&query.id).map(Json).map_err(fail)
+    metadata(
+        &state,
+        MetadataQuery::Trait(query.id),
+        query.draft.as_deref(),
+    )
 }
 
 async fn projection_info(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<InfoQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    metadata(
+        &state,
+        MetadataQuery::Projection(query.id),
+        query.draft.as_deref(),
+    )
+}
+
+fn metadata(
+    state: &NodeState,
+    query: MetadataQuery,
+    draft: Option<&str>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let library = state.library.as_ref().ok_or_else(closed)?;
-    library.projection_info(&query.id).map(Json).map_err(fail)
+    library.metadata(query, draft).map(Json).map_err(fail)
 }
 
 async fn get_entity(
@@ -290,21 +318,13 @@ async fn plugin(
 async fn list_drafts(
     State(state): State<Arc<NodeState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let library = state.library.as_ref().ok_or_else(closed)?;
-    library
-        .draft("list", None, None, true, 20)
-        .map(Json)
-        .map_err(fail)
+    draft(&state, DraftCommand::List).map(Json).map_err(fail)
 }
 
 async fn open_draft(
     State(state): State<Arc<NodeState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let library = state.library.as_ref().ok_or_else(closed)?;
-    library
-        .draft("open", None, None, true, 20)
-        .map(Json)
-        .map_err(fail)
+    draft(&state, DraftCommand::Open).map(Json).map_err(fail)
 }
 
 async fn changeset(
@@ -312,20 +332,22 @@ async fn changeset(
     Path(id): Path<String>,
     Query(query): Query<LimitQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let library = state.library.as_ref().ok_or_else(closed)?;
-    library
-        .draft("changeset", Some(&id), None, true, query.limit.unwrap_or(20))
-        .map(Json)
-        .map_err(fail)
+    draft(
+        &state,
+        DraftCommand::Changeset {
+            id,
+            limit: query.limit.unwrap_or(20),
+        },
+    )
+    .map(Json)
+    .map_err(fail)
 }
 
 async fn discard_draft(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let library = state.library.as_ref().ok_or_else(closed)?;
-    library
-        .draft("discard", Some(&id), None, true, 20)
+    draft(&state, DraftCommand::Discard { id })
         .map(Json)
         .map_err(fail)
 }
@@ -335,9 +357,7 @@ async fn undo_draft(
     Path(id): Path<String>,
     Json(body): Json<UndoBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let library = state.library.as_ref().ok_or_else(closed)?;
-    library
-        .draft("undo", Some(&id), body.n, true, 20)
+    draft(&state, DraftCommand::Undo { id, n: body.n })
         .map(Json)
         .map_err(fail)
 }
@@ -347,11 +367,15 @@ async fn apply_draft(
     Path(id): Path<String>,
     Json(body): Json<ApplyBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let library = state.library.as_ref().ok_or_else(closed)?;
-    library
-        .draft("apply", Some(&id), None, body.rebase, 20)
-        .map(Json)
-        .map_err(fail)
+    draft(
+        &state,
+        DraftCommand::Apply {
+            id,
+            rebase: body.rebase,
+        },
+    )
+    .map(Json)
+    .map_err(fail)
 }
 
 async fn draft_batch(
@@ -359,8 +383,17 @@ async fn draft_batch(
     Path(id): Path<String>,
     Json(body): Json<BatchBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let library = state.library.as_ref().ok_or_else(closed)?;
-    library.batch(&id, body.ops).map(Json).map_err(fail)
+    draft(&state, DraftCommand::Batch { id, ops: body.ops })
+        .map(Json)
+        .map_err(fail)
+}
+
+fn draft(state: &NodeState, command: DraftCommand) -> Result<serde_json::Value, LibraryError> {
+    let library = state.library.as_ref().ok_or_else(|| LibraryError {
+        status: 503,
+        message: "library is not open".to_owned(),
+    })?;
+    library.draft(command)
 }
 
 fn closed() -> (StatusCode, String) {

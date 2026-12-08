@@ -35,19 +35,39 @@ pub struct QueryError {
 
 impl QueryError {
     fn invalid(message: impl Into<String>) -> Self {
-        Self { status: 400, code: "invalid_query", message: message.into() }
+        Self {
+            status: 400,
+            code: "invalid_query",
+            message: message.into(),
+        }
     }
     fn unknown(message: impl Into<String>) -> Self {
-        Self { status: 404, code: "unknown_projection", message: message.into() }
+        Self {
+            status: 404,
+            code: "unknown_projection",
+            message: message.into(),
+        }
     }
     fn stale(message: impl Into<String>) -> Self {
-        Self { status: 409, code: "stale_cursor", message: message.into() }
+        Self {
+            status: 409,
+            code: "stale_cursor",
+            message: message.into(),
+        }
     }
     fn too_large(message: impl Into<String>) -> Self {
-        Self { status: 413, code: "query_too_large", message: message.into() }
+        Self {
+            status: 413,
+            code: "query_too_large",
+            message: message.into(),
+        }
     }
     fn internal(message: impl Into<String>) -> Self {
-        Self { status: 500, code: "internal", message: message.into() }
+        Self {
+            status: 500,
+            code: "internal",
+            message: message.into(),
+        }
     }
 
     pub fn to_json(&self) -> Value {
@@ -74,8 +94,14 @@ struct SingleQuery {
 
 #[derive(Debug, Clone)]
 enum Window {
-    Page { limit: usize, after: Option<DecodedKey> },
-    Span { lower: Option<DecodedKey>, upper: Option<DecodedKey> },
+    Page {
+        limit: usize,
+        after: Option<DecodedKey>,
+    },
+    Span {
+        lower: Option<DecodedKey>,
+        upper: Option<DecodedKey>,
+    },
 }
 
 /// 解出来的不透明键：逻辑键 + 完整编码字节（字节序比较用它）。
@@ -96,7 +122,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Result<Vec<u8>, ()> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(());
     }
     let mut out = Vec::with_capacity(text.len() / 2);
@@ -129,8 +155,7 @@ fn decode_cursor(
     text: &str,
 ) -> Result<DecodedKey, QueryError> {
     let raw = unhex(text).map_err(|_| QueryError::invalid("key is not hex"))?;
-    let (found, key) =
-        IndexKey::decode(&raw).map_err(|_| QueryError::invalid("key is corrupt"))?;
+    let (found, key) = IndexKey::decode(&raw).map_err(|_| QueryError::invalid("key is corrupt"))?;
     if found.proj_id != current.proj_id || found.proj_id != projection {
         return Err(QueryError::invalid(format!(
             "key belongs to `{}`",
@@ -149,16 +174,17 @@ fn scalar_of(value: &Value, what: &str) -> Result<KeyScalar, QueryError> {
     match value {
         Value::Null => Ok(KeyScalar::Null),
         Value::Bool(b) => Ok(KeyScalar::Bool(*b)),
-        Value::Number(n) => n.as_i64().map(KeyScalar::Int).ok_or_else(|| {
-            QueryError::invalid(format!("{what} must be an integer"))
-        }),
+        Value::Number(n) => n
+            .as_i64()
+            .map(KeyScalar::Int)
+            .ok_or_else(|| QueryError::invalid(format!("{what} must be an integer"))),
         Value::String(s) => Ok(KeyScalar::Text(s.clone())),
         Value::Object(map) => {
             if map.len() == 1 {
                 if let Some(Value::String(id)) = map.get("$ref") {
-                    let entity = id.parse().map_err(|_| {
-                        QueryError::invalid(format!("{what} has a bad $ref"))
-                    })?;
+                    let entity = id
+                        .parse()
+                        .map_err(|_| QueryError::invalid(format!("{what} has a bad $ref")))?;
                     return Ok(KeyScalar::Ref(entity));
                 }
             }
@@ -214,9 +240,14 @@ fn parse_window_with_ns(
     projection: &str,
 ) -> Result<Window, QueryError> {
     let Some(value) = value else {
-        return Ok(Window::Page { limit: DEFAULT_PAGE_LIMIT, after: None });
+        return Ok(Window::Page {
+            limit: DEFAULT_PAGE_LIMIT,
+            after: None,
+        });
     };
-    let obj = value.as_object().ok_or_else(|| QueryError::invalid("window must be an object"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| QueryError::invalid("window must be an object"))?;
     match obj.get("kind").and_then(Value::as_str) {
         Some("page") => {
             let limit = match obj.get("limit") {
@@ -262,7 +293,9 @@ fn parse_window_with_ns(
             }
             Ok(Window::Span { lower, upper })
         }
-        _ => Err(QueryError::invalid("window.kind must be \"page\" or \"span\"")),
+        _ => Err(QueryError::invalid(
+            "window.kind must be \"page\" or \"span\"",
+        )),
     }
 }
 
@@ -283,7 +316,9 @@ pub fn read_group(engine: &Engine, body: &Value) -> Result<Value, QueryError> {
 
 /// 同 [`read_group`]，但绑定到 `root`：草稿读草稿根上的定义与投影。
 pub fn read_group_at(engine: &Engine, body: &Value, root: &str) -> Result<Value, QueryError> {
-    let queries_value = body.get("queries").ok_or_else(|| QueryError::invalid("missing queries"))?;
+    let queries_value = body
+        .get("queries")
+        .ok_or_else(|| QueryError::invalid("missing queries"))?;
     let queries_obj = queries_value
         .as_object()
         .ok_or_else(|| QueryError::invalid("queries must be an object"))?;
@@ -310,7 +345,9 @@ pub fn read_group_at(engine: &Engine, body: &Value, root: &str) -> Result<Value,
             .and_then(Value::as_str)
             .ok_or_else(|| QueryError::invalid(format!("query `{name}` misses projection")))?;
         if projection.is_empty() || projection.len() > 256 {
-            return Err(QueryError::invalid(format!("query `{name}` has a bad projection")));
+            return Err(QueryError::invalid(format!(
+                "query `{name}` has a bad projection"
+            )));
         }
         let namespace = engine
             .projection_namespace_at(root, projection)
@@ -321,7 +358,10 @@ pub fn read_group_at(engine: &Engine, body: &Value, root: &str) -> Result<Value,
         // 不透明键的解码需要当前命名空间（校验身份与修订），一次解完。
         let window = parse_window_with_ns(spec_obj.get("window"), &namespace, projection)?;
         // `page.after` 必须落在查询前缀里（删掉的行也能用：只比字节，不查存在）。
-        if let Window::Page { after: Some(after), .. } = &window {
+        if let Window::Page {
+            after: Some(after), ..
+        } = &window
+        {
             if !prefix.is_empty() && !parts_start_with(&after.key.parts, &prefix) {
                 return Err(QueryError::invalid(format!(
                     "query `{name}`: after is outside prefix"
@@ -330,7 +370,13 @@ pub fn read_group_at(engine: &Engine, body: &Value, root: &str) -> Result<Value,
         }
         parsed.insert(
             name.clone(),
-            SingleQuery { namespace, definition, prefix, direction, window },
+            SingleQuery {
+                namespace,
+                definition,
+                prefix,
+                direction,
+                window,
+            },
         );
     }
 
@@ -347,7 +393,10 @@ pub fn read_group_at(engine: &Engine, body: &Value, root: &str) -> Result<Value,
             // 把“哪个查询”带进消息里，但 code 保持原样，方便按 id 终止订阅。
             match err.code {
                 "invalid_query" | "stale_cursor" | "query_too_large" | "unknown_projection" => {
-                    QueryError { message: format!("query `{name}`: {}", err.message), ..err }
+                    QueryError {
+                        message: format!("query `{name}`: {}", err.message),
+                        ..err
+                    }
                 }
                 _ => err,
             }
@@ -369,8 +418,7 @@ pub fn read_group_at(engine: &Engine, body: &Value, root: &str) -> Result<Value,
     }
 
     let out = json!({ "snapshot": snapshot, "results": results });
-    let bytes = serde_json::to_vec(&out)
-        .map_err(|err| QueryError::internal(err.to_string()))?;
+    let bytes = serde_json::to_vec(&out).map_err(|err| QueryError::internal(err.to_string()))?;
     if bytes.len() > MAX_RESULT_BYTES {
         return Err(QueryError::too_large("group result exceeds 1 MiB"));
     }
@@ -385,12 +433,17 @@ fn read_one(view: &View, query: &SingleQuery) -> Result<(Vec<Value>, Value), Que
             } else {
                 KeyWindow::Prefix(query.prefix.clone())
             };
-            let from = after.as_ref().map(|a| KeyBound::Exclusive(IndexKey::new(
-                a.key.parts.clone(),
-                a.key.entity,
-            )));
+            let from = after
+                .as_ref()
+                .map(|a| KeyBound::Exclusive(IndexKey::new(a.key.parts.clone(), a.key.entity)));
             let page = view
-                .projection_range(&query.namespace, &window, query.direction, from.as_ref(), *limit)
+                .projection_range(
+                    &query.namespace,
+                    &window,
+                    query.direction,
+                    from.as_ref(),
+                    *limit,
+                )
                 .map_err(|err| QueryError::internal(err.to_string()))?;
             let mut rows = Vec::with_capacity(page.rows.len());
             for row in &page.rows {
@@ -413,16 +466,22 @@ fn read_one(view: &View, query: &SingleQuery) -> Result<(Vec<Value>, Value), Que
             };
             // 固定区间：始终按索引正向定义上下界，与输出方向无关；
             // 结果与前缀取交集，不补位。
-            let start = lower.as_ref().map(|k| {
-                KeyBound::Inclusive(IndexKey::new(k.key.parts.clone(), k.key.entity))
-            });
+            let start = lower
+                .as_ref()
+                .map(|k| KeyBound::Inclusive(IndexKey::new(k.key.parts.clone(), k.key.entity)));
             let upper_raw = upper.as_ref().map(|k| k.raw.clone());
             let mut rows: Vec<Value> = Vec::new();
             let mut from: Option<KeyBound> = start;
             loop {
                 let rest = MAX_WINDOW_ROWS + 1 - rows.len();
                 let page = view
-                    .projection_range(&query.namespace, &window, ScanDir::Forward, from.as_ref(), rest)
+                    .projection_range(
+                        &query.namespace,
+                        &window,
+                        ScanDir::Forward,
+                        from.as_ref(),
+                        rest,
+                    )
                     .map_err(|err| QueryError::internal(err.to_string()))?;
                 if page.rows.is_empty() {
                     break;

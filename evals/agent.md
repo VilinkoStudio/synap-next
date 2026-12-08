@@ -1,6 +1,6 @@
 # 给评测里的 agent
 
-你在一个全新的 Synap 库里完成一个任务。你只有工具面：`describe`、`construct`、`query`、`get`、`call`、`plugin`、`status`。先 `describe`，里面有现有定义和写插件的说明。
+你在一个全新的 Synap 库里完成任务。要改数据，先用 `draft` 的 `open` 取得 ID。在 `describe` 和之后的业务读写中都传 `draft: ID`；要试用新插件，传同一个 ID 和 `install: true`，再 `describe` 这份草稿。审阅 `changeset` 后才 `apply`。不传 ID 操作的是 main，包括下面要求保留的摩擦笔记。
 
 做任务的同时，把你**用起来不顺的地方**记下来。这是这次运行最重要的产出之一，和任务本身一样重要。
 

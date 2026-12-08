@@ -1,0 +1,100 @@
+//! Public CLI regression: install the plugin supplied by discovery into a draft,
+//! inspect it through the App and Agent surfaces, and publish only on apply.
+
+#[path = "../src/client.rs"]
+mod client;
+
+use serde_json::Value;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+
+const NODE: &str = env!("CARGO_BIN_EXE_synap-node");
+
+struct Server {
+    dir: PathBuf,
+    child: Child,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn plugin_installed_from_cli_is_discoverable_only_in_its_draft_until_apply() {
+    let dir = std::env::temp_dir().join(format!("synap-bootstrap-{}", synap_core::EntityId::new()));
+    let child = Command::new(NODE)
+        .args(["serve", "--data-dir"])
+        .arg(&dir)
+        .args(["--listen", "127.0.0.1:0", "--mcp-listen", "127.0.0.1:0"])
+        .env_remove("SYNAP_NODE_RELAY")
+        .env("TOKIO_WORKER_THREADS", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = Server { dir, child };
+    let mut lines = BufReader::new(server.child.stdout.take().unwrap()).lines();
+    let addr = lines
+        .by_ref()
+        .map(Result::unwrap)
+        .find_map(|line| line.strip_prefix("synap-node app on ").map(str::to_owned))
+        .expect("node reports its ephemeral App address");
+    let url = format!("http://{addr}");
+    let cli = |args: &[&str]| {
+        let out = Command::new(NODE)
+            .args(args)
+            .env("SYNAP_NODE_URL", &url)
+            .env("TOKIO_WORKER_THREADS", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+
+    let before = cli(&["describe"]);
+    let plugin = server.dir.join("example.lua");
+    std::fs::write(&plugin, before["authoring_guide"].as_str().unwrap()).unwrap();
+    let source = plugin.to_str().unwrap();
+    let draft = cli(&["draft", "open"]);
+    let id = draft["id"].as_str().unwrap();
+    let preview = cli(&["plugin", "--draft", id, "--file", source]);
+    assert_eq!(preview.get("draft"), Some(&Value::Null));
+    assert_eq!(
+        cli(&["describe", "--draft", id])["schemas"],
+        before["schemas"]
+    );
+
+    let staged = cli(&["plugin", "--draft", id, "--install", "--file", source]);
+    assert_eq!(staged["draft"], id);
+    let discover = cli(&["describe", "--draft", id]);
+    let schema = discover["schemas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|schema| schema["id"] == "me.course/grade@1")
+        .expect("draft-only schema");
+    let detail = client::get_json(
+        &url,
+        &format!("/v1/schemas?id=me.course%2Fgrade%401&draft={id}"),
+    )
+    .unwrap();
+    assert_eq!(&detail, schema);
+    assert_eq!(detail["construct"]["args"]["score"], "float");
+    assert_eq!(cli(&["describe"])["schemas"], before["schemas"]);
+    assert!(client::get_json(&url, "/v1/schemas?id=me.course%2Fgrade%401").is_err());
+
+    assert_eq!(cli(&["draft", "apply", "--id", id])["applied"], true);
+    assert_eq!(
+        client::get_json(&url, "/v1/schemas?id=me.course%2Fgrade%401").unwrap(),
+        detail
+    );
+    assert!(client::get_json(&url, &format!("/v1/catalog?draft={id}")).is_err());
+}

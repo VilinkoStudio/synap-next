@@ -389,24 +389,6 @@ fn batch_json(frames: &[(SyncId, Vec<u8>)]) -> serde_json::Value {
     })
 }
 
-/// 坏身份跳过不整轮失败：relay 是盲的，里面可能有任何人写的东西。
-fn parse_ids(msg: &serde_json::Value) -> Result<Vec<SyncId>, String> {
-    parse_id_list(msg, "ids")
-}
-
-/// `Ids` 的列表在 `ids` 下，`Want` 的在 `want` 下。
-fn parse_id_list(msg: &serde_json::Value, key: &str) -> Result<Vec<SyncId>, String> {
-    let mut ids = Vec::new();
-    for item in msg[key].as_array().cloned().unwrap_or_default() {
-        let text = item.as_str().unwrap_or_default();
-        match hex_decode32(text) {
-            Ok(raw) => ids.push(SyncId::from_bytes(raw)),
-            Err(_) => eprintln!("synap-sync: skip bad id {text:?}"),
-        }
-    }
-    Ok(ids)
-}
-
 /// 解不出的帧跳过：入库时的自证（解密→重算身份）是最后一道门。
 fn parse_frames(msg: &serde_json::Value) -> Vec<(SyncId, Vec<u8>)> {
     let mut frames = Vec::new();
@@ -462,6 +444,23 @@ fn nibble(byte: u8) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 坏身份跳过不整轮失败：relay 是盲的，里面可能有任何人写的东西。
+    fn parse_ids(msg: &serde_json::Value) -> Result<Vec<SyncId>, String> {
+        parse_id_list(msg, "ids")
+    }
+
+    /// `Ids` 的列表在 `ids` 下，`Want` 的在 `want` 下。
+    fn parse_id_list(msg: &serde_json::Value, key: &str) -> Result<Vec<SyncId>, String> {
+        let mut ids = Vec::new();
+        for item in msg[key].as_array().cloned().unwrap_or_default() {
+            let text = item.as_str().unwrap_or_default();
+            match hex_decode32(text) {
+                Ok(raw) => ids.push(SyncId::from_bytes(raw)),
+                Err(_) => eprintln!("synap-sync: skip bad id {text:?}"),
+            }
+        }
+        Ok(ids)
+    }
 
     fn sync_id(first: u8) -> SyncId {
         let mut raw = [0u8; 32];

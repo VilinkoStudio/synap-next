@@ -8,9 +8,11 @@
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
-use synap_core::{Block, CanonicalValue, EntityId};
+use synap_core::{Block, BlockHash, CanonicalValue, EntityId, SchemaId};
 
-use crate::engine::{is_runtime_block, Engine, EngineError};
+use crate::engine::{is_runtime_block, schema_for_block, Engine, EngineError};
+use crate::registry::Registry;
+use crate::revision;
 use crate::text::to_json;
 use crate::types::TypeSpec;
 
@@ -55,44 +57,17 @@ impl Engine {
     }
 
     /// 同一份汇总，读 `root` 那份根；草稿也返回完整形状。
+    /// 定义、实体数、版本统计都按这份根解释；`issues` 是引擎诊断，不按根区分。
     fn describe_root(&self, root: &str) -> Result<Value, EngineError> {
-        let owned;
-        let registry = if root == synap_store::MAIN_ROOT {
-            self.registry()
-        } else {
-            owned = self.registry_at(root)?;
-            &owned
-        };
-        let defs = registry.definitions_arc();
-        let counts = self.schema_counts_at(root)?;
-        let version_facts = self.version_facts()?;
-        let mut plugins = Vec::new();
-        for plugin in defs.plugins() {
-            plugins.push(json!({
-                "id": plugin.id(),
-                "version": self.plugin_version(plugin.id()).map(|hash| hash.to_string()),
-                "versions": version_facts
-                    .iter()
-                    .filter(|fact| fact["plugin"] == plugin.id())
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            }));
-        }
-        let traits: Vec<Value> = defs
+        let metadata = self.metadata_at(root)?;
+        let registry = metadata.registry();
+        let traits: Vec<Value> = registry
+            .definitions()
             .traits()
-            .map(|(plugin, def)| {
-                json!({
-                    "id": def.id.to_string(),
-                    "plugin": plugin.id(),
-                    "doc": def.doc,
-                    "read": types(&def.read),
-                    "write": def.write.iter().map(|(name, method)| {
-                        (name.clone(), json!({ "args": types(&method.args), "doc": method.doc }))
-                    }).collect::<serde_json::Map<_, _>>(),
-                })
-            })
+            .map(|(plugin, def)| trait_detail_entry(plugin.id(), def))
             .collect();
-        let components: Vec<Value> = defs
+        let components: Vec<Value> = registry
+            .definitions()
             .components()
             .map(|(plugin, def)| {
                 json!({
@@ -104,53 +79,29 @@ impl Engine {
                 })
             })
             .collect();
-        let schemas: Vec<Value> = defs
+        let schemas: Vec<Value> = registry
+            .definitions()
             .schemas()
-            .map(|(plugin, def)| {
-                let id = def.id.clone();
-                json!({
-                    "id": id.to_string(),
-                    "plugin": plugin.id(),
-                    "doc": def.doc,
-                    "components": def.compose.iter().map(|(alias, component)| {
-                        (alias.clone(), json!({
-                            "component": component.name.to_string(),
-                            "optional": component.optional,
-                        }))
-                    }).collect::<serde_json::Map<_, _>>(),
-                    "fields": types(&def.fields),
-                    "construct": def.construct_args.as_ref().map(|args| json!({
-                        "args": types(args),
-                        "returns": "flat record of component fields and own fields; required ones must be present",
-                    })),
-                    "traits": registry.schema_traits(&id)
-                        .into_iter().map(|t| t.to_string()).collect::<Vec<_>>(),
-                    "entities": counts.get(&id.name.to_string()).copied().unwrap_or(0),
-                })
-            })
+            .map(|(plugin, def)| schema_entry(registry, plugin.id(), def, &metadata.counts))
             .collect();
         let projections: Vec<Value> = registry
             .projection_metas()
             .into_iter()
-            .map(|meta| json!({ "name": meta.name, "plugin": meta.plugin_id, "from": meta.trait_id.to_string() }))
-            .collect();
-        let issues: Vec<Value> = self
-            .issues()
-            .into_iter()
-            .map(|issue| json!({ "subject": issue.subject, "message": issue.message }))
+            .map(projection_entry)
             .collect();
         Ok(json!({
-            "plugins": plugins,
+            "plugins": metadata.plugins()?,
             "traits": traits,
             "components": components,
             "schemas": schemas,
             "projections": projections,
-            "issues": issues,
+            "issues": self.issues_json(),
             "authoring_guide": AUTHORING_GUIDE,
         }))
     }
 
     /// 读一份草稿的定义。`root` 为 main 时和 [`describe`](Self::describe) 相同。
+    /// 草稿不存在或已丢弃时返回缺失错误，不回一份空库样子的结果。
     pub fn describe_at(&self, root: &str) -> Result<Value, EngineError> {
         let mut value = self.describe_root(root)?;
         if root != synap_store::MAIN_ROOT {
@@ -163,48 +114,42 @@ impl Engine {
     /// 不带完整字段类型与写作指南；详情用下面的三个单取接口按需拿。
     /// `describe` 是 AI 的汇总入口，形状保持不变。
     pub fn catalog(&self) -> Result<Value, EngineError> {
-        let defs = self.registry().definitions_arc();
-        let counts = self.schema_counts()?;
-        let version_facts = self.version_facts()?;
-        let mut plugins = Vec::new();
-        for plugin in defs.plugins() {
-            plugins.push(json!({
-                "id": plugin.id(),
-                "version": self.plugin_version(plugin.id()).map(|hash| hash.to_string()),
-                "versions": version_facts
-                    .iter()
-                    .filter(|fact| fact["plugin"] == plugin.id())
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            }));
-        }
-        let traits: Vec<Value> = defs
+        self.catalog_at(synap_store::MAIN_ROOT)
+    }
+
+    /// [`catalog`](Self::catalog) 的按根版本：草稿审阅页传草稿的根，普通页面读 main。
+    /// `issues` 是引擎诊断，不按根分开；其余行都只收这份根的插件、定义与实体数。
+    pub fn catalog_at(&self, root: &str) -> Result<Value, EngineError> {
+        let metadata = self.metadata_at(root)?;
+        let registry = metadata.registry();
+        let traits: Vec<Value> = registry
+            .definitions()
             .traits()
             .map(|(plugin, def)| {
                 json!({ "id": def.id.to_string(), "plugin": plugin.id(), "doc": def.doc })
             })
             .collect();
-        let schemas: Vec<Value> = defs
+        let schemas: Vec<Value> = registry
+            .definitions()
             .schemas()
             .map(|(plugin, def)| {
                 json!({
                     "id": def.id.to_string(),
                     "plugin": plugin.id(),
                     "doc": def.doc,
-                    "traits": self.registry().schema_traits(&def.id)
+                    "traits": registry.schema_traits(&def.id)
                         .into_iter().map(|t| t.to_string()).collect::<Vec<_>>(),
-                    "entities": counts.get(&def.id.name.to_string()).copied().unwrap_or(0),
+                    "entities": metadata.counts.get(&def.id.name.to_string()).copied().unwrap_or(0),
                 })
             })
             .collect();
-        let projections: Vec<Value> = self
-            .registry()
+        let projections: Vec<Value> = registry
             .projection_metas()
             .into_iter()
-            .map(|meta| json!({ "name": meta.name, "plugin": meta.plugin_id, "from": meta.trait_id.to_string() }))
+            .map(projection_entry)
             .collect();
         Ok(json!({
-            "plugins": plugins,
+            "plugins": metadata.plugins()?,
             "traits": traits,
             "schemas": schemas,
             "projections": projections,
@@ -215,30 +160,21 @@ impl Engine {
     /// 一个 Schema 的完整定义：组件组合、自有字段、`construct` 输入面、能力。
     /// `name` 形如 `mem/note@1`，必须带大版本。
     pub fn schema_info(&self, name: &str) -> Result<Value, EngineError> {
+        self.schema_info_at(synap_store::MAIN_ROOT, name)
+    }
+
+    /// [`schema_info`](Self::schema_info) 的按根版本。
+    pub fn schema_info_at(&self, root: &str, name: &str) -> Result<Value, EngineError> {
         let id = crate::types::VersionedName::parse(name)?;
-        let defs = self.registry().definitions_arc();
-        let counts = self.schema_counts()?;
-        for (plugin, def) in defs.schemas() {
+        let metadata = self.metadata_at(root)?;
+        for (plugin, def) in metadata.registry().definitions().schemas() {
             if def.id == id {
-                return Ok(json!({
-                    "id": def.id.to_string(),
-                    "plugin": plugin.id(),
-                    "doc": def.doc,
-                    "components": def.compose.iter().map(|(alias, component)| {
-                        (alias.clone(), json!({
-                            "component": component.name.to_string(),
-                            "optional": component.optional,
-                        }))
-                    }).collect::<serde_json::Map<_, _>>(),
-                    "fields": types(&def.fields),
-                    "construct": def.construct_args.as_ref().map(|args| json!({
-                        "args": types(args),
-                        "returns": "flat record of component fields and own fields; required ones must be present",
-                    })),
-                    "traits": self.registry().schema_traits(&id)
-                        .into_iter().map(|t| t.to_string()).collect::<Vec<_>>(),
-                    "entities": counts.get(&id.name.to_string()).copied().unwrap_or(0),
-                }));
+                return Ok(schema_entry(
+                    metadata.registry(),
+                    plugin.id(),
+                    def,
+                    &metadata.counts,
+                ));
             }
         }
         Err(EngineError::UnknownSchema(name.to_owned()))
@@ -247,19 +183,17 @@ impl Engine {
     /// 一个 Trait 的完整定义：读取形状、写方法签名与文档。
     /// `name` 形如 `std/Titled@1`，必须带大版本。
     pub fn trait_info(&self, name: &str) -> Result<Value, EngineError> {
+        self.trait_info_at(synap_store::MAIN_ROOT, name)
+    }
+
+    /// [`trait_info`](Self::trait_info) 的按根版本。
+    pub fn trait_info_at(&self, root: &str, name: &str) -> Result<Value, EngineError> {
         let id = crate::types::parse_trait(name)?;
-        let defs = self.registry().definitions_arc();
-        for (plugin, def) in defs.traits() {
+        let draft = self.registry_on(root)?;
+        let registry = draft.as_ref().unwrap_or_else(|| self.registry());
+        for (plugin, def) in registry.definitions().traits() {
             if def.id == id {
-                return Ok(json!({
-                    "id": def.id.to_string(),
-                    "plugin": plugin.id(),
-                    "doc": def.doc,
-                    "read": types(&def.read),
-                    "write": def.write.iter().map(|(method_name, method)| {
-                        (method_name.clone(), json!({ "args": types(&method.args), "doc": method.doc }))
-                    }).collect::<serde_json::Map<_, _>>(),
-                }));
+                return Ok(trait_detail_entry(plugin.id(), def));
             }
         }
         Err(crate::error::PluginError::manifest(format!("trait `{name}` is unknown")).into())
@@ -267,9 +201,16 @@ impl Engine {
 
     /// 一个投影的静态位置：名字、所属插件、数据源 Trait。
     pub fn projection_info(&self, name: &str) -> Result<Value, EngineError> {
-        for meta in self.registry().projection_metas() {
+        self.projection_info_at(synap_store::MAIN_ROOT, name)
+    }
+
+    /// [`projection_info`](Self::projection_info) 的按根版本。
+    pub fn projection_info_at(&self, root: &str, name: &str) -> Result<Value, EngineError> {
+        let draft = self.registry_on(root)?;
+        let registry = draft.as_ref().unwrap_or_else(|| self.registry());
+        for meta in registry.projection_metas() {
             if meta.name == name {
-                return Ok(json!({ "name": meta.name, "plugin": meta.plugin_id, "from": meta.trait_id.to_string() }));
+                return Ok(projection_entry(meta));
             }
         }
         Err(EngineError::UnknownProjection(name.to_owned()))
@@ -288,14 +229,10 @@ impl Engine {
         self.get_entity_at(synap_store::MAIN_ROOT, entity)
     }
 
+    /// 读一个实体，定义按 `root` 解释。草稿不存在 / 已丢弃时先报缺失。
     pub fn get_entity_at(&self, root: &str, entity: EntityId) -> Result<Value, EngineError> {
-        let draft_registry;
-        let registry = if root == synap_store::MAIN_ROOT {
-            self.registry()
-        } else {
-            draft_registry = self.registry_at(root)?;
-            &draft_registry
-        };
+        let draft_registry = self.registry_on(root)?;
+        let registry = draft_registry.as_ref().unwrap_or_else(|| self.registry());
         let view = self.volume().view(root)?;
         let mut heads = Vec::new();
         for hash in view.heads(&entity)? {
@@ -362,48 +299,196 @@ impl Engine {
         Ok(out)
     }
 
+    /// 这个根上的注册表：main 用引擎缓存的（`None`），草稿按它自己的定义现建。
+    /// 未知 / 已丢弃的草稿在这里就报错，不会得到一个空库样子的注册表。
+    pub(crate) fn registry_on(&self, root: &str) -> Result<Option<Registry>, EngineError> {
+        self.check_draft_root(root)?;
+        if root == synap_store::MAIN_ROOT {
+            Ok(None)
+        } else {
+            Ok(Some(self.registry_at(root)?))
+        }
+    }
 
-    fn latest_blocks(&self, view: &synap_store::View) -> Result<Vec<Block>, EngineError> {
-        // 各实体的头里 Hlc 最大的那个；删掉的不算。
-        let mut out = Vec::new();
-        for entity in view.entities()? {
-            let mut latest: Option<Block> = None;
-            for hash in view.heads(&entity)? {
-                let Some(block) = view.block(&hash)? else {
-                    continue;
-                };
-                if is_runtime_block(&block.header.schema_id) {
-                    continue;
-                }
-                if latest
-                    .as_ref()
-                    .is_none_or(|current: &Block| block.header.hlc > current.header.hlc)
-                {
-                    latest = Some(block);
-                }
-            }
-            if let Some(block) = latest.filter(|block| !block.header.is_tombstone) {
-                out.push(block);
+    /// 一份根上的元数据事实：定义、每个 Schema 的实体数、各插件指纹与版本归属。
+    ///
+    /// main 直接借引擎缓存的注册表，草稿才按自己的定义现建；两种根都只扫一次实体头。
+    /// `catalog`、`describe`、`version_facts` 都读这一份，不各自重复扫；也不驻留，
+    /// 每次调用按所选根现算，所以 main 在草稿打开之后推进不会被带进来。
+    pub(crate) fn metadata_at(&self, root: &str) -> Result<RootMetadata<'_>, EngineError> {
+        let draft = self.registry_on(root)?;
+        let view = self.volume().view(root)?;
+        let registry = draft.as_ref().unwrap_or_else(|| self.registry());
+        // 一次扫实体：Schema 实体数与版本统计同出一份头块。
+        let (counts, heads) = scan_root(&view)?;
+        let (fingerprints, versions) = metadata_versions(registry, &heads);
+        Ok(RootMetadata {
+            main: self.registry(),
+            draft,
+            fingerprints,
+            versions,
+            counts,
+            heads,
+        })
+    }
+}
+
+/// 一份根上的元数据：注册表、插件指纹、Schema 实体数、版本统计。
+///
+/// 详情与目录都从这里取，形状只有一份；不驻留，也不跨根复用。
+pub(crate) struct RootMetadata<'a> {
+    /// main 时用引擎缓存的注册表；草稿用 `draft` 里现建的那份。
+    main: &'a Registry,
+    draft: Option<Registry>,
+    fingerprints: BTreeMap<String, BlockHash>,
+    versions: BTreeMap<BlockHash, String>,
+    counts: SchemaCounts,
+    /// 扫描时记下的 `(Schema, 修订)`。版本统计按需从它算：单项详情不用付这笔钱。
+    heads: SchemaHeads,
+}
+
+/// 一份根上各 Schema 的实体数（各实体 Hlc 最新、未删除的头）。
+type SchemaCounts = BTreeMap<String, usize>;
+/// 一份根上所有非运行时头块的 `(Schema, 修订)`。
+type SchemaHeads = Vec<(SchemaId, BlockHash)>;
+
+impl RootMetadata<'_> {
+    /// 这份根上的注册表。main 用引擎缓存的，草稿按它自己的定义现建。
+    pub(crate) fn registry(&self) -> &Registry {
+        self.draft.as_ref().unwrap_or(self.main)
+    }
+
+    /// 各插件版本的实体数、`current`、`deprecated`，按 `(插件, 修订)` 排好。
+    pub(crate) fn version_facts(&self) -> Result<Vec<Value>, EngineError> {
+        version_facts(self.registry(), &self.versions, &self.heads)
+    }
+
+    /// 插件一行的清单：指纹与各版本的实体数。只收这份根的事实。
+    fn plugins(&self) -> Result<Vec<Value>, EngineError> {
+        Ok(plugin_entries(
+            self.registry()
+                .definitions()
+                .plugins()
+                .iter()
+                .map(|plugin| plugin.id()),
+            &self.fingerprints,
+            &self.version_facts()?,
+        ))
+    }
+}
+
+/// 各插件指纹与 Schema 修订归属。当前定义给出大部分事实；定义树里已经换掉、
+/// 但实体头上还引用着的旧修订，在同一份根上按「该 Schema 只有一个大版本」归属。
+fn metadata_versions(
+    registry: &Registry,
+    heads: &[(SchemaId, BlockHash)],
+) -> (BTreeMap<String, BlockHash>, BTreeMap<BlockHash, String>) {
+    let mut plugins = BTreeMap::new();
+    let mut versions = BTreeMap::new();
+    for plugin in registry.definitions().plugins() {
+        plugins.insert(
+            plugin.id().to_owned(),
+            revision::fingerprint(plugin.records()),
+        );
+        for record in plugin.records() {
+            if record.schema_name().is_some() {
+                versions.insert(
+                    BlockHash::from_bytes(record.revision()),
+                    plugin.id().to_owned(),
+                );
             }
         }
-        Ok(out)
     }
-
-    fn schema_counts(&self) -> Result<BTreeMap<String, usize>, EngineError> {
-        self.schema_counts_at(synap_store::MAIN_ROOT)
+    for (schema_id, version) in heads {
+        if versions.contains_key(version) {
+            continue;
+        }
+        let mut owner: Option<String> = None;
+        let mut ambiguous = false;
+        for (plugin, def) in registry.definitions().schemas() {
+            if def.id.name != *schema_id {
+                continue;
+            }
+            if owner.is_some() {
+                ambiguous = true;
+                break;
+            }
+            owner = Some(plugin.id().to_owned());
+        }
+        if !ambiguous {
+            if let Some(owner) = owner {
+                versions.insert(*version, owner);
+            }
+        }
     }
+    (plugins, versions)
+}
 
-    /// 每个 Schema 在 `root` 那份根下的实体数；草稿读的是草稿自己的根。
-    fn schema_counts_at(&self, root: &str) -> Result<BTreeMap<String, usize>, EngineError> {
-        let view = self.volume().view(root)?;
-        let mut counts = BTreeMap::new();
-        for block in self.latest_blocks(&view)? {
+/// 每个插件版本的实体数：谁还是当前版本，谁只剩旧数据。
+fn version_facts(
+    registry: &Registry,
+    versions: &BTreeMap<BlockHash, String>,
+    heads: &[(SchemaId, BlockHash)],
+) -> Result<Vec<Value>, EngineError> {
+    let mut counts: BTreeMap<(String, BlockHash, bool), u64> = BTreeMap::new();
+    for (schema_id, version) in heads {
+        let Some(plugin) = versions.get(version) else {
+            continue;
+        };
+        let Some(schema) = schema_for_block(versions, registry.definitions(), schema_id, *version)?
+        else {
+            continue;
+        };
+        let current = registry.schema_revision(&schema) == Some(*version);
+        *counts
+            .entry((plugin.clone(), *version, current))
+            .or_default() += 1;
+    }
+    Ok(counts
+        .into_iter()
+        .map(|((plugin, version, current), entities)| {
+            json!({
+                "plugin": plugin,
+                "version": version.to_string(),
+                "entities": entities,
+                "current": current,
+                "deprecated": !current && entities > 0,
+            })
+        })
+        .collect())
+}
+
+/// 一份根的一次扫描：每个 Schema 的实体数（各实体 Hlc 最新、未删除的头），
+/// 以及所有非运行时头块的 `(Schema, 修订)`（版本统计按全部头，不分叉、不看删除）。
+fn scan_root(view: &synap_store::View) -> Result<(SchemaCounts, SchemaHeads), EngineError> {
+    let mut counts: SchemaCounts = BTreeMap::new();
+    let mut heads: SchemaHeads = Vec::new();
+    for entity in view.entities()? {
+        let mut latest: Option<Block> = None;
+        for hash in view.heads(&entity)? {
+            let Some(block) = view.block(&hash)? else {
+                continue;
+            };
+            if is_runtime_block(&block.header.schema_id) {
+                continue;
+            }
+            if !block.header.schema_version.is_zero() {
+                heads.push((block.header.schema_id.clone(), block.header.schema_version));
+            }
+            if latest
+                .as_ref()
+                .is_none_or(|current: &Block| block.header.hlc > current.header.hlc)
+            {
+                latest = Some(block);
+            }
+        }
+        if let Some(block) = latest.filter(|block| !block.header.is_tombstone) {
             *counts
                 .entry(block.header.schema_id.to_string())
                 .or_insert(0) += 1;
         }
-        Ok(counts)
     }
+    Ok((counts, heads))
 }
 
 fn types(map: &BTreeMap<String, TypeSpec>) -> Value {
@@ -412,4 +497,72 @@ fn types(map: &BTreeMap<String, TypeSpec>) -> Value {
             .map(|(name, spec)| (name.clone(), json!(spec.describe())))
             .collect(),
     )
+}
+
+/// 插件一行：指纹与各版本的实体数。只收已选根的事实，不混 main。
+/// 顺序沿用注册表里的插件声明顺序，不重排。
+fn plugin_entries<'a>(
+    ordered_ids: impl Iterator<Item = &'a str>,
+    fingerprints: &BTreeMap<String, BlockHash>,
+    version_facts: &[Value],
+) -> Vec<Value> {
+    ordered_ids
+        .map(|id| {
+            json!({
+                "id": id,
+                "version": fingerprints.get(id).map(|hash| hash.to_string()),
+                "versions": version_facts
+                    .iter()
+                    .filter(|fact| fact["plugin"] == id)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+/// Schema 完整详情：`describe` 与 `schema_info` 共用同一份形状。
+fn schema_entry(
+    registry: &crate::registry::Registry,
+    plugin_id: &str,
+    def: &crate::manifest::SchemaDef,
+    counts: &BTreeMap<String, usize>,
+) -> Value {
+    json!({
+        "id": def.id.to_string(),
+        "plugin": plugin_id,
+        "doc": def.doc,
+        "components": def.compose.iter().map(|(alias, component)| {
+            (alias.clone(), json!({
+                "component": component.name.to_string(),
+                "optional": component.optional,
+            }))
+        }).collect::<serde_json::Map<_, _>>(),
+        "fields": types(&def.fields),
+        "construct": def.construct_args.as_ref().map(|args| json!({
+            "args": types(args),
+            "returns": "flat record of component fields and own fields; required ones must be present",
+        })),
+        "traits": registry.schema_traits(&def.id)
+            .into_iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+        "entities": counts.get(&def.id.name.to_string()).copied().unwrap_or(0),
+    })
+}
+
+/// Trait 完整详情：`describe` 与 `trait_info` 共用同一份形状。
+fn trait_detail_entry(plugin_id: &str, def: &crate::manifest::TraitDef) -> Value {
+    json!({
+        "id": def.id.to_string(),
+        "plugin": plugin_id,
+        "doc": def.doc,
+        "read": types(&def.read),
+        "write": def.write.iter().map(|(name, method)| {
+            (name.clone(), json!({ "args": types(&method.args), "doc": method.doc }))
+        }).collect::<serde_json::Map<_, _>>(),
+    })
+}
+
+/// 投影静态位置：目录、详情、`describe` 共用同一份形状。
+fn projection_entry(meta: crate::registry::ProjectionMeta) -> Value {
+    json!({ "name": meta.name, "plugin": meta.plugin_id, "from": meta.trait_id.to_string() })
 }

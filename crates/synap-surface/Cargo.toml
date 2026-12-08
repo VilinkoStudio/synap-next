@@ -6,4 +6,5 @@ license.workspace = true
 description = "Neutral contract shared by Synap's app and AI surfaces"
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true

@@ -97,7 +97,7 @@ impl Volume {
 pub(crate) fn everything(
     source: &impl synap_core::NodeSource,
     root: Option<synap_core::NodeHash>,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+) -> Result<Vec<tree::Entry>, StoreError> {
     Ok(tree::range(
         source,
         root,

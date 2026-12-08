@@ -103,11 +103,7 @@ fn batch_creates_linked_entities_as_one_step_then_undo_removes_all() {
         .batch_in_draft(
             &draft,
             vec![
-                construct(
-                    "test.batch/note@1",
-                    json!({ "title": "note" }),
-                    Some("n"),
-                ),
+                construct("test.batch/note@1", json!({ "title": "note" }), Some("n")),
                 construct(
                     "test.batch/link@1",
                     json!({ "title": "link", "target": { "$batch": "n" } }),
@@ -148,11 +144,7 @@ fn batch_creates_linked_entities_as_one_step_then_undo_removes_all() {
         .batch_in_draft(
             &draft,
             vec![
-                construct(
-                    "test.batch/note@1",
-                    json!({ "title": "note" }),
-                    Some("n"),
-                ),
+                construct("test.batch/note@1", json!({ "title": "note" }), Some("n")),
                 construct(
                     "test.batch/link@1",
                     json!({ "title": "link", "target": { "$batch": "n" } }),
@@ -163,7 +155,9 @@ fn batch_creates_linked_entities_as_one_step_then_undo_removes_all() {
         .unwrap();
     let note = report["results"][0]["entity"].as_str().unwrap().to_owned();
     let side_args = synap_runtime::from_json(&json!({ "title": "side" })).unwrap();
-    let other = engine.create(&name("test.batch/note@1"), &side_args).unwrap();
+    let other = engine
+        .create(&name("test.batch/note@1"), &side_args)
+        .unwrap();
     assert!(matches!(
         engine.apply_draft(&draft, true).unwrap(),
         synap_runtime::DraftApply::Applied
@@ -174,11 +168,13 @@ fn batch_creates_linked_entities_as_one_step_then_undo_removes_all() {
     drop(main);
     // 引用落到了同一批的新实体上。
     let link_id = link_parse(&report);
-    let doc = engine
-        .get_entity_at(&MAIN_ROOT.to_owned(), link_id)
-        .unwrap();
+    let doc = engine.get_entity_at(MAIN_ROOT, link_id).unwrap();
     assert_eq!(doc["fields"]["title"], "link", "{doc}");
-    assert_eq!(doc["fields"]["target"]["$ref"].as_str().unwrap(), note, "{doc}");
+    assert_eq!(
+        doc["fields"]["target"]["$ref"].as_str().unwrap(),
+        note,
+        "{doc}"
+    );
 }
 
 fn link_parse(report: &serde_json::Value) -> synap_core::EntityId {
@@ -197,13 +193,11 @@ fn batch_call_reads_and_writes_within_the_batch() {
     let report = engine
         .batch_in_draft(
             &draft,
-            vec![
-                construct(
-                    "test.batch/link@1",
-                    json!({ "title": "t", "target": { "$batch": "missing" } }),
-                    Some("first"),
-                ),
-            ],
+            vec![construct(
+                "test.batch/link@1",
+                json!({ "title": "t", "target": { "$batch": "missing" } }),
+                Some("first"),
+            )],
         )
         .unwrap_err();
     assert!(report.to_string().contains("batch op 0"), "{report}");
@@ -213,11 +207,7 @@ fn batch_call_reads_and_writes_within_the_batch() {
         .batch_in_draft(
             &draft,
             vec![
-                construct(
-                    "test.batch/note@1",
-                    json!({ "title": "n" }),
-                    Some("n"),
-                ),
+                construct("test.batch/note@1", json!({ "title": "n" }), Some("n")),
                 call(
                     "n",
                     "std/HasText@1",
@@ -236,9 +226,7 @@ fn batch_call_reads_and_writes_within_the_batch() {
     assert_eq!(report["results"].as_array().unwrap().len(), 3);
     let note = report["results"][0]["entity"].as_str().unwrap().to_owned();
     let root = Volume::draft_root_name(&draft);
-    let doc = engine
-        .get_entity_at(&root, note.parse().unwrap())
-        .unwrap();
+    let doc = engine.get_entity_at(&root, note.parse().unwrap()).unwrap();
     assert_eq!(doc["fields"]["body"], "edited again", "{doc}");
     // 含 call 的整批也能重放：main 动过后带着同样的 id 应用。
     let side_args = synap_runtime::from_json(&json!({ "title": "side" })).unwrap();
@@ -254,7 +242,7 @@ fn batch_call_reads_and_writes_within_the_batch() {
     assert_eq!(main.heads(&other).unwrap().len(), 1);
     drop(main);
     let doc = engine
-        .get_entity_at(&MAIN_ROOT.to_owned(), note.parse().unwrap())
+        .get_entity_at(MAIN_ROOT, note.parse().unwrap())
         .unwrap();
     assert_eq!(doc["fields"]["body"], "edited again", "{doc}");
 }
@@ -297,7 +285,13 @@ fn batch_accepts_limit_ops() {
     let mut engine = open_engine(&file.path);
     let draft = engine.open_draft().unwrap();
     let many = (0..256)
-        .map(|i| construct("test.batch/note@1", json!({ "title": format!("n{i}") }), None))
+        .map(|i| {
+            construct(
+                "test.batch/note@1",
+                json!({ "title": format!("n{i}") }),
+                None,
+            )
+        })
         .collect::<Vec<_>>();
     let report = engine.batch_in_draft(&draft, many).unwrap();
     assert_eq!(report["results"].as_array().unwrap().len(), 256);
@@ -312,11 +306,7 @@ fn batch_failure_leaves_no_partial_results() {
         .batch_in_draft(
             &draft,
             vec![
-                construct(
-                    "test.batch/note@1",
-                    json!({ "title": "half" }),
-                    Some("n"),
-                ),
+                construct("test.batch/note@1", json!({ "title": "half" }), Some("n")),
                 call(
                     "00000000-0000-7000-0000-000000000000",
                     "std/HasText@1",
@@ -376,7 +366,12 @@ fn batch_rejects_bad_shapes() {
     let err = engine
         .batch_in_draft(
             &draft,
-            vec![call("later", "std/HasText@1", "set_body", json!({ "body": "x" }))],
+            vec![call(
+                "later",
+                "std/HasText@1",
+                "set_body",
+                json!({ "body": "x" }),
+            )],
         )
         .unwrap_err();
     assert!(err.to_string().contains("batch op 0"), "{err}");

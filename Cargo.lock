@@ -2690,6 +2690,7 @@ dependencies = [
  "rig-core",
  "serde",
  "serde_json",
+ "synap-surface",
  "synap-tools",
  "thiserror",
  "tokio",
@@ -2730,6 +2731,7 @@ dependencies = [
  "serde",
  "serde_json",
  "synap-ai",
+ "synap-surface",
  "synap-tools",
  "tempfile",
  "tokio",
@@ -2813,6 +2815,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "mlua",
+ "serde",
  "serde_json",
  "synap-core",
  "synap-store",
@@ -2843,6 +2846,7 @@ dependencies = [
 name = "synap-surface"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 
@@ -2864,6 +2868,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "synap-surface",
  "thiserror",
 ]
 

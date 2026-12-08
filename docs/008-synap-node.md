@@ -107,7 +107,7 @@ flowchart LR
 
 两套接口同进程、同一个库，但各有自己的 listener，因为受众和形状不同。
 
-* **`synap-http`（App）：** 直接依赖 `synap-runtime`，把窄腰契约映射成与 `SynapBackend` 一一对应的 HTTP / WebSocket 接口（见 007），供 Flutter Web 客户端、本地脚本、浏览器插件以及未来的 Markdown 文件夹双向桥接器使用。它与 `synap-bridge` 一样只做翻译，不扩展语义。元数据走 UI 自己的目录：`GET /v1/catalog` 启动清单，`GET /v1/schemas?id=`、`GET /v1/traits?id=`、`GET /v1/projections?id=` 按需取详情；AI 的 `describe` 不在这里给界面用。
+* **`synap-http`（App）：** 经 `synap-surface::Library` 把内核契约映射成 HTTP / WebSocket，不扩展读写语义。元数据走 `GET /v1/catalog` 启动清单，`GET /v1/schemas?id=`、`GET /v1/traits?id=`、`GET /v1/projections?id=` 按需取详情；这些请求和 `GET /v1/describe` 都可带 `draft=<id>`，不带时读 main。UI 不因要看草稿而改用 AI 的 `describe`。
   投影读取（task1）：`POST /v1/read` 一次性命名查询组，`WS /v1/watch` 同语义的多订阅推送，
   语义见 006 §10.4。`GET /v1/rows` 保留给 CLI/脚本，形状不变。WS 升级不绕过认证，
   浏览器连接检查 `Origin`（同源或回环开发源放行）；节点默认只听回环，不因此开放公网。

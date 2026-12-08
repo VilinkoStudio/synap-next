@@ -6,7 +6,7 @@
 //!   `{"type":"unsubscribe","id":"…"}`。换窗用新 ID 订阅，不原地改旧查询。
 //! - 服务端 → 客户端：`{"type":"snapshot","id":"…","snapshot":"…","results":{…}}`，
 //!   `{"type":"error","id":"…","error":{"code":"…","message":"…"}}`。
-//! 首帧与后续帧格式完全一样；订阅错误只终止该订阅；取消不需回执。
+//!   首帧与后续帧格式完全一样；订阅错误只终止该订阅；取消不需回执。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -60,9 +60,15 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
     let authority = authority.trim_end_matches('/');
     // host 可能是 `name:port` 或 `[v6]:port`，端口不参与回环判断。
     let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().map(|h| format!("[{h}]")).unwrap_or_default()
+        rest.split(']')
+            .next()
+            .map(|h| format!("[{h}]"))
+            .unwrap_or_default()
     } else {
-        authority.rsplit_once(':').map(|(h, _)| h.to_owned()).unwrap_or_else(|| authority.to_owned())
+        authority
+            .rsplit_once(':')
+            .map(|(h, _)| h.to_owned())
+            .unwrap_or_else(|| authority.to_owned())
     };
     if host == "localhost" || host == "127.0.0.1" || host == "[::1]" {
         return true;
@@ -169,7 +175,11 @@ async fn handle_client_msg(
     let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "subscribe" => {
-            let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let id = msg
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             if id.is_empty() || id.len() > 128 {
                 let frame = json!({
                     "type": "error",
@@ -183,8 +193,11 @@ async fn handle_client_msg(
                 return send_json(socket, &frame).await.is_ok();
             }
             if subs.len() >= MAX_SUBS_PER_CONN {
-                let frame =
-                    error_frame(&id, 413, "too many subscriptions on this connection".to_owned());
+                let frame = error_frame(
+                    &id,
+                    413,
+                    "too many subscriptions on this connection".to_owned(),
+                );
                 return send_json(socket, &frame).await.is_ok();
             }
             let queries = msg.get("queries").cloned().unwrap_or(Value::Null);

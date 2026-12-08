@@ -26,7 +26,8 @@ use anyhow::{anyhow, Context};
 use clap::Args;
 use serde::Serialize;
 use synap_ai::{agent::AgentEvent, Agent, AgentConfig, HttpToolHost, RigModel};
-use synap_tools::{DraftArgs, GetArgs, PluginArgs, QueryArgs, ToolHost};
+use synap_surface::DraftCommand;
+use synap_tools::{GetArgs, PluginArgs, QueryArgs, ToolHost};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::meta::{self, Access, PhaseMeta, TaskMeta};
@@ -1022,17 +1023,7 @@ async fn collect_notes(host: &dyn ToolHost, attempt: &Attempt) -> Vec<CollectedN
     // An agent that works in a draft keeps its friction notes there; read main
     // first, then every open draft, and dedupe by entity id.
     let mut scopes: Vec<Option<String>> = vec![None];
-    if let Ok(list) = host
-        .draft(DraftArgs {
-            action: "list".to_owned(),
-            id: None,
-            n: None,
-            rebase: true,
-            limit: None,
-            ops: None,
-        })
-        .await
-    {
+    if let Ok(list) = host.draft(DraftCommand::List).await {
         if let Some(drafts) = list.get("drafts").and_then(serde_json::Value::as_array) {
             scopes.extend(
                 drafts

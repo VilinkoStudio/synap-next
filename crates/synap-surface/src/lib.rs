@@ -15,6 +15,172 @@ pub trait VaultFacts: Send + Sync {
     fn custody(&self) -> Result<String, String>;
 }
 
+/// Metadata read at one target. The catalog is a summary; only Describe includes
+/// every definition's details and the plugin authoring guide.
+#[derive(Debug)]
+pub enum MetadataQuery {
+    Catalog,
+    Schema(String),
+    Trait(String),
+    Projection(String),
+    Describe,
+}
+
+/// The closed wire vocabulary of draft lifecycle actions.
+///
+/// This is the single list. MCP's `action`, the CLI's `draft <action>` argument
+/// and the App REST routes all name actions through this type; no surface keeps
+/// its own string table. Wire strings are the lowercase names below and do not
+/// change when variants are reordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DraftAction {
+    /// Open a draft and return its id.
+    Open,
+    /// List the ids of open drafts.
+    List,
+    /// Show one draft's changeset.
+    Changeset,
+    /// Step one draft's log back.
+    Undo,
+    /// Publish one draft to main.
+    Apply,
+    /// Drop one draft.
+    Discard,
+    /// Write a batch of operations into one draft atomically.
+    Batch,
+}
+
+impl DraftAction {
+    /// Every action, in the order the catalog advertises them.
+    pub const ALL: [DraftAction; 7] = [
+        DraftAction::Open,
+        DraftAction::List,
+        DraftAction::Changeset,
+        DraftAction::Undo,
+        DraftAction::Apply,
+        DraftAction::Discard,
+        DraftAction::Batch,
+    ];
+
+    /// The wire string (and CLI argument) of this action.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DraftAction::Open => "open",
+            DraftAction::List => "list",
+            DraftAction::Changeset => "changeset",
+            DraftAction::Undo => "undo",
+            DraftAction::Apply => "apply",
+            DraftAction::Discard => "discard",
+            DraftAction::Batch => "batch",
+        }
+    }
+
+    /// Parse a wire string. Unknown spellings are `None`, never a panic.
+    pub fn parse(text: &str) -> Option<Self> {
+        DraftAction::ALL
+            .into_iter()
+            .find(|action| action.as_str() == text)
+    }
+}
+
+impl std::fmt::Display for DraftAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One draft lifecycle operation, already validated.
+///
+/// Callers build it with [`DraftCommand::from_parts`], which is the only place
+/// that decides whether a command has the ids and arguments it needs. A
+/// validated command can still name an unknown draft id; the library reports
+/// that as a normal error rather than panicking.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DraftCommand {
+    /// Open a draft.
+    Open,
+    /// List open drafts.
+    List,
+    /// One draft's changeset, with at most `limit` entity samples.
+    Changeset { id: String, limit: usize },
+    /// Step one draft back by `n` steps (`None` means one).
+    Undo { id: String, n: Option<u32> },
+    /// Publish one draft, replaying the log when main moved if `rebase`.
+    Apply { id: String, rebase: bool },
+    /// Drop one draft.
+    Discard { id: String },
+    /// Atomically write `ops` into one draft (006 §13.5).
+    Batch { id: String, ops: serde_json::Value },
+}
+
+impl DraftCommand {
+    /// Validate surface arguments into one command.
+    ///
+    /// `id` is required by every action except `open` and `list`; an explicitly
+    /// empty id is an error, never a silent switch to main. `ops` is required
+    /// by `batch` and ignored by the others.
+    pub fn from_parts(
+        action: DraftAction,
+        id: Option<&str>,
+        n: Option<u32>,
+        rebase: bool,
+        limit: usize,
+        ops: Option<serde_json::Value>,
+    ) -> Result<Self, LibraryError> {
+        fn required_id(id: Option<&str>) -> Result<String, LibraryError> {
+            match id {
+                None => Err(invalid("draft id is required")),
+                Some("") => Err(invalid("draft id must not be empty")),
+                Some(id) => Ok(id.to_owned()),
+            }
+        }
+        Ok(match action {
+            DraftAction::Open => DraftCommand::Open,
+            DraftAction::List => DraftCommand::List,
+            DraftAction::Changeset => DraftCommand::Changeset {
+                id: required_id(id)?,
+                limit,
+            },
+            DraftAction::Undo => DraftCommand::Undo {
+                id: required_id(id)?,
+                n,
+            },
+            DraftAction::Apply => DraftCommand::Apply {
+                id: required_id(id)?,
+                rebase,
+            },
+            DraftAction::Discard => DraftCommand::Discard {
+                id: required_id(id)?,
+            },
+            DraftAction::Batch => DraftCommand::Batch {
+                id: required_id(id)?,
+                ops: ops.ok_or_else(|| invalid("draft batch needs ops"))?,
+            },
+        })
+    }
+
+    /// Which lifecycle action this command performs.
+    pub fn action(&self) -> DraftAction {
+        match self {
+            DraftCommand::Open => DraftAction::Open,
+            DraftCommand::List => DraftAction::List,
+            DraftCommand::Changeset { .. } => DraftAction::Changeset,
+            DraftCommand::Undo { .. } => DraftAction::Undo,
+            DraftCommand::Apply { .. } => DraftAction::Apply,
+            DraftCommand::Discard { .. } => DraftAction::Discard,
+            DraftCommand::Batch { .. } => DraftAction::Batch,
+        }
+    }
+}
+
+fn invalid(message: &str) -> LibraryError {
+    LibraryError {
+        status: 400,
+        message: message.to_owned(),
+    }
+}
+
 /// 节点进程里那把库。各 surface 不关心它是不是 `Engine`。
 pub trait Library: VaultFacts {
     /// 按 Schema 造一条实体，返回它的 id。
@@ -37,23 +203,12 @@ pub trait Library: VaultFacts {
         limit: usize,
     ) -> Result<Vec<serde_json::Value>, LibraryError>;
 
-    /// 库里的全部定义、实体数、问题和写插件的说明。AI 的汇总入口。
-    fn describe(&self) -> Result<serde_json::Value, LibraryError>;
-
-    /// 同一份汇总，读的是 `draft` 那份根。空就是 main。
-    fn describe_in(&self, draft: Option<&str>) -> Result<serde_json::Value, LibraryError>;
-
-    /// UI 的启动目录：一行清单 + 问题 + 迁移状态，不带完整字段类型与写作指南。
-    fn catalog(&self) -> Result<serde_json::Value, LibraryError>;
-
-    /// 一个 Schema 的完整定义（`ns/name@major`）：组件组合、字段、`construct` 输入面、能力。
-    fn schema_info(&self, name: &str) -> Result<serde_json::Value, LibraryError>;
-
-    /// 一个 Trait 的完整定义（`ns/name@major`）：读取形状、写方法签名与文档。
-    fn trait_info(&self, name: &str) -> Result<serde_json::Value, LibraryError>;
-
-    /// 一个投影的静态位置：名字、所属插件、数据源 Trait。
-    fn projection_info(&self, name: &str) -> Result<serde_json::Value, LibraryError>;
+    /// Observe the definitions and counts at main (`None`) or one explicit draft.
+    fn metadata(
+        &self,
+        query: MetadataQuery,
+        draft: Option<&str>,
+    ) -> Result<serde_json::Value, LibraryError>;
 
     /// 一条实体的字段、能力值和版本历史。
     fn get_entity(&self, entity: &str) -> Result<serde_json::Value, LibraryError>;
@@ -62,8 +217,8 @@ pub trait Library: VaultFacts {
     /// 带 `install` 时开草稿、装上、应用。失败则 main 不变。
     ///
     /// `draft` 指向一份已开的草稿时，`install = true` 把定义装进这份草稿并
-    /// 记一步，main 不变；那份草稿随后可以 `describe_in`、`create_in` 验证，
-    /// 再 `apply`。`install = false` 与 `draft` 无关，只在临时草稿里检查。
+    /// 记一步，main 不变；那份草稿随后可以 `metadata`、`create_in` 验证，
+    /// 再 `draft` 应用。`install = false` 与 `draft` 无关，只在临时草稿里检查。
     fn plugin(
         &self,
         source: &str,
@@ -71,7 +226,7 @@ pub trait Library: VaultFacts {
         draft: Option<&str>,
     ) -> Result<serde_json::Value, LibraryError>;
 
-    /// 在草稿里造实体。`draft` 为空就是 main。
+    /// 在草稿里造实体。`draft` 为 `None` 才是 main；显式空 id 是 400。
     fn create_in(
         &self,
         schema: &str,
@@ -90,10 +245,7 @@ pub trait Library: VaultFacts {
     ) -> Result<(), LibraryError>;
     /// 一份查询、整组快照读（`POST /v1/read` 与 `WS /v1/watch` 共用）。
     /// `queries` 是请求体里的 `queries` 对象；返回含 `snapshot` 与 `results` 的整组结果。
-    fn read_group(
-        &self,
-        queries: serde_json::Value,
-    ) -> Result<serde_json::Value, LibraryError>;
+    fn read_group(&self, queries: serde_json::Value) -> Result<serde_json::Value, LibraryError>;
     /// 读投影。`draft` 指向那份草稿的根。
     fn rows_in(
         &self,
@@ -106,19 +258,11 @@ pub trait Library: VaultFacts {
     /// 读一条实体。
     fn get_in(&self, entity: &str, draft: Option<&str>) -> Result<serde_json::Value, LibraryError>;
 
-    /// 草稿操作：`open` / `changeset` / `undo` / `apply` / `discard` / `list`。
-    fn draft(
-        &self,
-        action: &str,
-        id: Option<&str>,
-        n: Option<u32>,
-        rebase: bool,
-        limit: usize,
-    ) -> Result<serde_json::Value, LibraryError>;
-
-    /// 原子批量写入一份草稿（006 §13.5）：`ops` 是操作数组的 JSON，
-    /// 后一步可用 `{"$batch": name}` 引用前面 `bind` 的实体；整批记一步。
-    fn batch(&self, draft: &str, ops: serde_json::Value) -> Result<serde_json::Value, LibraryError>;
+    /// 草稿生命周期：开、列、变更集、退回、应用、丢弃、批量写入。
+    ///
+    /// 参数已经过 [`DraftCommand::from_parts`] 校验；未知 id 是普通错误，
+    /// 不会 panic，也不会退回 main。
+    fn draft(&self, command: DraftCommand) -> Result<serde_json::Value, LibraryError>;
 }
 
 /// 库拒绝了这次调用。`status` 是 surface 要回给客户端的 HTTP 状态码。
