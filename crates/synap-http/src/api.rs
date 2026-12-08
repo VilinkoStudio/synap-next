@@ -159,7 +159,8 @@ async fn rows(
         ));
     }
     // 兼容旧语义：`limit=0` 返回空页，不进新的窗口校验（新接口要求 limit>=1）。
-    if limit == 0 {
+    // 显式草稿仍要走库：未知/空 id 是错误，不是一个空页。
+    if limit == 0 && query.draft.is_none() {
         return Ok(Json(serde_json::json!({ "rows": [] })));
     }
     let prefix = match query.key {

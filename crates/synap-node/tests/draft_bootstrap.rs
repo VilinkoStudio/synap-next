@@ -89,7 +89,19 @@ fn plugin_installed_from_cli_is_discoverable_only_in_its_draft_until_apply() {
     assert_eq!(&detail, schema);
     assert_eq!(detail["construct"]["args"]["score"], "float");
     assert_eq!(cli(&["describe"])["schemas"], before["schemas"]);
-    assert!(client::get_json(&url, "/v1/schemas?id=me.course%2Fgrade%401").is_err());
+    // `limit=0` 的兼容空页只对 main 有效；显式草稿仍要鉴权。
+    // 有效草稿走库，返回空页；空串与已不存在的 id 都是错误。
+    let empty = client::get_json(
+        &url,
+        &format!("/v1/rows?projection=me.course%2Ffailing&draft={id}&limit=0"),
+    )
+    .unwrap();
+    assert_eq!(empty["rows"], Value::Array(Vec::new()));
+    assert!(client::get_json(
+        &url,
+        "/v1/rows?projection=me.course%2Ffailing&draft=&limit=0"
+    )
+    .is_err());
 
     assert_eq!(cli(&["draft", "apply", "--id", id])["applied"], true);
     assert_eq!(
@@ -97,4 +109,9 @@ fn plugin_installed_from_cli_is_discoverable_only_in_its_draft_until_apply() {
         detail
     );
     assert!(client::get_json(&url, &format!("/v1/catalog?draft={id}")).is_err());
+    assert!(client::get_json(
+        &url,
+        &format!("/v1/rows?projection=me.course%2Ffailing&draft={id}&limit=0")
+    )
+    .is_err());
 }
