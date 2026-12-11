@@ -11,7 +11,7 @@
 
 ```
 client/
-  lib/main.dart                    # 统一入口：接线 + WorkbenchShell + 浏览/设置
+  lib/main.dart                    # 统一入口：接线 + SynapAppShell + 浏览/设置
   lib/backend/
     synap_backend.dart             # 窄腰抽象（007 §一 6 类）
     http_backend.dart              # 远端实现：HTTP read + WS watch（web/升级，
@@ -23,7 +23,7 @@ client/
   lib/views/generic_trait_view.dart # 通用 Trait 视图（web fallback_view 转正，011）
   lib/views/create_form.dart       # 按 construct.args 的新建表单
   lib/views/lab_pages.dart         # 查询/订阅/目录检查器（调试入口）
-  lib/host/                        # 宿主壳：workbench_shell/slots/换肤门面/tokens
+  lib/shell/                       # 应用壳：SynapAppShell（宽度分三档）+ 连接页/检查器/终端
   lib/bridge_generated/            # FRB 产物（`just gen-client` 再生）
   hook/build.dart                  # 原生端随构建编 ../crates/synap-bridge
 ```

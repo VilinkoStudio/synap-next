@@ -1,6 +1,9 @@
 <div align="center">
 
-# Synap
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="design/output/synap-lockup-horizontal-dark.svg">
+  <img src="design/output/synap-lockup-horizontal.svg" alt="Synap" width="420">
+</picture>
 
 按类型记录，按情景回看。
 
@@ -11,10 +14,10 @@
 
 </div>
 
-笔记会被拿去做完全不同的事：随手记、待办、AI 知识库、个人记录。这些事不该共用同一种组织结构。旧 Synap 用 DAG 去装全部，这条路不再走。
+Synap 是一个本地优先的个人数据内核：记录时用专注的小工具，回看时按情景聚合，AI 在草稿里改库、看过再应用。
 
 > [!NOTE]
-> Synap 仍处于原型实验阶段。本仓库目前只公开设计文档，下文描述的是设计目标，不是已经提供的功能。
+> Synap 处于原型阶段，API 与库格式都还不稳定（`format = 0`，无兼容承诺）。下文“已可用”是当前开发线的真实状态，标了“在建 / 设计稿”的还不在 `main` 的默认行为里。
 
 ## 为什么做 Synap
 
@@ -24,17 +27,17 @@ Notion、Tana、Anytype 这类工具把数据放到了一起，但结构要用�
 
 Synap 的出发点是：人记录时按类型来记，一笔账、一条待办、一篇日记；回看时却按情景来看，这次旅行、这个项目、这学期。专门的 App 只照顾了前一半，Synap 想把两半都做好，并且不需要用户自己搭建任何结构。
 
-## 设计目标
+## 产品是什么样子
 
 ### 专注的工具
 
-待办、记账、日记各自是完整、好用的工具，有自己的页面和交互。Synap 不会为了"打通"而把不相关的数据混进同一个列表。
+待办、记账、日记各自是完整、好用的工具，有自己的页面和交互。Synap 不会为了“打通”而把不相关的数据混进同一个列表。
 
 ### 共用的入口
 
 几样东西由所有工具共用：
 
-- **一个输入框**：输入"午饭 35，和小王"，记账工具会认出这是一笔支出，不用先想该打开哪个 App。
+- **一个输入框**：输入“午饭 35，和小王”，记账工具会认出这是一笔支出，不用先想该打开哪个 App。
 - **一份待处理清单**：记账里待核实的账目、学习里待复习的内容、读书里待整理的摘录，会汇总到同一个地方，无需配置。
 - **一个搜索框和完整的历史**：所有记录都能搜到，能看到它被哪些内容引用，也能回到任意一个历史版本。
 
@@ -56,7 +59,7 @@ flowchart LR
 
 - 进入某个情景后，这段时间里新记下的内容会自动归入其中。
 - 情景页是一份可以阅读的记录：按时间顺序排列的经过，加上各个工具提供的摘要。它不是一块堆满数字的看板。
-- 做过的情景可以拿来当下一次的起点，比如"像上次旅行那样准备"。
+- 做过的情景可以拿来当下一次的起点，比如“像上次旅行那样准备”。
 
 ### 为小需求做小工具
 
@@ -66,25 +69,43 @@ Synap 计划支持让 AI 按你的描述生成这样的小工具。生成出来�
 
 ### 与 AI 协作
 
-Synap 不把聊天窗口做成主页。客户端带一个可以关掉的 AI 面板，模型由你选；习惯用自己的 agent，也可以通过标准接口把它接到个人节点上，两者用的是同一组工具。AI 读到的是带结构的记录，而不是一堆零散的文本；它的每一步修改都先写进库的一份草稿：在草稿里看到的就是改完以后的样子，看过变更集再应用，不要就丢掉，库里什么都没发生过。一个情景就是一份现成的上下文；你也可以只授权 AI 读取某个情景，不开放整个库。
+Synap 不把聊天窗口做成主页。每个场景底部有一个常驻的终端：确定性的输入（`/` 命令、填表落库）立刻执行；自由的一句话先进队列，AI 在后台慢慢消化。客户端带一个可以关掉的 AI 面板，模型由你选；习惯用自己的 agent，也可以通过 MCP 把它接到个人节点上，两者用的是同一组工具。AI 读到的是带结构的记录，而不是一堆零散的文本；它的每一步修改都先写进库的一份草稿：在草稿里看到的就是改完以后的样子，看过变更集再应用，不要就丢掉，库里什么都没发生过。一个情景就是一份现成的上下文；你也可以只授权 AI 读取某个情景，不开放整个库。
 
 ## 与现有工具的区别
 
-| | 结构由谁搭建 | 数据是否在一处 | 使用前的配置 |
+|  | 结构由谁搭建 | 数据是否在一处 | 使用前的配置 |
 | --- | --- | --- | --- |
 | 专门的 App | 开发者 | 否 | 几乎不需要 |
 | Notion / Tana / Anytype | 用户 | 是 | 较多 |
 | Synap | 工具作者或 AI | 是 | 选一套预设即可 |
 
-## 数据由你掌握
+## 它是怎么工作的
 
-- 数据保存在本地并加密。
-- 同步方式由你选择：局域网、自建服务器或对象存储。
-- 可以在自己的服务器上运行一个个人节点：用 Docker 部署，作为一直在线的同步对端，也能在任何浏览器里打开你的库。
-- 工具的定义和数据存放在一起。某个工具不再维护，数据也依然可读。
-- 随时能把整个库导出成一个文件一份记录的明文，改完还能导回来，历史不会丢。
+一句话：**插件定义类型，读写只走一条窄接口，修改先进草稿**。
 
-无头节点现在可以从源码安装，或打成较小的 musl 镜像部署。安装需要 Rust 工具链和 C 编译器（LuaJIT 随源码编译）：
+- **插件即类型**：一个 `.lua` 文件带若干条定义（Schema / Trait / 投影 / 视图）。工具的定义和数据存在同一个库里，工具不再维护，数据依然可读。
+- **窄接口**：读只读投影（有序索引），写只调 Trait 方法或 Schema 构造。客户端、HTTP、MCP、FFI 四个接入面语义完全一样。
+- **草稿**：所有写入都可以先落在另一份根上，可读、可看变更集、可丢弃，`apply` 才是快进。AI 与批量导入默认走这条路。
+- **同步**：块内容寻址、多端对账，支持经盲中继交换的端到端加密同步。
+- **兜底**：整个库可导出成“一个文件一份记录”的 Markdown 明文，改完能导回来，历史不丢。
+
+```
+┌─ client/ ─────────────────────────┐   ┌─ synap-node ────────────────┐
+│ Flutter 单包多端                   │   │ 无头个人节点                 │
+│ FFI(本地内核) / HTTP(远端节点)     │   │ App REST :8790 · MCP :8791  │
+│ 场景壳 + 八槽卡框 + 场景终端       │   │ CLI · 明文导入导出 · 同步    │
+└───────────┬───────────▲───────────┘   └──────────────┬───────▲───────┘
+            │           │                              │       │
+            └───────────┴──── synap-runtime ──────────┴───────┘
+                               synap-store · synap-sync
+                               synap-core（块 / 编码 / 状态树）
+```
+
+## 先跑起来
+
+### 1. 无头节点（最稳的一条路）
+
+需要 Rust 工具链和 C 编译器（LuaJIT 随源码编译）：
 
 ```bash
 cargo install --locked --git https://github.com/VilinkoStudio/synap-next.git synap-node
@@ -92,44 +113,63 @@ synap-node init --data-dir ./data
 synap-node serve --data-dir ./data
 ```
 
-在仓库里也可以 `cargo install --locked --path crates/synap-node`，或 `just install-node`。默认 App 监听 `127.0.0.1:8790`，MCP 监听 `127.0.0.1:8791`。
+- App（REST + WebSocket）：`http://127.0.0.1:8790`
+- MCP：`http://127.0.0.1:8791/mcp`（`describe / query / get / construct / call / plugin / draft / status`，与 CLI 一一对应）
+- Docker：`docker compose up --build`（数据在 `./data`）。详见 [`docs/008`](docs/008-synap-node.md)。
+
+在仓库里也可以 `cargo install --locked --path crates/synap-node`，或 `just install-node`。
+
+### 2. 客户端（预览，演示数据）
 
 ```bash
-docker compose up --build
+cd client
+flutter run -d chrome --dart-define=SYNAP_NODE_URL=http://127.0.0.1:8790  # Web 薄客户端
+flutter run -d linux                                                        # 桌面端，本地内核经 FFI
 ```
 
-或不用 compose：
+- Web 是纯 Dart 薄客户端（不编 Rust）；桌面 / 手机默认走 FFI 本地内核，首次启动在 `~/.local/share/synap/client-vault` 建库，也可在设置页切到远端节点。
+- 当前场景壳跑的是内置演示数据（首页 / 情景 / 待办 / 账单 / 咖啡 + 底部终端与草稿审阅），真实入库链路走“实时节点工作台”页。无头节点暂不托管 `build/web`，发布 Web 后用任意静态服务器托管即可。
+- 构建矩阵、后端窄腰与缺口清单见 [`client/README.md`](client/README.md)。
 
-```bash
-docker build -t synap-node .
-docker run --rm -p 8790:8790 -p 8791:8791 -v "$PWD/data:/data" synap-node
-```
+## 仓库里有什么
 
-镜像默认 App 听 `0.0.0.0:8790`、MCP 听 `0.0.0.0:8791`，数据写在 `/data`；`serve` 会在空目录里建库。若 `docker build` 提示缺少 buildx，前面加上 `DOCKER_BUILDKIT=0`，或先安装 docker-buildx。
+| 路径 | 内容 |
+| --- | --- |
+| `crates/synap-core` | 块、ID、编码、Delta / 冲突原语（零重依赖） |
+| `crates/synap-store` | 落盘（redb）、加密帧、状态树、GC、Sans-IO 同步状态机 |
+| `crates/synap-sync` | 块集合对账与交换 |
+| `crates/synap-runtime` | Lua 沙箱、类型系统、投影、草稿、明文导入导出 |
+| `crates/synap-http` · `synap-mcp` · `synap-bridge` | 同一语义的三个接入面：REST / MCP / Flutter FFI |
+| `crates/synap-node` · `synap-relay` · `synap-cli` | 个人节点 · 盲中继 · MCP 转发器 |
+| `crates/synap-ai` · `synap-tools` · `evals/` | Agent 回路、策略门禁、容器批量评测 |
+| `client/` | Flutter 单包多端（Android / iOS / Linux / macOS / Windows / Web） |
+| `design/` | 品牌标识：`source/` 是参数化生成脚本，`output/` 是产物（CI 校验一致性，勿手改） |
+| `docs/` | 编号 design docs，按顺序读（下表） |
 
 ## 状态
 
-Synap 是 [旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重新设计。旧版以碎片记录为核心，在扩展到待办、知识库等用途时遇到结构上的限制，所以从更底层重新开始。
+Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap)之后的一次重新设计。旧版以碎片记录为核心，在扩展到待办、知识库等用途时遇到结构上的限制，所以从更底层重新开始。
 
-目前底层与产品形态设计已完成，无头数据库的第一阶段也已经落地：命令行与 MCP 都能建实体、调 Trait、读投影、试装插件、导出导入明文，已经拿真实的记忆在用。下一步是让它成为一直在线的个人节点，再在其上做客户端，验证两件事：情景能不能让人留下来，小工具能不能让人愿意来用。
+**已可用**（无头数据库第一阶段，日常已在用真实记忆）：加密块存储与内容寻址、插件加载与类型校验、读投影、Trait 写入、草稿全生命周期（open / changeset / apply / discard / batch）、CLI / HTTP / MCP / FFI 四面对齐、Markdown 明文导出导入、中继同步、容器评测回路。
+
+**在建**：场景驱动的客户端壳（演示数据已可浏览，入库接线中）、声明式视图解释器、场景终端异步队列接线、同步触发进 bridge、写回去的管线、预设包与情景推断。
+
+**还没做**：认证 / HTTPS（HTTP 默认只听回环）、多用户、多库、物理删除（删除目前是 tombstone）、`format = 1` 兼容承诺。
 
 - [x] 底层与产品形态设计
 - [x] 第一阶段：无头数据库、命令行与 MCP，自己先用起来
 - [x] 明文导出与导入
-- [ ] 版本落到每条定义上，插件可以只装变了的部分
-- [ ] 评测回路：在容器里批量让 AI 用 Synap，按它的失败迭代
-- [ ] 状态树与草稿：所有修改先进草稿，看过再应用
-- [ ] 写回去的管线
-- [ ] 个人节点：HTTP 接口与同步
+- [x] 草稿：所有修改先进草稿，看过再应用
+- [x] 个人节点：HTTP 接口与同步（含盲中继）
 - [ ] 网页版客户端（由个人节点提供）
-- [ ] 桌面与手机客户端
+- [ ] 桌面与手机客户端（场景壳预览中，入库接线中）
 - [ ] 首批工具：随手记、待办，以及记账或读书之一
 - [ ] 统一输入、待处理、情景
-- [ ] 通过 AI 生成小工具
+- [ ] 通过 AI 生成小工具（含评测回路已先行）
 
 ## 设计文档
 
-架构与实现细节见 [`docs/`](docs/)，按编号顺序阅读。原型阶段以文档为规格。
+架构与实现细节见 [`docs/`](docs/)，按编号顺序阅读。原型阶段以文档为规格，标“设计稿”的尚未进入默认行为。
 
 | 文档 | 内容 |
 | --- | --- |
@@ -140,12 +180,21 @@ Synap 是 [旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重
 | [004](docs/004-synap-core.md) – [007](docs/007-synap-app.md) | 各模块规格 |
 | [008](docs/008-synap-node.md) | 个人节点 |
 | [009](docs/009-evaluation.md) | 用 AI 评测与迭代 |
-| [010](docs/010-plugin-quickstart.md) | 插件语法快速入门 |
+| [010](docs/010-plugin-quickstart.md) | 插件语法快速入门（含“现在还没有的”清单） |
 | [011](docs/011-default-view.md) | 没有 UI 插件时的默认视图：组织与渲染规则 |
+| [012](docs/012-ui-composition.md) | UI 组合、匹配与声明式视图规格（设计稿） |
+| [013](docs/013-scene-terminal.md) | 场景终端与异步 AI 输入队列（设计稿） |
+
+## 品牌
+
+Logo 与应用图标在 [`design/output/`](design/output/)（浅色首选 `synap-lockup-horizontal.svg`，深色用 `synap-lockup-horizontal-dark.svg`；3D 质感图 `synap-icon-3d.png`）。不要手改产物，改 [`design/source/synap_logo_2d.py`](design/source/synap_logo_2d.py) 后重新生成，CI 会校验一致性。
 
 ## 参与
 
-现阶段最需要的是对设计的反馈：你会用它记什么，你想到的情景是什么，文档中哪里讲不通。欢迎在 Issue 中讨论。提交约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+现阶段最需要的是对设计的反馈：你会用它记什么，你想到的情景是什么，文档中哪里讲不通。欢迎在 Issue 中讨论。
+
+- `main` 是发布线，只通过 PR 前进，每个 PR squash 成一条功能级提交（标题即发布说明的一行）；日常开发在 `dev/<名字>` 上随意提交。完整约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- 提交格式为 Conventional Commits，`scope` 从模块词表里选（`core / store / runtime / sync / node / relay / http / bridge / ai / app / design / repo / ci / deps`），文档类提交 scope 写主题。
 
 ## License
 

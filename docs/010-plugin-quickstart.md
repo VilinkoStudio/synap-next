@@ -142,3 +142,4 @@ synap-node draft apply --url "$U" --id "$D"
 - `extend`（扩展组件）：加载报 `not implemented`。
 - 多个扩展 Impl 争同一对 `(Trait, Schema)`：报 `AmbiguousImpl`，没有"用户选一个"。
 - 临时查询：只能读已注册的投影；`ask` / 写回管线还是设计稿（006 §10.7）。
+- `view`（声明式视图定义，`ui.*` 词表）：还是设计稿（见 [012](012-ui-composition.md)），当前引擎只接受上表 6 种关键字。
