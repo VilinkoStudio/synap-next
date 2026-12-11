@@ -34,3 +34,10 @@ client/android/app/src/main/jniLibs/
 
 # 本地密钥（评测用的 provider key 等），绝不进仓
 /evals/.commandcode.key
+
+# FVM Version Cache
+.fvm/
+
+# 品牌与设计重型网格产物（由 design/source/synap_logo_3d_build123d.py 按需生成，不进仓）
+design/output/*.obj
+design/output/*.stl
