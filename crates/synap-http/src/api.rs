@@ -25,6 +25,7 @@ pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
         .route("/v1/schemas", get(schema_info))
         .route("/v1/traits", get(trait_info))
         .route("/v1/projections", get(projection_info))
+        .route("/v1/views", get(view_info))
         .route("/v1/plugins", post(plugin))
         .route("/v1/drafts", get(list_drafts).post(open_draft))
         .route("/v1/drafts/{id}", get(changeset).delete(discard_draft))
@@ -279,6 +280,18 @@ async fn projection_info(
     metadata(
         &state,
         MetadataQuery::Projection(query.id),
+        query.draft.as_deref(),
+    )
+}
+
+/// 单条声明式视图的完整定义（含规范化 `render` AST）。
+async fn view_info(
+    State(state): State<Arc<NodeState>>,
+    Query(query): Query<InfoQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    metadata(
+        &state,
+        MetadataQuery::View(query.id),
         query.draft.as_deref(),
     )
 }

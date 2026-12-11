@@ -15,7 +15,7 @@ use synap_core::{
 use crate::error::PluginError;
 use crate::fnid::FnId;
 use crate::lua_value;
-use crate::manifest::{ComponentDef, ImplDef, SchemaDef, TraitDef};
+use crate::manifest::{ComponentDef, ImplDef, SchemaDef, TraitDef, ViewDef};
 use crate::plugin::{push_args, Interpreter, Invoked, Plugin};
 use crate::revision::{self, DefKey, DefinitionRecord, PARTITION_REV};
 use crate::task::{Budget, Task, TaskOutcome};
@@ -199,6 +199,17 @@ impl Definitions {
             plugin
                 .declarations()
                 .schemas
+                .iter()
+                .map(move |def| (plugin, def))
+        })
+    }
+
+    /// 所有声明式视图。
+    pub fn views(&self) -> impl Iterator<Item = (&Plugin, &ViewDef)> {
+        self.plugins.iter().flat_map(|plugin| {
+            plugin
+                .declarations()
+                .views
                 .iter()
                 .map(move |def| (plugin, def))
         })
@@ -945,6 +956,11 @@ impl Registry {
     /// 所有 Schema 定义。
     pub fn schemas(&self) -> impl Iterator<Item = (&Plugin, &SchemaDef)> {
         self.defs.schemas()
+    }
+
+    /// 所有声明式视图。
+    pub fn views(&self) -> impl Iterator<Item = (&Plugin, &ViewDef)> {
+        self.defs.views()
     }
 
     /// 所有投影声明。

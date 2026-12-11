@@ -267,6 +267,7 @@ fn engine_thread(
                     MetadataQuery::Schema(name) => engine.schema_info_at(&root, &name),
                     MetadataQuery::Trait(name) => engine.trait_info_at(&root, &name),
                     MetadataQuery::Projection(name) => engine.projection_info_at(&root, &name),
+                    MetadataQuery::View(id) => engine.view_info_at(&root, &id),
                     MetadataQuery::Describe => engine.describe_at(&root),
                 };
                 let _ = reply.send(result.map_err(engine_error));
@@ -945,6 +946,7 @@ fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
         synap_runtime::EngineError::EntityNotFound(_)
         | synap_runtime::EngineError::UnknownSchema(_)
         | synap_runtime::EngineError::UnknownProjection(_)
+        | synap_runtime::EngineError::UnknownView(_)
         | synap_runtime::EngineError::Store(StoreError::DraftMissing(_)) => 404,
         synap_runtime::EngineError::MultipleHeads { .. }
         | synap_runtime::EngineError::PluginConflict(_)

@@ -87,6 +87,9 @@ pub enum EngineError {
     /// 投影名不存在。
     #[error("projection `{0}` is unknown")]
     UnknownProjection(String),
+    /// 声明式视图不存在。
+    #[error("view `{0}` is unknown")]
+    UnknownView(String),
     /// 发现了多个同名 Schema（不同大版本），本层不会选。
     #[error("schema `{0}` has several loaded major versions")]
     AmbiguousSchema(String),

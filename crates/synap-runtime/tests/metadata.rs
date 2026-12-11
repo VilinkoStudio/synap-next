@@ -458,3 +458,141 @@ fn a_discarded_draft_reports_not_found_for_every_metadata_read() {
     }
     let _ = MAIN_ROOT;
 }
+
+const VIEW_PLUGIN: &str = r#"
+plugin "test.coffee" { api = 1 }
+
+trait "test.coffee/Brew@1" {
+  read = { ratio = "float" },
+  write = { set_ratio = { args = { ratio = "float" } } },
+}
+
+schema "test.coffee/brew" {
+  fields = { ratio = "float" },
+}
+
+impl "test.coffee/Brew@1" {
+  schema = "test.coffee/brew@1",
+  extract = function(r) return { ratio = r.ratio } end,
+  set_ratio = function(r, a) r.ratio = a.ratio; return r end,
+}
+
+view "test.coffee/brew_card@1" {
+  match = { schema = "test.coffee/brew@1", traits = { "test.coffee/Brew@1" } },
+  slot = "body",
+  density = { "card", "page" },
+  label = "萃取参数",
+  render = ui.col({ gap = "sm" }, {
+    ui.metric({ label = "粉水比", value = ui.get("Brew.ratio") }),
+    ui.when(ui.eq(ui.density(), "page"),
+      ui.button({
+        label = "再冲一杯",
+        kind = "ghost",
+        on_tap = ui.call("test.coffee/Brew@1", "set_ratio", { ratio = ui.get("Brew.ratio") }),
+      })
+    ),
+  }),
+  doc = "卡片正文。",
+}
+
+view "test.coffee/brew_rating@1" {
+  match = { traits = { "test.coffee/Brew@1" } },
+  slot = "trail",
+  density = { "row" },
+  render = ui.stars({
+    value = ui.get("Brew.ratio"),
+    max = 5,
+    on_change = ui.call("test.coffee/Brew@1", "set_ratio", { ratio = ui.arg("value") }),
+  }),
+}
+"#;
+
+/// 目录只带轻量索引（无 UI 树），详情按同一份键集补上 `render`；两者严格按根隔离。
+#[test]
+fn views_are_catalogued_lightly_and_fetched_per_root() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let draft = engine.open_draft().unwrap();
+    let root = Volume::draft_root_name(&draft);
+    engine
+        .stage_plugin(&draft, VIEW_PLUGIN.as_bytes())
+        .expect("stage views");
+
+    let catalog = engine.catalog_at(&root).expect("draft catalog");
+    let views = entries(&catalog, "views");
+    assert_eq!(views.len(), 2, "{catalog}");
+    let card = views
+        .iter()
+        .find(|view| view["id"] == "test.coffee/brew_card@1")
+        .expect("brew_card listed");
+    assert_eq!(card["plugin"], json!("test.coffee"));
+    assert_eq!(card["revision"].as_str().map(str::len), Some(64));
+    assert_eq!(card["slot"], json!("body"));
+    assert_eq!(card["density"], json!(["card", "page"]));
+    assert_eq!(card["label"], json!("萃取参数"));
+    assert_eq!(card["doc"], json!("卡片正文。"));
+    assert_eq!(
+        card["match"],
+        json!({
+            "schema": "test.coffee/brew@1",
+            "projection": null,
+            "traits": ["test.coffee/Brew@1"],
+        })
+    );
+    assert!(card.get("render").is_none(), "catalog stays light: {card}");
+    assert_eq!(
+        entries(&engine.describe_at(&root).unwrap(), "views"),
+        views,
+        "describe and catalog agree on the view index"
+    );
+
+    // 详情 = 索引的同一份键集 + 规范化 render AST。
+    let detail = engine
+        .view_info_at(&root, "test.coffee/brew_card@1")
+        .expect("view detail");
+    for key in [
+        "id", "plugin", "revision", "slot", "density", "label", "match", "doc",
+    ] {
+        assert_eq!(detail[key], card[key], "detail field {key}");
+    }
+    assert_eq!(detail["render"]["$node"], json!("col"));
+    assert_eq!(detail["render"]["gap"], json!("sm"));
+    let children = detail["render"]["children"].as_array().expect("children");
+    assert_eq!(children[0]["$node"], json!("metric"));
+    assert_eq!(
+        children[0]["value"],
+        json!({ "$node": "get", "path": "Brew.ratio" })
+    );
+    assert_eq!(children[1]["$node"], json!("when"));
+    assert!(entries(&engine.describe().unwrap(), "views").is_empty());
+
+    // 草稿里装的新视图只在那份根上可读；main 是 404，不是空视图。
+    let errors = [
+        engine
+            .view_info_at(MAIN_ROOT, "test.coffee/brew_card@1")
+            .unwrap_err(),
+        engine.view_info("test.coffee/brew_card@1").unwrap_err(),
+    ];
+    for error in errors {
+        assert!(
+            matches!(error, synap_runtime::EngineError::UnknownView(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains("test.coffee/brew_card@1"));
+    }
+    assert!(engine
+        .view_info_at(&root, "test.coffee/not_there@1")
+        .is_err());
+
+    // 应用后 main 可见；撤下后 main 立刻 404，其他视图不受影响。
+    engine.apply_draft(&draft, true).unwrap();
+    assert_eq!(
+        entries(&engine.catalog().unwrap(), "views").len(),
+        2,
+        "apply moves views to main"
+    );
+    let id = VersionedName::parse("test.coffee/brew_card@1").unwrap();
+    engine.remove_view(&id).unwrap();
+    assert!(engine.view_info("test.coffee/brew_card@1").is_err());
+    assert!(engine.view_info("test.coffee/brew_rating@1").is_ok());
+}

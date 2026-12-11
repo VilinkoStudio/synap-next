@@ -139,3 +139,167 @@ mod tests {
         assert_eq!(body["data_dir"], "/tmp/synap-test");
     }
 }
+
+#[cfg(test)]
+mod views_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    use synap_surface::{DraftCommand, Library};
+
+    const VIEW_PLUGIN: &str = r#"
+plugin "test.coffee" { api = 1 }
+trait "test.coffee/Brew@1" { read = { ratio = "float" } }
+schema "test.coffee/brew" { fields = { ratio = "float" } }
+impl "test.coffee/Brew@1" {
+  schema = "test.coffee/brew@1",
+  extract = function(r) return { ratio = r.ratio } end,
+}
+view "test.coffee/brew_card@1" {
+  match = { schema = "test.coffee/brew@1" },
+  slot = "body",
+  density = { "card", "page" },
+  label = "萃取参数",
+  render = ui.col({ gap = "sm" }, {
+    ui.metric({ label = "粉水比", value = ui.get("Brew.ratio") }),
+  }),
+}
+"#;
+
+    const DRAFT_VIEW_PLUGIN: &str = r#"
+plugin "test.draftui" { api = 1 }
+trait "test.draftui/Note@1" { read = { text = "text" } }
+schema "test.draftui/note" { fields = { text = "text" } }
+impl "test.draftui/Note@1" {
+  schema = "test.draftui/note@1",
+  extract = function(r) return { text = r.text } end,
+}
+view "test.draftui/card@1" {
+  match = { schema = "test.draftui/note@1" },
+  slot = "body",
+  density = { "card" },
+  render = ui.text(ui.get("Note.text"), { role = "body" }),
+}
+"#;
+
+    fn temp_dir() -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "synap-http-views-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    async fn get(router: Router, path: &str) -> (StatusCode, String) {
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn json(body: &str) -> serde_json::Value {
+        serde_json::from_str(body).unwrap_or_else(|error| panic!("not JSON ({error}): {body}"))
+    }
+
+    #[tokio::test]
+    async fn catalog_lists_views_and_a_single_view_carries_its_render_tree() {
+        let dir = temp_dir();
+        let session = synap_engine::open_session(&dir, "test-node").expect("open session");
+        session
+            .library
+            .plugin(VIEW_PLUGIN, true, None)
+            .expect("install the view plugin");
+        let state = Arc::new(
+            NodeState::new("test-node".to_string(), dir.display().to_string())
+                .with_library(session.library.clone()),
+        );
+        let router = build_app_router(state);
+
+        let (status, body) = get(router.clone(), "/v1/catalog").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let catalog = json(&body);
+        let views = catalog["views"].as_array().expect("views array");
+        assert_eq!(views.len(), 1, "{catalog}");
+        assert_eq!(views[0]["id"], serde_json::json!("test.coffee/brew_card@1"));
+        assert_eq!(views[0]["slot"], serde_json::json!("body"));
+        assert!(views[0].get("render").is_none(), "{catalog}");
+
+        let (status, body) = get(router.clone(), "/v1/views?id=test.coffee/brew_card@1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let detail = json(&body);
+        assert_eq!(detail["id"], serde_json::json!("test.coffee/brew_card@1"));
+        assert_eq!(detail["density"], serde_json::json!(["card", "page"]));
+        assert_eq!(
+            detail["match"]["schema"],
+            serde_json::json!("test.coffee/brew@1")
+        );
+        assert_eq!(detail["render"]["$node"], serde_json::json!("col"));
+        assert_eq!(
+            detail["render"]["children"][0]["value"],
+            serde_json::json!({ "$node": "get", "path": "Brew.ratio" })
+        );
+
+        let (status, body) = get(router.clone(), "/v1/views?id=test.coffee/missing@1").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("test.coffee/missing@1"), "{body}");
+
+        let (status, _) = get(router, "/v1/views").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "id is required");
+    }
+
+    #[tokio::test]
+    async fn draft_views_are_previewed_only_under_their_own_draft() {
+        let dir = temp_dir();
+        let session = synap_engine::open_session(&dir, "test-node").expect("open session");
+        let opened = session
+            .library
+            .draft(DraftCommand::Open)
+            .expect("open draft");
+        let draft = opened["id"].as_str().unwrap().to_owned();
+        session
+            .library
+            .plugin(DRAFT_VIEW_PLUGIN, true, Some(&draft))
+            .expect("stage the draft view");
+        let state = Arc::new(
+            NodeState::new("test-node".to_string(), dir.display().to_string())
+                .with_library(session.library.clone()),
+        );
+        let router = build_app_router(state);
+
+        let (status, body) = get(router.clone(), "/v1/views?id=test.draftui/card@1").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        let (status, body) = get(
+            router.clone(),
+            &format!("/v1/views?id=test.draftui/card@1&draft={draft}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let detail = json(&body);
+        assert_eq!(
+            detail["render"],
+            serde_json::json!({ "$node": "text", "value": { "$node": "get", "path": "Note.text" }, "role": "body" })
+        );
+
+        let (status, body) = get(router, &format!("/v1/catalog?draft={draft}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let catalog = json(&body);
+        assert!(catalog["views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|view| view["id"] == "test.draftui/card@1"));
+    }
+}
