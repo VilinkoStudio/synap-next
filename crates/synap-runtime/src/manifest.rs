@@ -903,7 +903,13 @@ return api
 "#;
 
 fn install_ui(lua: &Lua, globals: &Table) -> mlua::Result<()> {
-    let api = lua.load(UI_CONSTRUCTORS).set_name("ui").eval::<Table>()?;
+    // UI_CONSTRUCTORS 是多语句块，直接加载为函数调用，避免 Chunk::eval 先走
+    // to_expression() 触发一次无谓的 Lua 语法错误。
+    let api: Table = lua
+        .load(UI_CONSTRUCTORS)
+        .set_name("ui")
+        .into_function()?
+        .call(())?;
     let deny = lua.create_function(|_, _: (Table, Value, Value)| -> mlua::Result<()> {
         Err(mlua::Error::RuntimeError(
             "`ui` is read-only during declaration".to_owned(),
