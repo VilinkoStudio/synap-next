@@ -12,6 +12,7 @@ import '../store/ui_settings.dart';
 import '../views/generic_trait_view.dart'
     show fieldLabel, formatTime, isHlc, isTypedRef, prettify, refIdOf, shortId;
 import 'declarative_view.dart';
+import 'host_containers.dart';
 import 'scene_model.dart';
 import 'synap_frame.dart';
 import 'view_matcher.dart';
@@ -146,7 +147,7 @@ class LiveHostStage extends StatelessWidget {
     }
 
     // 3. 任意投影视图（RangeStore 实时订阅 + 列表/卡片 Lens 切换）
-    return _LiveProjectionView(
+    return LiveProjectionView(
       session: session,
       projection: activeProjection,
       lens: session.projectionLens,
@@ -251,22 +252,33 @@ class _LiveEmptyWelcome extends StatelessWidget {
 /// ============================================================================
 /// 2. 任意投影视图：RangeStore 实时窗口 + 零插件 SynapFrame(row / card) 渲染
 /// ============================================================================
-class _LiveProjectionView extends StatefulWidget {
-  const _LiveProjectionView({
+class LiveProjectionView extends StatefulWidget {
+  const LiveProjectionView({
+    super.key,
+    this.store,
+    this.previewBackend,
+    this.previewCatalog,
+    this.onOpenEntity,
+    this.onLensChanged,
     required this.session,
     required this.projection,
     required this.lens,
   });
 
+  final RangeStore? store;
+  final SynapBackend? previewBackend;
+  final Map<String, dynamic>? previewCatalog;
+  final ValueChanged<String>? onOpenEntity;
+  final ValueChanged<String>? onLensChanged;
   final LiveSessionController session;
   final String projection;
   final String lens;
 
   @override
-  State<_LiveProjectionView> createState() => _LiveProjectionViewState();
+  State<LiveProjectionView> createState() => _LiveProjectionViewState();
 }
 
-class _LiveProjectionViewState extends State<_LiveProjectionView> {
+class _LiveProjectionViewState extends State<LiveProjectionView> {
   final ScrollController _scroll = ScrollController();
   ViewMatcher? _matcher;
   Map<String, dynamic>? _catalogRef;
@@ -283,11 +295,14 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
   }
 
   void _bindChoice() => _choice.bind(
-    widget.session.projections.contains('synap.settings/view_preferences') ? widget.session.backend : null,
+    widget.previewBackend == null &&
+            widget.session.projections.contains('synap.settings/view_preferences')
+        ? widget.session.backend
+        : null,
     'projection/${widget.projection}');
 
   @override
-  void didUpdateWidget(_LiveProjectionView oldWidget) {
+  void didUpdateWidget(LiveProjectionView oldWidget) {
     super.didUpdateWidget(oldWidget);
     _bindChoice();
     if (oldWidget.projection != widget.projection) {
@@ -305,7 +320,7 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
   }
 
   void _onScroll() {
-    final s = widget.session.store;
+    final s = widget.store ?? widget.session.store;
     if (s == null || s.loadingMore || !_scroll.hasClients) return;
     if (s.hasMore && _scroll.position.extentAfter < 600) s.loadMore();
     if (s.canLoadBefore && _scroll.position.extentBefore < 300) s.loadBefore();
@@ -314,17 +329,24 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
-    final store = widget.session.store;
+    final store = widget.store ?? widget.session.store;
     final rows = store?.rows ?? const <WindowRow>[];
-    final isCard = widget.lens == 'card';
+    final lens = HostLens.parse(widget.lens);
 
-    final catalog = widget.session.catalog;
+    final catalog = (widget.previewCatalog ?? widget.session.catalog);
     if (_catalogRef != catalog) {
       _catalogRef = catalog;
       _matcher = ViewMatcher.fromCatalog(catalog);
     }
     final matcher = _matcher ?? ViewMatcher.fromCatalog(catalog);
-    final lensDensity = isCard ? Density.card : Density.row;
+    final renderer = _ProjectionRowRenderer(
+      backend: widget.previewBackend ?? widget.session.backend,
+      catalog: catalog,
+      projection: widget.projection,
+      onOpenEntity: widget.onOpenEntity ?? widget.session.openEntity,
+      pinnedViewId: _pinnedViewId,
+    );
+    final lensDensity = lens.density;
     final lensMatches = matcher.match(
       slot: 'root',
       density: lensDensity,
@@ -334,7 +356,7 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final hPad = constraints.maxWidth < 600 ? 16.0 : 32.0;
-        final maxWidth = isCard ? 1120.0 : 820.0;
+        final maxWidth = lensDensity == Density.card ? 1120.0 : 820.0;
 
         return Column(
           children: [
@@ -357,7 +379,7 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
                                     style: t.pageTitleStyle),
                                 const SizedBox(height: 4),
                                 Text(
-                                  '默认投影渲染（只读覆盖值，滚动零 getEntity）· 已加载 ${rows.length} 条',
+                                  '已加载 ${rows.length} 条',
                                   style: t.textStyle(SynapTextRole.caption),
                                 ),
                               ],
@@ -408,7 +430,7 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
                       child: CircularProgressIndicator(
                           strokeWidth: 2.5, color: t.accent),
                     )
-                  : rows.isEmpty
+                  : rows.isEmpty && lens != HostLens.kanban
                       ? Center(
                           child: Padding(
                             padding: const EdgeInsets.all(24),
@@ -418,33 +440,107 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
                             ),
                           ),
                         )
-                      : isCard
-                          ? _buildCardList(
-                              context, rows, store, hPad, maxWidth, matcher)
-                          : _buildRowList(
-                              context, rows, store, hPad, maxWidth, matcher),
+                      : Center(
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(maxWidth: maxWidth),
+                            child: HostContainer(
+                              key: ObjectKey(store),
+                              lens: lens,
+                              rows: rows,
+                              controller: _scroll,
+                              onLoadMore: store.hasMore ? store.loadMore : null,
+                              onLensChanged: (lens) => (widget.onLensChanged ??
+                                  widget.session.setProjectionLens)(lens.name),
+                              rowAction: renderer.action,
+                              buildRow: (row, density) =>
+                                  renderer._buildRowFrame(row, density, matcher),
+                            ),
+                          ),
+                        ),
             ),
           ],
         );
       },
     );
   }
+}
+
+String? _rowId(Object? value) =>
+    refIdOf(value) ?? (value is String ? value : null);
+
+List<String> _traitIds(Object? value) => switch (value) {
+  List list => list.whereType<String>().toList(),
+  Map map => map.keys.whereType<String>().toList(),
+  _ => const [],
+};
+
+class _ProjectionRowRenderer {
+  const _ProjectionRowRenderer({
+    required this.backend,
+    required this.catalog,
+    required this.projection,
+    required this.onOpenEntity,
+    this.pinnedViewId,
+    this.depth = 0,
+  });
+  final SynapBackend? backend;
+  final Map<String, dynamic>? catalog;
+  final String projection;
+  final ValueChanged<String> onOpenEntity;
+  final String? pinnedViewId;
+  final int depth;
+
+  HostRowAction? action(WindowRow row, String field) {
+    final backend = this.backend;
+    final map = row.value;
+    if (backend == null || map is! Map) return null;
+    final id = _rowId(map['id']);
+    final value = map[field];
+    final trait = switch (field) {
+      'done' when value is bool => 'std/Checkable@1',
+      'reason' when value is String => 'std/Attention@1',
+      'title' when value is String => 'std/Titled@1',
+      'body' when value is String => 'std/HasText@1',
+      _ => null,
+    };
+    if (id == null || trait == null) return null;
+    if (map['traits'] != null && !_traitIds(map['traits']).contains(trait)) {
+      return null;
+    }
+    return (
+      entityId: id,
+      quickLabel: value is bool ? (value ? '重新打开' : '标记完成') : null,
+      moveTo: (next) async {
+        // 只在用户写入时确认实际 Trait、当前值与 Heads，滚动不触碰实体。
+        final entity = await backend.getEntity(id);
+        if (entity['deleted'] == true || (entity['heads'] ?? 1) != 1) {
+          throw StateError('记录已删除或有冲突');
+        }
+        final traits = entity['traits'];
+        final current = traits is Map ? traits[trait] : null;
+        if (current is! Map || !current.containsKey(field)) {
+          throw StateError('记录不支持修改该字段');
+        }
+        if (current[field] == next) return;
+        if (current[field] != value) throw StateError('字段已更新，请刷新窗口后重试');
+        await backend.callEntity(id, trait, 'set_$field', {field: next});
+      },
+    );
+  }
 
   /// 投影行 / 卡片：root 槽命中声明式 view 时整卡接管，否则回落到默认八槽卡框。
   Widget _buildRowFrame(WindowRow row, Density density, ViewMatcher matcher) {
-    final backend = widget.session.backend;
+    final backend = this.backend;
     final raw = row.value;
     final map = raw is Map ? raw.map((k, v) => MapEntry('$k', v)) : null;
-    final id = map?['id'] is String ? map!['id'] as String : null;
+    final id = _rowId(map?['id']);
     final schema = map?['schema'] is String ? map!['schema'] as String : null;
     final rawTraits = map?['traits'];
-    final traits = rawTraits is List
-        ? [for (final item in rawTraits) if (item is String) item]
-        : const <String>[];
+    final traits = _traitIds(rawTraits);
     final target = ViewTarget(
       id: id,
       schema: schema,
-      projection: widget.projection,
+      projection: projection,
       traits: traits,
     );
     final data = ViewData(entityId: id, row: map);
@@ -454,9 +550,9 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
           matcher: matcher,
           ref: ref,
           density: embedDensity,
-          catalog: widget.session.catalog,
-          onOpenEntity: widget.session.openEntity,
-          depth: 1,
+          catalog: catalog,
+          onOpenEntity: onOpenEntity,
+          depth: depth + 1,
         );
     Widget container(
       String projection,
@@ -469,35 +565,36 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
           projection: projection,
           lens: lens,
           itemDensity: itemDensity,
-          catalog: widget.session.catalog,
-          onOpenEntity: widget.session.openEntity,
-          depth: 1,
+          catalog: catalog,
+          onOpenEntity: onOpenEntity,
+          depth: depth + 1,
         );
 
     final fallback = _DefaultRowFrame(
       key: ValueKey(row.key),
       row: row,
       density: density,
-      onOpenEntity: widget.session.openEntity,
+      onOpenEntity: onOpenEntity,
       matcher: matcher,
       target: target,
       data: data,
-      pinnedViewId: _pinnedViewId,
-      catalog: widget.session.catalog,
+      pinnedViewId: pinnedViewId,
+      catalog: catalog,
       backendForSlots: backend,
       onEmbed: embedded,
       onContainer: container,
+      depth: depth,
     );
     if (backend == null) return fallback;
-    if (_pinnedViewId == kDefaultFrameLens) return fallback;
+    if (pinnedViewId == kDefaultFrameLens) return fallback;
 
     final rootMatches = matcher.match(
       slot: 'root',
       density: density,
       schema: schema,
-      projection: widget.projection,
+      projection: projection,
       traits: traits,
-      pinnedViewId: _pinnedViewId,
+      pinnedViewId: pinnedViewId,
     );
     if (rootMatches.isEmpty) return fallback;
 
@@ -509,115 +606,12 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
       target: target,
       data: data,
       fallback: fallback,
-      pinnedViewId: _pinnedViewId,
-      catalog: widget.session.catalog,
-      onOpenEntity: widget.session.openEntity,
+      pinnedViewId: pinnedViewId,
+      catalog: catalog,
+      onOpenEntity: onOpenEntity,
       onEmbed: embedded,
       onContainer: container,
-    );
-  }
-
-  Widget _buildRowList(
-    BuildContext context,
-    List<WindowRow> rows,
-    RangeStore store,
-    double hPad,
-    double maxWidth,
-    ViewMatcher matcher,
-  ) {
-    return ListView.builder(
-      controller: _scroll,
-      padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 64),
-      itemCount: rows.length + (store.hasMore ? 1 : 0),
-      findChildIndexCallback: (key) {
-        final vk = key as ValueKey<String>?;
-        if (vk == null) return null;
-        final i = rows.indexWhere((r) => r.key == vk.value);
-        return i < 0 ? null : i;
-      },
-      itemBuilder: (context, i) {
-        if (i >= rows.length) {
-          return const Padding(
-            padding: EdgeInsets.all(16),
-            child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
-          );
-        }
-        final row = rows[i];
-        return Center(
-          key: ValueKey(row.key),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: maxWidth),
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: _buildRowFrame(row, Density.row, matcher),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildCardList(
-    BuildContext context,
-    List<WindowRow> rows,
-    RangeStore store,
-    double hPad,
-    double maxWidth,
-    ViewMatcher matcher,
-  ) {
-    return SingleChildScrollView(
-      controller: _scroll,
-      padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 64),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: maxWidth),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final cols = constraints.maxWidth >= 900
-                  ? 3
-                  : constraints.maxWidth >= 560
-                      ? 2
-                      : 1;
-              if (cols == 1) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (var i = 0; i < rows.length; i++) ...[
-                      if (i > 0) const SizedBox(height: 10),
-                      _buildRowFrame(rows[i], Density.card, matcher),
-                    ],
-                  ],
-                );
-              }
-              final columns = List.generate(cols, (_) => <Widget>[]);
-              for (var i = 0; i < rows.length; i++) {
-                columns[i % cols].add(
-                  _buildRowFrame(rows[i], Density.card, matcher),
-                );
-              }
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (var c = 0; c < cols; c++) ...[
-                    if (c > 0) const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          for (var j = 0; j < columns[c].length; j++) ...[
-                            if (j > 0) const SizedBox(height: 12),
-                            columns[c][j],
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-                ],
-              );
-            },
-          ),
-        ),
-      ),
+      depth: depth,
     );
   }
 }
@@ -637,6 +631,7 @@ class _DefaultRowFrame extends StatelessWidget {
     this.onEmbed,
     this.onContainer,
     this.backendForSlots,
+    this.depth = 0,
   });
 
   final WindowRow row;
@@ -651,6 +646,7 @@ class _DefaultRowFrame extends StatelessWidget {
   final Widget Function(String projection, String? lens, Density itemDensity)?
       onContainer;
   final SynapBackend? backendForSlots;
+  final int depth;
 
   @override
   Widget build(BuildContext context) {
@@ -667,7 +663,7 @@ class _DefaultRowFrame extends StatelessWidget {
     }
 
     final map = v.map((k, val) => MapEntry('$k', val));
-    final openId = refIdOf(map['id']);
+    final openId = _rowId(map['id']);
     final done = map['done'] is bool ? map['done'] as bool : null;
 
     // 标题优先取 title / name / 正文首行 / 首个标量 / row.key
@@ -699,14 +695,9 @@ class _DefaultRowFrame extends StatelessWidget {
 
     // meta 槽：时间 + 稳定分类标量（kind/subject/status）+ 标签
     final meta = <Widget>[];
-    final atMs = map['at_ms'];
-    if (atMs is int) {
+    final atMs = coveredTimestampMs(map);
+    if (atMs != null) {
       meta.add(Text(formatTime(atMs), style: t.textStyle(SynapTextRole.caption)));
-    } else if (isHlc(map['at'])) {
-      final ms = (map['at'][r'$hlc'] as List).first;
-      if (ms is int) {
-        meta.add(Text(formatTime(ms), style: t.textStyle(SynapTextRole.caption)));
-      }
     }
     for (final k in const ['kind', 'subject', 'status']) {
       final val = map[k];
@@ -770,7 +761,7 @@ class _DefaultRowFrame extends StatelessWidget {
     final matcher = this.matcher;
     final target = this.target;
     final viewData = data;
-    if (matcher != null && target != null && viewData != null) {
+    if (backendForSlots != null && matcher != null && target != null && viewData != null) {
       bool hasSlot(String slot) =>
           pinnedViewId != kDefaultFrameLens &&
           matcher
@@ -786,6 +777,7 @@ class _DefaultRowFrame extends StatelessWidget {
 
       Widget slotWidget(String slot, Widget? fallback) => DeclarativeViewSlot(
             backend: backendForSlots!,
+            depth: depth,
             matcher: matcher,
             slot: slot,
             density: density,
@@ -1825,121 +1817,74 @@ class _LiveContainerSlot extends StatefulWidget {
 }
 
 class _LiveContainerSlotState extends State<_LiveContainerSlot> {
-  RangeStore? _store;
+  late RangeStore _store;
+  HostLens? _override;
 
   @override
   void initState() {
     super.initState();
-    final store = RangeStore(
+    _start();
+  }
+
+  void _start() {
+    _store = RangeStore(
       backend: widget.backend,
       projection: widget.projection,
       pageSize: 20,
       maxRows: 40,
-    );
-    store.addListener(_onChanged);
-    _store = store;
-    store.start();
+      trimTo: 20,
+    )
+      ..addListener(_onChanged)
+      ..start();
   }
 
-  void _onChanged() {
-    if (mounted) setState(() {});
+  @override
+  void didUpdateWidget(_LiveContainerSlot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.backend != widget.backend ||
+        oldWidget.projection != widget.projection) {
+      _store.dispose();
+      _start();
+      _override = null;
+    }
+    if (oldWidget.lens != widget.lens) _override = null;
   }
+
+  void _onChanged() => setState(() {});
 
   @override
   void dispose() {
-    _store?.removeListener(_onChanged);
-    _store?.dispose();
+    _store.dispose();
     super.dispose();
   }
 
-  Widget _embedded(String ref, Density density) => _LiveEmbeddedEntity(
-        backend: widget.backend,
-        matcher: widget.matcher,
-        ref: ref,
-        density: density,
-        catalog: widget.catalog,
-        onOpenEntity: widget.onOpenEntity,
-        depth: widget.depth + 1,
-      );
-
-  Widget _container(String projection, String? lens, Density itemDensity) =>
-      _LiveContainerSlot(
-        backend: widget.backend,
-        matcher: widget.matcher,
-        projection: projection,
-        lens: lens,
-        itemDensity: itemDensity,
-        catalog: widget.catalog,
-        onOpenEntity: widget.onOpenEntity,
-        depth: widget.depth + 1,
-      );
-
   @override
   Widget build(BuildContext context) {
-    final t = SynapTokens.of(context);
-    final store = _store;
-    final rows = store?.rows ?? const <WindowRow>[];
-    if (rows.isEmpty) {
+    final rows = _store.rows;
+    final lens = _override ?? HostLens.parse(widget.lens);
+    if (rows.isEmpty && (_store.loading || lens != HostLens.kanban)) {
       return Text(
-        store?.loading == true ? '集合加载中…' : '集合暂无记录',
-        style: t.textStyle(SynapTextRole.caption),
+        _store.loading ? '集合加载中…' : '集合暂无记录',
+        style: SynapTokens.of(context).textStyle(SynapTextRole.caption),
       );
     }
-
-    final children = <Widget>[];
-    for (final row in rows.take(12)) {
-      if (children.isNotEmpty) children.add(const SizedBox(height: 8));
-      final raw = row.value;
-      final map = raw is Map ? raw.map((k, v) => MapEntry('$k', v)) : null;
-      final id = map?['id'] is String ? map!['id'] as String : null;
-      final schema = map?['schema'] is String ? map!['schema'] as String : null;
-      final target = ViewTarget(
-        id: id,
-        schema: schema,
-        projection: widget.projection,
-      );
-      final data = ViewData(entityId: id, row: map);
-      final fallback = _DefaultRowFrame(
-        row: row,
-        density: widget.itemDensity,
-        onOpenEntity: widget.onOpenEntity,
-        matcher: widget.matcher,
-        target: target,
-        data: data,
-        catalog: widget.catalog,
-        backendForSlots: widget.backend,
-        onEmbed: _embedded,
-        onContainer: _container,
-      );
-      final rootMatches = widget.matcher.match(
-        slot: 'root',
-        density: widget.itemDensity,
-        schema: schema,
-        projection: widget.projection,
-      );
-      children.add(
-        rootMatches.isEmpty
-            ? fallback
-            : DeclarativeViewSlot(
-                backend: widget.backend,
-                matcher: widget.matcher,
-                slot: 'root',
-                density: widget.itemDensity,
-                target: target,
-                data: data,
-                fallback: fallback,
-                catalog: widget.catalog,
-                onOpenEntity: widget.onOpenEntity,
-                onEmbed: _embedded,
-                onContainer: _container,
-                depth: widget.depth,
-              ),
-      );
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
-      children: children,
+    final renderer = _ProjectionRowRenderer(
+      backend: widget.backend,
+      projection: widget.projection,
+      catalog: widget.catalog,
+      onOpenEntity: widget.onOpenEntity,
+      depth: widget.depth,
+    );
+    return HostContainer(
+      key: ObjectKey(_store),
+      embedded: true,
+      lens: lens,
+      rows: rows.take(12).toList(),
+      itemDensity: _override == null ? widget.itemDensity : null,
+      onLensChanged: (lens) => setState(() => _override = lens),
+      rowAction: renderer.action,
+      buildRow: (row, density) =>
+          renderer._buildRowFrame(row, density, widget.matcher),
     );
   }
 }

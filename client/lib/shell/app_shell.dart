@@ -9,6 +9,7 @@ import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
 import '../scene/demo_scenes.dart';
 import '../scene/live_host_views.dart';
+import '../scene/host_containers.dart';
 import '../scene/scene_model.dart';
 import '../views/generic_trait_view.dart' show shortId;
 import 'connection_sheet.dart';
@@ -332,7 +333,12 @@ class _SynapAppShellState extends State<SynapAppShell> {
           style: t.textStyle(SynapTextRole.title).copyWith(fontSize: 16),
         ),
         actions: [
-          if (!live && pageEntity == null && scene.lenses.length > 1)
+          if (live && !hasBack && widget.liveSession.activeView != null)
+            HostLensMenu(
+              value: widget.liveSession.projectionLens,
+              onChanged: widget.liveSession.setProjectionLens,
+            )
+          else if (!live && pageEntity == null && scene.lenses.length > 1)
             PopupMenuButton<String>(
               tooltip: '切换视角',
               icon: Icon(Icons.tune_rounded, size: 19, color: t.textSecondary),
@@ -485,20 +491,8 @@ class _HeaderChrome extends StatelessWidget {
           // Lens 视角切换
           if (isLiveProjection) ...[
             const SizedBox(width: 8),
-            SynapSegment<String>(
+            HostLensMenu(
               value: liveSession.projectionLens,
-              items: const [
-                (
-                  value: 'row',
-                  label: '列表',
-                  icon: Icons.view_agenda_outlined,
-                ),
-                (
-                  value: 'card',
-                  label: '卡片',
-                  icon: Icons.dashboard_outlined,
-                ),
-              ],
               onChanged: liveSession.setProjectionLens,
             ),
           ] else if (!live && stack.isEmpty && scene.lenses.length > 1) ...[

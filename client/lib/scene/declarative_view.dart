@@ -9,6 +9,7 @@ import '../views/create_form.dart';
 import '../views/generic_trait_view.dart'
     show formatTime, isHlc, isTypedRef, refIdOf;
 import 'scene_model.dart';
+import 'host_containers.dart';
 import 'view_matcher.dart';
 
 /// 解释器运行期绑定的数据：实体 Trait 值 + 投影覆盖行 + 视图参数。
@@ -871,7 +872,7 @@ class _DeclarativeViewRendererState extends State<DeclarativeViewRenderer> {
     final builder = widget.onContainer;
     if (builder == null) return _hint('宿主未提供容器入口');
     final lens = map['lens'] == null ? null : _textOf(_eval(map['lens'], scope));
-    final itemDensity = _densityOf(map['item_density']) ?? Density.row;
+    final itemDensity = _densityOf(map['item_density']) ?? HostLens.parse(lens).density;
     return builder(projection, lens, itemDensity);
   }
 
