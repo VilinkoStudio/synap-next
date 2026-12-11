@@ -43,6 +43,7 @@ use synap_core::{CanonicalValue, SchemaId, TraitId};
 use crate::error::PluginError;
 use crate::fnid::FnId;
 use crate::types::{parse_trait, TypeSpec, VersionedName};
+use crate::view_validate::check_render;
 
 /// Trait 的写方法签名。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -456,6 +457,10 @@ local NODE = "$node"
 local api = {}
 
 local function fail(message)
+  local view = rawget(_G, "__synap_view")
+  if view then
+    error("view '" .. view .. "': " .. message, 0)
+  end
   error("ui: " .. message, 0)
 end
 
@@ -469,6 +474,15 @@ local function kind_of(value)
     return "plain table"
   end
   return type(value)
+end
+
+-- 报错要带上具体值：gap = 16 与 tone = #ff0000 这样作者/模型才能原地改正。
+local function value_of(value)
+  local kind = type(value)
+  if kind == "string" or kind == "number" or kind == "boolean" then
+    return "`" .. tostring(value) .. "`"
+  end
+  return kind_of(value)
 end
 
 local function want_node(value, what)
@@ -518,7 +532,7 @@ local function want_token(value, allowed, what)
     local names = {}
     for name in pairs(allowed) do names[#names + 1] = name end
     table.sort(names)
-    fail(what .. " must be one of " .. table.concat(names, "/") .. ", got " .. kind_of(value))
+    fail(what .. " must be one of " .. table.concat(names, "/") .. ", got " .. value_of(value))
   end
   return value
 end
@@ -878,6 +892,13 @@ api.container = function(opts)
   return node("container", fields)
 end
 
+-- 拼错的组件名（如 ui.raw_box）当场报错，而不是返回 nil 后在调用处炸掉。
+setmetatable(api, {
+  __index = function(_, name)
+    fail("unknown ui component `" .. tostring(name) .. "`")
+  end,
+})
+
 return api
 "#;
 
@@ -908,12 +929,22 @@ fn install_curried(
     declare: Curried,
 ) -> mlua::Result<()> {
     let sink = sink.clone();
+    let is_view = name == "view";
     globals.set(
         name,
         lua.create_function(move |lua, id: String| {
+            if is_view {
+                // 第二个闭包拿到 spec 前，Lua 会先求值 `render = ui.*(...)`。
+                // 让 `ui.*` 的构造期报错也能带上视图身份。
+                lua.globals().raw_set("__synap_view", id.as_str())?;
+            }
             let sink = sink.clone();
             lua.create_function(move |lua, spec: Table| {
-                declare(lua, &sink, &id, &spec).map_err(PluginError::into_lua)
+                let result = declare(lua, &sink, &id, &spec);
+                if is_view {
+                    lua.globals().raw_set("__synap_view", Value::Nil)?;
+                }
+                result.map_err(PluginError::into_lua)
             })
         })?,
     )?;
@@ -1528,552 +1559,6 @@ fn long_bracket_open(chars: &[char], from: usize) -> Option<(usize, usize)> {
         cursor += 1;
     }
     (chars.get(cursor) == Some(&'[')).then_some((level, cursor + 1))
-}
-
-const GAP_TOKENS: &[&str] = &["xs", "sm", "md", "lg"];
-const ALIGN_TOKENS: &[&str] = &["start", "center", "end", "stretch"];
-const ROLE_TOKENS: &[&str] = &["title", "subtitle", "body", "caption", "code"];
-const TONE_TOKENS: &[&str] = &["neutral", "accent", "ok", "warn", "danger"];
-const KIND_TOKENS: &[&str] = &["primary", "secondary", "ghost", "danger"];
-const DENSITY_TOKENS: &[&str] = &["chip", "row", "card", "page"];
-
-fn check_render(id: &str, render: &CanonicalValue) -> Result<(), PluginError> {
-    check_node(id, render, "render")
-}
-
-fn render_error(id: &str, path: &str, message: impl std::fmt::Display) -> PluginError {
-    PluginError::manifest(format!("view '{id}': {path}: {message}"))
-}
-
-fn canonical_kind(value: &CanonicalValue) -> &'static str {
-    match value {
-        CanonicalValue::Null => "null",
-        CanonicalValue::Bool(_) => "bool",
-        CanonicalValue::Int(_) => "int",
-        CanonicalValue::Float(_) => "float",
-        CanonicalValue::String(_) => "string",
-        CanonicalValue::Bytes(_) => "bytes",
-        CanonicalValue::List(_) => "list",
-        CanonicalValue::Map(_) => "map",
-        CanonicalValue::Ref(_) => "ref",
-        CanonicalValue::Blob(_) => "blob",
-        CanonicalValue::Hlc(_) => "hlc",
-    }
-}
-
-fn check_fields(
-    id: &str,
-    path: &str,
-    map: &BTreeMap<String, CanonicalValue>,
-    allowed: &[&str],
-) -> Result<(), PluginError> {
-    for key in map.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(render_error(id, path, format!("unknown field `{key}`")));
-        }
-    }
-    Ok(())
-}
-
-fn require_value<'a>(
-    id: &str,
-    path: &str,
-    map: &'a BTreeMap<String, CanonicalValue>,
-    key: &str,
-) -> Result<&'a CanonicalValue, PluginError> {
-    map.get(key)
-        .ok_or_else(|| render_error(id, path, format!("missing `{key}`")))
-}
-
-fn require_string<'a>(
-    id: &str,
-    path: &str,
-    map: &'a BTreeMap<String, CanonicalValue>,
-    key: &str,
-) -> Result<&'a str, PluginError> {
-    match require_value(id, path, map, key)? {
-        CanonicalValue::String(text) => Ok(text),
-        other => Err(render_error(
-            id,
-            path,
-            format!("`{key}` must be a string, got {}", canonical_kind(other)),
-        )),
-    }
-}
-
-fn require_bool(
-    id: &str,
-    path: &str,
-    map: &BTreeMap<String, CanonicalValue>,
-    key: &str,
-) -> Result<(), PluginError> {
-    match require_value(id, path, map, key)? {
-        CanonicalValue::Bool(_) => Ok(()),
-        other => Err(render_error(
-            id,
-            path,
-            format!("`{key}` must be a bool, got {}", canonical_kind(other)),
-        )),
-    }
-}
-
-fn opt_string_field(
-    id: &str,
-    path: &str,
-    map: &BTreeMap<String, CanonicalValue>,
-    key: &str,
-) -> Result<(), PluginError> {
-    match map.get(key) {
-        None | Some(CanonicalValue::Null) => Ok(()),
-        Some(CanonicalValue::String(_)) => Ok(()),
-        Some(other) => Err(render_error(
-            id,
-            path,
-            format!("`{key}` must be a string, got {}", canonical_kind(other)),
-        )),
-    }
-}
-
-fn opt_int_field(
-    id: &str,
-    path: &str,
-    map: &BTreeMap<String, CanonicalValue>,
-    key: &str,
-) -> Result<(), PluginError> {
-    match map.get(key) {
-        None | Some(CanonicalValue::Null) => Ok(()),
-        Some(CanonicalValue::Int(value)) if *value >= 1 => Ok(()),
-        Some(other) => Err(render_error(
-            id,
-            path,
-            format!("`{key}` must be a positive int, got {}", canonical_kind(other)),
-        )),
-    }
-}
-
-fn require_token(
-    id: &str,
-    path: &str,
-    map: &BTreeMap<String, CanonicalValue>,
-    key: &str,
-    allowed: &[&str],
-) -> Result<(), PluginError> {
-    let text = require_string(id, path, map, key)?;
-    if allowed.contains(&text) {
-        Ok(())
-    } else {
-        Err(render_error(
-            id,
-            path,
-            format!(
-                "`{key}` must be one of {}, got `{text}`",
-                allowed.join("/")
-            ),
-        ))
-    }
-}
-
-fn opt_token(
-    id: &str,
-    path: &str,
-    map: &BTreeMap<String, CanonicalValue>,
-    key: &str,
-    allowed: &[&str],
-) -> Result<(), PluginError> {
-    match map.get(key) {
-        None | Some(CanonicalValue::Null) => Ok(()),
-        Some(_) => require_token(id, path, map, key, allowed),
-    }
-}
-
-fn require_node(
-    id: &str,
-    path: &str,
-    map: &BTreeMap<String, CanonicalValue>,
-    key: &str,
-) -> Result<(), PluginError> {
-    check_node(
-        id,
-        require_value(id, path, map, key)?,
-        &format!("{path}.{key}"),
-    )
-}
-
-fn opt_node(
-    id: &str,
-    path: &str,
-    map: &BTreeMap<String, CanonicalValue>,
-    key: &str,
-) -> Result<(), PluginError> {
-    match map.get(key) {
-        None | Some(CanonicalValue::Null) => Ok(()),
-        Some(value) => check_node(id, value, &format!("{path}.{key}")),
-    }
-}
-
-fn check_node_list(id: &str, value: &CanonicalValue, path: &str) -> Result<(), PluginError> {
-    let CanonicalValue::List(items) = value else {
-        return Err(render_error(
-            id,
-            path,
-            format!("expected a list of nodes, got {}", canonical_kind(value)),
-        ));
-    };
-    for (index, item) in items.iter().enumerate() {
-        check_node(id, item, &format!("{path}[{index}]"))?;
-    }
-    Ok(())
-}
-
-fn require_node_list(
-    id: &str,
-    path: &str,
-    map: &BTreeMap<String, CanonicalValue>,
-    key: &str,
-) -> Result<(), PluginError> {
-    check_node_list(
-        id,
-        require_value(id, path, map, key)?,
-        &format!("{path}.{key}"),
-    )
-}
-
-fn check_expr(id: &str, value: &CanonicalValue, path: &str) -> Result<(), PluginError> {
-    match value {
-        CanonicalValue::Map(map) if map.contains_key("$node") => check_node(id, value, path),
-        CanonicalValue::Map(map) => {
-            for (key, item) in map {
-                check_expr(id, item, &format!("{path}.{key}"))?;
-            }
-            Ok(())
-        }
-        CanonicalValue::List(items) => {
-            for (index, item) in items.iter().enumerate() {
-                check_expr(id, item, &format!("{path}[{index}]"))?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn check_expr_list(id: &str, value: &CanonicalValue, path: &str) -> Result<(), PluginError> {
-    let CanonicalValue::List(items) = value else {
-        return Err(render_error(
-            id,
-            path,
-            format!("expected a list, got {}", canonical_kind(value)),
-        ));
-    };
-    for (index, item) in items.iter().enumerate() {
-        check_expr(id, item, &format!("{path}[{index}]"))?;
-    }
-    Ok(())
-}
-
-fn check_node(id: &str, value: &CanonicalValue, path: &str) -> Result<(), PluginError> {
-    let CanonicalValue::Map(map) = value else {
-        return Err(render_error(
-            id,
-            path,
-            format!("expected a ui.* node map, got {}", canonical_kind(value)),
-        ));
-    };
-    let node = match map.get("$node") {
-        Some(CanonicalValue::String(name)) => name.as_str(),
-        Some(other) => {
-            return Err(render_error(
-                id,
-                path,
-                format!("\"$node\" must be a string, got {}", canonical_kind(other)),
-            ));
-        }
-        None => return Err(render_error(id, path, "missing \"$node\"")),
-    };
-    match node {
-        "get" => {
-            check_fields(id, path, map, &["$node", "path"])?;
-            require_string(id, path, map, "path")?;
-        }
-        "arg" | "param" => {
-            check_fields(id, path, map, &["$node", "name"])?;
-            require_string(id, path, map, "name")?;
-        }
-        "density" => check_fields(id, path, map, &["$node"])?,
-        "coalesce" | "and" | "or" => {
-            check_fields(id, path, map, &["$node", "items"])?;
-            let value = require_value(id, path, map, "items")?;
-            let CanonicalValue::List(items) = value else {
-                return Err(render_error(
-                    id,
-                    &format!("{path}.items"),
-                    format!("expected a list, got {}", canonical_kind(value)),
-                ));
-            };
-            if items.is_empty() {
-                return Err(render_error(
-                    id,
-                    &format!("{path}.items"),
-                    "must not be empty",
-                ));
-            }
-            check_expr_list(id, value, &format!("{path}.items"))?;
-        }
-        "fmt" => {
-            check_fields(id, path, map, &["$node", "tpl", "args"])?;
-            require_string(id, path, map, "tpl")?;
-            check_expr_list(
-                id,
-                require_value(id, path, map, "args")?,
-                &format!("{path}.args"),
-            )?;
-        }
-        "eq" | "ne" | "gt" | "gte" | "lt" | "lte" => {
-            check_fields(id, path, map, &["$node", "left", "right"])?;
-            check_expr(
-                id,
-                require_value(id, path, map, "left")?,
-                &format!("{path}.left"),
-            )?;
-            check_expr(
-                id,
-                require_value(id, path, map, "right")?,
-                &format!("{path}.right"),
-            )?;
-        }
-        "not" => {
-            check_fields(id, path, map, &["$node", "expr"])?;
-            check_expr(
-                id,
-                require_value(id, path, map, "expr")?,
-                &format!("{path}.expr"),
-            )?;
-        }
-        "when" => {
-            check_fields(id, path, map, &["$node", "cond", "then", "else"])?;
-            check_expr(
-                id,
-                require_value(id, path, map, "cond")?,
-                &format!("{path}.cond"),
-            )?;
-            require_node(id, path, map, "then")?;
-            opt_node(id, path, map, "else")?;
-        }
-        "switch" => {
-            check_fields(id, path, map, &["$node", "expr", "cases", "default"])?;
-            check_expr(
-                id,
-                require_value(id, path, map, "expr")?,
-                &format!("{path}.expr"),
-            )?;
-            let cases = require_value(id, path, map, "cases")?;
-            let CanonicalValue::Map(cases) = cases else {
-                return Err(render_error(
-                    id,
-                    &format!("{path}.cases"),
-                    format!("expected a map, got {}", canonical_kind(cases)),
-                ));
-            };
-            for (key, item) in cases {
-                check_node(id, item, &format!("{path}.cases.{key}"))?;
-            }
-            opt_node(id, path, map, "default")?;
-        }
-        "each" => {
-            check_fields(id, path, map, &["$node", "list", "var", "item"])?;
-            check_expr(
-                id,
-                require_value(id, path, map, "list")?,
-                &format!("{path}.list"),
-            )?;
-            require_string(id, path, map, "var")?;
-            require_node(id, path, map, "item")?;
-        }
-        "col" => {
-            check_fields(id, path, map, &["$node", "gap", "align", "children"])?;
-            opt_token(id, path, map, "gap", GAP_TOKENS)?;
-            opt_token(id, path, map, "align", ALIGN_TOKENS)?;
-            require_node_list(id, path, map, "children")?;
-        }
-        "row" => {
-            check_fields(
-                id,
-                path,
-                map,
-                &["$node", "gap", "align", "wrap", "children"],
-            )?;
-            opt_token(id, path, map, "gap", GAP_TOKENS)?;
-            opt_token(id, path, map, "align", ALIGN_TOKENS)?;
-            match map.get("wrap") {
-                None | Some(CanonicalValue::Null) => {}
-                Some(CanonicalValue::Bool(_)) => {}
-                Some(other) => {
-                    return Err(render_error(
-                        id,
-                        path,
-                        format!("`wrap` must be a bool, got {}", canonical_kind(other)),
-                    ));
-                }
-            }
-            require_node_list(id, path, map, "children")?;
-        }
-        "section" => {
-            check_fields(id, path, map, &["$node", "title", "collapsible", "child"])?;
-            require_string(id, path, map, "title")?;
-            require_bool(id, path, map, "collapsible")?;
-            require_node(id, path, map, "child")?;
-        }
-        "text" => {
-            check_fields(id, path, map, &["$node", "value", "role", "max_lines"])?;
-            require_node(id, path, map, "value")?;
-            require_token(id, path, map, "role", ROLE_TOKENS)?;
-            opt_int_field(id, path, map, "max_lines")?;
-        }
-        "markdown" => {
-            check_fields(id, path, map, &["$node", "value"])?;
-            require_node(id, path, map, "value")?;
-        }
-        "badge" => {
-            check_fields(id, path, map, &["$node", "value", "tone"])?;
-            require_node(id, path, map, "value")?;
-            require_token(id, path, map, "tone", TONE_TOKENS)?;
-        }
-        "tag_list" => {
-            check_fields(id, path, map, &["$node", "value"])?;
-            require_node(id, path, map, "value")?;
-        }
-        "metric" => {
-            check_fields(id, path, map, &["$node", "label", "value", "unit"])?;
-            require_string(id, path, map, "label")?;
-            require_node(id, path, map, "value")?;
-            opt_string_field(id, path, map, "unit")?;
-        }
-        "progress" => {
-            check_fields(id, path, map, &["$node", "value", "max"])?;
-            require_node(id, path, map, "value")?;
-            require_node(id, path, map, "max")?;
-        }
-        "bar_chart" => {
-            check_fields(id, path, map, &["$node", "items", "label", "value"])?;
-            require_node(id, path, map, "items")?;
-            require_string(id, path, map, "label")?;
-            require_string(id, path, map, "value")?;
-        }
-        "sparkline" => {
-            check_fields(id, path, map, &["$node", "points"])?;
-            require_node(id, path, map, "points")?;
-        }
-        "media" => {
-            check_fields(id, path, map, &["$node", "blob"])?;
-            require_node(id, path, map, "blob")?;
-        }
-        "button" => {
-            check_fields(
-                id,
-                path,
-                map,
-                &["$node", "label", "icon", "kind", "on_tap"],
-            )?;
-            require_string(id, path, map, "label")?;
-            opt_string_field(id, path, map, "icon")?;
-            opt_token(id, path, map, "kind", KIND_TOKENS)?;
-            require_node(id, path, map, "on_tap")?;
-        }
-        "toggle" => {
-            check_fields(id, path, map, &["$node", "value", "label", "on_change"])?;
-            require_node(id, path, map, "value")?;
-            opt_string_field(id, path, map, "label")?;
-            require_node(id, path, map, "on_change")?;
-        }
-        "stars" => {
-            check_fields(id, path, map, &["$node", "value", "max", "on_change"])?;
-            require_node(id, path, map, "value")?;
-            match require_value(id, path, map, "max")? {
-                CanonicalValue::Int(value) if *value >= 1 => {}
-                other => {
-                    return Err(render_error(
-                        id,
-                        path,
-                        format!("`max` must be a positive int, got {}", canonical_kind(other)),
-                    ));
-                }
-            }
-            require_node(id, path, map, "on_change")?;
-        }
-        "select" => {
-            check_fields(id, path, map, &["$node", "value", "options", "on_change"])?;
-            require_node(id, path, map, "value")?;
-            check_expr_list(
-                id,
-                require_value(id, path, map, "options")?,
-                &format!("{path}.options"),
-            )?;
-            require_node(id, path, map, "on_change")?;
-        }
-        "call" => {
-            check_fields(id, path, map, &["$node", "trait", "method", "args"])?;
-            require_string(id, path, map, "trait")?;
-            require_string(id, path, map, "method")?;
-            let args = require_value(id, path, map, "args")?;
-            let CanonicalValue::Map(args) = args else {
-                return Err(render_error(
-                    id,
-                    &format!("{path}.args"),
-                    format!("expected a map, got {}", canonical_kind(args)),
-                ));
-            };
-            for (key, item) in args {
-                check_expr(id, item, &format!("{path}.args.{key}"))?;
-            }
-        }
-        "construct" => {
-            check_fields(id, path, map, &["$node", "schema", "args"])?;
-            require_string(id, path, map, "schema")?;
-            let args = require_value(id, path, map, "args")?;
-            let CanonicalValue::Map(args) = args else {
-                return Err(render_error(
-                    id,
-                    &format!("{path}.args"),
-                    format!("expected a map, got {}", canonical_kind(args)),
-                ));
-            };
-            for (key, item) in args {
-                check_expr(id, item, &format!("{path}.args.{key}"))?;
-            }
-        }
-        "open" => {
-            check_fields(id, path, map, &["$node", "ref", "density"])?;
-            require_node(id, path, map, "ref")?;
-            opt_token(id, path, map, "density", DENSITY_TOKENS)?;
-        }
-        "embed" => {
-            check_fields(id, path, map, &["$node", "ref", "density"])?;
-            require_node(id, path, map, "ref")?;
-            opt_token(id, path, map, "density", DENSITY_TOKENS)?;
-        }
-        "container" => {
-            check_fields(
-                id,
-                path,
-                map,
-                &[
-                    "$node",
-                    "projection",
-                    "key_prefix",
-                    "lens",
-                    "item_density",
-                ],
-            )?;
-            require_string(id, path, map, "projection")?;
-            opt_node(id, path, map, "key_prefix")?;
-            opt_string_field(id, path, map, "lens")?;
-            opt_token(id, path, map, "item_density", DENSITY_TOKENS)?;
-        }
-        other => {
-            return Err(render_error(id, path, format!("unknown ui node `{other}`")));
-        }
-    }
-    Ok(())
 }
 
 fn register(lua: &Lua, sink: &Sink, id: FnId, value: Value) -> Result<(), PluginError> {
