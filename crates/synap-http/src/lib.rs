@@ -161,7 +161,7 @@ impl "test.coffee/Brew@1" {
   extract = function(r) return { ratio = r.ratio } end,
 }
 view "test.coffee/brew_card@1" {
-  match = { schema = "test.coffee/brew@1" },
+  match = { schema = "test.coffee/brew@1", traits = { "test.coffee/Brew@1" } },
   slot = "body",
   density = { "card", "page" },
   label = "萃取参数",
@@ -180,7 +180,7 @@ impl "test.draftui/Note@1" {
   extract = function(r) return { text = r.text } end,
 }
 view "test.draftui/card@1" {
-  match = { schema = "test.draftui/note@1" },
+  match = { schema = "test.draftui/note@1", traits = { "test.draftui/Note@1" } },
   slot = "body",
   density = { "card" },
   render = ui.text(ui.get("Note.text"), { role = "body" }),
