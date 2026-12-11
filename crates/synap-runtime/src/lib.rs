@@ -27,7 +27,7 @@ pub use error::PluginError;
 pub use fnid::FnId;
 pub use manifest::{
     ComponentDef, ComponentRef, Declarations, ImplDef, MethodDef, ProjectionDef, SchemaDef,
-    TraitDef,
+    TraitDef, ViewDef, ViewDensity, ViewMatch, ViewSlot,
 };
 pub use plugin::{Interpreter, Limits, Plugin, HOST_API};
 pub use pool::{Pool, PoolError};

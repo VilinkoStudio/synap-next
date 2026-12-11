@@ -13,7 +13,7 @@ use mlua::{
 use synap_core::{Block, CanonicalValue};
 
 use crate::error::PluginError;
-use crate::manifest::{self, Declarations, Parsed};
+use crate::manifest::{self, Declarations, Parsed, ViewDef};
 use crate::revision::{self, DefinitionRecord};
 use crate::task::Budget;
 
@@ -286,6 +286,7 @@ impl std::fmt::Debug for Plugin {
             .field("schemas", &self.declarations.schemas.len())
             .field("impls", &self.declarations.impls.len())
             .field("projections", &self.declarations.projections.len())
+            .field("views", &self.declarations.views.len())
             .finish_non_exhaustive()
     }
 }
@@ -348,6 +349,11 @@ impl Plugin {
         &self.declarations
     }
 
+    /// 声明式视图。
+    pub fn views(&self) -> &[ViewDef] {
+        &self.declarations.views
+    }
+
     /// 这个文件拆开后的定义，每条有自己的修订。
     pub(crate) fn records(&self) -> &[DefinitionRecord] {
         &self.records
@@ -378,6 +384,12 @@ impl Plugin {
                     .projections
                     .iter()
                     .map(|item| item.name.clone()),
+            )
+            .chain(
+                self.declarations
+                    .views
+                    .iter()
+                    .map(|item| item.id.name.to_string()),
             );
         for name in names {
             let namespace = name.split('/').next().unwrap_or_default();
@@ -425,6 +437,12 @@ impl Plugin {
         for item in &self.declarations.projections {
             if !projections.insert(item.name.clone()) {
                 return Err(duplicate(&self.id, "projection", item.name.clone()));
+            }
+        }
+        let mut views = std::collections::BTreeSet::new();
+        for item in &self.declarations.views {
+            if !views.insert(item.id.clone()) {
+                return Err(duplicate(&self.id, "view", item.id.to_string()));
             }
         }
         Ok(())
