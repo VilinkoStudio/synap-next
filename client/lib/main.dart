@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'backend/ai_controller.dart';
+import 'store/ui_settings.dart';
 import 'backend/backend_factory.dart';
 import 'backend/live_session.dart';
 import 'design/platform_style.dart';
@@ -38,10 +39,14 @@ Future<void> main() async {
     defaultValue: 'http://127.0.0.1:8790',
   );
 
+  final settings = await UiSettings.open();
   runApp(
     SynapClientApp(
-      nodeUrl: nodeUrl,
-      initialStyle: parsePreviewStyle(preview),
+      settings: settings,
+      nodeUrl: settings.connection?.url ?? nodeUrl,
+      initialStyle:
+          settings.choice('style', PlatformStyle.values) ??
+          parsePreviewStyle(preview),
       bundledInitError: bundledInitError,
     ),
   );
@@ -53,9 +58,11 @@ class SynapClientApp extends StatefulWidget {
     required this.nodeUrl,
     this.initialStyle = PlatformStyle.auto,
     this.initialBackendMode,
+    this.settings,
     this.bundledInitError,
   });
 
+  final UiSettings? settings;
   final String nodeUrl;
   final PlatformStyle initialStyle;
   final BackendMode? initialBackendMode;
@@ -74,30 +81,56 @@ class _SynapClientAppState extends State<SynapClientApp> {
   @override
   void initState() {
     super.initState();
-    _styleController = StyleController(initialStyle: widget.initialStyle);
+    final settings = widget.settings;
+    _styleController = StyleController(
+      initialStyle: widget.initialStyle,
+      initialAppearance:
+          settings?.choice('appearance', ThemeAppearance.values) ??
+          ThemeAppearance.system,
+    );
+    _styleController.addListener(_saveAppearance);
     _workspaceState = WorkspaceState(
+      settings: settings,
       bundledBackendAvailable: kBundledBackend,
       bundledInitError: widget.bundledInitError,
       initialNodeUrl: widget.nodeUrl,
     );
-    final resolvedMode = widget.initialBackendMode ??
-        (kBundledBackend
-            ? (widget.bundledInitError == null
-                ? BackendMode.localFfi
-                : BackendMode.remoteHttp)
-            : BackendMode.remoteHttp);
+    final preferredMode =
+        widget.initialBackendMode ??
+        BackendMode.values.asNameMap()[settings?.connection?.mode];
+    final localAvailable = kBundledBackend && widget.bundledInitError == null;
+    final defaultMode = localAvailable
+        ? BackendMode.localFfi
+        : BackendMode.remoteHttp;
+    final resolvedMode =
+        preferredMode == BackendMode.localFfi && !localAvailable
+        ? BackendMode.remoteHttp
+        : preferredMode ?? defaultMode;
     _liveSession = LiveSessionController(
       initialNodeUrl: widget.nodeUrl,
+      settings: settings,
+      initialLocalVaultDir: settings?.connection?.vault,
       initialMode: resolvedMode,
       autoConnect: resolvedMode != BackendMode.demo,
     );
-    _aiController = AiController(
-      autoStart: resolvedMode == BackendMode.localFfi,
-    );
+    _aiController = AiController(settings);
+    _liveSession.addListener(_bindAi);
+    _bindAi();
+  }
+
+  void _bindAi() => _aiController.bind(_liveSession);
+  Future<void> _saveAppearance() async {
+    final prefs = widget.settings;
+    if (prefs == null) return;
+    await Future.wait([
+      prefs.setText('style', _styleController.style.name),
+      prefs.setText('appearance', _styleController.appearance.name),
+    ]);
   }
 
   @override
   void dispose() {
+    _liveSession.removeListener(_bindAi);
     _aiController.dispose();
     _liveSession.dispose();
     _styleController.dispose();

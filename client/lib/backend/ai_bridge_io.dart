@@ -1,12 +1,14 @@
 import '../bridge_generated/api.dart' as bridge;
 
 Future<String> aiConfigure({
+  required String dataDir,
   required bool enabled,
   required String baseUrl,
   required String apiKey,
   required String model,
 }) =>
     bridge.bridgeAiConfigure(
+      dataDir: dataDir,
       enabled: enabled,
       baseUrl: baseUrl,
       apiKey: apiKey,

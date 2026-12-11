@@ -15,6 +15,7 @@ dependencies:
     sdk: flutter
   fluent_ui: ^4.16.1
   http: ^1.2.0
+  shared_preferences: ^2.5.5
   web_socket_channel: ^3.0.0
   adwaitter: ^1.0.0-alpha.20
 

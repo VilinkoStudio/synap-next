@@ -71,6 +71,8 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
   late TextEditingController _aiModelCtrl;
   String? _aiMessage;
   bool _fetchingModels = false;
+  bool _savingAi = false;
+  bool _loadedAi = false;
 
   @override
   void initState() {
@@ -96,12 +98,18 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
   }
 
   Future<void> _applyConnection() async {
-    await widget.liveSession.switchMode(
-      _selectedMode,
-      nodeUrl: _urlCtrl.text.trim(),
-      localVaultDir: _vaultCtrl.text.trim(),
-    );
-    if (mounted) Navigator.of(context).pop();
+    try {
+      await widget.liveSession.switchMode(
+        _selectedMode,
+        nodeUrl: _urlCtrl.text.trim(),
+        localVaultDir: _vaultCtrl.text.trim(),
+      );
+      if (mounted) Navigator.of(context).pop();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$error')));
+      }
+    }
   }
 
   @override
@@ -436,9 +444,20 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
     );
   }
 
-  /// 分页 3：AI 终端（013 进程内 Worker 配置，密钥仅驻留本机内存）
+  /// 分页 3：模型服务随库同步，本机 Worker 按库启用。
   Widget _buildAiPane(SynapTokens t) {
     final ai = widget.aiController;
+    if (!ai.ready) {
+      _loadedAi = false;
+      return Text(ai.lastError ?? (widget.liveSession.isLive ? '正在加载当前库的模型配置…' : '请先连接要配置的库。'));
+    }
+    if (!_loadedAi) {
+      _loadedAi = true;
+      _aiEnabled = ai.enabled;
+      _aiBaseUrlCtrl.text = ai.baseUrl;
+      _aiModelCtrl.text = ai.model;
+      _aiKeyCtrl.clear();
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -451,7 +470,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('启用场景终端 AI Worker',
+                    Text('在本机为此库启用 AI Worker',
                         style: t.textStyle(SynapTextRole.subtitle)),
                     const SizedBox(height: 2),
                     Text(
@@ -464,7 +483,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
               const SizedBox(width: 12),
               SynapSwitch(
                 value: _aiEnabled,
-                onChanged: (v) => setState(() => _aiEnabled = v),
+                onChanged: ai.supported ? (v) => setState(() => _aiEnabled = v) : null,
               ),
             ],
           ),
@@ -499,7 +518,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
           ],
         ),
         const SizedBox(height: 14),
-        Text('API Key（仅留在本机运行期，不写入数据库）',
+        Text('API Key（随当前库同步和导出）',
             style: t.sectionLabelStyle),
         const SizedBox(height: 6),
         TextField(
@@ -537,7 +556,8 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
           label: '保存并生效',
           icon: Icons.check_rounded,
           kind: SynapButtonKind.primary,
-          onPressed: () async {
+          onPressed: _savingAi ? null : () async {
+            setState(() => _savingAi = true);
             try {
               await ai.configure(
                 enabled: _aiEnabled,
@@ -546,12 +566,13 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                 model: _aiModelCtrl.text.trim(),
               );
               if (mounted) {
-                setState(() => _aiMessage = _aiEnabled
-                    ? 'AI Worker 已就绪，可在底部终端输入并观察实时工作轨迹。'
-                    : '已暂停 AI Worker。');
+                _aiKeyCtrl.clear();
+                setState(() => _aiMessage = '模型配置已保存到当前库。');
               }
             } catch (e) {
               if (mounted) setState(() => _aiMessage = '配置失败：$e');
+            } finally {
+              if (mounted) setState(() => _savingAi = false);
             }
           },
         ),

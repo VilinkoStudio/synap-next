@@ -6,7 +6,7 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `json_error_frame`, `json_error`, `lib_error`, `library_server_name`, `non_empty`, `opened`, `parse_json`, `required_id`, `snapshot_frame`
+// These functions are ignored because they are not marked as `pub`: `ai`, `json_error_frame`, `json_error`, `lib_error`, `library_server_name`, `non_empty`, `opened`, `parse_json`, `required_id`, `snapshot_frame`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Bridge`
 
 Future<String> bridgePing() => RustLib.instance.api.crateApiBridgePing();
@@ -76,8 +76,8 @@ Future<String> bridgeCallEntity({
   draft: draft,
 );
 
-/// `GET /v1/catalog|describe|schemas|traits|projections` 的镜像.
-/// `kind`: `catalog` | `describe` | `schema` | `trait` | `projection`.
+/// `GET /v1/catalog|describe|schemas|traits|projections|views` 的镜像.
+/// `kind`: `catalog` | `describe` | `schema` | `trait` | `projection` | `view`.
 Future<String> bridgeMetadata({
   required String kind,
   String? id,
@@ -139,11 +139,13 @@ Future<void> bridgeWatchCancel({required BigInt subId}) =>
 
 /// 配置并启停进程内 AI 队列 Worker（013）。
 Future<String> bridgeAiConfigure({
+  required String dataDir,
   required bool enabled,
   required String baseUrl,
   required String apiKey,
   required String model,
 }) => RustLib.instance.api.crateApiBridgeAiConfigure(
+  dataDir: dataDir,
   enabled: enabled,
   baseUrl: baseUrl,
   apiKey: apiKey,

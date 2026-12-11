@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../store/range_store.dart';
+import '../store/ui_settings.dart';
 import 'backend_factory.dart';
 import 'http_backend.dart';
 import 'synap_backend.dart';
@@ -18,10 +19,12 @@ class LiveSessionController extends ChangeNotifier {
     String? initialLocalVaultDir,
     BackendMode? initialMode,
     this.autoConnect = true,
+    this.settings,
   })  : _nodeUrl = initialNodeUrl,
         _localVaultDir = initialLocalVaultDir ?? defaultBundledVaultDir,
         _mode = initialMode ??
             (kBundledBackend ? BackendMode.localFfi : BackendMode.remoteHttp) {
+    _projectionLens.addListener(notifyListeners);
     if (autoConnect && _mode != BackendMode.demo) {
       connect();
     }
@@ -29,6 +32,7 @@ class LiveSessionController extends ChangeNotifier {
 
   final String initialNodeUrl;
   final bool autoConnect;
+  final UiSettings? settings;
 
   BackendMode _mode;
   String _nodeUrl;
@@ -47,7 +51,7 @@ class LiveSessionController extends ChangeNotifier {
   String? _activeView;
 
   /// 投影列表视角：`row`（紧凑行）| `card`（卡片瀑布流）
-  String _projectionLens = 'row';
+  final _projectionLens = SavedViewChoice();
 
   /// 实体详情面包屑栈（点击任意 `$ref` 推进到 `Density.page`）。
   final List<String> _entityStack = [];
@@ -57,6 +61,8 @@ class LiveSessionController extends ChangeNotifier {
   BackendMode get mode => _mode;
   bool get isLive => _mode != BackendMode.demo;
   String get nodeUrl => _nodeUrl;
+  String get _viewPreferenceKey => _mode == BackendMode.localFfi
+      ? 'activeView.local.$_localVaultDir' : 'activeView.remote.$_nodeUrl';
   String get localVaultDir => _localVaultDir;
   SynapBackend? get backend => _backend;
   RangeStore? get store => _store;
@@ -66,7 +72,7 @@ class LiveSessionController extends ChangeNotifier {
   Map<String, dynamic>? get catalog => _catalog;
   List<String> get projections => _projections;
   String? get activeView => _activeView;
-  String get projectionLens => _projectionLens;
+  String get projectionLens => _projectionLens.value ?? 'row';
   List<String> get entityStack => List.unmodifiable(_entityStack);
   String? get currentEntityId =>
       _entityStack.isEmpty ? null : _entityStack.last;
@@ -118,14 +124,16 @@ class LiveSessionController extends ChangeNotifier {
     if (next == BackendMode.localFfi && !kBundledBackend) {
       next = BackendMode.remoteHttp;
     }
+    final url = nodeUrl?.trim() ?? '';
+    final dir = localVaultDir?.trim() ?? '';
+    final nextUrl = url.isEmpty ? _nodeUrl : url;
+    final nextDir = dir.isEmpty ? _localVaultDir : dir;
+    await settings?.saveConnection(next.name, nextUrl, nextDir);
     _mode = next;
-    if (nodeUrl != null && nodeUrl.trim().isNotEmpty) {
-      _nodeUrl = nodeUrl.trim();
-    }
-    if (localVaultDir != null && localVaultDir.trim().isNotEmpty) {
-      _localVaultDir = localVaultDir.trim();
-    }
+    _nodeUrl = nextUrl;
+    _localVaultDir = nextDir;
     if (_mode == BackendMode.demo) {
+      _connectGen++;
       await _teardownBackend();
       _connecting = false;
       _error = null;
@@ -143,6 +151,7 @@ class LiveSessionController extends ChangeNotifier {
     notifyListeners();
 
     await _teardownBackend();
+    if (gen != _connectGen) return;
 
     final backend = (_mode == BackendMode.remoteHttp || !kBundledBackend)
         ? HttpBackend(baseUrl: _nodeUrl)
@@ -169,6 +178,7 @@ class LiveSessionController extends ChangeNotifier {
       _error = null;
 
       // 自动落在默认时间流或首个真实投影上（不再停留于开发者“首页概览”）
+      _activeView = settings?.text(_viewPreferenceKey);
       if (_activeView == null || !projs.contains(_activeView)) {
         _activeView = projs.contains('sys/timeline')
             ? 'sys/timeline'
@@ -194,6 +204,7 @@ class LiveSessionController extends ChangeNotifier {
 
   void selectView(String viewId) {
     _activeView = viewId;
+    settings?.setText(_viewPreferenceKey, viewId);
     _entityStack.clear();
     if (_backend != null) {
       _openProjectionStore(viewId);
@@ -202,9 +213,7 @@ class LiveSessionController extends ChangeNotifier {
   }
 
   void setProjectionLens(String lens) {
-    if (_projectionLens == lens) return;
-    _projectionLens = lens;
-    notifyListeners();
+    _projectionLens.select(lens);
   }
 
   void openEntity(String entityId) {
@@ -228,6 +237,7 @@ class LiveSessionController extends ChangeNotifier {
   void _openProjectionStore(String projection) {
     final backend = _backend;
     if (backend == null) return;
+    _projectionLens.bind(_projections.contains('synap.settings/view_preferences') ? backend : null, 'layout/$projection');
     if (_store != null && _store!.projection == projection) {
       return;
     }
@@ -249,6 +259,7 @@ class LiveSessionController extends ChangeNotifier {
   }
 
   Future<void> _teardownBackend() async {
+    _projectionLens.bind(null, '');
     _disposeStore();
     final prev = _backend;
     _backend = null;
@@ -262,6 +273,7 @@ class LiveSessionController extends ChangeNotifier {
   @override
   void dispose() {
     _connectGen++;
+    _projectionLens.dispose();
     _disposeStore();
     _backend?.close();
     super.dispose();

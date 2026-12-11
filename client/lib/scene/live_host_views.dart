@@ -8,6 +8,7 @@ import '../design/synap_kit.dart';
 import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
 import '../store/range_store.dart';
+import '../store/ui_settings.dart';
 import '../views/generic_trait_view.dart'
     show fieldLabel, formatTime, isHlc, isTypedRef, prettify, refIdOf, shortId;
 import 'declarative_view.dart';
@@ -269,19 +270,27 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
   final ScrollController _scroll = ScrollController();
   ViewMatcher? _matcher;
   Map<String, dynamic>? _catalogRef;
-  String? _pinnedViewId;
+  final _choice = SavedViewChoice();
+  String? get _pinnedViewId => _choice.value;
+  void _choiceChanged() => setState(() {});
 
   @override
   void initState() {
     super.initState();
+    _bindChoice();
+    _choice.addListener(_choiceChanged);
     _scroll.addListener(_onScroll);
   }
+
+  void _bindChoice() => _choice.bind(
+    widget.session.projections.contains('synap.settings/view_preferences') ? widget.session.backend : null,
+    'projection/${widget.projection}');
 
   @override
   void didUpdateWidget(_LiveProjectionView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _bindChoice();
     if (oldWidget.projection != widget.projection) {
-      _pinnedViewId = null;
       _matcher = null;
       _catalogRef = null;
     }
@@ -289,6 +298,7 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
 
   @override
   void dispose() {
+    _choice.dispose();
     _scroll.removeListener(_onScroll);
     _scroll.dispose();
     super.dispose();
@@ -373,8 +383,7 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
                             _LensMenu(
                               matches: lensMatches,
                               pinnedViewId: _pinnedViewId,
-                              onPick: (id) =>
-                                  setState(() => _pinnedViewId = id),
+                              onPick: _choice.select,
                             ),
                           ],
                         ],
@@ -846,17 +855,34 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   bool _showHostPanel = false;
 
   late ViewMatcher _matcher = ViewMatcher.fromCatalog(widget.catalog);
-  String? _pinnedViewId;
+  final _choice = SavedViewChoice();
+  String? get _pinnedViewId => _choice.value;
+  void _choiceChanged() => setState(() {});
 
   @override
   void initState() {
     super.initState();
+    _bindChoice();
+    _choice.addListener(_choiceChanged);
     _load();
+  }
+
+  void _bindChoice() {
+    final projections = widget.catalog?['projections'] as List? ?? [];
+    final supported = projections.any((p) => p is Map && p['name'] == 'synap.settings/view_preferences');
+    _choice.bind(supported ? widget.backend : null, 'entity/${widget.entityId}');
+  }
+
+  @override
+  void dispose() {
+    _choice.dispose();
+    super.dispose();
   }
 
   @override
   void didUpdateWidget(LiveEntityPageView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _bindChoice();
     if (oldWidget.catalog != widget.catalog) {
       _matcher = ViewMatcher.fromCatalog(widget.catalog);
     }
@@ -1238,7 +1264,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
             child: _LensMenu(
               matches: lensMatches,
               pinnedViewId: _pinnedViewId,
-              onPick: (id) => setState(() => _pinnedViewId = id),
+              onPick: _choice.select,
             ),
           ),
         if (lensMatches.isNotEmpty) const SizedBox(height: 8),

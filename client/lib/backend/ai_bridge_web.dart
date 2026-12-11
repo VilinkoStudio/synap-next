@@ -1,4 +1,5 @@
 Future<String> aiConfigure({
+  required String dataDir,
   required bool enabled,
   required String baseUrl,
   required String apiKey,

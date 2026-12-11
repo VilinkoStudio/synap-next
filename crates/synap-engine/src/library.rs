@@ -115,7 +115,10 @@ pub fn open_session(data_dir: &Path, server_name: &str) -> Result<Session, Sessi
 }
 
 pub fn plugin_sources(data_dir: &Path) -> Result<Vec<Vec<u8>>, VaultError> {
-    let mut sources = vec![STDLIB.as_bytes().to_vec()];
+    let mut sources = vec![
+        STDLIB.as_bytes().to_vec(),
+        include_bytes!("ui_settings.lua").to_vec(),
+    ];
     let dir = data_dir.join("plugins");
     if !dir.exists() {
         return Ok(sources);
@@ -1018,6 +1021,123 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         TempDir(path)
+    }
+
+    #[test]
+    fn model_service_survives_reopen_and_binds_key_to_endpoint() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let library = open_session(&dir.0, "test").unwrap().library;
+        let id = library
+            .create_entity(
+                "synap.settings/model_service@1",
+                json!({"base_url":"https://a.example","model":"first","api_key":"test-value"}),
+            )
+            .unwrap();
+        library
+            .call_entity(
+                &id,
+                "synap.settings/ModelService@1",
+                "configure",
+                json!({"base_url":"https://a.example","model":"second"}),
+            )
+            .unwrap();
+        assert!(library
+            .call_entity(
+                &id,
+                "synap.settings/ModelService@1",
+                "configure",
+                json!({"base_url":"https://b.example","model":"second"})
+            )
+            .is_err());
+        drop(library);
+        let library = open_session(&dir.0, "test").unwrap().library;
+        let result = library
+            .read_group(
+                &json!({"service":{"projection":"synap.settings/model_services",
+            "window":{"kind":"page","limit":1}}}),
+            )
+            .unwrap();
+        assert_eq!(
+            result["results"]["service"]["rows"][0]["value"]["id"]["$ref"],
+            id
+        );
+        let entity = library.get_entity(&id).unwrap();
+        assert_eq!(entity["fields"]["model"], "second");
+        assert_eq!(entity["fields"]["api_key"], "test-value");
+    }
+
+    #[test]
+    fn model_service_and_lens_are_readable_after_frame_sync() {
+        use serde_json::json;
+        let left = temp_dir();
+        let right = temp_dir();
+        let sender = synap_store::Volume::create(
+            &left.0.join(vault::VOLUME_FILE),
+            synap_store::MasterCustody::Embedded,
+        )
+        .unwrap();
+        let mut receiver = synap_store::Volume::create(
+            &right.0.join(vault::VOLUME_FILE),
+            synap_store::MasterCustody::Embedded,
+        )
+        .unwrap();
+        let wrapped = sender
+            .volume
+            .export_content_key(&receiver.volume.device_id())
+            .unwrap();
+        receiver
+            .volume
+            .install_content_key(&receiver.master, &sender.volume.device_id(), &wrapped)
+            .unwrap();
+        drop(sender);
+        drop(receiver);
+        for dir in [&left, &right] {
+            crate::config::VaultConfig::init(
+                &dir.0,
+                &crate::config::VaultConfig::new("test".into(), 0),
+            )
+            .unwrap();
+        }
+        let sender = open_session(&left.0, "test").unwrap().library;
+        let receiver = open_session(&right.0, "test").unwrap().library;
+        let id = sender
+            .create_entity(
+                "synap.settings/model_service@1",
+                json!({"base_url":"https://example.test", "model":"m", "api_key":"test-value"}),
+            )
+            .unwrap();
+        let lens = sender
+            .create_entity(
+                "synap.settings/view_preference@1",
+                json!({"scope":"layout/sys/timeline", "choice":"row"}),
+            )
+            .unwrap();
+        sender
+            .call_entity(
+                &lens,
+                "synap.settings/ViewPreference@1",
+                "select",
+                json!({"choice":"card"}),
+            )
+            .unwrap();
+        receiver
+            .ingest_frames(&sender.sync_frames(&sender.sync_leaves().unwrap()).unwrap())
+            .unwrap();
+        assert_eq!(
+            receiver.get_entity(&id).unwrap()["fields"]["api_key"],
+            "test-value"
+        );
+        let page = receiver
+            .read_group(
+                &json!({"choice":{"projection":"synap.settings/view_preferences",
+            "prefix":["layout/sys/timeline"],"window":{"kind":"page","limit":1}}}),
+            )
+            .unwrap();
+        assert_eq!(
+            page["results"]["choice"]["rows"][0]["value"]["choice"],
+            "card"
+        );
     }
 
     #[test]

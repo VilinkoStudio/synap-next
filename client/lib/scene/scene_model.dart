@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../store/ui_settings.dart';
+
 /// 012 §二.1 四档空间密度：容器与子项之间只传密度，消掉旧的 ViewForm 混杂。
 enum Density { chip, row, card, page }
 
@@ -276,10 +278,21 @@ class WorkspaceState extends ChangeNotifier {
     required this.bundledBackendAvailable,
     this.bundledInitError,
     required this.initialNodeUrl,
+    this.settings,
   }) {
     _seedDemoData();
+    for (final scene in scenes) {
+      final saved = settings?.text('demo.lens.${scene.id}');
+      if (saved != null && scene.lenses.any((lens) => lens.id == saved)) {
+        _sceneLenses[scene.id] = saved;
+      }
+    }
+    final context = settings?.text('demo.context');
+    if (context != null) _activeContextId = _entities.containsKey(context) ? context : null;
+    _inspectorOpen = settings?.text('inspectorOpen') == 'true';
   }
 
+  final UiSettings? settings;
   final bool bundledBackendAvailable;
   final String? bundledInitError;
   final String initialNodeUrl;
@@ -494,6 +507,7 @@ class WorkspaceState extends ChangeNotifier {
 
   void setLens(String sceneId, String lensId) {
     _sceneLenses[sceneId] = lensId;
+    settings?.setText('demo.lens.$sceneId', lensId);
     notifyListeners();
   }
 
@@ -521,11 +535,13 @@ class WorkspaceState extends ChangeNotifier {
 
   void toggleInspector([bool? force]) {
     _inspectorOpen = force ?? !_inspectorOpen;
+    settings?.setText('inspectorOpen', _inspectorOpen.toString());
     notifyListeners();
   }
 
   void toggleActiveContext(String contextId) {
     _activeContextId = _activeContextId == contextId ? null : contextId;
+    settings?.setText('demo.context', _activeContextId ?? '');
     notifyListeners();
   }
 

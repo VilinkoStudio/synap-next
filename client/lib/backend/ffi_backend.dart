@@ -22,8 +22,10 @@ class FfiBackend extends SynapBackend {
   static int _nextSubId = 1;
   Future<void>? _openFuture;
   bool _opened = false;
+  bool _closed = false;
 
   Future<void> _ensureOpen() {
+    if (_closed) return Future.error(StateError('本地库连接已关闭'));
     if (_opened) return Future<void>.value();
     return _openFuture ??= _openNow();
   }
@@ -158,10 +160,11 @@ class FfiBackend extends SynapBackend {
 
   @override
   Future<void> close() async {
-    _opened = false;
-    _openFuture = null;
+    if (_closed) return;
+    _closed = true;
     try {
-      await bridge.bridgeCloseVault();
+      await _openFuture;
+      if (_opened) await bridge.bridgeCloseVault();
     } catch (_) {}
   }
 }

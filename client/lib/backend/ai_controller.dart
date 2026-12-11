@@ -5,7 +5,9 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import 'ai_bridge.dart';
-import 'backend_factory.dart';
+import 'live_session.dart';
+import 'synap_backend.dart';
+import '../store/ui_settings.dart';
 
 /// 单条 AI 执行步骤轨迹（turn / tool_call / tool_result / text / done / error）。
 @immutable
@@ -18,11 +20,11 @@ class LiveAiStep {
   });
 
   factory LiveAiStep.fromJson(Map<String, dynamic> map) => LiveAiStep(
-        kind: '${map['kind'] ?? 'step'}',
-        title: '${map['title'] ?? ''}',
-        detail: map['detail'] as String?,
-        ok: map['ok'] as bool?,
-      );
+    kind: '${map['kind'] ?? 'step'}',
+    title: '${map['title'] ?? ''}',
+    detail: map['detail'] as String?,
+    ok: map['ok'] as bool?,
+  );
 
   final String kind;
   final String title;
@@ -48,23 +50,21 @@ class LiveAiEntry {
   });
 
   factory LiveAiEntry.fromJson(Map<String, dynamic> map) => LiveAiEntry(
-        id: '${map['id'] ?? ''}',
-        sceneId: '${map['scene_id'] ?? ''}',
-        sceneTitle: map['scene_title'] as String?,
-        text: '${map['text'] ?? ''}',
-        status: '${map['status'] ?? 'pending'}',
-        profile: map['profile'] as String?,
-        draftId: map['draft_id'] as String?,
-        summary: map['summary'] as String?,
-        error: map['error'] as String?,
-        outputs: [
-          for (final o in (map['outputs'] as List? ?? const [])) '$o',
-        ],
-        steps: [
-          for (final s in (map['steps'] as List? ?? const []))
-            if (s is Map) LiveAiStep.fromJson(s.cast<String, dynamic>()),
-        ],
-      );
+    id: '${map['id'] ?? ''}',
+    sceneId: '${map['scene_id'] ?? ''}',
+    sceneTitle: map['scene_title'] as String?,
+    text: '${map['text'] ?? ''}',
+    status: '${map['status'] ?? 'pending'}',
+    profile: map['profile'] as String?,
+    draftId: map['draft_id'] as String?,
+    summary: map['summary'] as String?,
+    error: map['error'] as String?,
+    outputs: [for (final o in (map['outputs'] as List? ?? const [])) '$o'],
+    steps: [
+      for (final s in (map['steps'] as List? ?? const []))
+        if (s is Map) LiveAiStep.fromJson(s.cast<String, dynamic>()),
+    ],
+  );
 
   final String id;
   final String sceneId;
@@ -83,17 +83,99 @@ class LiveAiEntry {
 
 /// 进程内 AI 控制器：连接 `synap-bridge` 的异步队列与实时工具调用流。
 class AiController extends ChangeNotifier {
-  AiController({bool autoStart = true}) {
-    if (autoStart && kBundledBackend) {
-      startWatching();
+  AiController(this.settings);
+  final UiSettings? settings;
+  SynapBackend? _backend;
+  String? _localVault;
+  StreamSubscription<void>? _profiles;
+  Future<void> _pendingRefresh = Future.value();
+  bool _ready = false;
+  bool get ready => _ready;
+
+  void bind(LiveSessionController session) {
+    final backend =
+        session.connecting || session.error != null || !session.isLive
+        ? null
+        : session.backend;
+    if (identical(backend, _backend)) return;
+    _backend = backend;
+    _profiles?.cancel();
+    _sub?.cancel();
+    _sub = null;
+    if (_subId case final id?) aiWatchCancel(BigInt.from(id));
+    _subId = null;
+    _localVault = backend != null && session.mode == BackendMode.localFfi
+        ? session.localVaultDir
+        : null;
+    _ready = false;
+    _enabled = false;
+    _hasApiKey = false;
+    _entries = const [];
+    _lastError = null;
+    _baseUrl = const ModelService().url;
+    _model = const ModelService().model;
+    _sessionApiKey = '';
+    notifyListeners();
+    if (backend == null) return;
+    void failed(Object e) {
+      if (!identical(backend, _backend)) return;
+      _lastError = '$e';
+      _ready = false;
+      notifyListeners();
     }
+
+    _profiles = UiSettings.serviceChanges(backend).listen(
+      (_) {
+        _refresh(backend).catchError(failed);
+      },
+      onError: failed,
+      onDone: () => failed('配置订阅已断开，请重新连接'),
+    );
+  }
+
+  Future<void> _refresh(SynapBackend backend) {
+    final update = _pendingRefresh.then((_) async {
+      if (!identical(backend, _backend)) return;
+      final profile = await UiSettings.readService(backend);
+      if (!identical(backend, _backend)) return;
+      final vault = _localVault;
+      final enabled =
+          vault != null && (settings?.workerEnabled(vault) ?? false);
+      final changed =
+          !_ready ||
+          _enabled != enabled ||
+          _baseUrl != profile.url ||
+          _model != profile.model ||
+          _sessionApiKey != profile.key;
+      if (changed && vault != null) {
+        await aiConfigure(
+          dataDir: vault,
+          enabled: enabled,
+          baseUrl: profile.url,
+          apiKey: profile.key,
+          model: profile.model,
+        );
+        if (!identical(backend, _backend)) return;
+        startWatching();
+      }
+      _baseUrl = profile.url;
+      _model = profile.model;
+      _sessionApiKey = profile.key;
+      _hasApiKey = profile.key.isNotEmpty;
+      _enabled = enabled;
+      _ready = true;
+      _lastError = null;
+      notifyListeners();
+    });
+    _pendingRefresh = update.catchError((Object _) {});
+    return update;
   }
 
   static int _nextSubId = 1;
 
   bool _enabled = false;
-  String _baseUrl = 'https://api.openai.com/v1';
-  String _model = 'gpt-4.1-mini';
+  String _baseUrl = const ModelService().url;
+  String _model = const ModelService().model;
   String _sessionApiKey = '';
   bool _hasApiKey = false;
   String? _lastError;
@@ -101,7 +183,7 @@ class AiController extends ChangeNotifier {
   StreamSubscription<String>? _sub;
   int? _subId;
 
-  bool get supported => kBundledBackend;
+  bool get supported => _localVault != null;
   bool get enabled => _enabled;
   String get baseUrl => _baseUrl;
   String get model => _model;
@@ -111,12 +193,12 @@ class AiController extends ChangeNotifier {
   List<LiveAiEntry> get entries => _entries;
 
   List<LiveAiEntry> entriesForScene(String sceneId) => [
-        for (final e in _entries)
-          if (e.sceneId == sceneId && e.isVisibleInTerminal) e,
-      ];
+    for (final e in _entries)
+      if (e.sceneId == sceneId && e.isVisibleInTerminal) e,
+  ];
 
   void startWatching() {
-    if (!kBundledBackend || _sub != null) return;
+    if (!supported || _sub != null) return;
     final id = _nextSubId++;
     _subId = id;
     _sub = aiWatchStart(BigInt.from(id)).listen(
@@ -138,15 +220,6 @@ class AiController extends ChangeNotifier {
   }
 
   void _applySnapshot(Map<String, dynamic> snap) {
-    final cfg = snap['config'];
-    if (cfg is Map) {
-      _enabled = cfg['enabled'] == true;
-      final url = cfg['base_url'];
-      if (url is String && url.isNotEmpty) _baseUrl = url;
-      final mdl = cfg['model'];
-      if (mdl is String && mdl.isNotEmpty) _model = mdl;
-      _hasApiKey = cfg['has_api_key'] == true;
-    }
     final list = snap['entries'];
     if (list is List) {
       _entries = [
@@ -165,24 +238,31 @@ class AiController extends ChangeNotifier {
   }) async {
     _lastError = null;
     final cleanUrl = _normalizeBaseUrl(baseUrl);
-    if (apiKey.trim().isNotEmpty) {
-      _sessionApiKey = apiKey.trim();
+    final backend = _backend;
+    final vault = _localVault;
+    if (backend == null || !_ready) throw StateError('请先连接并加载当前库的设置');
+    if (cleanUrl != _baseUrl && _hasApiKey && apiKey.trim().isEmpty) {
+      throw StateError('更改端点时请重新填写 API Key');
     }
     try {
-      final raw = await aiConfigure(
-        enabled: enabled,
-        baseUrl: cleanUrl,
-        apiKey: apiKey.trim(),
-        model: model.trim(),
-      );
-      final decoded = jsonDecode(raw);
-      if (decoded is Map) {
-        _applySnapshot(decoded.cast<String, dynamic>());
+      if (cleanUrl != _baseUrl ||
+          model.trim() != _model ||
+          apiKey.trim().isNotEmpty ||
+          !_hasApiKey) {
+        await UiSettings.saveService(
+          backend,
+          cleanUrl,
+          model.trim(),
+          apiKey.trim(),
+        );
       }
-      startWatching();
+      if (vault != null) await settings?.setWorker(vault, enabled);
+      await _refresh(backend);
     } catch (e) {
-      _lastError = '$e';
-      notifyListeners();
+      if (identical(backend, _backend)) {
+        _lastError = '$e';
+        notifyListeners();
+      }
       rethrow;
     }
   }
@@ -196,8 +276,10 @@ class AiController extends ChangeNotifier {
     if (cleanUrl.isEmpty) {
       throw StateError('请先填写 Base URL');
     }
-    final effectiveKey =
-        apiKey.trim().isNotEmpty ? apiKey.trim() : _sessionApiKey;
+    if (cleanUrl != _baseUrl && apiKey.trim().isEmpty && _hasApiKey) {
+      throw StateError('更改端点时请重新填写 API Key');
+    }
+    final effectiveKey = apiKey.trim().isEmpty ? _sessionApiKey : apiKey.trim();
     final uri = Uri.parse('$cleanUrl/models');
     final headers = <String, String>{
       'accept': 'application/json',
@@ -276,11 +358,7 @@ class AiController extends ChangeNotifier {
   }) async {
     _lastError = null;
     try {
-      await aiDraftAction(
-        itemId: itemId,
-        action: action,
-        followUp: followUp,
-      );
+      await aiDraftAction(itemId: itemId, action: action, followUp: followUp);
     } catch (e) {
       _lastError = '$e';
       notifyListeners();
@@ -290,6 +368,8 @@ class AiController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _backend = null;
+    _profiles?.cancel();
     _sub?.cancel();
     _sub = null;
     final id = _subId;

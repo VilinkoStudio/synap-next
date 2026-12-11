@@ -76,6 +76,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
 
 abstract class RustLibApi extends BaseApi {
   Future<String> crateApiBridgeAiConfigure({
+    required String dataDir,
     required bool enabled,
     required String baseUrl,
     required String apiKey,
@@ -178,6 +179,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   @override
   Future<String> crateApiBridgeAiConfigure({
+    required String dataDir,
     required bool enabled,
     required String baseUrl,
     required String apiKey,
@@ -187,6 +189,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(dataDir, serializer);
           sse_encode_bool(enabled, serializer);
           sse_encode_String(baseUrl, serializer);
           sse_encode_String(apiKey, serializer);
@@ -203,7 +206,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiBridgeAiConfigureConstMeta,
-        argValues: [enabled, baseUrl, apiKey, model],
+        argValues: [dataDir, enabled, baseUrl, apiKey, model],
         apiImpl: this,
       ),
     );
@@ -211,7 +214,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiBridgeAiConfigureConstMeta => const TaskConstMeta(
     debugName: "bridge_ai_configure",
-    argNames: ["enabled", "baseUrl", "apiKey", "model"],
+    argNames: ["dataDir", "enabled", "baseUrl", "apiKey", "model"],
   );
 
   @override

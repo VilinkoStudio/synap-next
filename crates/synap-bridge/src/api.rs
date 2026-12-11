@@ -38,6 +38,7 @@ use synap_surface::{DraftAction, DraftCommand, Library, LibraryError, MetadataQu
 
 struct Bridge {
     rt: tokio::runtime::Runtime,
+    ai_by_vault: HashMap<String, Arc<AiRuntime>>,
     opened_at: Option<Instant>,
     server_name: String,
     data_dir: String,
@@ -46,6 +47,13 @@ struct Bridge {
 }
 
 impl Bridge {
+    fn ai(&self) -> Result<&Arc<AiRuntime>, String> {
+        self.ai_by_vault
+            .get(&self.data_dir)
+            .filter(|_| self.library.is_some())
+            .ok_or_else(|| json_error("internal", "AI runtime unavailable"))
+    }
+
     fn opened(&self) -> Result<std::sync::Arc<EngineLibrary>, String> {
         self.library.clone().ok_or_else(|| {
             json_error("internal", "vault is not open; call bridge_open_vault first")
@@ -53,10 +61,9 @@ impl Bridge {
     }
 }
 
-static AI: LazyLock<Arc<AiRuntime>> = LazyLock::new(|| Arc::new(AiRuntime::new()));
-
 static BRIDGE: LazyLock<Mutex<Bridge>> = LazyLock::new(|| {
     Mutex::new(Bridge {
+        ai_by_vault: HashMap::new(),
         rt: tokio::runtime::Builder::new_multi_thread()
             .thread_name("synap-bridge-rt")
             .enable_all()
@@ -100,21 +107,32 @@ pub fn bridge_open_vault(data_dir: String, server_name: String) -> Result<String
     let created = session.created;
     let name = session.server_name.clone();
     let mut bridge = BRIDGE.lock().map_err(|_| json_error("internal", "bridge lock"))?;
+    if let Ok(old) = bridge.ai() {
+        old.stop_worker();
+    }
+    bridge.ai_by_vault
+        .entry(data_dir.clone())
+        .or_insert_with(|| Arc::new(AiRuntime::new()));
     bridge.opened_at = Some(Instant::now());
     bridge.server_name = name.clone();
     bridge.data_dir = data_dir;
-    bridge.library = Some(session.library.clone());
-    AI.restart_worker(&bridge.rt, Some(session.library), name.clone());
+    bridge.library = Some(session.library);
+
     Ok(serde_json::json!({"created": created, "server_name": name}).to_string())
 }
 
 /// 关库:取消全部订阅,放掉引擎(库线程随之退出).
 pub fn bridge_close_vault() {
-    AI.stop_worker();
     let mut bridge = match BRIDGE.lock() {
         Ok(guard) => guard,
         Err(_) => return,
     };
+    if let Ok(ai) = bridge.ai() {
+        ai.stop_worker();
+        if let Ok(mut cfg) = ai.config.lock() {
+            *cfg = AiConfigState::default();
+        }
+    }
     for (_, cancel) in bridge.subs.drain() {
         let _ = cancel.send(());
     }
@@ -471,39 +489,41 @@ fn json_error_frame(sub_id: u64, code: &str, message: impl Into<String>) -> Stri
 
 /// 配置并启停进程内 AI 队列 Worker（013）。
 pub fn bridge_ai_configure(
+    data_dir: String,
     enabled: bool,
     base_url: String,
     api_key: String,
     model: String,
 ) -> Result<String, String> {
+    let bridge = BRIDGE.lock().map_err(|_| json_error("internal", "bridge lock"))?;
+    if bridge.data_dir != data_dir {
+        return Err(json_error("stale_session", "the selected vault has changed"));
+    }
+    let ai = bridge.ai()?;
     {
-        let mut cfg = AI.config.lock().map_err(|_| json_error("internal", "ai lock"))?;
-        let next_key = if api_key.trim().is_empty() && !cfg.api_key.trim().is_empty() {
-            cfg.api_key.clone()
-        } else {
-            api_key
-        };
+        let mut cfg = ai.config.lock().map_err(|_| json_error("internal", "ai lock"))?;
         *cfg = AiConfigState {
             enabled,
             base_url,
-            api_key: next_key,
+            api_key,
             model,
         };
     }
-    let bridge = BRIDGE.lock().map_err(|_| json_error("internal", "bridge lock"))?;
-    AI.restart_worker(
+    ai.restart_worker(
         &bridge.rt,
         bridge.library.clone(),
         bridge.server_name.clone(),
     );
-    let cfg = AI.config.lock().map_err(|_| json_error("internal", "ai lock"))?;
-    Ok(AI.store.snapshot_json(&cfg))
+    let cfg = ai.config.lock().map_err(|_| json_error("internal", "ai lock"))?;
+    Ok(ai.store.snapshot_json(&cfg))
 }
 
 /// 读当前 AI 配置与队列快照。
 pub fn bridge_ai_status() -> Result<String, String> {
-    let cfg = AI.config.lock().map_err(|_| json_error("internal", "ai lock"))?;
-    Ok(AI.store.snapshot_json(&cfg))
+    let bridge = BRIDGE.lock().map_err(|_| json_error("internal", "bridge lock"))?;
+    let ai = bridge.ai()?;
+    let cfg = ai.config.lock().map_err(|_| json_error("internal", "ai lock"))?;
+    Ok(ai.store.snapshot_json(&cfg))
 }
 
 /// 将场景终端输入 0ms 写入 AI 异步队列。
@@ -519,22 +539,30 @@ pub fn bridge_ai_enqueue(
         "migrate" => IntentHint::Migrate,
         _ => IntentHint::Auto,
     };
-    let entry = AI.enqueue(scene_id, scene_title, text, hint);
+    let bridge = BRIDGE.lock().map_err(|_| json_error("internal", "bridge lock"))?;
+    let ai = bridge.ai()?;
+    let entry = ai.enqueue(scene_id, scene_title, text, hint);
     serde_json::to_string(&entry).map_err(|e| json_error("internal", e.to_string()))
 }
 
 /// 订阅 AI 队列与实时工具调用轨迹。
 pub fn bridge_ai_watch_start(sink: StreamSink<String>, sub_id: u64) {
-    let cfg = match AI.config.lock() {
+    let Ok(bridge) = BRIDGE.lock() else { return };
+    let Ok(ai) = bridge.ai() else { return };
+    let cfg = match ai.config.lock() {
         Ok(g) => g.clone(),
         Err(_) => return,
     };
-    AI.store.add_watcher(sub_id, sink, &cfg);
+    ai.store.add_watcher(sub_id, sink, &cfg);
 }
 
 /// 取消 AI 队列订阅。
 pub fn bridge_ai_watch_cancel(sub_id: u64) {
-    AI.store.remove_watcher(sub_id);
+    if let Ok(bridge) = BRIDGE.lock() {
+        for ai in bridge.ai_by_vault.values() {
+            ai.store.remove_watcher(sub_id);
+        }
+    }
 }
 
 /// 对 `awaiting_review` 的 AI 草稿执行人工操作：`apply` | `discard` | `revise`。
@@ -543,17 +571,18 @@ pub fn bridge_ai_draft_action(
     action: String,
     follow_up: Option<String>,
 ) -> Result<String, String> {
-    let library = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?
-        .opened()?;
-    AI.draft_action(&library, &item_id, &action, follow_up)
+    let bridge = BRIDGE.lock().map_err(|_| json_error("internal", "bridge lock"))?;
+    let ai = bridge.ai()?;
+    let library = bridge.opened()?;
+    ai.draft_action(&library, &item_id, &action, follow_up)
         .map_err(|msg| json_error("internal", msg))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static SESSION_TEST: Mutex<()> = Mutex::new(());
 
     /// bridge 与 HTTP 同颗粒度:同一动作的输出形状必须能互相替换.
     /// 错误帧的 `code` 走同一张表,快照帧的键与 WS 逐字节同形.
@@ -575,6 +604,7 @@ mod tests {
 
     #[test]
     fn bridge_metadata_carries_a_view_by_id() {
+        let _session = SESSION_TEST.lock().unwrap();
         use std::sync::atomic::{AtomicU64, Ordering};
 
         const VIEW_PLUGIN: &str = r#"
@@ -646,6 +676,25 @@ view "test.coffee/brew_card@1" {
         assert_eq!(no_id["error"]["code"], serde_json::json!("invalid_query"));
 
         bridge_close_vault();
+    }
+
+    #[test]
+    fn worker_configuration_is_scoped_to_the_open_vault() {
+        let _session = SESSION_TEST.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("synap-worker-settings-{}", std::process::id()));
+        let first = root.join("first").display().to_string();
+        let second = root.join("second").display().to_string();
+        bridge_open_vault(first.clone(), "first".into()).unwrap();
+        bridge_ai_configure(first.clone(), false, "https://example.test".into(), "test-key".into(), "test-model".into()).unwrap();
+        bridge_ai_enqueue("scene".into(), None, "first vault".into(), None).unwrap();
+        bridge_close_vault();
+        bridge_open_vault(second, "second".into()).unwrap();
+        assert!(bridge_ai_configure(first, false, String::new(), String::new(), String::new()).is_err());
+        let status: serde_json::Value = serde_json::from_str(&bridge_ai_status().unwrap()).unwrap();
+        assert_eq!(status["config"]["has_api_key"], false);
+        assert!(status["entries"].as_array().unwrap().is_empty());
+        bridge_close_vault();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
