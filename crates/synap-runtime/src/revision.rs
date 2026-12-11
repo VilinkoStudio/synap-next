@@ -10,7 +10,9 @@ use synap_core::{Block, BlockHash, BlockHeader, EntityId, Hlc, SchemaId, TraitId
 
 use crate::error::PluginError;
 use crate::fnid::FnId;
-use crate::manifest::{ComponentDef, Declarations, ImplDef, ProjectionDef, SchemaDef, TraitDef};
+use crate::manifest::{
+    ComponentDef, Declarations, ImplDef, ProjectionDef, SchemaDef, TraitDef, ViewDef,
+};
 use crate::types::{TypeSpec, VersionedName};
 
 /// payload 分区里记下组件修订的键。字段名不能以 `$` 开头，所以不会和用户字段相撞。
@@ -31,6 +33,8 @@ pub enum DefKey {
     Impl(TraitId, VersionedName),
     /// 投影。
     Projection(String),
+    /// 声明式视图。
+    View(VersionedName),
 }
 
 impl DefKey {
@@ -48,6 +52,7 @@ impl std::fmt::Display for DefKey {
             Self::Schema(id) => write!(f, "schema {id}"),
             Self::Impl(trait_id, schema) => write!(f, "impl {trait_id} for {schema}"),
             Self::Projection(name) => write!(f, "projection {name}"),
+            Self::View(id) => write!(f, "view {id}"),
         }
     }
 }
@@ -92,6 +97,19 @@ enum Shape {
     Projection {
         name: String,
         trait_id: TraitId,
+    },
+    /// 声明式视图。`render` 只经由 `source` 参与修订：布局调整就是新修订，不改形状。
+    View {
+        id: VersionedName,
+        schema: Option<VersionedName>,
+        projection: Option<String>,
+        traits: Vec<TraitId>,
+        slot: String,
+        densities: Vec<String>,
+        label: Option<String>,
+        doc: Option<String>,
+        /// 原始声明片段。`synthesize` 原样写回，`render` 由它重新解析出来。
+        source: String,
     },
 }
 
@@ -191,6 +209,9 @@ pub fn from_declarations(
     }
     for def in &declarations.projections {
         records.push(projection_record(owner, def, bodies)?);
+    }
+    for def in &declarations.views {
+        records.push(view_record(owner, def));
     }
     Ok(records)
 }
@@ -392,6 +413,30 @@ fn projection_record(
     ))
 }
 
+fn view_record(owner: &str, def: &ViewDef) -> DefinitionRecord {
+    let mut traits = def.match_spec.traits.clone();
+    traits.sort();
+    finish(
+        owner,
+        Shape::View {
+            id: def.id.clone(),
+            schema: def.match_spec.schema.clone(),
+            projection: def.match_spec.projection.clone(),
+            traits,
+            slot: def.slot.as_str().to_owned(),
+            densities: def
+                .densities
+                .iter()
+                .map(|density| density.as_str().to_owned())
+                .collect(),
+            label: def.label.clone(),
+            doc: def.doc.clone(),
+            source: def.source.clone(),
+        },
+        BTreeMap::new(),
+    )
+}
+
 fn body(bodies: &BTreeMap<FnId, String>, id: &FnId) -> Result<String, PluginError> {
     bodies
         .get(id)
@@ -430,6 +475,7 @@ impl Shape {
                 trait_id, schema, ..
             } => DefKey::Impl(trait_id.clone(), schema.clone()),
             Self::Projection { name, .. } => DefKey::Projection(name.clone()),
+            Self::View { id, .. } => DefKey::View(id.clone()),
         }
     }
 }
@@ -522,7 +568,63 @@ fn shape_breaks(old: &Shape, new: &Shape) -> Vec<String> {
             }
             breaks
         }
+        (
+            Shape::View {
+                schema: old_schema,
+                projection: old_projection,
+                traits: old_traits,
+                slot: old_slot,
+                densities: old_densities,
+                ..
+            },
+            Shape::View {
+                schema: new_schema,
+                projection: new_projection,
+                traits: new_traits,
+                slot: new_slot,
+                densities: new_densities,
+                ..
+            },
+        ) => {
+            let mut breaks = Vec::new();
+            if old_slot != new_slot {
+                breaks.push(format!("slot changed from `{old_slot}` to `{new_slot}`"));
+            }
+            for density in old_densities {
+                if !new_densities.contains(density) {
+                    breaks.push(format!("removed density `{density}`"));
+                }
+            }
+            breaks.extend(match_breaks(
+                old_schema.as_ref().map(ToString::to_string).as_deref(),
+                new_schema.as_ref().map(ToString::to_string).as_deref(),
+                "schema",
+            ));
+            breaks.extend(match_breaks(
+                old_projection.as_deref(),
+                new_projection.as_deref(),
+                "projection",
+            ));
+            for trait_id in new_traits {
+                if !old_traits.contains(trait_id) {
+                    breaks.push(format!("now requires trait `{trait_id}`"));
+                }
+            }
+            breaks
+        }
         _ => Vec::new(),
+    }
+}
+
+/// `match` 收窄：换绑定的目标，或者从「不限定」变成「限定」。
+/// 反过来是放宽，不破坏同号兼容。
+fn match_breaks(old: Option<&str>, new: Option<&str>, kind: &str) -> Vec<String> {
+    match (old, new) {
+        (Some(old), Some(new)) if old != new => {
+            vec![format!("{kind} match changed from `{old}` to `{new}`")]
+        }
+        (None, Some(new)) => vec![format!("now requires {kind} `{new}`")],
+        (Some(_), None) | (None, None) | (Some(_), Some(_)) => Vec::new(),
     }
 }
 
@@ -749,6 +851,9 @@ fn emit(record: &DefinitionRecord) -> String {
             out.push_str("  index = true,\n}");
             out
         }
+        // 视图声明原样写回：`render` 是 `ui.*` 构造出来的树，重新合成它没有意义，
+        // 也不该因为序列化口径不同而改掉修订。
+        Shape::View { source, .. } => source.clone(),
     }
 }
 
@@ -862,6 +967,37 @@ fn encode(owner: &str, shape: &Shape, functions: &BTreeMap<String, String>) -> V
             put_str(&mut buf, name);
             put_trait(&mut buf, trait_id);
         }
+        Shape::View {
+            id,
+            schema,
+            projection,
+            traits,
+            slot,
+            densities,
+            label,
+            doc,
+            source,
+        } => {
+            put_str(&mut buf, "view");
+            put_name(&mut buf, id);
+            put_opt_str(
+                &mut buf,
+                schema.as_ref().map(ToString::to_string).as_deref(),
+            );
+            put_opt_str(&mut buf, projection.as_deref());
+            put_u32(&mut buf, traits.len() as u32);
+            for trait_id in traits {
+                put_trait(&mut buf, trait_id);
+            }
+            put_str(&mut buf, slot);
+            put_u32(&mut buf, densities.len() as u32);
+            for density in densities {
+                put_str(&mut buf, density);
+            }
+            put_opt_str(&mut buf, label.as_deref());
+            put_opt_str(&mut buf, doc.as_deref());
+            put_str(&mut buf, source);
+        }
     }
     put_u32(&mut buf, functions.len() as u32);
     for (name, source) in functions {
@@ -957,6 +1093,41 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
             name: take_str(&mut cur)?,
             trait_id: take_trait(&mut cur)?,
         },
+        "view" => {
+            let id = take_name(&mut cur)?;
+            let schema = match take_opt_str(&mut cur)? {
+                Some(text) => Some(VersionedName::parse(&text).map_err(|_| {
+                    PluginError::manifest("definition view has a bad schema match")
+                })?),
+                None => None,
+            };
+            let projection = take_opt_str(&mut cur)?;
+            let count = take_u32(&mut cur)?;
+            let mut traits = Vec::new();
+            for _ in 0..count {
+                traits.push(take_trait(&mut cur)?);
+            }
+            let slot = take_str(&mut cur)?;
+            let count = take_u32(&mut cur)?;
+            let mut densities = Vec::new();
+            for _ in 0..count {
+                densities.push(take_str(&mut cur)?);
+            }
+            let label = take_opt_str(&mut cur)?;
+            let doc = take_opt_str(&mut cur)?;
+            let source = take_str(&mut cur)?;
+            Shape::View {
+                id,
+                schema,
+                projection,
+                traits,
+                slot,
+                densities,
+                label,
+                doc,
+                source,
+            }
+        }
         other => {
             return Err(PluginError::manifest(format!(
                 "definition block has unknown kind `{other}`"

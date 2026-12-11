@@ -1523,6 +1523,38 @@ impl Engine {
         self.install_plugin_step(root, source, None)
     }
 
+    /// 随时撤下一条已安装的视图：只动这个根的 `defs`，不碰实体、投影和别的定义。
+    ///
+    /// 视图不参与实体解码，撤下后已有数据照常读写；重开库时它也不会被合成回来。
+    /// 撤下后同一 `@major` 再装回来按新安装处理。
+    pub fn remove_view_on(&mut self, root: &str, id: &VersionedName) -> Result<(), EngineError> {
+        let key = DefKey::View(id.clone());
+        let mut stored = self.stored_defs(root)?;
+        if stored.remove(&key).is_none() {
+            return Err(EngineError::Draft(format!(
+                "view `{id}` is not installed on root `{root}`"
+            )));
+        }
+        // 候选定义：撤下这条视图之后的样子。迁移块按它算，视图不影响任何实体，通常是空的。
+        let registry = registry_from_records(stored.into_values())?;
+        let (_, blocks) = self.migration_blocks(root, &registry)?;
+        let batch = CommitBatch {
+            blocks,
+            defs: vec![(key.encode(), None)],
+        };
+        let driver = self.driver_for_registry(root, &registry)?;
+        self.volume.commit_with_driver(root, None, batch, &driver)?;
+        if root == MAIN_ROOT {
+            self.reload_main()?;
+        }
+        Ok(())
+    }
+
+    /// [`remove_view_on`](Self::remove_view_on) 的 main 版本。
+    pub fn remove_view(&mut self, id: &VersionedName) -> Result<(), EngineError> {
+        self.remove_view_on(MAIN_ROOT, id)
+    }
+
     /// 收同步来的帧：帧里的定义块按与安装同一套规则校验（兼容、归属、候选注册表），
     /// 通过后把块和 `defs` 变更一次提交进 main。校验失败整批拒绝：`defs`、`heads`、
     /// `blockset` 都不动，main 上的旧定义继续用。
