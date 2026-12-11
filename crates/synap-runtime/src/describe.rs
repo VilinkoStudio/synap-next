@@ -84,11 +84,13 @@ impl Engine {
             .schemas()
             .map(|(plugin, def)| schema_entry(registry, plugin.id(), def, &metadata.counts))
             .collect();
-        let projections: Vec<Value> = registry
-            .projection_metas()
-            .into_iter()
-            .map(projection_entry)
-            .collect();
+        let mut projections: Vec<Value> = vec![sys_timeline_entry()];
+        projections.extend(
+            registry
+                .projection_metas()
+                .into_iter()
+                .map(projection_entry),
+        );
         Ok(json!({
             "plugins": metadata.plugins()?,
             "traits": traits,
@@ -143,11 +145,13 @@ impl Engine {
                 })
             })
             .collect();
-        let projections: Vec<Value> = registry
-            .projection_metas()
-            .into_iter()
-            .map(projection_entry)
-            .collect();
+        let mut projections: Vec<Value> = vec![sys_timeline_entry()];
+        projections.extend(
+            registry
+                .projection_metas()
+                .into_iter()
+                .map(projection_entry),
+        );
         Ok(json!({
             "plugins": metadata.plugins()?,
             "traits": traits,
@@ -207,6 +211,9 @@ impl Engine {
     /// [`projection_info`](Self::projection_info) 的按根版本。
     pub fn projection_info_at(&self, root: &str, name: &str) -> Result<Value, EngineError> {
         let draft = self.registry_on(root)?;
+        if name == crate::engine::SYS_TIMELINE {
+            return Ok(sys_timeline_entry());
+        }
         let registry = draft.as_ref().unwrap_or_else(|| self.registry());
         for meta in registry.projection_metas() {
             if meta.name == name {
@@ -563,6 +570,15 @@ fn trait_detail_entry(plugin_id: &str, def: &crate::manifest::TraitDef) -> Value
 }
 
 /// 投影静态位置：目录、详情、`describe` 共用同一份形状。
+fn sys_timeline_entry() -> Value {
+    json!({
+        "name": crate::engine::SYS_TIMELINE,
+        "plugin": "sys",
+        "from": "*",
+        "doc": "系统内置时间流：按最新写入时间倒序收录全库所有实体",
+    })
+}
+
 fn projection_entry(meta: crate::registry::ProjectionMeta) -> Value {
     json!({ "name": meta.name, "plugin": meta.plugin_id, "from": meta.trait_id.to_string() })
 }

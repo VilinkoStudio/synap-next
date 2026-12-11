@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use synap_core::{
-    Block, BlockHash, BlockHeader, CanonicalValue, EntityId, Hlc, IndexKey, ProjNamespace,
-    SchemaId, TraitId,
+    Block, BlockHash, BlockHeader, CanonicalValue, EntityId, Hlc, IndexKey, KeyComponent,
+    KeyScalar, ProjNamespace, SchemaId, TraitId,
 };
 use synap_store::{
     CommitBatch, DraftStep, DraftStepCommit, NamespaceWrite, ProjChange, ProjectionDriver,
@@ -31,6 +31,18 @@ use crate::revision::{self, DefKey, DefinitionRecord};
 use crate::types::VersionedName;
 
 type Row = (IndexKey, Vec<u8>);
+
+/// 系统内置全实体时间流投影名：按实体最新写入 HLC 倒序，覆盖所有非运行时实体，
+/// 作为全新空库的默认初始页面兜底（不依赖任何插件或 `std/Temporal@1`）。
+pub const SYS_TIMELINE: &str = "sys/timeline";
+
+/// `sys/timeline` 的固定物理命名空间。
+pub fn sys_timeline_namespace() -> ProjNamespace {
+    ProjNamespace {
+        proj_id: SYS_TIMELINE.to_owned(),
+        def_hash: *blake3::hash(b"synap:sys/timeline@1").as_bytes(),
+    }
+}
 
 /// 记下来、但不阻断库运行的问题：停用的插件、投影里缺席的实体、未合并的分叉。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -677,6 +689,9 @@ impl Engine {
 
     /// 投影的物理命名空间。名字不存在时是 `None`。
     pub fn projection_namespace(&self, name: &str) -> Option<ProjNamespace> {
+        if name == SYS_TIMELINE {
+            return Some(sys_timeline_namespace());
+        }
         let meta = self
             .registry
             .projection_metas()
@@ -2250,6 +2265,9 @@ fn namespace_for(defs: &crate::registry::Definitions, meta: &ProjectionMeta) -> 
 
 /// 某个注册表里投影的物理命名空间；插件停用（不在表里）时不出现。
 fn namespace_in(registry: &Registry, name: &str) -> Option<ProjNamespace> {
+    if name == SYS_TIMELINE {
+        return Some(sys_timeline_namespace());
+    }
     let meta = registry
         .projection_metas()
         .into_iter()
@@ -2367,16 +2385,50 @@ impl EngineDriver {
 
 impl ProjectionDriver for EngineDriver {
     fn namespaces(&self) -> BTreeSet<ProjNamespace> {
-        self.live()
+        let mut set: BTreeSet<ProjNamespace> = self
+            .live()
             .into_iter()
             .map(|(_, namespace)| namespace)
-            .collect()
+            .collect();
+        set.insert(sys_timeline_namespace());
+        set
     }
 
     fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
         let mut writes = Vec::new();
         // 全量实体只在有命名空间要整棵建时读，而且只读一次。
         let mut all = None;
+
+        // 1. 系统内置全实体时间流 `sys/timeline`（纯 Rust，不走 Lua，覆盖所有业务实体）。
+        {
+            let sys_ns = sys_timeline_namespace();
+            let mut ops = Vec::new();
+            if !world.has(&sys_ns) {
+                let all: &Vec<_> = match &mut all {
+                    Some(all) => all,
+                    slot => slot.insert(world.all()?),
+                };
+                for state in all {
+                    if let Some((key, value)) = sys_timeline_row(state.entity, &state.blocks) {
+                        ops.push(ProjChange::Put { key, value });
+                    }
+                }
+            } else {
+                for unit in world.changed() {
+                    let before = sys_timeline_row(unit.entity, &unit.before);
+                    let after = sys_timeline_row(unit.entity, &unit.after);
+                    diff(before, after, &mut ops);
+                }
+            }
+            if !ops.is_empty() {
+                writes.push(NamespaceWrite {
+                    namespace: sys_ns,
+                    ops,
+                });
+            }
+        }
+
+        // 2. 插件声明的 Lua 投影。
         for (meta, namespace) in &self.live() {
             let (meta, namespace) = (meta, namespace.clone());
             // 缺命名空间就按全部实体重建，否则只算变化的实体。
@@ -2471,6 +2523,90 @@ impl ProjectionDriver for EngineDriver {
         }
         Ok(writes)
     }
+}
+
+/// 为 `sys/timeline` 生成单条覆盖索引行：
+/// 按最新头块的 `hlc.physical_ms` 取负作为升序键（新到旧），覆盖值携带 id/schema/at_ms
+/// 以及从负载里安全摘取的常见展示字段（title/excerpt/tags/done/kind/subject）。
+fn sys_timeline_row(entity: EntityId, blocks: &[Block]) -> Option<Row> {
+    let block = blocks.iter().max_by_key(|b| b.header.hlc)?;
+    if block.header.is_tombstone || is_runtime_block(&block.header.schema_id) {
+        return None;
+    }
+    let at_ms = block.header.hlc.physical_ms as i64;
+    let logical = block.header.hlc.logical as i64;
+    let key = IndexKey::new(
+        vec![
+            KeyComponent::asc(KeyScalar::Int(-at_ms)),
+            KeyComponent::asc(KeyScalar::Int(-logical)),
+        ],
+        entity,
+    );
+
+    let mut map = BTreeMap::new();
+    map.insert("id".to_owned(), CanonicalValue::Ref(entity));
+    map.insert(
+        "schema".to_owned(),
+        CanonicalValue::String(block.header.schema_id.to_string()),
+    );
+    map.insert("at_ms".to_owned(), CanonicalValue::Int(at_ms));
+
+    if let Ok(CanonicalValue::Map(partitions)) = CanonicalValue::decode(&block.payload) {
+        let mut fields: BTreeMap<&str, &CanonicalValue> = BTreeMap::new();
+        for (part_key, part_val) in &partitions {
+            if let CanonicalValue::Map(inner) = part_val {
+                for (k, v) in inner {
+                    fields.entry(k.as_str()).or_insert(v);
+                }
+            } else {
+                fields.entry(part_key.as_str()).or_insert(part_val);
+            }
+        }
+        if let Some(CanonicalValue::String(title)) = fields.get("title") {
+            if !title.trim().is_empty() {
+                map.insert("title".to_owned(), CanonicalValue::String(title.clone()));
+            }
+        }
+        let body = fields
+            .get("body")
+            .or_else(|| fields.get("text"))
+            .and_then(|v| match v {
+                CanonicalValue::String(s) if !s.trim().is_empty() => Some(s.as_str()),
+                _ => None,
+            });
+        if let Some(body) = body {
+            map.insert(
+                "excerpt".to_owned(),
+                CanonicalValue::String(clip_utf8(body, 160)),
+            );
+        }
+        if let Some(tags @ CanonicalValue::List(_)) = fields.get("tags") {
+            map.insert("tags".to_owned(), (*tags).clone());
+        }
+        if let Some(done @ CanonicalValue::Bool(_)) = fields.get("done") {
+            map.insert("done".to_owned(), (*done).clone());
+        }
+        for extra in ["kind", "subject", "status"] {
+            if let Some(CanonicalValue::String(v)) = fields.get(extra) {
+                if !v.trim().is_empty() {
+                    map.insert(extra.to_owned(), CanonicalValue::String(v.clone()));
+                }
+            }
+        }
+    }
+
+    Some((key, CanonicalValue::Map(map).encode()))
+}
+
+fn clip_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 /// 记一条问题。锁拿不到就丢掉：读侧的提示不能把提交卡死。
