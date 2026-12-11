@@ -114,6 +114,16 @@ host.embed(ref, density: Density.card)  // 瀑布流卡片、首页磁贴、文�
 
 ### 4. 视图实例、布局与预设
 
+当前工作区以 `synap.workspace/page@1` 实体登记投影页面，桌面侧栏、工具搜索和移动端浏览订阅 `synap.workspace/pages`。页面实体 ID 是入口 ID。同一投影可以有多个页面。每库首次装入时会创建时间线、待处理、全部情景三个预设页面。可用 `std/Titled@1.set_title` 改名，用 `synap.workspace/Page@1.configure` 调整数据源、顺序和默认行视图，用 `set_listed` 移出或恢复入口。投影目录仍供查询和调试使用。
+
+例如已有 `coffee/recent` 时，在装插件的同一草稿中执行：
+
+```sh
+synap-node create --draft "$D" --schema synap.workspace/page@1 \
+  --args '{"title":"咖啡记录","projection":"coffee/recent","position":10}'
+synap-node rows --draft "$D" --projection synap.workspace/pages
+```
+
 视图实例（如 `sys/view-instance`）与对比集合本身都是普通实体，携带标题、数据源（投影与筛选参数）、偏好的容器或 `view_id`（Lens），以及可选的子视图引用列表（`std/Tree`）。当偏好的 `view_id` 在本端不存在或已被卸载时，自动回退到特异性匹配阶梯的下一级，不会产生死链。
 
 在它之上，整个应用的布局自举为一棵实体树在不同密度下的呈现：
