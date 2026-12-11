@@ -10,7 +10,7 @@
 //! | `GET /v1/entities/{id}` | `bridge_get_entity` |
 //! | `POST /v1/entities` | `bridge_create_entity` (201 形状 `{"id"}`) |
 //! | `POST /v1/entities/{id}/calls` | `bridge_call_entity` |
-//! | `GET /v1/catalog|describe|schemas|traits|projections` | `bridge_metadata` |
+//! | `GET /v1/catalog|describe|schemas|traits|projections|views` | `bridge_metadata` |
 //! | `POST /v1/plugins` | `bridge_plugin` |
 //! | `drafts…` 一组 | `bridge_draft` (`DraftAction::parse` + `from_parts` 共用校验) |
 //! | `WS /v1/watch` | `bridge_watch_start` / `bridge_watch_cancel` |
@@ -258,8 +258,8 @@ pub fn bridge_call_entity(
     Ok(serde_json::json!({"id": id}).to_string())
 }
 
-/// `GET /v1/catalog|describe|schemas|traits|projections` 的镜像.
-/// `kind`: `catalog` | `describe` | `schema` | `trait` | `projection`.
+/// `GET /v1/catalog|describe|schemas|traits|projections|views` 的镜像.
+/// `kind`: `catalog` | `describe` | `schema` | `trait` | `projection` | `view`.
 pub fn bridge_metadata(
     kind: String,
     id: Option<String>,
@@ -271,6 +271,7 @@ pub fn bridge_metadata(
         "schema" => MetadataQuery::Schema(required_id(id, "schema id")?),
         "trait" => MetadataQuery::Trait(required_id(id, "trait id")?),
         "projection" => MetadataQuery::Projection(required_id(id, "projection name")?),
+        "view" => MetadataQuery::View(required_id(id, "view id")?),
         other => return Err(json_error("invalid_query", format!("unknown metadata kind: {other}"))),
     };
     let library = BRIDGE
@@ -482,6 +483,81 @@ mod tests {
         assert_eq!(parsed["type"], "snapshot");
         assert_eq!(parsed["id"], 7);
         assert_eq!(parsed["results"], serde_json::json!({"q": 1}));
+    }
+
+    #[test]
+    fn bridge_metadata_carries_a_view_by_id() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const VIEW_PLUGIN: &str = r#"
+plugin "test.coffee" { api = 1 }
+trait "test.coffee/Brew@1" { read = { ratio = "float" } }
+schema "test.coffee/brew" { fields = { ratio = "float" } }
+impl "test.coffee/Brew@1" {
+  schema = "test.coffee/brew@1",
+  extract = function(r) return { ratio = r.ratio } end,
+}
+view "test.coffee/brew_card@1" {
+  match = { schema = "test.coffee/brew@1" },
+  slot = "body",
+  density = { "card", "page" },
+  label = "萃取参数",
+  render = ui.col({ gap = "sm" }, {
+    ui.metric({ label = "粉水比", value = ui.get("Brew.ratio") }),
+  }),
+}
+"#;
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "synap-bridge-views-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        bridge_open_vault(dir.display().to_string(), "test".to_owned()).expect("open vault");
+        bridge_plugin(VIEW_PLUGIN.to_owned(), true, None).expect("install view plugin");
+
+        let catalog = bridge_metadata("catalog".to_owned(), None, None).expect("catalog");
+        let catalog: serde_json::Value = serde_json::from_str(&catalog).unwrap();
+        assert!(
+            catalog["views"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|view| view["id"] == "test.coffee/brew_card@1"),
+            "{catalog}"
+        );
+
+        let detail = bridge_metadata(
+            "view".to_owned(),
+            Some("test.coffee/brew_card@1".to_owned()),
+            None,
+        )
+        .expect("view detail");
+        let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["slot"], serde_json::json!("body"));
+        assert_eq!(detail["render"]["$node"], serde_json::json!("col"));
+
+        let missing = bridge_metadata(
+            "view".to_owned(),
+            Some("test.coffee/missing@1".to_owned()),
+            None,
+        )
+        .expect_err("an unknown view is an error");
+        let missing: serde_json::Value = serde_json::from_str(&missing).unwrap();
+        assert!(missing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("test.coffee/missing@1"));
+
+        let no_id = bridge_metadata("view".to_owned(), None, None).expect_err("id is required");
+        let no_id: serde_json::Value = serde_json::from_str(&no_id).unwrap();
+        assert_eq!(no_id["error"]["code"], serde_json::json!("invalid_query"));
+
+        bridge_close_vault();
     }
 
     #[test]

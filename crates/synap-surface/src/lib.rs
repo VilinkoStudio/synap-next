@@ -23,6 +23,7 @@ pub enum MetadataQuery {
     Schema(String),
     Trait(String),
     Projection(String),
+    View(String),
     Describe,
 }
 

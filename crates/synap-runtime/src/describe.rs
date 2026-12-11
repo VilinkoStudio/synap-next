@@ -12,7 +12,7 @@ use synap_core::{Block, BlockHash, CanonicalValue, EntityId, SchemaId};
 
 use crate::engine::{is_runtime_block, schema_for_block, Engine, EngineError};
 use crate::registry::Registry;
-use crate::revision;
+use crate::revision::{self, DefKey};
 use crate::text::to_json;
 use crate::types::TypeSpec;
 
@@ -48,6 +48,35 @@ projection "me.course/failing" {
   map = function(t) return { t.Graded.score }, { id = t.id, title = t.Titled and t.Titled.title } end,
   index = true,                                      -- key tuple (scalars only), covering value
 }
+-- A `view` is pure UI data: `render` must be a ui.* tree, never a Lua function.
+-- Clients list views from `catalog.views` and fetch one by id (`/v1/views`).
+-- view "me.course/failing_card@1" {
+--   match   = { projection = "me.course/failing" }, -- at least one of schema/projection/traits
+--   slot    = "body",                               -- root|lead|title|meta|body|media|figures|trail|children
+--   density = { "card", "page" },                   -- chip|row|card|page
+--   label   = "Failing grades",
+--   render  = ui.col({ gap = "sm" }, {
+--     ui.text(ui.get("row.title"), { role = "title", max_lines = 1 }),
+--     ui.text(ui.get("row.id"), { role = "caption" }),
+--   }),
+--   doc     = "Courses below the pass mark.",
+-- }
+-- ui.* vocabulary (all pure data nodes):
+--   value    ui.get(path) ui.arg(name) ui.density() ui.param(name)
+--   expr     ui.coalesce(..) ui.fmt("{0}", ..) ui.eq/ne/gt/gte/lt/lte(a, b)
+--            ui.and_(..) ui.or_(..) ui.not_(expr)
+--   control  ui.when(cond, then_, else_) ui.switch(expr, cases, default) ui.each(list, var, item)
+--   layout   ui.col({gap, align}, children) ui.row({gap, align, wrap}, children)
+--            ui.section({title, collapsible}, child)
+--   text     ui.text(expr, {role, max_lines}) ui.markdown(expr) ui.badge(expr, {tone}) ui.tag_list(expr)
+--   data     ui.metric({label, value, unit}) ui.progress({value, max}) ui.bar_chart({items, label, value})
+--            ui.sparkline({points}) ui.media({blob})
+--   input    ui.button({label, icon, kind, on_tap}) ui.toggle({value, label, on_change})
+--            ui.stars({value, max, on_change}) ui.select({value, options, on_change})
+--   actions  ui.call(trait, method, args) ui.construct(schema, prefill) ui.open(ref_expr, {density})
+--   compose  ui.embed({ref, density}) ui.container({projection, key_prefix, lens, item_density})
+-- gap: xs|sm|md|lg  align: start|center|end|stretch  role: title|subtitle|body|caption|code
+-- tone: neutral|accent|ok|warn|danger  kind: primary|secondary|ghost|danger
 -- No os/io/time/random/coroutine; pairs() is sorted. Errors in one entity never block the vault."#;
 
 impl Engine {
@@ -89,12 +118,18 @@ impl Engine {
             .into_iter()
             .map(projection_entry)
             .collect();
+        let views: Vec<Value> = registry
+            .definitions()
+            .views()
+            .map(|(plugin, def)| view_index_entry(registry, plugin.id(), def))
+            .collect();
         Ok(json!({
             "plugins": metadata.plugins()?,
             "traits": traits,
             "components": components,
             "schemas": schemas,
             "projections": projections,
+            "views": views,
             "issues": self.issues_json(),
             "authoring_guide": AUTHORING_GUIDE,
         }))
@@ -148,11 +183,17 @@ impl Engine {
             .into_iter()
             .map(projection_entry)
             .collect();
+        let views: Vec<Value> = registry
+            .definitions()
+            .views()
+            .map(|(plugin, def)| view_index_entry(registry, plugin.id(), def))
+            .collect();
         Ok(json!({
             "plugins": metadata.plugins()?,
             "traits": traits,
             "schemas": schemas,
             "projections": projections,
+            "views": views,
             "issues": self.issues_json(),
         }))
     }
@@ -214,6 +255,25 @@ impl Engine {
             }
         }
         Err(EngineError::UnknownProjection(name.to_owned()))
+    }
+
+    /// 一条声明式视图的完整定义：匹配条件、槽位、密度与规范化 `render` AST。
+    /// `id` 形如 `coffee/brew_card@1`，必须带大版本。
+    pub fn view_info(&self, id: &str) -> Result<Value, EngineError> {
+        self.view_info_at(synap_store::MAIN_ROOT, id)
+    }
+
+    /// [`view_info`](Self::view_info) 的按根版本：目录只给轻量索引，这里按需带出 UI 树。
+    pub fn view_info_at(&self, root: &str, id: &str) -> Result<Value, EngineError> {
+        let want = crate::types::VersionedName::parse(id)?;
+        let draft = self.registry_on(root)?;
+        let registry = draft.as_ref().unwrap_or_else(|| self.registry());
+        for (plugin, def) in registry.definitions().views() {
+            if def.id == want {
+                return Ok(view_detail_entry(registry, plugin.id(), def));
+            }
+        }
+        Err(EngineError::UnknownView(id.to_owned()))
     }
 
     /// 问题清单：UI 的待处理/冲突中心与 AI 共用同一份。
@@ -565,4 +625,45 @@ fn trait_detail_entry(plugin_id: &str, def: &crate::manifest::TraitDef) -> Value
 /// 投影静态位置：目录、详情、`describe` 共用同一份形状。
 fn projection_entry(meta: crate::registry::ProjectionMeta) -> Value {
     json!({ "name": meta.name, "plugin": meta.plugin_id, "from": meta.trait_id.to_string() })
+}
+
+/// 视图的匹配条件：索引、详情、`describe` 共用同一份形状。
+fn view_match_entry(def: &crate::manifest::ViewDef) -> Value {
+    json!({
+        "schema": def.match_spec.schema.as_ref().map(ToString::to_string),
+        "projection": def.match_spec.projection.clone(),
+        "traits": def.match_spec.traits.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    })
+}
+
+/// 这条视图在本根上的修订（十六进制）。视图总是有记录，缺了只可能是没装。
+fn view_revision(registry: &Registry, def: &crate::manifest::ViewDef) -> Option<String> {
+    registry
+        .record(&DefKey::View(def.id.clone()))
+        .map(|record| revision::revision_hex(&record.revision()))
+}
+
+/// 视图轻量索引：目录与 `describe` 共用，不带 `render` UI 树。
+fn view_index_entry(registry: &Registry, plugin_id: &str, def: &crate::manifest::ViewDef) -> Value {
+    json!({
+        "id": def.id.to_string(),
+        "plugin": plugin_id,
+        "revision": view_revision(registry, def),
+        "slot": def.slot.as_str(),
+        "density": def.densities.iter().map(|density| density.as_str()).collect::<Vec<_>>(),
+        "label": def.label.clone(),
+        "match": view_match_entry(def),
+        "doc": def.doc.clone(),
+    })
+}
+
+/// 单条视图详情：轻量索引 + 规范化 `render` AST。
+fn view_detail_entry(
+    registry: &Registry,
+    plugin_id: &str,
+    def: &crate::manifest::ViewDef,
+) -> Value {
+    let mut entry = view_index_entry(registry, plugin_id, def);
+    entry["render"] = to_json(&def.render);
+    entry
 }
