@@ -70,6 +70,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
   late TextEditingController _aiKeyCtrl;
   late TextEditingController _aiModelCtrl;
   String? _aiMessage;
+  bool _fetchingModels = false;
 
   @override
   void initState() {
@@ -479,10 +480,23 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
         const SizedBox(height: 14),
         Text('Model', style: t.sectionLabelStyle),
         const SizedBox(height: 6),
-        SynapTextField(
-          controller: _aiModelCtrl,
-          prefixIcon: Icons.memory_rounded,
-          hintText: 'gpt-4.1-mini / deepseek-chat / qwen-plus',
+        Row(
+          children: [
+            Expanded(
+              child: SynapTextField(
+                controller: _aiModelCtrl,
+                prefixIcon: Icons.memory_rounded,
+                hintText: 'gpt-4.1-mini / deepseek-chat / qwen-plus',
+              ),
+            ),
+            const SizedBox(width: 8),
+            SynapButton(
+              label: _fetchingModels ? '获取中…' : '获取列表',
+              icon: Icons.playlist_add_check_rounded,
+              kind: SynapButtonKind.secondary,
+              onPressed: _fetchingModels ? null : _pickModelFromServer,
+            ),
+          ],
         ),
         const SizedBox(height: 14),
         Text('API Key（仅留在本机运行期，不写入数据库）',
@@ -543,6 +557,48 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
         ),
       ],
     );
+  }
+
+  Future<void> _pickModelFromServer() async {
+    final baseUrl = _aiBaseUrlCtrl.text.trim();
+    if (baseUrl.isEmpty) {
+      setState(() => _aiMessage = '请先填写 OpenAI-compatible Base URL。');
+      return;
+    }
+    setState(() {
+      _fetchingModels = true;
+      _aiMessage = null;
+    });
+    try {
+      final models = await widget.aiController.fetchModels(
+        baseUrl: baseUrl,
+        apiKey: _aiKeyCtrl.text.trim(),
+      );
+      if (!mounted) return;
+      setState(() => _fetchingModels = false);
+      if (models.isEmpty) {
+        setState(() => _aiMessage = '未从服务器获取到可用模型。');
+        return;
+      }
+      final picked = await showDialog<String>(
+        context: context,
+        builder: (_) => _ModelPickerDialog(
+          models: models,
+          initialModel: _aiModelCtrl.text.trim(),
+        ),
+      );
+      if (!mounted || picked == null) return;
+      setState(() {
+        _aiModelCtrl.text = picked;
+        _aiMessage = '已选择模型：$picked（点击「保存并生效」后应用）';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _fetchingModels = false;
+        _aiMessage = '获取模型列表失败：$e';
+      });
+    }
   }
 
   /// 分页 4：库与定义（原侧栏里的 catalog 元数据统一收到设置里）
@@ -696,6 +752,119 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _ModelPickerDialog extends StatefulWidget {
+  const _ModelPickerDialog({
+    required this.models,
+    required this.initialModel,
+  });
+
+  final List<String> models;
+  final String initialModel;
+
+  @override
+  State<_ModelPickerDialog> createState() => _ModelPickerDialogState();
+}
+
+class _ModelPickerDialogState extends State<_ModelPickerDialog> {
+  final TextEditingController _searchCtrl = TextEditingController();
+  String _query = '';
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SynapTokens.of(context);
+    final q = _query.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? widget.models
+        : widget.models.where((m) => m.toLowerCase().contains(q)).toList();
+
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(24),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 460, maxHeight: 520),
+        child: SynapSurface(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.memory_rounded, size: 18, color: t.accent),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '选择模型 (${filtered.length}/${widget.models.length})',
+                      style: t.textStyle(SynapTextRole.subtitle),
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.close_rounded,
+                        size: 18, color: t.textMuted),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              SynapTextField(
+                controller: _searchCtrl,
+                prefixIcon: Icons.search_rounded,
+                hintText: '搜索模型名称…',
+                autofocus: true,
+                onChanged: (v) => setState(() => _query = v),
+              ),
+              const SizedBox(height: 10),
+              Expanded(
+                child: filtered.isEmpty
+                    ? Center(
+                        child: Text(
+                          '没有匹配的模型',
+                          style: t.textStyle(SynapTextRole.caption),
+                        ),
+                      )
+                    : ListView.separated(
+                        itemCount: filtered.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 2),
+                        itemBuilder: (context, index) {
+                          final model = filtered[index];
+                          final selected = model == widget.initialModel;
+                          return SynapNavTile(
+                            icon: selected
+                                ? Icons.check_circle_rounded
+                                : Icons.circle_outlined,
+                            label: model,
+                            selected: selected,
+                            compact: true,
+                            onTap: () => Navigator.of(context).pop(model),
+                          );
+                        },
+                      ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  SynapButton(
+                    label: '取消',
+                    kind: SynapButtonKind.secondary,
+                    compact: true,
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

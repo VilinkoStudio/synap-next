@@ -418,7 +418,7 @@ impl AiRuntime {
             return;
         };
 
-        let base_url = cfg.base_url.trim();
+        let base_url = cfg.base_url.trim().trim_end_matches('/');
         let model: Arc<dyn ChatModel> = Arc::new(RigModel::openai_compatible(
             cfg.api_key.trim(),
             if base_url.is_empty() {

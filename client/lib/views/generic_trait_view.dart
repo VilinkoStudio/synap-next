@@ -559,52 +559,14 @@ class _EntityPageState extends State<EntityPage> {
 
   Future<void> _editText(String title, String initial,
       Future<void> Function(String) save) async {
-    final controller = TextEditingController(text: initial);
-    String? error;
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) => AlertDialog(
-          title: Text(title),
-          content: SizedBox(
-            width: 560,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: controller,
-                  maxLines: 8,
-                  decoration: const InputDecoration(
-                      border: OutlineInputBorder()),
-                ),
-                if (error != null) ...[
-                  const SizedBox(height: 8),
-                  Text(error!,
-                      style: const TextStyle(color: Colors.red)),
-                ],
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('取消')),
-            FilledButton(
-              onPressed: () async {
-                try {
-                  await save(controller.text);
-                  if (ctx.mounted) Navigator.pop(ctx, true);
-                } catch (e) {
-                  setLocal(() => error = '$e');
-                }
-              },
-              child: const Text('保存'),
-            ),
-          ],
-        ),
+      builder: (_) => _TraitTextEditDialog(
+        title: title,
+        initial: initial,
+        onSave: save,
       ),
     );
-    controller.dispose();
     if (ok == true && mounted) setState(() {});
   }
 
@@ -745,4 +707,72 @@ class _EntityPageState extends State<EntityPage> {
 class HasTextRef {
   HasTextRef(this.text);
   final String text;
+}
+
+class _TraitTextEditDialog extends StatefulWidget {
+  const _TraitTextEditDialog({
+    required this.title,
+    required this.initial,
+    required this.onSave,
+  });
+
+  final String title;
+  final String initial;
+  final Future<void> Function(String) onSave;
+
+  @override
+  State<_TraitTextEditDialog> createState() => _TraitTextEditDialogState();
+}
+
+class _TraitTextEditDialogState extends State<_TraitTextEditDialog> {
+  late final TextEditingController _ctrl =
+      TextEditingController(text: widget.initial);
+  String? _error;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: SizedBox(
+        width: 560,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _ctrl,
+              maxLines: 8,
+              decoration: const InputDecoration(border: OutlineInputBorder()),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(_error!, style: const TextStyle(color: Colors.red)),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () async {
+            try {
+              await widget.onSave(_ctrl.text);
+              if (mounted) Navigator.pop(context, true);
+            } catch (e) {
+              if (mounted) setState(() => _error = '$e');
+            }
+          },
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
 }

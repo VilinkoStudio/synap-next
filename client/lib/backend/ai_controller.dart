@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 
 import 'ai_bridge.dart';
 import 'backend_factory.dart';
@@ -93,6 +94,7 @@ class AiController extends ChangeNotifier {
   bool _enabled = false;
   String _baseUrl = 'https://api.openai.com/v1';
   String _model = 'gpt-4.1-mini';
+  String _sessionApiKey = '';
   bool _hasApiKey = false;
   String? _lastError;
   List<LiveAiEntry> _entries = const [];
@@ -162,12 +164,16 @@ class AiController extends ChangeNotifier {
     required String model,
   }) async {
     _lastError = null;
+    final cleanUrl = _normalizeBaseUrl(baseUrl);
+    if (apiKey.trim().isNotEmpty) {
+      _sessionApiKey = apiKey.trim();
+    }
     try {
       final raw = await aiConfigure(
         enabled: enabled,
-        baseUrl: baseUrl,
-        apiKey: apiKey,
-        model: model,
+        baseUrl: cleanUrl,
+        apiKey: apiKey.trim(),
+        model: model.trim(),
       );
       final decoded = jsonDecode(raw);
       if (decoded is Map) {
@@ -179,6 +185,66 @@ class AiController extends ChangeNotifier {
       notifyListeners();
       rethrow;
     }
+  }
+
+  /// 通过带 `/v1` 后缀的 Base URL 请求 `GET <base_url>/models` 拉取可用模型列表。
+  Future<List<String>> fetchModels({
+    required String baseUrl,
+    String apiKey = '',
+  }) async {
+    final cleanUrl = _normalizeBaseUrl(baseUrl);
+    if (cleanUrl.isEmpty) {
+      throw StateError('请先填写 Base URL');
+    }
+    final effectiveKey =
+        apiKey.trim().isNotEmpty ? apiKey.trim() : _sessionApiKey;
+    final uri = Uri.parse('$cleanUrl/models');
+    final headers = <String, String>{
+      'accept': 'application/json',
+      if (effectiveKey.isNotEmpty) 'authorization': 'Bearer $effectiveKey',
+    };
+    final res = await http
+        .get(uri, headers: headers)
+        .timeout(const Duration(seconds: 15));
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw StateError('拉取失败 (${res.statusCode})：${res.body}');
+    }
+    final decoded = jsonDecode(res.body);
+    final ids = <String>{};
+    if (decoded is Map) {
+      final list = decoded['data'] ?? decoded['models'];
+      if (list is List) {
+        for (final item in list) {
+          if (item is Map && item['id'] is String) {
+            final id = (item['id'] as String).trim();
+            if (id.isNotEmpty) ids.add(id);
+          } else if (item is String && item.trim().isNotEmpty) {
+            ids.add(item.trim());
+          }
+        }
+      }
+    } else if (decoded is List) {
+      for (final item in decoded) {
+        if (item is Map && item['id'] is String) {
+          ids.add((item['id'] as String).trim());
+        } else if (item is String && item.trim().isNotEmpty) {
+          ids.add(item.trim());
+        }
+      }
+    }
+    final sorted = ids.toList()..sort();
+    if (sorted.isEmpty) {
+      throw StateError('接口返回成功但未解析到模型列表');
+    }
+    return sorted;
+  }
+
+  String _normalizeBaseUrl(String raw) {
+    var out = raw.trim();
+    while (out.endsWith('/')) {
+      out = out.substring(0, out.length - 1);
+    }
+    return out;
   }
 
   Future<void> enqueue({
