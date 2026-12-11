@@ -57,6 +57,7 @@ class LiveSessionController extends ChangeNotifier {
   final List<String> _entityStack = [];
 
   int _connectGen = 0;
+  int _catalogRequest = 0;
 
   BackendMode get mode => _mode;
   bool get isLive => _mode != BackendMode.demo;
@@ -225,6 +226,21 @@ class LiveSessionController extends ChangeNotifier {
       _projections = const [];
       notifyListeners();
     }
+  }
+
+  Future<void> refreshCatalog() async {
+    final backend = _backend;
+    if (backend == null) return;
+    final request = ++_catalogRequest;
+    final catalog = await backend.catalog();
+    if (!identical(backend, _backend) || request != _catalogRequest) return;
+    _catalog = catalog;
+    _projections = [
+      for (final p in catalog['projections'] as List? ?? [])
+        if (p is Map && p['name'] is String) p['name'] as String,
+    ]..sort();
+    _store?.refresh();
+    notifyListeners();
   }
 
   void selectView(String viewId) {

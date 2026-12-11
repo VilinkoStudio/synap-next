@@ -463,8 +463,15 @@ pub fn bridge_metadata(
         "schema" => MetadataQuery::Schema(required_id(id, "schema id")?),
         "trait" => MetadataQuery::Trait(required_id(id, "trait id")?),
         "projection" => MetadataQuery::Projection(required_id(id, "projection name")?),
+        "component" => MetadataQuery::Component(required_id(id, "component id")?),
+        "plugin_source" => MetadataQuery::PluginSource(required_id(id, "plugin id")?),
         "view" => MetadataQuery::View(required_id(id, "view id")?),
-        other => return Err(json_error("invalid_query", format!("unknown metadata kind: {other}"))),
+        other => {
+            return Err(json_error(
+                "invalid_query",
+                format!("unknown metadata kind: {other}"),
+            ))
+        }
     };
     let library = BRIDGE
         .lock()
@@ -488,6 +495,18 @@ fn non_empty(text: Option<String>) -> Option<String> {
         let text = text.trim().to_owned();
         (!text.is_empty()).then_some(text)
     })
+}
+
+/// Stage removal in an explicit draft, returning its reviewable changeset.
+pub fn bridge_stage_remove_view(draft: String, view: String) -> Result<String, String> {
+    let library = BRIDGE
+        .lock()
+        .map_err(|_| json_error("internal", "bridge lock"))?
+        .opened()?;
+    Ok(library
+        .stage_remove_view(&draft, &view)
+        .map_err(lib_error)?
+        .to_string())
 }
 
 /// `POST /v1/plugins` 的镜像.

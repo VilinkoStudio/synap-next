@@ -10,7 +10,7 @@ import 'synap_backend.dart';
 /// 对应 `crates/synap-http/src/api.rs` 的路由表。读取原语是 `read`（HTTP，
 /// 一次性整组快照）与 `watch`（`WS /v1/watch`，首帧与后续帧同形）。
 /// Web 端（kIsWeb）与手机连节点模式（007 §一 RemoteBackend）都走这里。
-class HttpBackend extends SynapBackend {
+class HttpBackend extends SynapBackend implements PluginManagement {
   HttpBackend({required this.baseUrl, http.Client? client})
       : _client = client ?? http.Client();
 
@@ -111,6 +111,56 @@ class HttpBackend extends SynapBackend {
     final res = await _client.get(Uri.parse('$_base/v1/catalog')).timeout(const Duration(seconds: 15));
     _check(res);
     return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  @override
+  Future<Map<String, dynamic>> captureDraft(String action, [String? id]) async {
+    final uri = Uri.parse('$_base/v1/drafts');
+    final resource = Uri.parse('$uri/${Uri.encodeComponent(id ?? '')}');
+    final response = switch (action) {
+      'open' => await _client.post(uri),
+      'apply' => await _client.post(Uri.parse('$resource/apply'), headers: {'content-type': 'application/json'}, body: '{}'),
+      'discard' => await _client.delete(resource),
+      _ => throw ArgumentError.value(action),
+    };
+    _check(response);
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  @override
+  Future<Map<String, dynamic>> componentInfo(String id) => _detail('components', id);
+
+  @override
+  Future<String> pluginSource(String plugin) async =>
+      (await _detail('plugins', plugin))['source'] as String;
+
+  @override
+  Future<Map<String, dynamic>> stagePlugin(String draft, String source) async {
+    final uri = Uri.parse('$_base/v1/plugins').replace(queryParameters: {'draft': draft});
+    final response = await _client.post(uri,
+      headers: {'content-type': 'application/json'},
+      body: jsonEncode({'source': source, 'install': true}),
+    );
+    _check(response);
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  @override
+  Future<Map<String, dynamic>> stageRemoveView(String draft, String view) async {
+    final uri = Uri.parse('$_base/v1/drafts/${Uri.encodeComponent(draft)}/views')
+        .replace(queryParameters: {'id': view});
+    final response = await _client.delete(uri);
+    _check(response);
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  @override
+  Future<Map<String, dynamic>> applyReviewedDraft(String draft) async {
+    final uri = Uri.parse('$_base/v1/drafts/${Uri.encodeComponent(draft)}/apply');
+    final response = await _client.post(uri,
+      headers: {'content-type': 'application/json'}, body: '{"rebase":false}');
+    _check(response);
+    return jsonDecode(response.body) as Map<String, dynamic>;
   }
 
   @override

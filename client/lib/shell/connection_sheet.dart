@@ -8,6 +8,7 @@ import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
 import '../scene/scene_model.dart';
 import 'live_node_page.dart';
+import 'plugin_catalog_pane.dart';
 import 'vault_security_pane.dart';
 import 'vault_library_pane.dart';
 import 'vault_data_pane.dart';
@@ -20,7 +21,7 @@ enum SettingsTab { appearance, connection, data, security, ai, catalog, about }
 /// - 外观：平台设计规范、明暗模式；
 /// - 连接与库：本地 FFI / 远端 HTTP / 离线演示、库路径与节点 URL；
 /// - AI 终端：内置场景终端 Worker 开关与 OpenAI-compatible 端点配置；
-/// - 库与定义：实时目录元数据；
+/// - 插件与定义：实时目录元数据；
 /// - 关于与调试：Synap 标志、协议检查器入口。
 Future<void> showWorkspaceSettingsDialog(
   BuildContext context, {
@@ -200,7 +201,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                           ),
                           SynapNavTile(
                             icon: Icons.schema_outlined,
-                            label: '库与定义',
+                            label: '插件与定义',
                             selected: _tab == SettingsTab.catalog,
                             onTap: () =>
                                 setState(() => _tab = SettingsTab.catalog),
@@ -244,7 +245,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
       SettingsTab.security => '安全与恢复',
       SettingsTab.data => '数据与备份',
       SettingsTab.ai => 'AI 终端',
-      SettingsTab.catalog => '库与定义',
+      SettingsTab.catalog => '插件与定义',
       SettingsTab.about => '关于与调试',
     };
     return Padding(
@@ -273,7 +274,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                 (value: SettingsTab.security, label: '安全', icon: null),
                 (value: SettingsTab.data, label: '数据', icon: null),
                 (value: SettingsTab.ai, label: 'AI', icon: null),
-                (value: SettingsTab.catalog, label: '定义', icon: null),
+                (value: SettingsTab.catalog, label: '插件', icon: null),
                 (value: SettingsTab.about, label: '关于', icon: null),
               ],
               onChanged: (v) => setState(() => _tab = v),
@@ -299,7 +300,10 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
           session: widget.liveSession,
         ),
         SettingsTab.ai => _buildAiPane(t),
-        SettingsTab.catalog => _buildCatalogPane(t),
+        SettingsTab.catalog => PluginCatalogPane(
+          key: ObjectKey(widget.liveSession.backend),
+          session: widget.liveSession,
+        ),
         SettingsTab.about => _buildAboutPane(t),
       },
     );
@@ -638,83 +642,6 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
         _aiMessage = '获取模型列表失败：$e';
       });
     }
-  }
-
-  /// 分页 4：库与定义（原侧栏里的 catalog 元数据统一收到设置里）
-  Widget _buildCatalogPane(SynapTokens t) {
-    final session = widget.liveSession;
-    if (!session.isLive) {
-      return SynapSurface(
-        subtle: true,
-        padding: const EdgeInsets.all(14),
-        child: Text(
-          '当前处于离线演示模式。切换到「本地内核 (FFI)」或「远端节点 (HTTP)」后，'
-          '这里会展示当前库实际加载的插件、Schema、Trait 与投影定义。',
-          style: t.textStyle(SynapTextRole.caption).copyWith(height: 1.55),
-        ),
-      );
-    }
-
-    Widget group(String title, List<String> items) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('$title (${items.length})', style: t.sectionLabelStyle),
-          const SizedBox(height: 8),
-          if (items.isEmpty)
-            Text('暂无', style: t.textStyle(SynapTextRole.caption))
-          else
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                for (final item in items)
-                  SynapBadge(label: item, tone: SynapTone.neutral),
-              ],
-            ),
-        ],
-      );
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                '当前库：${session.serverName} · root ${session.shortRoot}',
-                style: t.textStyle(SynapTextRole.subtitle),
-              ),
-            ),
-            SynapButton(
-              label: '刷新',
-              icon: Icons.refresh_rounded,
-              kind: SynapButtonKind.ghost,
-              compact: true,
-              onPressed: session.connect,
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        group('投影 Projections', session.projections),
-        const SizedBox(height: 16),
-        group(
-          '数据类型 Schemas',
-          [for (final s in session.schemas) '${s['id'] ?? s['name'] ?? s}'],
-        ),
-        const SizedBox(height: 16),
-        group(
-          '能力 Traits',
-          [for (final tr in session.traits) '${tr['id'] ?? tr['name'] ?? tr}'],
-        ),
-        const SizedBox(height: 16),
-        group(
-          '插件 Plugins',
-          [for (final p in session.plugins) '${p['name'] ?? p['id'] ?? p}'],
-        ),
-      ],
-    );
   }
 
   /// 分页 4：关于与调试

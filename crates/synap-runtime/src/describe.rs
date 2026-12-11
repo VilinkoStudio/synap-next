@@ -99,13 +99,7 @@ impl Engine {
             .definitions()
             .components()
             .map(|(plugin, def)| {
-                json!({
-                    "id": def.id.to_string(),
-                    "plugin": plugin.id(),
-                    "doc": def.doc,
-                    "fields": types(&def.fields),
-                    "traits": def.traits.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                })
+                component_entry(plugin.id(), def)
             })
             .collect();
         let schemas: Vec<Value> = registry
@@ -192,14 +186,59 @@ impl Engine {
             .views()
             .map(|(plugin, def)| view_index_entry(registry, plugin.id(), def))
             .collect();
+        let components: Vec<_> = registry.definitions().components().map(|(plugin, def)| {
+            json!({ "id": def.id.to_string(), "plugin": plugin.id(), "doc": def.doc })
+        }).collect();
+        let implementations: Vec<_> = registry
+            .definitions()
+            .plugins()
+            .iter()
+            .flat_map(|plugin| {
+                plugin.declarations().impls.iter().map(move |def| json!({
+                "id": format!("{} → {}", def.schema, def.trait_id), "plugin": plugin.id(),
+                "schema": def.schema.to_string(), "trait": def.trait_id.to_string(), "doc": def.doc,
+                "methods": def.methods.keys().collect::<Vec<_>>()
+            }))
+            })
+            .collect();
         Ok(json!({
             "plugins": metadata.plugins()?,
             "traits": traits,
+            "components": components,
+            "implementations": implementations,
             "schemas": schemas,
             "projections": projections,
             "views": views,
             "issues": self.issues_json(),
         }))
+    }
+
+    /// Read one component's fields and capabilities on the selected root.
+    pub fn component_info_at(&self, root: &str, id: &str) -> Result<Value, EngineError> {
+        let id = VersionedName::parse(id)?;
+        let draft = self.registry_on(root)?;
+        let registry = draft.as_ref().unwrap_or_else(|| self.registry());
+        for (plugin, def) in registry.definitions().components() {
+            if def.id == id {
+                return Ok(component_entry(plugin.id(), def));
+            }
+        }
+        Err(crate::error::PluginError::manifest(format!("component `{id}` is unknown")).into())
+    }
+
+    /// Export the Lua reconstructed from the definitions active on this root.
+    pub fn plugin_source_at(&self, root: &str, id: &str) -> Result<Value, EngineError> {
+        let draft = self.registry_on(root)?;
+        let registry = draft.as_ref().unwrap_or_else(|| self.registry());
+        let plugin = registry
+            .definitions()
+            .plugins()
+            .iter()
+            .find(|p| p.id() == id)
+            .ok_or_else(|| EngineError::UnknownPlugin(id.to_owned()))?;
+        let source =
+            std::str::from_utf8(plugin.source()).map_err(|err| EngineError::Io(err.to_string()))?;
+        Ok(json!({ "id": id, "source": source }))
     }
 
     /// 一个 Schema 的完整定义：组件组合、自有字段、`construct` 输入面、能力。
@@ -599,6 +638,14 @@ fn plugin_entries<'a>(
             })
         })
         .collect()
+}
+
+fn component_entry(plugin: &str, def: &crate::manifest::ComponentDef) -> Value {
+    json!({
+        "id": def.id.to_string(), "plugin": plugin, "doc": def.doc,
+        "fields": types(&def.fields),
+        "traits": def.traits.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    })
 }
 
 /// Schema 完整详情：`describe` 与 `schema_info` 共用同一份形状。

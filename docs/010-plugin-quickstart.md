@@ -68,7 +68,7 @@ impl "demo/Priority@1" {
 
 `impl` 给自己的 schema 写时，Trait 有几个写方法就必须写几个。给**别人的** schema 写 impl（扩展 Impl）只能读，带写方法会被拒绝。
 
-## 六种声明速查
+## 声明速查
 
 | 声明 | 作用 | 必填 | 可选 |
 | --- | --- | --- | --- |
@@ -78,6 +78,7 @@ impl "demo/Priority@1" {
 | `schema "ns/name"` | 实体类型 | — | `compose`、`fields`、`args`、`construct`、`merge`、`delegate`、`upgrade`、`on_delete_conflict`、`doc` |
 | `impl "trait@major"` | 一条实现 | `schema`、`extract` | 写方法（自己的 schema 必须写全；别人的 schema 只能读）、`doc` |
 | `projection "ns/name"` | 只读索引 | `from`、`map`、`index = true` | `filter` |
+| `view "ns/name@major"` | 声明式视图 | `match`、`slot`、`density`、`render` | `label`、`doc` |
 
 内置组件：`std/Title@1`、`std/Text@1`、`std/Check@1`、`std/Time@1`、`std/Tags@1`、`std/Children@1`、`std/Members@1`、`std/Attention@1`。内置能力：`Titled`、`HasText`、`Checkable`、`Temporal`、`Tagged`、`Tree`、`Context`、`Attention`。
 
@@ -117,6 +118,8 @@ impl "demo/Priority@1" {
 
 ## 试装、安装、使用
 
+在 App 的「设置 → 插件与定义」中选择「从文件安装」，可先查看定义差异和记录迁移结果。更新已有插件时，先打开该插件并导出完整 Lua，再修改文件。更新文件里省略的旧定义会在预览中列为「将撤下」。
+
 下面的 `U` 指向你自己的**测试库**的 App HTTP；不要拿日常使用的库做写入实验。
 
 ```bash
@@ -142,4 +145,3 @@ synap-node draft apply --url "$U" --id "$D"
 - `extend`（扩展组件）：加载报 `not implemented`。
 - 多个扩展 Impl 争同一对 `(Trait, Schema)`：报 `AmbiguousImpl`，没有"用户选一个"。
 - 临时查询：只能读已注册的投影；`ask` / 写回管线还是设计稿（006 §10.7）。
-- `view`（声明式视图定义，`ui.*` 词表）：还是设计稿（见 [012](012-ui-composition.md)），当前引擎只接受上表 6 种关键字。

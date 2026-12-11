@@ -88,6 +88,11 @@ enum Job {
         command: DraftCommand,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
+    RemoveView {
+        draft: String,
+        view: VersionedName,
+        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
+    },
     Plugin {
         source: String,
         install: bool,
@@ -347,6 +352,8 @@ fn engine_thread(
                     MetadataQuery::Schema(name) => engine.schema_info_at(&root, &name),
                     MetadataQuery::Trait(name) => engine.trait_info_at(&root, &name),
                     MetadataQuery::Projection(name) => engine.projection_info_at(&root, &name),
+                    MetadataQuery::Component(id) => engine.component_info_at(&root, &id),
+                    MetadataQuery::PluginSource(id) => engine.plugin_source_at(&root, &id),
                     MetadataQuery::View(id) => engine.view_info_at(&root, &id),
                     MetadataQuery::Describe => engine.describe_at(&root),
                 };
@@ -374,6 +381,11 @@ fn engine_thread(
                 if applied {
                     broadcast_main(&engine, &watch_tx);
                 }
+            }
+            Job::RemoveView { draft, view, reply } => {
+                let result = engine.stage_remove_view(&draft, &view)
+                    .and_then(|()| engine.changeset(&draft, 20));
+                let _ = reply.send(result.map_err(engine_error));
             }
             Job::Plugin {
                 source,
@@ -797,6 +809,26 @@ impl Library for EngineLibrary {
         )
     }
 
+    fn stage_remove_view(
+        &self,
+        draft: &str,
+        view: &str,
+    ) -> Result<serde_json::Value, LibraryError> {
+        let view = VersionedName::parse(view).map_err(|err| LibraryError {
+            status: 400,
+            message: err.to_string(),
+        })?;
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::RemoveView {
+                draft: draft.to_owned(),
+                view,
+                reply,
+            },
+            rx,
+        )
+    }
+
     fn plugin(
         &self,
         source: &str,
@@ -1026,6 +1058,7 @@ fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
         synap_runtime::EngineError::EntityNotFound(_)
         | synap_runtime::EngineError::UnknownSchema(_)
         | synap_runtime::EngineError::UnknownProjection(_)
+        | synap_runtime::EngineError::UnknownPlugin(_)
         | synap_runtime::EngineError::UnknownView(_)
         | synap_runtime::EngineError::Store(StoreError::DraftMissing(_)) => 404,
         synap_runtime::EngineError::MultipleHeads { .. }

@@ -195,6 +195,10 @@ mod tests {
     }
 
     impl Library for StubLibrary {
+        fn stage_remove_view(&self, _: &str, _: &str) -> Result<Value, LibraryError> {
+            unreachable!("the tool host does not remove views")
+        }
+
         fn create_entity(&self, schema: &str, args: Value) -> Result<String, LibraryError> {
             self.create_in(schema, args, None)
         }

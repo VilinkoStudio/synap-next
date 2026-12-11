@@ -151,6 +151,15 @@ Future<String> bridgeMetadata({
   draft: draft,
 );
 
+/// Stage removal in an explicit draft, returning its reviewable changeset.
+Future<String> bridgeStageRemoveView({
+  required String draft,
+  required String view,
+}) => RustLib.instance.api.crateApiBridgeStageRemoveView(
+  draft: draft,
+  view: view,
+);
+
 /// `POST /v1/plugins` 的镜像.
 Future<String> bridgePlugin({
   required String source,

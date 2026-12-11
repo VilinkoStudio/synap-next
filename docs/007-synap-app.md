@@ -24,7 +24,7 @@ flowchart LR
 2. `get / range / range_many / watch`：读取原语（语义见 006 §10.4）。`range` 一次调用返回一整批行和下一个游标；`range_many` 把多个前缀的 `range` 合成一次调用（导图逐层展开用）；`watch(index, key_range) -> Stream<DeltaBatch>` 只推送落入该区间的 Delta。临时投影也走这一入口，只算一次。
 3. `dispatch(WriteReq)`：唯一写入口。`WriteReq` 只有两种形态——`TraitCall { entity_id, trait_id, method, args }` 与 `Construct { schema_id, args }`；插件管理（信任升级、归档）走保留的 `sys/*` Trait。
 4. `inspect_entity(entity_id)`：拉取实体的 `SchemaId`、当前具备的 Trait 列表、Heads、历史版本链与字段级冲突详情（用于 Lens 切换、时间轴和冲突 Diff 界面）。
-5. 元数据目录：`catalog`（插件/Schema/Trait/投影/声明式视图的一行清单，不带写作指南）与 `schema/trait/projection/view` 的按需详情（`view` 目录与详情为规划项，见 [012 §5](012-ui-composition.md#五ui-插件存储与生命周期同库按条管理)）。草稿审阅页把同一草稿 ID 传给目录和详情，看到未发布的定义；普通页面省略 ID，读 main。UI 与 Agent 的 `describe` 使用同一份元数据，但 UI 不请求整份 `describe`。
+5. 元数据目录：`catalog`（插件/Schema/Trait/组件/实现/投影/声明式视图的一行清单，不带写作指南）与 `schema/trait/component/projection/view` 的按需详情（视图匹配见 [012 §5](012-ui-composition.md#五ui-插件存储与生命周期同库按条管理)）。草稿审阅页把同一草稿 ID 传给目录和详情，看到未发布的定义；普通页面省略 ID，读 main。UI 与 Agent 的 `describe` 使用同一份元数据，但 UI 不请求整份 `describe`。
 6. `sync_trigger / export_trigger`：触发同步或文件导入导出。
 
 视图、`RangeStore` 与宿主只依赖这个接口，从不判断数据在本地还是远端。
@@ -45,6 +45,12 @@ Web 客户端不走这里：它不在 `app/` 里，没有 `FfiBackend` / wasm �
 ### 订阅生命周期直接驱动内核 GC
 
 当某个视图被关闭、或列表滚走后某段区间不再需要时，Dart 取消对应 `watch` 的 `StreamSubscription`。本地时 FRB 自动 Drop Rust 侧的流发送端，远端时对应的 WebSocket 订阅随之取消；两种情况下 `synap-runtime` 都会把这段区间从 GC Roots 中移除，某条管道再无任何区间被监听时转入休眠池。前端完全不需要手写任何“清理内核缓存”的代码。
+
+### 设置里的插件与定义
+
+「插件与定义」按当前库列出已安装插件。展开插件或搜索「全部定义」可以查看数据类型、能力、组件、实现、投影与视图。「导出」保存所选插件当前生效的完整 Lua 定义；「数据与备份」另提供带记录的整库导出。
+
+本地 FFI 和远端 HTTP 使用同一份草稿审阅。选取 Lua 文件后先试装，审阅新增、修订、撤下和迁移失败的记录，再确认或丢弃。确认使用 `rebase=false`；预览期间库发生变化，可基于当前库重新预览。视图详情中的「移除视图」只撤下选中的视图，走同一流程。随启动源码加载的插件在下次开库时可能恢复该源码中的定义，审阅页会标明。
 
 ---
 

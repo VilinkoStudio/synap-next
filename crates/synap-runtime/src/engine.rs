@@ -84,6 +84,9 @@ pub enum EngineError {
     /// 同一个插件 id 的来源已经安装，且内容不同。
     #[error("plugin `{0}` is already installed with a different source")]
     PluginConflict(String),
+    /// No plugin has this namespace on the selected root.
+    #[error("plugin `{0}` is unknown")]
+    UnknownPlugin(String),
     /// 投影名不存在。
     #[error("projection `{0}` is unknown")]
     UnknownProjection(String),
@@ -179,6 +182,7 @@ pub struct Engine {
     plugins: BTreeMap<String, BlockHash>,
     /// 见过的 Schema 修订 → 插件 id。旧修订上的数据用当前代码读。
     versions: BTreeMap<BlockHash, String>,
+    startup_plugins: BTreeSet<String>,
     clock: Clock,
     pool: Arc<Pool>,
     issues: Arc<Mutex<Vec<Issue>>>,
@@ -628,6 +632,7 @@ impl Engine {
             plugins,
             versions,
             clock,
+            startup_plugins: BTreeSet::new(),
             pool: Arc::clone(&pool),
             issues: Arc::clone(&issues),
         };
@@ -1302,6 +1307,10 @@ impl Engine {
                 let registry = self.registry_at(root)?;
                 self.insert_with(&registry, root, entity, &schema, &value, None)
             }
+            "remove_view" => {
+                let id = VersionedName::parse(args["view"].as_str().unwrap_or(""))?;
+                self.remove_view_on(root, &id)
+            }
             "plugin" => {
                 let source = unhex(args["source"].as_str().unwrap_or(""))?;
                 self.install_plugin_on(root, &source).map(|_| ())
@@ -1389,6 +1398,7 @@ impl Engine {
                     continue;
                 }
             };
+            self.startup_plugins.insert(plugin.id().to_owned());
             if self.source_already_current(&plugin) {
                 continue;
             }
@@ -1546,22 +1556,58 @@ impl Engine {
     /// 视图不参与实体解码，撤下后已有数据照常读写；重开库时它也不会被合成回来。
     /// 撤下后同一 `@major` 再装回来按新安装处理。
     pub fn remove_view_on(&mut self, root: &str, id: &VersionedName) -> Result<(), EngineError> {
+        self.remove_view_step(root, id, None)
+    }
+
+    /// Remove a view only in the given draft and record the change for undo/replay.
+    pub fn stage_remove_view(
+        &mut self,
+        draft: &str,
+        id: &VersionedName,
+    ) -> Result<(), EngineError> {
+        let root = Volume::draft_root_name(draft);
+        self.check_draft_root(&root)?;
+        self.remove_view_step(&root, id, Some(draft))
+    }
+
+    fn remove_view_step(
+        &mut self,
+        root: &str,
+        id: &VersionedName,
+        draft: Option<&str>,
+    ) -> Result<(), EngineError> {
         let key = DefKey::View(id.clone());
         let mut stored = self.stored_defs(root)?;
-        if stored.remove(&key).is_none() {
-            return Err(EngineError::Draft(format!(
-                "view `{id}` is not installed on root `{root}`"
-            )));
-        }
-        // 候选定义：撤下这条视图之后的样子。迁移块按它算，视图不影响任何实体，通常是空的。
+        let removed = stored.remove(&key).ok_or_else(|| {
+            EngineError::Draft(format!("view `{id}` is not installed on root `{root}`"))
+        })?;
         let registry = registry_from_records(stored.into_values())?;
-        let (_, blocks) = self.migration_blocks(root, &registry)?;
         let batch = CommitBatch {
-            blocks,
+            blocks: Vec::new(),
             defs: vec![(key.encode(), None)],
         };
         let driver = self.driver_for_registry(root, &registry)?;
-        self.volume.commit_with_driver(root, None, batch, &driver)?;
+        if let Some(draft) = draft {
+            let step = DraftStepCommit {
+                draft: draft.to_owned(),
+                now_ms: now_ms(),
+                step: DraftStep {
+                    tool: "remove_view".into(),
+                    args: json!({ "view": id.to_string(), "plugin": removed.owner() }),
+                    ok: true,
+                    error: None,
+                    created: vec![],
+                    reads: vec![],
+                    writes: vec![],
+                    queries: vec![],
+                    root_after: None,
+                },
+            };
+            self.volume
+                .commit_draft_step_with_driver(None, batch, Some(&driver), step)?;
+        } else {
+            self.volume.commit_with_driver(root, None, batch, &driver)?;
+        }
         if root == MAIN_ROOT {
             self.reload_main()?;
         }
@@ -1722,7 +1768,7 @@ impl Engine {
             draft: draft.to_owned(),
             step: DraftStep {
                 tool: "plugin".into(),
-                args: json!({ "source": hex_bytes(source), "migration": migration.clone() }),
+                args: json!({ "source": hex_bytes(source), "plugin": plugin.id(), "migration": migration.clone() }),
                 ok: true,
                 error: None,
                 created: Vec::new(),
@@ -1862,6 +1908,10 @@ impl Engine {
             .iter()
             .map(|step| {
                 let mut item = json!({ "tool": step.tool, "ok": step.ok });
+                if let Some(plugin) = step.args.get("plugin").and_then(|value| value.as_str()) {
+                    item["plugin"] = json!(plugin);
+                    item["reload_on_open"] = json!(self.startup_plugins.contains(plugin));
+                }
                 if let Some(error) = &step.error {
                     item["error"] = json!(error);
                 }

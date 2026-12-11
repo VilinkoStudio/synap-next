@@ -25,8 +25,10 @@ pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
         .route("/v1/schemas", get(schema_info))
         .route("/v1/traits", get(trait_info))
         .route("/v1/projections", get(projection_info))
+        .route("/v1/components", get(component_info))
         .route("/v1/views", get(view_info))
-        .route("/v1/plugins", post(plugin))
+        .route("/v1/plugins", post(plugin).get(plugin_source))
+        .route("/v1/drafts/{id}/views", axum::routing::delete(remove_view))
         .route("/v1/drafts", get(list_drafts).post(open_draft))
         .route("/v1/drafts/{id}", get(changeset).delete(discard_draft))
         .route("/v1/drafts/{id}/undo", post(undo_draft))
@@ -315,6 +317,45 @@ async fn get_entity(
         .get_in(&id, draft_of(&query))
         .map(Json)
         .map_err(fail)
+}
+
+async fn component_info(
+    State(state): State<Arc<NodeState>>,
+    Query(query): Query<InfoQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    metadata(
+        &state,
+        MetadataQuery::Component(query.id),
+        query.draft.as_deref(),
+    )
+}
+
+async fn plugin_source(
+    State(state): State<Arc<NodeState>>,
+    Query(query): Query<InfoQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    metadata(
+        &state,
+        MetadataQuery::PluginSource(query.id),
+        query.draft.as_deref(),
+    )
+}
+
+async fn remove_view(
+    State(state): State<Arc<NodeState>>,
+    Path(draft): Path<String>,
+    Query(query): Query<ViewToRemove>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    library
+        .stage_remove_view(&draft, &query.id)
+        .map(Json)
+        .map_err(fail)
+}
+
+#[derive(Deserialize)]
+struct ViewToRemove {
+    id: String,
 }
 
 async fn plugin(

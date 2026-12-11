@@ -107,7 +107,8 @@ flowchart LR
 
 两套接口同进程、同一个库，但各有自己的 listener，因为受众和形状不同。
 
-* **`synap-http`（App）：** 经 `synap-surface::Library` 把内核契约映射成 HTTP / WebSocket，不扩展读写语义。元数据走 `GET /v1/catalog` 启动清单，`GET /v1/schemas?id=`、`GET /v1/traits?id=`、`GET /v1/projections?id=`（以及规划中的声明式视图 `GET /v1/views?id=`，见 [012 §5](012-ui-composition.md#五ui-插件存储与生命周期同库按条管理)）按需取详情；这些请求和 `GET /v1/describe` 都可带 `draft=<id>`，不带时读 main。UI 不因要看草稿而改用 AI 的 `describe`。
+* **`synap-http`（App）：** 经 `synap-surface::Library` 把内核契约映射成 HTTP / WebSocket，不扩展读写语义。元数据走 `GET /v1/catalog` 启动清单，`GET /v1/schemas?id=`、`GET /v1/traits?id=`、`GET /v1/components?id=`、`GET /v1/projections?id=`（以及声明式视图 `GET /v1/views?id=`，见 [012 §5](012-ui-composition.md#五ui-插件存储与生命周期同库按条管理)）按需取详情；这些请求和 `GET /v1/describe` 都可带 `draft=<id>`，不带时读 main。UI 不因要看草稿而改用 AI 的 `describe`。
+* 单插件导出用 `GET /v1/plugins?id=<namespace>`，可带 `draft=<id>`，返回 `{id, source}`。向 `POST /v1/plugins?draft=<id>` 提交 `{source, install:true}` 试装到草稿。用 `DELETE /v1/drafts/{id}/views?id=<view@major>` 在该草稿中撤下一个视图；两种写入均返回草稿变更集。
   投影读取（task1）：`POST /v1/read` 一次性命名查询组，`WS /v1/watch` 同语义的多订阅推送，
   语义见 006 §10.4。`GET /v1/rows` 保留给 CLI/脚本，形状不变。WS 升级不绕过认证，
   浏览器连接检查 `Origin`（同源或回环开发源放行）；节点默认只听回环，不因此开放公网。

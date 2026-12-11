@@ -24,6 +24,8 @@ pub enum MetadataQuery {
     Trait(String),
     Projection(String),
     View(String),
+    Component(String),
+    PluginSource(String),
     Describe,
 }
 
@@ -226,6 +228,9 @@ pub trait Library: VaultFacts {
         install: bool,
         draft: Option<&str>,
     ) -> Result<serde_json::Value, LibraryError>;
+
+    /// Stage removal of one view and return the changeset for review.
+    fn stage_remove_view(&self, draft: &str, view: &str) -> Result<serde_json::Value, LibraryError>;
 
     /// 在草稿里造实体。`draft` 为 `None` 才是 main；显式空 id 是 400。
     fn create_in(

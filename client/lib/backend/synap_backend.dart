@@ -52,3 +52,14 @@ abstract class SynapBackend {
 
   Future<void> close();
 }
+
+/// Plugin changes are staged on an explicit draft. Applying a reviewed draft
+/// must fail if main has moved since that preview.
+abstract interface class PluginManagement {
+  Future<Map<String, dynamic>> componentInfo(String id);
+  Future<String> pluginSource(String plugin);
+  Future<Map<String, dynamic>> stagePlugin(String draft, String source);
+  Future<Map<String, dynamic>> stageRemoveView(String draft, String view);
+  Future<Map<String, dynamic>> captureDraft(String action, [String? id]);
+  Future<Map<String, dynamic>> applyReviewedDraft(String draft);
+}

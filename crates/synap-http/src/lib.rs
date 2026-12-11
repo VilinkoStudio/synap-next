@@ -260,6 +260,67 @@ view "test.draftui/card@1" {
     }
 
     #[tokio::test]
+    async fn export_and_remove_view_use_the_selected_root() {
+        let dir = temp_dir();
+        let session = synap_engine::open_session(&dir, "plugin-manager").unwrap();
+        let library = &session.library;
+        library.plugin(VIEW_PLUGIN, true, None).unwrap();
+        let entity = library
+            .create_entity("test.coffee/brew@1", serde_json::json!({"ratio": 16.0}))
+            .unwrap();
+        let router = build_app_router(Arc::new(
+            NodeState::new("test".into(), dir.display().to_string()).with_library(library.clone()),
+        ));
+        let path = "/v1/plugins?id=test.coffee";
+        let (status, body) = get(router.clone(), path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let original = json(&body)["source"].as_str().unwrap().to_owned();
+        assert!(original.contains("test.coffee/brew_card"));
+        assert!(!original.contains(&entity));
+        let id = library.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let request = Request::delete(format!("/v1/drafts/{id}/views?id=test.coffee/brew_card@1"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let report: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["draft"], id);
+        assert_eq!(report["definitions"].as_array().unwrap().len(), 1);
+        assert_eq!(report["definitions"][0]["kind"], "removed");
+        assert_eq!(report["entities"]["changed"], 0);
+        let (_, preview) = get(router.clone(), &format!("{path}&draft={id}")).await;
+        assert!(!json(&preview)["source"]
+            .as_str()
+            .unwrap()
+            .contains("test.coffee/brew_card"));
+        assert_eq!(json(&get(router.clone(), path).await.1)["source"], original);
+
+        library
+            .draft(DraftCommand::Apply { id, rebase: false })
+            .unwrap();
+        assert_eq!(
+            get(router.clone(), "/v1/views?id=test.coffee/brew_card@1")
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            library.get_entity(&entity).unwrap()["fields"]["ratio"],
+            16.0
+        );
+        library.plugin(&original, true, None).unwrap();
+        assert_eq!(json(&get(router, path).await.1)["source"], original);
+    }
+
+    #[tokio::test]
     async fn draft_views_are_previewed_only_under_their_own_draft() {
         let dir = temp_dir();
         let session = synap_engine::open_session(&dir, "test-node").expect("open session");

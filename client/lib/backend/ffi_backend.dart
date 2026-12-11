@@ -11,7 +11,7 @@ import 'vault_security_io.dart';
 /// 所有入出载荷与 `HttpBackend` 逐字节同形（JSON 字符串），视图、`RangeStore` 与宿主
 /// 完全无感底层是本地 FFI 还是远端 HTTP。
 /// Web 构建永不 import 本文件（见 `backend_factory.dart` 条件导出）。
-class FfiBackend extends SynapBackend {
+class FfiBackend extends SynapBackend implements PluginManagement {
   FfiBackend({
     String? dataDir,
     this.serverName = 'synap-local',
@@ -143,6 +143,39 @@ class FfiBackend extends SynapBackend {
     if (id is String) return id;
     return raw;
   }
+
+  @override
+  Future<Map<String, dynamic>> captureDraft(String action, [String? id]) async {
+    await _ensureOpen();
+    return _decodeMap(await bridge.bridgeDraft(action: action, id: id, rebase: false, limit: BigInt.from(20)));
+  }
+
+  @override
+  Future<Map<String, dynamic>> componentInfo(String id) async {
+    await _ensureOpen();
+    return _decodeMap(await bridge.bridgeMetadata(kind: 'component', id: id));
+  }
+
+  @override
+  Future<String> pluginSource(String plugin) async {
+    await _ensureOpen();
+    return _decodeMap(await bridge.bridgeMetadata(kind: 'plugin_source', id: plugin))['source'] as String;
+  }
+
+  @override
+  Future<Map<String, dynamic>> stagePlugin(String draft, String source) async {
+    await _ensureOpen();
+    return _decodeMap(await bridge.bridgePlugin(source: source, install: true, draft: draft));
+  }
+
+  @override
+  Future<Map<String, dynamic>> stageRemoveView(String draft, String view) async {
+    await _ensureOpen();
+    return _decodeMap(await bridge.bridgeStageRemoveView(draft: draft, view: view));
+  }
+
+  @override
+  Future<Map<String, dynamic>> applyReviewedDraft(String draft) => captureDraft('apply', draft);
 
   @override
   Future<Map<String, dynamic>> schemaInfo(String id) async {
