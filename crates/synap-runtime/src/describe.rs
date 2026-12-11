@@ -107,7 +107,7 @@ impl Engine {
             .schemas()
             .map(|(plugin, def)| schema_entry(registry, plugin.id(), def, &metadata.counts))
             .collect();
-        let mut projections: Vec<Value> = vec![sys_timeline_entry()];
+        let mut projections: Vec<Value> = vec![sys_timeline_entry(), sys_backlinks_entry()];
         projections.extend(
             registry
                 .projection_metas()
@@ -174,7 +174,7 @@ impl Engine {
                 })
             })
             .collect();
-        let mut projections: Vec<Value> = vec![sys_timeline_entry()];
+        let mut projections: Vec<Value> = vec![sys_timeline_entry(), sys_backlinks_entry()];
         projections.extend(
             registry
                 .projection_metas()
@@ -291,6 +291,9 @@ impl Engine {
     /// [`projection_info`](Self::projection_info) 的按根版本。
     pub fn projection_info_at(&self, root: &str, name: &str) -> Result<Value, EngineError> {
         let draft = self.registry_on(root)?;
+        if name == crate::SYS_BACKLINKS {
+            return Ok(sys_backlinks_entry());
+        }
         if name == crate::engine::SYS_TIMELINE {
             return Ok(sys_timeline_entry());
         }
@@ -697,6 +700,10 @@ fn sys_timeline_entry() -> Value {
         "from": "*",
         "doc": "系统内置时间流：按最新写入时间倒序收录全库所有实体",
     })
+}
+
+fn sys_backlinks_entry() -> Value {
+    json!({"name":crate::SYS_BACKLINKS, "plugin":"sys", "from":"*", "doc":"按目标实体 ID 查询反向链接"})
 }
 
 fn projection_entry(meta: crate::registry::ProjectionMeta) -> Value {

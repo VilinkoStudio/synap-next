@@ -63,6 +63,12 @@ enum Job {
         draft: Option<String>,
         reply: mpsc::Sender<Result<(), LibraryError>>,
     },
+    Search {
+        query: String,
+        limit: usize,
+        draft: Option<String>,
+        reply: mpsc::Sender<Result<Vec<serde_json::Value>, LibraryError>>,
+    },
     Rows {
         projection: String,
         key: Option<Vec<KeyScalar>>,
@@ -322,6 +328,10 @@ fn engine_thread(
                 if is_main {
                     broadcast_main(&engine, &watch_tx);
                 }
+            }
+            Job::Search { query, limit, draft, reply } => {
+                let root = root_name(draft.as_deref());
+                let _ = reply.send(engine.search_at(&root, &query, limit).map_err(engine_error));
             }
             Job::Rows {
                 projection,
@@ -894,6 +904,24 @@ impl Library for EngineLibrary {
                 method: method.to_owned(),
                 args,
                 draft: None,
+                reply,
+            },
+            rx,
+        )
+    }
+
+    fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        draft: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::Search {
+                query: query.into(),
+                limit,
+                draft: draft_target(draft)?,
                 reply,
             },
             rx,

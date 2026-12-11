@@ -18,6 +18,7 @@ use synap_surface::{DraftAction, DraftCommand};
 pub mod names {
     pub const STATUS: &str = "status";
     pub const DESCRIBE: &str = "describe";
+    pub const SEARCH: &str = "search";
     pub const QUERY: &str = "query";
     pub const GET: &str = "get";
     pub const CONSTRUCT: &str = "construct";
@@ -34,6 +35,8 @@ pub mod descriptions {
     /// `get`.
     pub const GET: &str =
         "One entity: schema, flat fields, the value of every trait it has, and recent history.";
+    /// `search`.
+    pub const SEARCH: &str = "Search user text on main or a draft. All query terms must match. Title matches rank first.";
     /// `query`.
     pub const QUERY: &str = "Rows of a projection in key order, optionally restricted to a sort-key prefix. Each row is the projection's covering value.";
     /// `construct`.
@@ -86,6 +89,14 @@ pub struct StatusArgs {}
 pub struct DescribeArgs {
     /// Read this draft instead of main.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+}
+
+/// Arguments of `search`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SearchArgs {
+    pub query: String,
+    pub limit: Option<usize>,
     pub draft: Option<String>,
 }
 
@@ -246,6 +257,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec::<StatusArgs>(names::STATUS, descriptions::STATUS),
         spec::<DescribeArgs>(names::DESCRIBE, descriptions::DESCRIBE),
+        spec::<SearchArgs>(names::SEARCH, descriptions::SEARCH),
         spec::<QueryArgs>(names::QUERY, descriptions::QUERY),
         spec::<GetArgs>(names::GET, descriptions::GET),
         spec::<ConstructArgs>(names::CONSTRUCT, descriptions::CONSTRUCT),
@@ -273,7 +285,11 @@ pub trait ToolHost: Send + Sync {
             Some(_) => Err(ToolError::new("this host cannot describe a draft")),
         }
     }
-    /// Rows of a projection.
+    /// Search indexed user text.
+    async fn search(&self, _args: SearchArgs) -> Result<Value, ToolError> {
+        Err(ToolError::new("search is unavailable on this host"))
+    }
+    /// Read a projection.
     async fn query(&self, args: QueryArgs) -> Result<Value, ToolError>;
     /// One entity.
     async fn get(&self, args: GetArgs) -> Result<Value, ToolError>;
@@ -328,6 +344,7 @@ pub trait ToolHost: Send + Sync {
                 };
                 self.describe_in(parsed.draft.as_deref()).await
             }
+            names::SEARCH => self.search(parse(args, name)?).await,
             names::QUERY => self.query(parse(args, name)?).await,
             names::GET => self.get(parse(args, name)?).await,
             names::CONSTRUCT => self.construct(parse(args, name)?).await,
@@ -360,6 +377,7 @@ mod tests {
             vec![
                 names::STATUS,
                 names::DESCRIBE,
+                names::SEARCH,
                 names::QUERY,
                 names::GET,
                 names::CONSTRUCT,

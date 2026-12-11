@@ -120,6 +120,16 @@ impl ToolHost for HttpToolHost {
         }
     }
 
+    async fn search(&self, args: synap_tools::SearchArgs) -> Result<Value, ToolError> {
+        let mut url = self.url("/v1/search", args.draft.as_deref())?;
+        url.query_pairs_mut().append_pair("q", &args.query);
+        if let Some(limit) = args.limit {
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.to_string());
+        }
+        Ok(self.get_url(url).await?["results"].take())
+    }
+
     async fn query(&self, args: QueryArgs) -> Result<Value, ToolError> {
         let mut url = Url::parse(&format!("{}/v1/rows", self.base))
             .map_err(|error| ToolError::new(error.to_string()))?;

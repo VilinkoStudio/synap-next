@@ -198,6 +198,14 @@ pub trait Library: VaultFacts {
         args: serde_json::Value,
     ) -> Result<(), LibraryError>;
 
+    /// Search user text on main or one explicit draft.
+    fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        draft: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, LibraryError>;
+
     /// 按投影名字读一页覆盖值。`key` 给排序键前缀（JSON 标量数组），只读这一段。
     fn rows(
         &self,

@@ -95,7 +95,7 @@ fn check_match(id: &str, spec: &ViewMatch, env: &ViewEnv) -> Result<(), PluginEr
         }
     }
     if let Some(projection) = &spec.projection {
-        if projection != "sys/timeline" && !env.projections.contains(projection) {
+        if projection != crate::SYS_TIMELINE && projection != crate::SYS_BACKLINKS && !env.projections.contains(projection) {
             return Err(view_error(
                 id,
                 "match.projection",

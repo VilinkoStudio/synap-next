@@ -15,7 +15,7 @@ pub use codec::BLOCK_ENCODING_VERSION;
 pub use error::CoreError;
 pub use id::{BlobHash, BlockHash, EntityId, Hlc, ProjNamespace, SchemaId, TraitId};
 pub use key::{
-    encode_prefix, exclusive_prefix_end, namespace_prefix, split_namespace, Direction, IndexKey,
+    encode_prefix, encode_text_prefix, exclusive_prefix_end, namespace_prefix, split_namespace, Direction, IndexKey,
     KeyComponent, KeyScalar,
 };
 pub use sync::SyncId;

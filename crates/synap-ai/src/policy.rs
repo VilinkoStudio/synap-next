@@ -1,6 +1,6 @@
 //! Policy enforcement and observation wrapper over any [`ToolHost`].
 //!
-//! Built-in agents share the exact same eight tools as external MCP clients,
+//! Built-in agents share the exact same tools as external MCP clients,
 //! but different harnesses (ingest, create, migrate) need different guardrails:
 //! blocking schema creation during quick capture, requiring every write to land
 //! in a draft, pinning a sticky draft across turns, or gating `draft apply`
@@ -374,6 +374,10 @@ impl ToolHost for PolicyToolHost {
 
     async fn describe_in(&self, draft: Option<&str>) -> Result<Value, ToolError> {
         self.inner.describe_in(draft).await
+    }
+
+    async fn search(&self, args: synap_tools::SearchArgs) -> Result<Value, ToolError> {
+        self.inner.search(args).await
     }
 
     async fn query(&self, args: QueryArgs) -> Result<Value, ToolError> {

@@ -17,6 +17,7 @@ pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
         .route("/v1/entities", post(create_entity))
         .route("/v1/entities/{id}", get(get_entity))
         .route("/v1/entities/{id}/calls", post(call_entity))
+        .route("/v1/search", get(search))
         .route("/v1/rows", get(rows))
         .route("/v1/read", post(read_group))
         .route("/v1/watch", get(crate::watch::ws_handler))
@@ -147,6 +148,27 @@ async fn call_entity(
         )
         .map_err(fail)?;
     Ok(Json(serde_json::json!({ "id": id })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+    draft: Option<String>,
+}
+
+async fn search(
+    State(state): State<Arc<NodeState>>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let results = state
+        .library
+        .as_ref()
+        .ok_or_else(closed)?
+        .search(&query.q, query.limit.unwrap_or(20), query.draft.as_deref())
+        .map_err(fail)?;
+    Ok(Json(serde_json::json!({ "results": results })))
 }
 
 async fn rows(

@@ -281,13 +281,15 @@ fn rejects_unknown_match_references() {
 }
 
 #[test]
-fn accepts_sys_timeline_as_a_projection() {
-    let source = READING.replacen(
-        "match = { projection = \"reading/shelf\" }",
-        "match = { projection = \"sys/timeline\" }",
-        1,
-    );
-    load(&[&source]).expect("sys/timeline is always a known projection");
+fn accepts_public_system_projections() {
+    for projection in [synap_runtime::SYS_TIMELINE, synap_runtime::SYS_BACKLINKS] {
+        let source = READING.replacen(
+            "match = { projection = \"reading/shelf\" }",
+            &format!("match = {{ projection = {projection:?} }}"),
+            1,
+        );
+        load(&[&source]).expect("built-in projection");
+    }
 }
 
 #[test]

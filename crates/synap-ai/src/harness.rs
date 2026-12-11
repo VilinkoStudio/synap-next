@@ -1,6 +1,6 @@
 //! Scene-specialized harness profiles and context warmup (docs/013 §三.2).
 //!
-//! All harnesses share the same [`crate::Agent`] loop and fixed eight-tool
+//! All harnesses share the same [`crate::Agent`] loop and fixed tool
 //! catalog. What changes between modes is the prompt framing, pre-warmed scene
 //! context, and [`ToolPolicy`] enforced at the tool boundary.
 

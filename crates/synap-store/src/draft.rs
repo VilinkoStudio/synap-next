@@ -295,10 +295,7 @@ impl Volume {
         let nodes = crate::nodes::ReadNodes::new(&txn, self.sealing());
         let key = crate::projection::map_key(namespace)?;
         let bytes = synap_core::tree::get(&nodes, record.projections, &key)?;
-        match bytes {
-            None => Ok(None),
-            Some(bytes) => node_hash(&bytes),
-        }
+        crate::projection::map_root(bytes)
     }
 
     /// 两个根之间各投影的增删行。没变化的投影不出现。
@@ -320,8 +317,8 @@ impl Volume {
             }
             let rows = synap_core::tree::diff(
                 &nodes,
-                node_hash_opt(change.before)?,
-                node_hash_opt(change.after)?,
+                crate::projection::map_root(change.before)?,
+                crate::projection::map_root(change.after)?,
             )?;
             let mut added = 0u64;
             let mut removed = 0u64;
@@ -578,18 +575,6 @@ pub(crate) fn append_step_in_txn(
         serde_json::to_vec(&meta).unwrap().as_slice(),
     )?;
     Ok(())
-}
-
-fn node_hash(bytes: &[u8]) -> Result<Option<synap_core::NodeHash>, StoreError> {
-    let raw: [u8; 32] = bytes.try_into().map_err(|_| StoreError::CorruptValue)?;
-    Ok(Some(synap_core::NodeHash::from_bytes(raw)))
-}
-
-fn node_hash_opt(bytes: Option<Vec<u8>>) -> Result<Option<synap_core::NodeHash>, StoreError> {
-    match bytes {
-        None => Ok(None),
-        Some(bytes) => node_hash(&bytes),
-    }
 }
 
 pub(crate) fn draft_root_name(id: &str) -> String {

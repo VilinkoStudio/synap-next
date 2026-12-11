@@ -118,6 +118,14 @@ impl ToolHost for LibraryToolHost {
             .await
     }
 
+    async fn search(&self, args: synap_tools::SearchArgs) -> Result<Value, ToolError> {
+        self.run(move |lib| {
+            lib.search(&args.query, args.limit.unwrap_or(20), args.draft.as_deref())
+                .map(Value::Array)
+        })
+        .await
+    }
+
     async fn query(&self, args: QueryArgs) -> Result<Value, ToolError> {
         let limit = args.limit.unwrap_or(DEFAULT_QUERY_LIMIT);
         if limit > MAX_QUERY_LIMIT {
@@ -211,6 +219,17 @@ mod tests {
             args: Value,
         ) -> Result<(), LibraryError> {
             self.call_in(entity, trait_name, method, args, None)
+        }
+
+        fn search(
+            &self,
+            query: &str,
+            limit: usize,
+            draft: Option<&str>,
+        ) -> Result<Vec<Value>, LibraryError> {
+            Ok(vec![
+                json!({"query": query, "limit": limit, "draft": draft}),
+            ])
         }
 
         fn rows(
@@ -356,6 +375,9 @@ mod tests {
             .await
             .expect("query");
         assert_eq!(rows.as_array().expect("array").len(), 1);
+
+        let found = host.dispatch("search", json!({"query":"旅行","draft":"d1"})).await.unwrap();
+        assert_eq!(found, json!([{"query":"旅行","limit":20,"draft":"d1"}]));
 
         let cat = host.catalog_in(Some("d1")).await.expect("catalog");
         assert_eq!(cat["draft"], "d1");

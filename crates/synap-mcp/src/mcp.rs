@@ -19,7 +19,7 @@ use rmcp::{
 
 use synap_tools::descriptions;
 use synap_tools::{
-    CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs, PluginArgs, QueryArgs, StatusArgs,
+    CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs, PluginArgs, QueryArgs, SearchArgs, StatusArgs,
 };
 
 use synap_surface::{Library, LibraryError, MetadataQuery, NodeState};
@@ -81,6 +81,14 @@ impl NodeMcp {
     ) -> Result<String, String> {
         self.with_library(move |library| library.get_in(&entity, draft.as_deref()))
             .await
+    }
+
+    #[tool(description = descriptions::SEARCH)]
+    async fn search(&self, Parameters(args): Parameters<SearchArgs>) -> Result<String, String> {
+        self.with_library(move |lib| {
+            lib.search(&args.query, args.limit.unwrap_or(20), args.draft.as_deref())
+        })
+        .await
     }
 
     #[tool(description = descriptions::QUERY)]

@@ -49,6 +49,8 @@ pub enum KeyWindow {
     All,
     /// 排序键前缀，例如某一天、某一棵子树。不含收尾的实体标识。
     Prefix(Vec<KeyComponent>),
+    /// Prefix within the first ascending text component.
+    TextPrefix(String),
 }
 
 /// 这一页从哪个键开始。
@@ -100,9 +102,11 @@ pub(crate) fn map_key(namespace: &ProjNamespace) -> Result<Vec<u8>, StoreError> 
     Ok(namespace_prefix(namespace)?)
 }
 
-fn map_root(bytes: Option<Vec<u8>>) -> Result<Option<NodeHash>, StoreError> {
+pub(crate) fn map_root(bytes: Option<Vec<u8>>) -> Result<Option<NodeHash>, StoreError> {
     match bytes {
         None => Ok(None),
+        // An attached, fully built namespace can have zero rows.
+        Some(bytes) if bytes.is_empty() => Ok(None),
         Some(bytes) => {
             let raw: [u8; 32] = bytes
                 .as_slice()
@@ -226,7 +230,7 @@ pub(crate) fn apply(
     }
     Ok(match root {
         Some(root) => tree::insert(nodes, map, key, root.as_bytes().to_vec())?.root,
-        None => tree::remove(nodes, map, &key)?.root,
+        None => tree::insert(nodes, map, key, Vec::new())?.root,
     })
 }
 
@@ -316,6 +320,7 @@ fn window_edges(
     window: &KeyWindow,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), CoreError> {
     let prefix = match window {
+        KeyWindow::TextPrefix(text) => synap_core::encode_text_prefix(namespace, text)?,
         KeyWindow::All => namespace_prefix(namespace)?,
         KeyWindow::Prefix(parts) => encode_prefix(namespace, parts)?,
     };

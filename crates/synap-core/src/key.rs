@@ -10,7 +10,7 @@
 use crate::{CoreError, EntityId, ProjNamespace};
 
 /// 排序方向。同一个投影里，同一位置的方向对所有行都一样。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Direction {
     /// 小的在前。
     Ascending,
@@ -19,7 +19,7 @@ pub enum Direction {
 }
 
 /// 排序分量里的标量。列表和映射是多个分量，不塞进一个标量。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KeyScalar {
     /// 空。升序时排在其它标量前面。
     Null,
@@ -36,7 +36,7 @@ pub enum KeyScalar {
 }
 
 /// 一个排序分量。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct KeyComponent {
     /// 这一位的方向。
     pub direction: Direction,
@@ -63,7 +63,7 @@ impl KeyComponent {
 }
 
 /// 一行投影索引的逻辑键。不含投影身份；身份在编码时分开传入。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct IndexKey {
     /// 管道产出的排序键。
     pub parts: Vec<KeyComponent>,
@@ -115,6 +115,15 @@ pub fn encode_prefix(
     for part in parts {
         out.extend(encode_component(part));
     }
+    Ok(out)
+}
+
+/// Encoded prefix of the first ascending text component, without its terminator.
+pub fn encode_text_prefix(namespace: &ProjNamespace, text: &str) -> Result<Vec<u8>, CoreError> {
+    let mut out = namespace_prefix(namespace)?;
+    out.push(TAG_TEXT);
+    let encoded = encode_terminated(text.as_bytes());
+    out.extend_from_slice(&encoded[..encoded.len() - 2]);
     Ok(out)
 }
 

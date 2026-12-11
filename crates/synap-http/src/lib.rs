@@ -214,6 +214,44 @@ view "test.draftui/card@1" {
     }
 
     #[tokio::test]
+    async fn search_reads_the_requested_root() {
+        let dir = temp_dir();
+        let session = synap_engine::open_session(&dir, "search").unwrap();
+        let lib = &session.library;
+        let router = build_app_router(Arc::new(
+            NodeState::new("search".into(), dir.display().to_string()).with_library(lib.clone()),
+        ));
+        let draft = lib.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let id = lib
+            .create_in(
+                "std/context@1",
+                serde_json::json!({"title":"日本旅行"}),
+                Some(&draft),
+            )
+            .unwrap();
+        let path = "/v1/search?q=%E6%97%A5%E6%9C%AC";
+        for empty in ["/v1/search?q=", path] {
+            let (status, body) = get(router.clone(), empty).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json(&body), serde_json::json!({"results":[]}));
+        }
+        let (status, body) = get(router.clone(), &format!("{path}&draft={draft}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["results"][0]["id"], id);
+        assert_eq!(
+            get(router.clone(), &format!("{path}&draft=")).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get(router, &format!("{path}&draft=missing")).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
     async fn catalog_lists_views_and_a_single_view_carries_its_render_tree() {
         let dir = temp_dir();
         let session = synap_engine::open_session(&dir, "test-node").expect("open session");

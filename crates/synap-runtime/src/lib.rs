@@ -17,13 +17,17 @@ mod pool;
 mod read;
 mod registry;
 mod revision;
+mod search;
 mod task;
 mod text;
 mod types;
 mod view_validate;
 
 pub use describe::AUTHORING_GUIDE;
-pub use engine::{BatchOp, DraftApply, Engine, EngineError, Issue, BATCH_OP_LIMIT, SYS_TIMELINE};
+pub use engine::{
+    sys_backlinks_namespace, sys_fts_namespace, BatchOp, DraftApply, Engine, EngineError, Issue,
+    BATCH_OP_LIMIT, SYS_BACKLINKS, SYS_FTS, SYS_TIMELINE,
+};
 pub use error::PluginError;
 pub use fnid::FnId;
 pub use manifest::{
