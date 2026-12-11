@@ -22,16 +22,13 @@
 //! `synap-node --version` 仍是本机这个二进制的版本，不访问服务器。
 
 mod client;
-mod config;
-mod library;
 mod sync;
-mod vault;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::library::MainWatcher;
+use synap_engine::{MainWatcher, library, vault};
 use clap::{Parser, Subcommand};
 use synap_http::build_app_router_with_watch;
 use synap_mcp::build_router as build_mcp_router;

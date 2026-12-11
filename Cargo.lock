@@ -2718,6 +2718,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "synap-engine"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "synap-core",
+ "synap-runtime",
+ "synap-store",
+ "synap-surface",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "synap-eval"
 version = "0.1.0"
 dependencies = [
@@ -2776,6 +2790,7 @@ dependencies = [
  "serde",
  "serde_json",
  "synap-core",
+ "synap-engine",
  "synap-http",
  "synap-mcp",
  "synap-relay",

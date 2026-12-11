@@ -15,7 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use synap_core::{NodeHash, SyncId};
 use tokio::sync::watch;
 
-use crate::library::EngineLibrary;
+use synap_engine::EngineLibrary;
 
 #[derive(Debug, Clone)]
 pub struct SyncConfig {
@@ -582,7 +582,7 @@ mod live_tests {
         let receiver_dir = temp_dir();
         let sender = Volume::create(&sender_dir.0.join("volume"), MasterCustody::Embedded).unwrap();
         let mut receiver = Volume::create(
-            &receiver_dir.0.join(crate::vault::VOLUME_FILE),
+            &receiver_dir.0.join(synap_engine::vault::VOLUME_FILE),
             MasterCustody::Embedded,
         )
         .unwrap();
@@ -595,12 +595,12 @@ mod live_tests {
             .install_content_key(&receiver.master, &sender.volume.device_id(), &secret)
             .unwrap();
         drop(receiver);
-        crate::config::VaultConfig::init(
+        synap_engine::config::VaultConfig::init(
             &receiver_dir.0,
-            &crate::config::VaultConfig::new("receiver".into(), 0),
+            &synap_engine::config::VaultConfig::new("receiver".into(), 0),
         )
         .unwrap();
-        let receiver = crate::library::open_session(&receiver_dir.0, "receiver").unwrap();
+        let receiver = synap_engine::open_session(&receiver_dir.0, "receiver").unwrap();
 
         let entity_id = EntityId::new();
         let mut blocks = Vec::new();
@@ -669,7 +669,7 @@ mod live_tests {
         let dir = temp_dir();
         let data_dir = dir.0.clone();
         let session = tokio::task::spawn_blocking(move || {
-            crate::library::open_session(&data_dir, "sync-test")
+            synap_engine::open_session(&data_dir, "sync-test")
         })
         .await
         .expect("spawn")

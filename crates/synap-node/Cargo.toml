@@ -15,6 +15,7 @@ synap-core.workspace = true
 synap-http = { path = "../synap-http" }
 synap-mcp = { path = "../synap-mcp" }
 synap-surface = { path = "../synap-surface" }
+synap-engine = { path = "../synap-engine" }
 synap-runtime.workspace = true
 synap-store.workspace = true
 synap-sync = { path = "../synap-sync" }
