@@ -9,9 +9,12 @@ import '../design/synap_tokens.dart';
 import '../scene/scene_model.dart';
 import 'live_node_page.dart';
 import 'vault_security_pane.dart';
+import 'vault_library_pane.dart';
+import 'vault_data_pane.dart';
+import 'vault_diagnostics_pane.dart';
 
 /// 设置页签索引。
-enum SettingsTab { appearance, connection, security, ai, catalog, about }
+enum SettingsTab { appearance, connection, data, security, ai, catalog, about }
 
 /// 规范的桌面端多页分页设置框（左分类栏 + 右侧设置面板）：
 /// - 外观：平台设计规范、明暗模式；
@@ -183,6 +186,12 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                             onTap: () => setState(() => _tab = SettingsTab.ai),
                           ),
                           SynapNavTile(
+                            icon: Icons.import_export,
+                            label: '数据与备份',
+                            selected: _tab == SettingsTab.data,
+                            onTap: () => setState(() => _tab = SettingsTab.data),
+                          ),
+                          SynapNavTile(
                             icon: Icons.lock_outline,
                             label: '安全与恢复',
                             selected: _tab == SettingsTab.security,
@@ -233,6 +242,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
       SettingsTab.appearance => '外观',
       SettingsTab.connection => '连接与库',
       SettingsTab.security => '安全与恢复',
+      SettingsTab.data => '数据与备份',
       SettingsTab.ai => 'AI 终端',
       SettingsTab.catalog => '库与定义',
       SettingsTab.about => '关于与调试',
@@ -261,6 +271,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                 (value: SettingsTab.appearance, label: '外观', icon: null),
                 (value: SettingsTab.connection, label: '连接', icon: null),
                 (value: SettingsTab.security, label: '安全', icon: null),
+                (value: SettingsTab.data, label: '数据', icon: null),
                 (value: SettingsTab.ai, label: 'AI', icon: null),
                 (value: SettingsTab.catalog, label: '定义', icon: null),
                 (value: SettingsTab.about, label: '关于', icon: null),
@@ -279,6 +290,10 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
       child: switch (_tab) {
         SettingsTab.appearance => _buildAppearancePane(t),
         SettingsTab.connection => _buildConnectionPane(t),
+        SettingsTab.data => VaultDataPane(
+          key: ValueKey('${widget.liveSession.mode}/${widget.liveSession.localVaultDir}'),
+          session: widget.liveSession,
+        ),
         SettingsTab.security => VaultSecurityPane(
           key: ValueKey(widget.liveSession.localVaultDir),
           session: widget.liveSession,
@@ -402,18 +417,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
         ),
         const SizedBox(height: 16),
         if (_selectedMode == BackendMode.localFfi) ...[
-          Text('本地数据目录', style: t.sectionLabelStyle),
-          const SizedBox(height: 6),
-          SynapTextField(
-            controller: _vaultCtrl,
-            prefixIcon: Icons.folder_outlined,
-            hintText: '~/.local/share/synap/client-vault',
-          ),
-          const SizedBox(height: 6),
-          Text(
-            '默认目录与 agent 记忆库（~/.local/share/synap/memory）相互隔离。',
-            style: t.textStyle(SynapTextRole.caption),
-          ),
+          VaultLibraryPane(session: widget.liveSession),
         ] else if (_selectedMode == BackendMode.remoteHttp) ...[
           Text('远端 synap-node 地址', style: t.sectionLabelStyle),
           const SizedBox(height: 6),
@@ -448,11 +452,11 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
           ),
         ],
         const SizedBox(height: 20),
-        SynapButton(
+        if (_selectedMode != BackendMode.localFfi) SynapButton(
           label: '应用并连接',
           icon: Icons.check_rounded,
           kind: SynapButtonKind.primary,
-          onPressed: _applyConnection,
+          onPressed: widget.liveSession.connecting ? null : _applyConnection,
         ),
       ],
     );
@@ -744,6 +748,11 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
               ),
             ],
           ),
+        ),
+        const SizedBox(height: 20),
+        VaultDiagnosticsPane(
+          key: ValueKey('${widget.liveSession.mode}/${widget.liveSession.localVaultDir}/${widget.liveSession.nodeUrl}'),
+          session: widget.liveSession,
         ),
         const SizedBox(height: 20),
         Text('开发者工具', style: t.sectionLabelStyle),

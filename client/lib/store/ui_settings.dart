@@ -44,6 +44,15 @@ class UiSettings {
     }
   }
 
+  List<String> get recentVaults => preferences.getStringList('ui.recentVaults') ?? const [];
+
+  Future<void> rememberVault(String directory) async {
+    final recent = [directory, ...recentVaults.where((path) => path != directory)].take(10).toList();
+    if (!await preferences.setStringList('ui.recentVaults', recent)) {
+      throw StateError('保存最近使用的库失败');
+    }
+  }
+
   static const serviceQuery = {
     'service': {
       'projection': 'synap.settings/model_services',

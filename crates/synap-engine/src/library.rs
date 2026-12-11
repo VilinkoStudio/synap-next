@@ -38,6 +38,10 @@ type NodeBlobs = Vec<(NodeHash, Vec<u8>)>;
 type SyncBlobs = Vec<(SyncId, Vec<u8>)>;
 
 enum Job {
+    Maintenance {
+        command: crate::maintenance::MaintenanceCommand,
+        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
+    },
     Shutdown(mpsc::Sender<()>),
     Security {
         command: crate::security::SecurityCommand,
@@ -163,6 +167,15 @@ impl Drop for EngineLibrary {
 }
 
 impl EngineLibrary {
+    /// Perform local library maintenance on its worker.
+    pub fn maintenance(
+        &self,
+        command: crate::maintenance::MaintenanceCommand,
+    ) -> Result<serde_json::Value, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::Maintenance { command, reply }, rx)
+    }
+
     /// Stop the worker and release its volume lock before another session opens.
     pub fn close(&self) {
         let (reply, rx) = mpsc::channel();
@@ -247,6 +260,11 @@ fn engine_thread(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         match job {
+            Job::Maintenance { command, reply } => {
+                let result = crate::maintenance::execute(&mut engine, _data_dir, command)
+                    .map_err(|message| LibraryError { status: 400, message });
+                let _ = reply.send(result);
+            }
             Job::Shutdown(reply) => {
                 drop(engine);
                 let _ = reply.send(());

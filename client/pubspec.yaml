@@ -19,6 +19,8 @@ dependencies:
   web_socket_channel: ^3.0.0
   adwaitter: ^1.0.0-alpha.20
   flutter_secure_storage: ^11.2.0
+  file_selector: ^1.1.0
+  package_info_plus: ^10.2.2
 
 dev_dependencies:
   flutter_test:

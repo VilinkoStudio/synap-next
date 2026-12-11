@@ -128,7 +128,8 @@ class LiveSessionController extends ChangeNotifier {
     final dir = localVaultDir?.trim() ?? '';
     final nextUrl = url.isEmpty ? _nodeUrl : url;
     final nextDir = dir.isEmpty ? _localVaultDir : dir;
-    await settings?.saveConnection(next.name, nextUrl, nextDir);
+    if (_connecting) throw StateError('正在连接，请稍后再试');
+    final previous = (mode: _mode, url: _nodeUrl, directory: _localVaultDir);
     _mode = next;
     _nodeUrl = nextUrl;
     _localVaultDir = nextDir;
@@ -137,10 +138,34 @@ class LiveSessionController extends ChangeNotifier {
       await _teardownBackend();
       _connecting = false;
       _error = null;
+      _status = null;
+      _catalog = null;
+      await settings?.saveConnection(next.name, nextUrl, nextDir);
       notifyListeners();
       return;
     }
     await connect();
+    if (_error != null) {
+      final failure = _error!;
+      _mode = previous.mode;
+      _nodeUrl = previous.url;
+      _localVaultDir = previous.directory;
+      await _teardownBackend();
+      if (_mode != BackendMode.demo) {
+        await connect();
+      } else {
+        _error = null;
+        _status = null;
+        _catalog = null;
+        _projections = const [];
+      }
+      notifyListeners();
+      throw StateError(_error == null
+          ? '切换失败，已返回原连接。$failure'
+          : '切换失败。$failure\n原连接重试也失败了。$_error');
+    }
+    await settings?.saveConnection(next.name, nextUrl, nextDir);
+    if (_mode == BackendMode.localFfi) await settings?.rememberVault(_localVaultDir);
   }
 
   Future<void> connect() async {

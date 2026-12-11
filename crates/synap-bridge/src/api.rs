@@ -241,6 +241,52 @@ pub fn bridge_vault_security(
         .map_err(lib_error)
 }
 
+/// Local library management. Paths never reach the remote HTTP surface.
+pub fn bridge_vault_maintenance(
+    data_dir: String,
+    action: String,
+    argument: Option<String>,
+    destination: Option<String>,
+) -> Result<String, String> {
+    use synap_engine::maintenance::{self, MaintenanceCommand};
+    let dir = PathBuf::from(&data_dir);
+    let argument = argument.unwrap_or_default();
+    let direct = match action.as_str() {
+        "inspect" => Some(maintenance::inspect(&dir)),
+        "create" => Some(maintenance::create(&dir, &argument)),
+        "restore" => Some(maintenance::restore(
+            &dir,
+            &PathBuf::from(destination.unwrap_or_default()),
+        )),
+        _ => None,
+    };
+    if let Some(result) = direct {
+        return result
+            .map(|value| value.to_string())
+            .map_err(|e| json_error("maintenance", e));
+    }
+    let bridge = BRIDGE
+        .lock()
+        .map_err(|_| json_error("internal", "bridge lock"))?;
+    if bridge.data_dir != data_dir {
+        return Err(json_error("conflict", "vault changed"));
+    }
+    let library = bridge.opened()?;
+    let result = match action.as_str() {
+        "export" => library.maintenance(MaintenanceCommand::Export(PathBuf::from(argument))),
+        "import" => library.maintenance(MaintenanceCommand::PreviewImport(PathBuf::from(argument))),
+        "backup" => library.maintenance(MaintenanceCommand::Backup(PathBuf::from(argument))),
+        "diagnostics" => library.maintenance(MaintenanceCommand::Diagnostics),
+        "apply" => library.draft(DraftCommand::Apply {
+            id: argument,
+            rebase: false,
+        }),
+        "discard" => library.draft(DraftCommand::Discard { id: argument }),
+        _ => return Err(json_error("invalid_query", "unknown maintenance action")),
+    };
+    result.map(|value| value.to_string()).map_err(lib_error)
+}
+
 /// 关库:取消全部订阅,放掉引擎(库线程随之退出).
 pub fn bridge_close_vault() {
     let mut bridge = match BRIDGE.lock() {

@@ -120,6 +120,7 @@ impl Engine {
         let root = options.root.as_deref().unwrap_or(MAIN_ROOT);
         // 读基准和写目标必须是同一个根：草稿导入按草稿自己的树算差异，
         // 否则 main 在草稿打开后动过的块会被当成父块引用，导入直接失败。
+        let registry = self.registry_at(root)?;
         let current = self.current_entities_at(root)?;
         let mut seen = BTreeSet::new();
         let mut blocks = Vec::new();
@@ -141,7 +142,7 @@ impl Engine {
                     .push((path, format!("entity {entity} appears twice")));
                 continue;
             }
-            if let Err(error) = self.registry().fields(&schema, &payload) {
+            if let Err(error) = registry.fields(&schema, &payload) {
                 report
                     .errors
                     .push((path, format!("does not fit {schema}: {error}")));
@@ -194,7 +195,7 @@ impl Engine {
                 reads.push(entity.to_string());
             }
             writes.push(entity.to_string());
-            batch.push(self.raw_block(entity, &schema, payload, &heads)?);
+            batch.push(self.raw_block(entity, &schema, payload, &heads, &registry)?);
         }
         if !batch.is_empty() {
             let encoded: Vec<String> = batch
@@ -241,6 +242,7 @@ impl Engine {
 
     fn current_entities_at(&self, root: &str) -> Result<BTreeMap<EntityId, Current>, EngineError> {
         let view = self.volume().view(root)?;
+        let metadata = self.metadata_at(root)?;
         let mut out = BTreeMap::new();
         for entity in view.entities()? {
             let mut heads = Vec::new();
@@ -257,7 +259,7 @@ impl Engine {
             let Some(latest) = heads.iter().max_by_key(|block| block.header.hlc) else {
                 continue;
             };
-            let Some(schema) = self.schema_of(latest)? else {
+            let Some(schema) = metadata.schema_of(latest)? else {
                 continue;
             };
             let payload = if latest.header.is_tombstone {
@@ -315,14 +317,14 @@ impl Engine {
         schema: &VersionedName,
         payload: Option<CanonicalValue>,
         heads: &[Block],
+        registry: &crate::Registry,
     ) -> Result<Block, EngineError> {
-        let version = self
-            .registry()
+        let version = registry
             .schema_revision(schema)
             .ok_or_else(|| EngineError::UnknownSchema(schema.to_string()))?;
         let parent_hlcs: Vec<Hlc> = heads.iter().map(|block| block.header.hlc).collect();
         let (payload, tombstone) = match payload {
-            Some(payload) => (self.registry().restamp(schema, &payload)?.encode(), false),
+            Some(payload) => (registry.restamp(schema, &payload)?.encode(), false),
             None => (Vec::new(), true),
         };
         let block = Block {

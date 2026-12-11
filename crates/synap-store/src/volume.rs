@@ -204,10 +204,14 @@ impl Volume {
     pub fn copy_closed(source: &Path, destination: &Path) -> Result<(), StoreError> {
         let _guard = lock_volume(source)?;
         let mut input = File::open(source)?;
-        let mut output = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(destination)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(destination)?;
         std::io::copy(&mut input, &mut output)?;
         output.sync_all()?;
         Ok(())
@@ -216,10 +220,14 @@ impl Volume {
     /// Copy a consistent encrypted volume while the caller serializes engine jobs.
     pub fn backup_to(&self, destination: &Path) -> Result<(), StoreError> {
         let mut state = self.file.lock()?;
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(destination)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = options.open(destination)?;
         state.file.sync_all()?;
         state.file.seek(SeekFrom::Start(0))?;
         std::io::copy(&mut state.file, &mut out)?;

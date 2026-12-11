@@ -72,6 +72,19 @@ Future<String> bridgeVaultSecurity({
   destination: destination,
 );
 
+/// Local library management. Paths never reach the remote HTTP surface.
+Future<String> bridgeVaultMaintenance({
+  required String dataDir,
+  required String action,
+  String? argument,
+  String? destination,
+}) => RustLib.instance.api.crateApiBridgeVaultMaintenance(
+  dataDir: dataDir,
+  action: action,
+  argument: argument,
+  destination: destination,
+);
+
 /// 关库:取消全部订阅,放掉引擎(库线程随之退出).
 Future<void> bridgeCloseVault() =>
     RustLib.instance.api.crateApiBridgeCloseVault();

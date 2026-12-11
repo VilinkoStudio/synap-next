@@ -2,6 +2,7 @@ import 'package:adwaitter/adwaitter.dart' as adw;
 import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:synap_client/backend/live_session.dart';
 import 'package:synap_client/backend/synap_backend.dart';
 import 'package:synap_client/design/platform_style.dart';
@@ -10,6 +11,10 @@ import 'package:synap_client/main.dart';
 import 'package:synap_client/scene/live_host_views.dart';
 
 void main() {
+  setUp(() {
+    PackageInfo.setMockInitialValues(appName: 'Synap', packageName: 'synap',
+      version: '0.1.0', buildNumber: '1', buildSignature: '');
+  });
   testWidgets('桌面端场景切换、Lens 切换与五端平台规范渲染均不报错', (tester) async {
     tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1.0;

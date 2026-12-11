@@ -14,7 +14,7 @@ use crate::engine::{is_runtime_block, schema_for_block, Engine, EngineError};
 use crate::registry::Registry;
 use crate::revision::{self, DefKey};
 use crate::text::to_json;
-use crate::types::TypeSpec;
+use crate::types::{TypeSpec, VersionedName};
 
 /// 写插件的最小说明，随 `describe` 一起给 AI。它本身就是一个能加载的插件（测试保证）。
 pub const AUTHORING_GUIDE: &str = r#"-- A plugin is one Lua file. Every declaration is `keyword "id" { fields }`; ids are nominal.
@@ -420,6 +420,19 @@ type SchemaCounts = BTreeMap<String, usize>;
 type SchemaHeads = Vec<(SchemaId, BlockHash)>;
 
 impl RootMetadata<'_> {
+    /// Resolve a data block using definitions and revisions from this root.
+    pub(crate) fn schema_of(
+        &self,
+        block: &Block,
+    ) -> Result<Option<VersionedName>, EngineError> {
+        schema_for_block(
+            &self.versions,
+            self.registry().definitions(),
+            &block.header.schema_id,
+            block.header.schema_version,
+        )
+    }
+
     /// 这份根上的注册表。main 用引擎缓存的，草稿按它自己的定义现建。
     pub(crate) fn registry(&self) -> &Registry {
         self.draft.as_ref().unwrap_or(self.main)

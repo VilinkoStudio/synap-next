@@ -23,7 +23,7 @@ class HttpBackend extends SynapBackend {
 
   @override
   Future<Map<String, dynamic>> status() async {
-    final res = await _client.get(Uri.parse('$_base/v1/status'));
+    final res = await _client.get(Uri.parse('$_base/v1/status')).timeout(const Duration(seconds: 15));
     _check(res);
     return jsonDecode(res.body) as Map<String, dynamic>;
   }
@@ -108,7 +108,7 @@ class HttpBackend extends SynapBackend {
   /// 元数据目录：插件、Schema、Trait、投影的一行清单（对应 007 §一.5）。
   @override
   Future<Map<String, dynamic>> catalog() async {
-    final res = await _client.get(Uri.parse('$_base/v1/catalog'));
+    final res = await _client.get(Uri.parse('$_base/v1/catalog')).timeout(const Duration(seconds: 15));
     _check(res);
     return jsonDecode(res.body) as Map<String, dynamic>;
   }

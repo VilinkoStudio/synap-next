@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod library;
+pub mod maintenance;
 pub mod security;
 pub mod vault;
 

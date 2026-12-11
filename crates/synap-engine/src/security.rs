@@ -190,7 +190,7 @@ pub fn execute(volume: &Volume, dir: &Path, command: SecurityCommand) -> Result<
     }
 }
 
-fn save_config(dir: &Path, config: &VaultConfig) -> Result<(), String> {
+pub(crate) fn save_config(dir: &Path, config: &VaultConfig) -> Result<(), String> {
     VaultConfig::init(dir, config).map_err(|e| e.to_string())?;
     File::open(dir.join(CONFIG_FILE))
         .and_then(|f| f.sync_all())
