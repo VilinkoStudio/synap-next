@@ -14,6 +14,7 @@ mod frame;
 mod header;
 mod keys;
 mod page;
+pub mod recovery;
 
 pub use device::DeviceId;
 pub use error::CryptoError;

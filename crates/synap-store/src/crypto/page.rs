@@ -14,6 +14,14 @@ impl PageCodec {
 
     /// 密封一页。`page_id` 写进认证数据，换页号就会解不开。
     pub fn seal(&self, page_id: u64, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        aead::seal_extended(self.page.as_bytes(), &page_aad(page_id), plaintext)
+    }
+
+    pub(crate) fn seal_legacy(
+        &self,
+        page_id: u64,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
         let sealed = aead::seal(self.page.as_bytes(), &page_aad(page_id), plaintext)?;
         let mut out = Vec::with_capacity(12 + sealed.ciphertext.len());
         out.extend_from_slice(&sealed.nonce);
@@ -23,6 +31,10 @@ impl PageCodec {
 
     /// 打开一页。认证数据包含 `page_id`。
     pub fn open(&self, page_id: u64, slot: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        aead::open_extended(self.page.as_bytes(), &page_aad(page_id), slot)
+    }
+
+    pub(crate) fn open_legacy(&self, page_id: u64, slot: &[u8]) -> Result<Vec<u8>, CryptoError> {
         if slot.len() < 12 + 16 {
             return Err(CryptoError::Truncated);
         }

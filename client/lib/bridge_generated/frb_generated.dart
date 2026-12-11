@@ -7,7 +7,8 @@ import 'api.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'frb_generated.dart';
-import 'frb_generated.io.dart';
+import 'frb_generated.io.dart'
+    if (dart.library.js_interop) 'frb_generated.web.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 /// Main entrypoint of the Rust API
@@ -63,11 +64,11 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1248450637;
+  int get rustContentHash => 502407347;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
-        stem: 'synap_bridge',
+        stem: 'UNKNOWN',
         ioDirectory: '../crates/synap-bridge/target/release/',
         webPrefix: 'pkg/',
         wasmBindgenName: 'wasm_bindgen',
@@ -135,6 +136,12 @@ abstract class RustLibApi extends BaseApi {
     String? draft,
   });
 
+  Future<String> crateApiBridgeOpenProtectedVault({
+    required String dataDir,
+    required String serverName,
+    required String masterKey,
+  });
+
   Future<String> crateApiBridgeOpenVault({
     required String dataDir,
     required String serverName,
@@ -150,6 +157,17 @@ abstract class RustLibApi extends BaseApi {
 
   Future<String> crateApiBridgeRead({required String queriesJson});
 
+  Future<String> crateApiBridgeRecoverVault({
+    required String dataDir,
+    required String recoveryCode,
+  });
+
+  Future<void> crateApiBridgeRestoreVault({
+    required String source,
+    required String destination,
+    required String recoveryCode,
+  });
+
   Future<String> crateApiBridgeRows({
     required String projection,
     String? keyJson,
@@ -158,6 +176,16 @@ abstract class RustLibApi extends BaseApi {
   });
 
   Future<String> crateApiBridgeStatus();
+
+  Future<String> crateApiBridgeVaultProtection({required String dataDir});
+
+  Future<String> crateApiBridgeVaultSecurity({
+    required String dataDir,
+    required String action,
+    String? recoveryCode,
+    String? masterKey,
+    String? destination,
+  });
 
   Future<String> crateApiBridgeVersion();
 
@@ -598,6 +626,43 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
+  Future<String> crateApiBridgeOpenProtectedVault({
+    required String dataDir,
+    required String serverName,
+    required String masterKey,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(dataDir, serializer);
+          sse_encode_String(serverName, serializer);
+          sse_encode_String(masterKey, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 13,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBridgeOpenProtectedVaultConstMeta,
+        argValues: [dataDir, serverName, masterKey],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBridgeOpenProtectedVaultConstMeta =>
+      const TaskConstMeta(
+        debugName: "bridge_open_protected_vault",
+        argNames: ["dataDir", "serverName", "masterKey"],
+      );
+
+  @override
   Future<String> crateApiBridgeOpenVault({
     required String dataDir,
     required String serverName,
@@ -611,7 +676,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 13,
+            funcId: 14,
             port: port_,
           );
         },
@@ -640,7 +705,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 14,
+            funcId: 15,
             port: port_,
           );
         },
@@ -674,7 +739,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 15,
+            funcId: 16,
             port: port_,
           );
         },
@@ -704,7 +769,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 17,
             port: port_,
           );
         },
@@ -721,6 +786,76 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiBridgeReadConstMeta =>
       const TaskConstMeta(debugName: "bridge_read", argNames: ["queriesJson"]);
+
+  @override
+  Future<String> crateApiBridgeRecoverVault({
+    required String dataDir,
+    required String recoveryCode,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(dataDir, serializer);
+          sse_encode_String(recoveryCode, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 18,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBridgeRecoverVaultConstMeta,
+        argValues: [dataDir, recoveryCode],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBridgeRecoverVaultConstMeta => const TaskConstMeta(
+    debugName: "bridge_recover_vault",
+    argNames: ["dataDir", "recoveryCode"],
+  );
+
+  @override
+  Future<void> crateApiBridgeRestoreVault({
+    required String source,
+    required String destination,
+    required String recoveryCode,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(source, serializer);
+          sse_encode_String(destination, serializer);
+          sse_encode_String(recoveryCode, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 19,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBridgeRestoreVaultConstMeta,
+        argValues: [source, destination, recoveryCode],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBridgeRestoreVaultConstMeta => const TaskConstMeta(
+    debugName: "bridge_restore_vault",
+    argNames: ["source", "destination", "recoveryCode"],
+  );
 
   @override
   Future<String> crateApiBridgeRows({
@@ -740,7 +875,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 17,
+            funcId: 20,
             port: port_,
           );
         },
@@ -769,7 +904,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 21,
             port: port_,
           );
         },
@@ -788,6 +923,84 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "bridge_status", argNames: []);
 
   @override
+  Future<String> crateApiBridgeVaultProtection({required String dataDir}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(dataDir, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 22,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBridgeVaultProtectionConstMeta,
+        argValues: [dataDir],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBridgeVaultProtectionConstMeta =>
+      const TaskConstMeta(
+        debugName: "bridge_vault_protection",
+        argNames: ["dataDir"],
+      );
+
+  @override
+  Future<String> crateApiBridgeVaultSecurity({
+    required String dataDir,
+    required String action,
+    String? recoveryCode,
+    String? masterKey,
+    String? destination,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(dataDir, serializer);
+          sse_encode_String(action, serializer);
+          sse_encode_opt_String(recoveryCode, serializer);
+          sse_encode_opt_String(masterKey, serializer);
+          sse_encode_opt_String(destination, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 23,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBridgeVaultSecurityConstMeta,
+        argValues: [dataDir, action, recoveryCode, masterKey, destination],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBridgeVaultSecurityConstMeta =>
+      const TaskConstMeta(
+        debugName: "bridge_vault_security",
+        argNames: [
+          "dataDir",
+          "action",
+          "recoveryCode",
+          "masterKey",
+          "destination",
+        ],
+      );
+
+  @override
   Future<String> crateApiBridgeVersion() {
     return handler.executeNormal(
       NormalTask(
@@ -796,7 +1009,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 24,
             port: port_,
           );
         },
@@ -824,7 +1037,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 25,
             port: port_,
           );
         },
@@ -861,7 +1074,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 21,
+              funcId: 26,
               port: port_,
             );
           },

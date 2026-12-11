@@ -15,8 +15,9 @@
 
 mod backend;
 mod commit;
-mod draft;
 mod crypto;
+mod draft;
+pub use crypto::recovery;
 mod error;
 mod export;
 mod gc;
@@ -32,15 +33,15 @@ mod testing;
 mod view;
 mod volume;
 
+pub use commit::{CommitBatch, CommitReport};
 pub use crypto::{
     Created, CryptoError, CryptoHeader, DeviceId, FrameCodec, FrameKind, MasterCustody, MasterKey,
     OpenedFrame, PageCodec, Session, WrappedSecret, CRYPTO_HEADER_VERSION,
 };
-pub use error::StoreError;
-pub use gc::{GcReport, MAIN_HISTORY};
-pub use export::{export_blocks, import_blocks, ExportStats, ImportStats};
-pub use commit::{CommitBatch, CommitReport};
 pub use draft::{DraftStep, DraftStepCommit, ProjectionDelta, DRAFT_LIMIT, DRAFT_TTL_MS};
+pub use error::StoreError;
+pub use export::{export_blocks, import_blocks, ExportStats, ImportStats};
+pub use gc::{GcReport, MAIN_HISTORY};
 pub use projection::{KeyBound, KeyWindow, ProjChange, ProjPage, ProjRow, ScanDir};
 pub use roots::{RootHash, RootRecord, MAIN_ROOT};
 pub use round::{

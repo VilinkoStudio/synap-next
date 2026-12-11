@@ -22,6 +22,7 @@ pub struct Session {
 
 pub struct EngineLibrary {
     tx: mpsc::Sender<Job>,
+    thread: Option<std::thread::JoinHandle<()>>,
     watch_tx: tokio::sync::watch::Sender<Option<String>>,
 }
 
@@ -37,6 +38,11 @@ type NodeBlobs = Vec<(NodeHash, Vec<u8>)>;
 type SyncBlobs = Vec<(SyncId, Vec<u8>)>;
 
 enum Job {
+    Shutdown(mpsc::Sender<()>),
+    Security {
+        command: crate::security::SecurityCommand,
+        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
+    },
     Root(mpsc::Sender<Result<Option<String>, String>>),
     Custody(mpsc::Sender<Result<String, String>>),
     Create {
@@ -102,7 +108,16 @@ enum Job {
 
 /// 打开或新建卷，装上标准库和 `plugins` 目录里的源码。
 pub fn open_session(data_dir: &Path, server_name: &str) -> Result<Session, SessionError> {
-    let opened = vault::open_or_create(data_dir, server_name)?;
+    open_session_with_key(data_dir, server_name, None)
+}
+
+/// Open a protected local vault with an externally held master key.
+pub fn open_session_with_key(
+    data_dir: &Path,
+    server_name: &str,
+    master: Option<&synap_store::MasterKey>,
+) -> Result<Session, SessionError> {
+    let opened = vault::open_or_create_with_key(data_dir, server_name, master)?;
     let created = opened.created;
     let name = opened.config.server_name.clone();
     let sources = plugin_sources(data_dir)?;
@@ -138,7 +153,33 @@ pub fn plugin_sources(data_dir: &Path) -> Result<Vec<Vec<u8>>, VaultError> {
     Ok(sources)
 }
 
+impl Drop for EngineLibrary {
+    fn drop(&mut self) {
+        self.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl EngineLibrary {
+    /// Stop the worker and release its volume lock before another session opens.
+    pub fn close(&self) {
+        let (reply, rx) = mpsc::channel();
+        if self.tx.send(Job::Shutdown(reply)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
+    /// Local administration, serialized with all writes and garbage collection.
+    pub fn security(
+        &self,
+        command: crate::security::SecurityCommand,
+    ) -> Result<serde_json::Value, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::Security { command, reply }, rx)
+    }
+
     fn spawn(
         data_dir: PathBuf,
         volume: Volume,
@@ -148,7 +189,7 @@ impl EngineLibrary {
         let (ready_tx, ready_rx) = mpsc::channel();
         let (watch_tx, _) = tokio::sync::watch::channel(None);
         let watch_tx_thread = watch_tx.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("synap-engine".to_owned())
             .spawn(move || {
                 let borrowed: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
@@ -169,7 +210,11 @@ impl EngineLibrary {
             })
             .map_err(|err| SessionError::Engine(err.to_string()))?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self { tx, watch_tx }),
+            Ok(Ok(())) => Ok(Self {
+                tx,
+                watch_tx,
+                thread: Some(thread),
+            }),
             Ok(Err(err)) => Err(SessionError::Engine(err)),
             Err(_) => Err(SessionError::Engine("library thread stopped".to_owned())),
         }
@@ -202,6 +247,20 @@ fn engine_thread(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         match job {
+            Job::Shutdown(reply) => {
+                drop(engine);
+                let _ = reply.send(());
+                return;
+            }
+            Job::Security { command, reply } => {
+                let result = crate::security::execute(engine.volume(), _data_dir, command).map_err(
+                    |message| LibraryError {
+                        status: 400,
+                        message,
+                    },
+                );
+                let _ = reply.send(result);
+            }
             Job::Root(reply) => {
                 let _ = reply.send(read_root(&engine));
             }

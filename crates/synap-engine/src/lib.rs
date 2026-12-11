@@ -2,13 +2,17 @@
 //!
 //! `synap-node` (serve/CLI/sync) and `synap-bridge` (FFI) open the same
 //! [`EngineLibrary`]: one library thread owns the `Engine` (Lua is not
-//! `Send`), every call is a [`Job`] sent over `mpsc`, main-root changes are
+//! `Send`), every call is a `Job` sent over `mpsc`, main-root changes are
 //! broadcast to [`MainWatcher`] subscribers. HTTP's `/v1/watch` and FFI
 //! subscriptions both read from that broadcast; neither writes its own
 //! listener. New semantics land here once, never once per transport.
 
 pub mod config;
 pub mod library;
+pub mod security;
 pub mod vault;
 
-pub use library::{open_session, with_engine, EngineLibrary, MainWatcher, Session, SessionError};
+pub use library::{
+    open_session, open_session_with_key, with_engine, EngineLibrary, MainWatcher, Session,
+    SessionError,
+};

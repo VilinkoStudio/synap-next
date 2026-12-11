@@ -7,7 +7,7 @@
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroize;
@@ -23,22 +23,31 @@ use crate::tables::{BLOCKS, DRAFTS, LAYOUT_KEY, LAYOUT_VERSION, META, NODES, ROO
 
 /// 和 `redb` 默认页长一致。改这一刀时两边要一起改。
 pub(crate) const CHUNK: usize = 4096;
-/// nonce 12 + 页 4096 + Poly1305 标签 16。
-pub(crate) const SLOT: usize = 12 + CHUNK + 16;
+/// 格式 2 使用 nonce 24 + 页 4096 + Poly1305 标签 16。
+pub(crate) const SLOT: usize = 24 + CHUNK + 16;
+pub(crate) fn slot_size(format: u8) -> usize {
+    if format == 1 {
+        SLOT - 12
+    } else {
+        SLOT
+    }
+}
 /// 卷头保留区。页槽从这里之后开始，嵌入主密钥也不会把它们往后挤。
 pub(crate) const HEADER_REGION: usize = CHUNK;
 pub(crate) const LOGICAL_LEN_OFFSET: usize = HEADER_REGION - 8;
 
 const MAGIC: &[u8; 8] = b"SYNAPVOL";
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 const CRYPTO_OFFSET: usize = 13;
 
 pub(crate) struct State {
     pub(crate) file: File,
     pub(crate) logical_len: u64,
+    pub(crate) format: u8,
 }
 
 pub(crate) struct VolumeFile {
+    _lock_file: File,
     inner: Mutex<State>,
 }
 
@@ -54,6 +63,7 @@ pub struct Volume {
     file: Arc<VolumeFile>,
     header: Mutex<CryptoHeader>,
     session: Session,
+    path: PathBuf,
     pub(crate) coord: Arc<crate::round::LoopState>,
 }
 
@@ -68,14 +78,18 @@ pub struct CreatedVolume {
 impl Volume {
     /// 新建卷文件。两种存放方式都会把主密钥交还调用方。
     pub fn create(path: &Path, custody: MasterCustody) -> Result<CreatedVolume, StoreError> {
+        let lock_file = lock_volume(path)?;
         let created = CryptoHeader::create(custody);
         let session = created.header.unlock(&created.master)?;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        match finish(file, created.header, session) {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+        match finish(file, created.header, session, path, lock_file) {
             Ok(volume) => Ok(CreatedVolume {
                 volume,
                 master: created.master,
@@ -89,6 +103,7 @@ impl Volume {
 
     /// 打开已有的卷。主密钥明文在卷头里时，`master` 可以是 `None`。
     pub fn open(path: &Path, master: Option<&MasterKey>) -> Result<Self, StoreError> {
+        let lock_file = lock_volume(path)?;
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -97,7 +112,7 @@ impl Volume {
         file.read_exact(&mut region)?;
         let parsed = parse_region(&region);
         region.zeroize();
-        let (header, logical_len) = parsed?;
+        let (header, logical_len, format) = parsed?;
         let session = match (header.custody(), master) {
             (MasterCustody::Embedded, None) => header.unlock_embedded()?,
             (_, Some(master)) => header.unlock(master)?,
@@ -106,7 +121,12 @@ impl Volume {
             }
         };
         let shared = Arc::new(VolumeFile {
-            inner: Mutex::new(State { file, logical_len }),
+            _lock_file: lock_file,
+            inner: Mutex::new(State {
+                file,
+                logical_len,
+                format,
+            }),
         });
         let db = open_database(&shared, &session)?;
         ensure_tables(&db)?;
@@ -115,9 +135,96 @@ impl Volume {
             file: shared,
             header: Mutex::new(header),
             session,
+            path: path.to_path_buf(),
             coord: Arc::new(crate::round::LoopState::new()),
         };
         Ok(volume)
+    }
+
+    /// Read public protection metadata without opening the database.
+    pub fn read_header(path: &Path) -> Result<CryptoHeader, StoreError> {
+        let mut file = File::open(path)?;
+        let mut region = zeroize::Zeroizing::new(vec![0; HEADER_REGION]);
+        file.read_exact(&mut region)?;
+        Ok(parse_region(&region)?.0)
+    }
+
+    /// Obtain the embedded master while preparing external protection.
+    pub fn embedded_master(&self) -> Result<MasterKey, StoreError> {
+        Ok(self
+            .header
+            .lock()
+            .map_err(|_| StoreError::Poison)?
+            .embedded_master()?)
+    }
+
+    /// Authenticate a recovered key against the currently opened volume.
+    pub fn verify_master(&self, master: &MasterKey) -> Result<(), StoreError> {
+        self.header
+            .lock()
+            .map_err(|_| StoreError::Poison)?
+            .unlock(master)?;
+        Ok(())
+    }
+
+    /// Authenticate every stored page before accepting a backup.
+    pub fn verify_pages(&self) -> Result<(), StoreError> {
+        let mut state = self.file.lock()?;
+        let size = slot_size(state.format);
+        let count = state.logical_len.div_ceil(CHUNK as u64);
+        let expected_len = count
+            .checked_mul(size as u64)
+            .and_then(|bytes| bytes.checked_add(HEADER_REGION as u64))
+            .ok_or(StoreError::CorruptVolume)?;
+        let physical_len = state.file.metadata()?.len();
+        if physical_len < HEADER_REGION as u64
+            || physical_len > expected_len
+            || !(physical_len - HEADER_REGION as u64).is_multiple_of(size as u64)
+        {
+            return Err(StoreError::CorruptVolume);
+        }
+        state.file.seek(SeekFrom::Start(HEADER_REGION as u64))?;
+        let pages = self.session.page_codec();
+        // redb can reserve logical capacity without writing trailing zero pages.
+        let stored_count = (physical_len - HEADER_REGION as u64) / size as u64;
+        for index in 0..stored_count {
+            let mut slot = vec![0; size];
+            state.file.read_exact(&mut slot)?;
+            let plain = if state.format == 1 {
+                pages.open_legacy(index, &slot)?
+            } else {
+                pages.open(index, &slot)?
+            };
+            drop(zeroize::Zeroizing::new(plain));
+        }
+        Ok(())
+    }
+
+    /// Copy a closed backup without opening or modifying its database.
+    pub fn copy_closed(source: &Path, destination: &Path) -> Result<(), StoreError> {
+        let _guard = lock_volume(source)?;
+        let mut input = File::open(source)?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        Ok(())
+    }
+
+    /// Copy a consistent encrypted volume while the caller serializes engine jobs.
+    pub fn backup_to(&self, destination: &Path) -> Result<(), StoreError> {
+        let mut state = self.file.lock()?;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)?;
+        state.file.sync_all()?;
+        state.file.seek(SeekFrom::Start(0))?;
+        std::io::copy(&mut state.file, &mut out)?;
+        out.sync_all()?;
+        Ok(())
     }
 
     /// 主密钥目前放在哪。
@@ -172,7 +279,12 @@ impl Volume {
         peer: &DeviceId,
         exported: &WrappedSecret,
     ) -> Result<(), StoreError> {
-        if !self.database().begin_read()?.open_table(BLOCKS)?.is_empty()? {
+        if !self
+            .database()
+            .begin_read()?
+            .open_table(BLOCKS)?
+            .is_empty()?
+        {
             return Err(StoreError::NotEmpty);
         }
         let shared = self.session.agree(peer)?;
@@ -222,25 +334,74 @@ impl Volume {
     }
 
     fn persist_header(&self, header: &CryptoHeader) -> Result<(), StoreError> {
-        let mut bytes = header.to_bytes()?;
-        let result = (|| -> Result<(), StoreError> {
-            let mut state = self.file.lock()?;
-            let logical_len = state.logical_len;
-            write_region(&mut state.file, &bytes, logical_len)?;
-            state.file.sync_all()?;
-            Ok(())
-        })();
-        bytes.zeroize();
-        result
+        // Publish a complete replacement: interrupted writes never tear the only header.
+        let bytes = zeroize::Zeroizing::new(header.to_bytes()?);
+        let parent = self.path.parent().ok_or(StoreError::CorruptVolume)?;
+        let mut replacement = tempfile::NamedTempFile::new_in(parent)?;
+        let mut state = self.file.lock()?;
+        state.file.seek(SeekFrom::Start(0))?;
+        std::io::copy(&mut state.file, replacement.as_file_mut())?;
+        if state.format == 1 {
+            replacement.as_file_mut().set_len(HEADER_REGION as u64)?;
+            state.file.seek(SeekFrom::Start(HEADER_REGION as u64))?;
+            replacement
+                .as_file_mut()
+                .seek(SeekFrom::Start(HEADER_REGION as u64))?;
+            let pages = self.session.page_codec();
+            let count = state.logical_len.div_ceil(CHUNK as u64);
+            for index in 0..count {
+                let mut slot = vec![0; slot_size(1)];
+                state.file.read_exact(&mut slot)?;
+                let plain = zeroize::Zeroizing::new(pages.open_legacy(index, &slot)?);
+                replacement
+                    .as_file_mut()
+                    .write_all(&pages.seal(index, &plain)?)?;
+            }
+        }
+        write_region(replacement.as_file_mut(), &bytes, state.logical_len)?;
+        replacement.as_file().sync_all()?;
+        let file = replacement.persist(&self.path).map_err(|e| e.error)?;
+        state.file = file;
+        state.format = FORMAT_VERSION;
+        // The rename is committed. Never roll back the in-memory header after this point.
+        #[cfg(unix)]
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 }
 
-fn finish(file: File, header: CryptoHeader, session: Session) -> Result<Volume, StoreError> {
+fn lock_volume(path: &Path) -> Result<File, StoreError> {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(lock_path)?;
+    lock.try_lock()
+        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(lock)
+}
+
+fn finish(
+    file: File,
+    header: CryptoHeader,
+    session: Session,
+    path: &Path,
+    lock_file: File,
+) -> Result<Volume, StoreError> {
     let mut bytes = header.to_bytes()?;
     let shared = Arc::new(VolumeFile {
+        _lock_file: lock_file,
         inner: Mutex::new(State {
             file,
             logical_len: 0,
+            format: FORMAT_VERSION,
         }),
     });
     let written = (|| -> Result<(), StoreError> {
@@ -258,6 +419,7 @@ fn finish(file: File, header: CryptoHeader, session: Session) -> Result<Volume, 
         file: shared,
         header: Mutex::new(header),
         session,
+        path: path.to_path_buf(),
         coord: Arc::new(crate::round::LoopState::new()),
     };
     Ok(volume)
@@ -352,11 +514,11 @@ fn write_region(file: &mut File, crypto: &[u8], logical_len: u64) -> Result<(), 
     Ok(())
 }
 
-fn parse_region(region: &[u8]) -> Result<(CryptoHeader, u64), StoreError> {
+fn parse_region(region: &[u8]) -> Result<(CryptoHeader, u64, u8), StoreError> {
     if region.len() != HEADER_REGION || region[..MAGIC.len()] != MAGIC[..] {
         return Err(StoreError::CorruptVolume);
     }
-    if region[MAGIC.len()] != FORMAT_VERSION {
+    if !matches!(region[MAGIC.len()], 1 | 2) {
         return Err(CryptoError::UnsupportedVersion.into());
     }
     let crypto_len = u32::from_le_bytes(
@@ -376,7 +538,7 @@ fn parse_region(region: &[u8]) -> Result<(CryptoHeader, u64), StoreError> {
             .try_into()
             .expect("logical length is 8 bytes"),
     );
-    Ok((header, logical_len))
+    Ok((header, logical_len, region[MAGIC.len()]))
 }
 
 #[cfg(test)]
@@ -440,6 +602,37 @@ mod tests {
     }
 
     #[test]
+    fn legacy_volume_is_readable_and_upgrades_atomically_when_protected() {
+        let file = TempFile::new();
+        let created = Volume::create(&file.path, MasterCustody::Embedded).unwrap();
+        write_meta(&created.volume, b"k", MARKER);
+        let master = created.master.clone();
+        let pages = created.volume.session.page_codec();
+        drop(created.volume);
+        // Construct a v1 fixture using the previous on-disk page encoding.
+        let current = std::fs::read(&file.path).unwrap();
+        let mut legacy = current[..HEADER_REGION].to_vec();
+        legacy[8] = 1;
+        for (index, slot) in current[HEADER_REGION..].chunks(super::SLOT).enumerate() {
+            let plain = pages.open(index as u64, slot).unwrap();
+            legacy.extend_from_slice(&pages.seal_legacy(index as u64, &plain).unwrap());
+        }
+        std::fs::write(&file.path, legacy).unwrap();
+        let volume = Volume::open(&file.path, None).unwrap();
+        assert_eq!(read_meta(&volume, b"k"), MARKER);
+        write_meta(&volume, b"second", b"survives");
+        volume.extract_master().unwrap();
+        assert_eq!(std::fs::read(&file.path).unwrap()[8], 2);
+        assert_eq!(read_meta(&volume, b"second"), b"survives");
+        volume.verify_pages().unwrap();
+        drop(volume);
+        assert!(Volume::open(&file.path, None).is_err());
+        let reopened = Volume::open(&file.path, Some(&master)).unwrap();
+        assert_eq!(read_meta(&reopened, b"k"), MARKER);
+        assert_eq!(read_meta(&reopened, b"second"), b"survives");
+    }
+
+    #[test]
     fn embedded_roundtrip_and_a_torn_page_fails() {
         let file = TempFile::new();
         let created = Volume::create(&file.path, MasterCustody::Embedded).unwrap();
@@ -449,7 +642,7 @@ mod tests {
             .frame_codec()
             .seal(FrameKind::Block, b"frame-body")
             .unwrap();
-        assert_eq!(frame[0], 0x15);
+        assert_eq!(frame[0], 0x25);
         let opened = created.volume.frame_codec().open(&frame).unwrap();
         assert_eq!(opened.plaintext, b"frame-body");
         write_meta(&created.volume, b"k", MARKER);
@@ -478,9 +671,10 @@ mod tests {
     fn moving_the_master_does_not_rewrite_pages() {
         let file = TempFile::new();
         let created = Volume::create(&file.path, MasterCustody::External).unwrap();
+        assert!(Volume::open(&file.path, None).is_err());
         assert!(matches!(
-            Volume::open(&file.path, None),
-            Err(StoreError::Crypto(CryptoError::CustodyMismatch))
+            Volume::read_header(&file.path).unwrap().unlock_embedded(),
+            Err(CryptoError::CustodyMismatch)
         ));
         write_meta(&created.volume, b"k", MARKER);
         let before = slots(&file.path);
@@ -537,7 +731,8 @@ mod tests {
         let (left_dir, right_dir) = (TempDir::new("key"), TempDir::new("key"));
         let left = left_dir.volume();
         std::fs::create_dir_all(&right_dir.path).unwrap();
-        let created = Volume::create(&right_dir.path.join("v.redb"), MasterCustody::Embedded).unwrap();
+        let created =
+            Volume::create(&right_dir.path.join("v.redb"), MasterCustody::Embedded).unwrap();
         let mut right = created.volume;
         right
             .commit(

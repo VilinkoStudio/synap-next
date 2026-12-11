@@ -8,9 +8,10 @@ import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
 import '../scene/scene_model.dart';
 import 'live_node_page.dart';
+import 'vault_security_pane.dart';
 
 /// 设置页签索引。
-enum SettingsTab { appearance, connection, ai, catalog, about }
+enum SettingsTab { appearance, connection, security, ai, catalog, about }
 
 /// 规范的桌面端多页分页设置框（左分类栏 + 右侧设置面板）：
 /// - 外观：平台设计规范、明暗模式；
@@ -182,6 +183,13 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                             onTap: () => setState(() => _tab = SettingsTab.ai),
                           ),
                           SynapNavTile(
+                            icon: Icons.lock_outline,
+                            label: '安全与恢复',
+                            selected: _tab == SettingsTab.security,
+                            onTap: () =>
+                                setState(() => _tab = SettingsTab.security),
+                          ),
+                          SynapNavTile(
                             icon: Icons.schema_outlined,
                             label: '库与定义',
                             selected: _tab == SettingsTab.catalog,
@@ -224,6 +232,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
     final title = switch (_tab) {
       SettingsTab.appearance => '外观',
       SettingsTab.connection => '连接与库',
+      SettingsTab.security => '安全与恢复',
       SettingsTab.ai => 'AI 终端',
       SettingsTab.catalog => '库与定义',
       SettingsTab.about => '关于与调试',
@@ -251,6 +260,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
               items: const [
                 (value: SettingsTab.appearance, label: '外观', icon: null),
                 (value: SettingsTab.connection, label: '连接', icon: null),
+                (value: SettingsTab.security, label: '安全', icon: null),
                 (value: SettingsTab.ai, label: 'AI', icon: null),
                 (value: SettingsTab.catalog, label: '定义', icon: null),
                 (value: SettingsTab.about, label: '关于', icon: null),
@@ -269,6 +279,10 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
       child: switch (_tab) {
         SettingsTab.appearance => _buildAppearancePane(t),
         SettingsTab.connection => _buildConnectionPane(t),
+        SettingsTab.security => VaultSecurityPane(
+          key: ValueKey(widget.liveSession.localVaultDir),
+          session: widget.liveSession,
+        ),
         SettingsTab.ai => _buildAiPane(t),
         SettingsTab.catalog => _buildCatalogPane(t),
         SettingsTab.about => _buildAboutPane(t),

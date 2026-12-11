@@ -30,7 +30,7 @@ use std::time::Instant;
 use crate::ai::{AiConfigState, AiRuntime};
 use crate::frb_generated::StreamSink;
 use synap_ai::IntentHint;
-use synap_engine::{open_session, EngineLibrary, MainWatcher};
+use synap_engine::{EngineLibrary, MainWatcher};
 use synap_surface::{DraftAction, DraftCommand, Library, LibraryError, MetadataQuery, VaultFacts};
 
 /// FRB codegen 入口:普通 pub fn 即可被扫到,不需要手写 extern C.
@@ -102,11 +102,46 @@ pub fn bridge_version() -> String {
 
 /// 打开(没有就建)数据目录的库.与节点 `serve` 同一个 `open_session`.
 pub fn bridge_open_vault(data_dir: String, server_name: String) -> Result<String, String> {
-    let session = open_session(PathBuf::from(&data_dir).as_path(), &server_name)
-        .map_err(|err| json_error("internal", err.to_string()))?;
+    open_bridge_vault(data_dir, server_name, None)
+}
+
+/// Open using a master supplied by the native platform key store.
+pub fn bridge_open_protected_vault(
+    data_dir: String,
+    server_name: String,
+    master_key: String,
+) -> Result<String, String> {
+    let secret = zeroize::Zeroizing::new(master_key);
+    let master = synap_store::MasterKey::try_from_bytes(
+        synap_store::recovery::decode_key(&secret)
+            .map_err(|_| json_error("invalid_key", "invalid master key"))?,
+    )
+    .map_err(|_| json_error("invalid_key", "invalid master key"))?;
+    open_bridge_vault(data_dir, server_name, Some(master))
+}
+
+fn open_bridge_vault(
+    data_dir: String,
+    server_name: String,
+    master: Option<synap_store::MasterKey>,
+) -> Result<String, String> {
+    let mut bridge = BRIDGE
+        .lock()
+        .map_err(|_| json_error("internal", "bridge lock"))?;
+    if bridge.library.is_some() {
+        return Err(json_error(
+            "conflict",
+            "close the current vault before opening another",
+        ));
+    }
+    let session = synap_engine::open_session_with_key(
+        PathBuf::from(&data_dir).as_path(),
+        &server_name,
+        master.as_ref(),
+    )
+    .map_err(|err| json_error("locked", err.to_string()))?;
     let created = session.created;
     let name = session.server_name.clone();
-    let mut bridge = BRIDGE.lock().map_err(|_| json_error("internal", "bridge lock"))?;
     if let Ok(old) = bridge.ai() {
         old.stop_worker();
     }
@@ -119,6 +154,91 @@ pub fn bridge_open_vault(data_dir: String, server_name: String) -> Result<String
     bridge.library = Some(session.library);
 
     Ok(serde_json::json!({"created": created, "server_name": name}).to_string())
+}
+
+/// Protection metadata is readable while the vault is locked.
+pub fn bridge_vault_protection(data_dir: String) -> Result<String, String> {
+    synap_engine::security::status(PathBuf::from(data_dir).as_path())
+        .map(|v| v.to_string())
+        .map_err(|e| json_error("protection", e))
+}
+
+/// Local-only recovery, returning a master for the platform key store.
+pub fn bridge_recover_vault(data_dir: String, recovery_code: String) -> Result<String, String> {
+    let code = zeroize::Zeroizing::new(recovery_code);
+    let master = synap_engine::security::recover_master(PathBuf::from(data_dir).as_path(), &code)
+        .map_err(|e| json_error("recovery", e))?;
+    Ok(synap_store::recovery::encode_hex(master.as_bytes()))
+}
+
+/// Restore an encrypted backup into a new directory.
+pub fn bridge_restore_vault(
+    source: String,
+    destination: String,
+    recovery_code: String,
+) -> Result<(), String> {
+    let code = zeroize::Zeroizing::new(recovery_code);
+    synap_engine::security::restore(
+        PathBuf::from(source).as_path(),
+        PathBuf::from(destination).as_path(),
+        &code,
+    )
+    .map_err(|e| json_error("recovery", e))
+}
+
+/// Local protection operations, serialized with the opened vault's engine jobs.
+pub fn bridge_vault_security(
+    data_dir: String,
+    action: String,
+    recovery_code: Option<String>,
+    master_key: Option<String>,
+    destination: Option<String>,
+) -> Result<String, String> {
+    use synap_engine::security::SecurityCommand;
+    let code = zeroize::Zeroizing::new(recovery_code.unwrap_or_default());
+    let key = zeroize::Zeroizing::new(master_key.unwrap_or_default());
+    let command = match action.as_str() {
+        "prepare" => SecurityCommand::Prepare {
+            master: if key.is_empty() {
+                None
+            } else {
+                Some(
+                    synap_store::MasterKey::try_from_bytes(
+                        synap_store::recovery::decode_key(&key)
+                            .map_err(|_| json_error("invalid_key", "invalid master key"))?,
+                    )
+                    .map_err(|_| json_error("invalid_key", "invalid master key"))?,
+                )
+            },
+        },
+        "activate" => SecurityCommand::Activate {
+            code,
+            master: synap_store::MasterKey::try_from_bytes(
+                synap_store::recovery::decode_key(&key)
+                    .map_err(|_| json_error("invalid_key", "invalid master key"))?,
+            )
+            .map_err(|_| json_error("invalid_key", "invalid master key"))?,
+        },
+        "verify" => SecurityCommand::Verify { code },
+        "backup" => SecurityCommand::Backup {
+            code,
+            destination: PathBuf::from(
+                destination.ok_or_else(|| json_error("invalid_query", "destination required"))?,
+            ),
+        },
+        _ => return Err(json_error("invalid_query", "unknown protection action")),
+    };
+    let bridge = BRIDGE
+        .lock()
+        .map_err(|_| json_error("internal", "bridge lock"))?;
+    if bridge.data_dir != data_dir {
+        return Err(json_error("conflict", "vault changed"));
+    }
+    bridge
+        .opened()?
+        .security(command)
+        .map(|v| v.to_string())
+        .map_err(lib_error)
 }
 
 /// 关库:取消全部订阅,放掉引擎(库线程随之退出).
@@ -136,7 +256,9 @@ pub fn bridge_close_vault() {
     for (_, cancel) in bridge.subs.drain() {
         let _ = cancel.send(());
     }
-    bridge.library = None;
+    if let Some(library) = bridge.library.take() {
+        library.close();
+    }
     bridge.opened_at = None;
 }
 

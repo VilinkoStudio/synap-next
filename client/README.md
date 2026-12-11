@@ -58,3 +58,13 @@ native assets），Web 产物天然无 Rust。`SYNAP_NODE_URL` 也可在设置�
   `crates/synap-bridge/src/api.rs` 头注释），进出同 JSON 字节，错误码共用
   `synap_surface::error_code`。缺口只剩 `sync_trigger`（同步传输进 bridge
   是下一步）与 `export_trigger`。
+
+## 本地库保护
+
+新建库默认不启用加密保护，用户可在设置中主动开启。默认沿用 `Embedded` 存储格式，主密钥随库保存，持有完整库文件即可读取。开启后改为 `External`，从库内移除主密钥并交由系统密钥库保管。
+
+设置中的「安全与恢复」支持生成与验证恢复码、系统密钥库保管主密钥、更换恢复码、创建完整加密备份及恢复到新目录。目录输入采用完整路径，备份与恢复目标必须尚不存在。恢复记录随备份目录保存，恢复码应另存到密码管理器或离线记录中。
+
+Linux 需要 `libsecret` 及正在运行的 Secret Service。平台密钥库写入和读回验证成功后才启用保护。系统密钥库丢失时，可在同一页面输入恢复码重新解锁。Apple 构建包含 Keychain entitlements，Android 自动备份排除设备密钥库的共享偏好。具体存储格式与兼容性见 `docs/005-synap-store.md` 的库保护与离线恢复章节。
+
+`flutter test test/vault_recovery_test.dart` 使用真实 Rust 引擎和 FFI，平台密钥库由内存替身模拟，覆盖重启、丢失密钥库和恢复记录。平台授权弹窗和钥匙串访问策略需要在目标设备验收。

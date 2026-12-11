@@ -19,3 +19,4 @@ redb.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
 zrip.workspace = true
+tempfile = "3"

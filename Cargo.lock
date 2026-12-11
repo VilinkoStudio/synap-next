@@ -2727,8 +2727,10 @@ dependencies = [
  "synap-runtime",
  "synap-store",
  "synap-surface",
+ "tempfile",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2852,6 +2854,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "synap-core",
+ "tempfile",
  "thiserror",
  "x25519-dalek",
  "zeroize",

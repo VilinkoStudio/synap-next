@@ -82,6 +82,13 @@ impl CryptoHeader {
         self.custody
     }
 
+    /// Copy the embedded key before safely committing external custody.
+    pub fn embedded_master(&self) -> Result<MasterKey, CryptoError> {
+        self.embedded_master
+            .clone()
+            .ok_or(CryptoError::CustodyMismatch)
+    }
+
     /// 本机设备号。它总是明文，配对时对端要在开库前认得它。
     pub fn device_id(&self) -> super::DeviceId {
         self.device_id
@@ -286,7 +293,7 @@ mod tests {
                 .frame_codec()
                 .seal(FrameKind::Block, b"hello")
                 .unwrap()[0],
-            0x15
+            0x25
         );
         let slot = session.page_codec().seal(3, b"page-body").unwrap();
         assert_ne!(&slot[..], b"page-body");
@@ -309,7 +316,7 @@ mod tests {
             .frame_codec()
             .seal(FrameKind::Blob, &[7u8; 128])
             .unwrap();
-        assert_eq!(frame[0], 0x16);
+        assert_eq!(frame[0], 0x26);
         assert_eq!(
             again.frame_codec().open(&frame).unwrap().plaintext,
             vec![7u8; 128]

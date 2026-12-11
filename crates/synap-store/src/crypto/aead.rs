@@ -43,3 +43,42 @@ pub(in crate::crypto) fn open(
         )
         .map_err(|_| CryptoError::Decrypt)
 }
+
+/// Extended nonces support independent writers sharing a content key.
+pub(in crate::crypto) fn seal_extended(
+    key: &[u8; 32],
+    aad: &[u8],
+    plain: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    let mut nonce = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    let encrypted = cipher
+        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad })
+        .map_err(|_| CryptoError::Encrypt)?;
+    let mut out = nonce.to_vec();
+    out.extend_from_slice(&encrypted);
+    Ok(out)
+}
+
+pub(in crate::crypto) fn open_extended(
+    key: &[u8; 32],
+    aad: &[u8],
+    bytes: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    if bytes.len() < 40 {
+        return Err(CryptoError::Truncated);
+    }
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+    cipher
+        .decrypt(
+            XNonce::from_slice(&bytes[..24]),
+            Payload {
+                msg: &bytes[24..],
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::Decrypt)
+}

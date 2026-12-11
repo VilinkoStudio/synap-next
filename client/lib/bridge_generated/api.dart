@@ -6,7 +6,7 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `ai`, `json_error_frame`, `json_error`, `lib_error`, `library_server_name`, `non_empty`, `opened`, `parse_json`, `required_id`, `snapshot_frame`
+// These functions are ignored because they are not marked as `pub`: `ai`, `json_error_frame`, `json_error`, `lib_error`, `library_server_name`, `non_empty`, `open_bridge_vault`, `opened`, `parse_json`, `required_id`, `snapshot_frame`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Bridge`
 
 Future<String> bridgePing() => RustLib.instance.api.crateApiBridgePing();
@@ -20,6 +20,56 @@ Future<String> bridgeOpenVault({
 }) => RustLib.instance.api.crateApiBridgeOpenVault(
   dataDir: dataDir,
   serverName: serverName,
+);
+
+/// Open using a master supplied by the native platform key store.
+Future<String> bridgeOpenProtectedVault({
+  required String dataDir,
+  required String serverName,
+  required String masterKey,
+}) => RustLib.instance.api.crateApiBridgeOpenProtectedVault(
+  dataDir: dataDir,
+  serverName: serverName,
+  masterKey: masterKey,
+);
+
+/// Protection metadata is readable while the vault is locked.
+Future<String> bridgeVaultProtection({required String dataDir}) =>
+    RustLib.instance.api.crateApiBridgeVaultProtection(dataDir: dataDir);
+
+/// Local-only recovery, returning a master for the platform key store.
+Future<String> bridgeRecoverVault({
+  required String dataDir,
+  required String recoveryCode,
+}) => RustLib.instance.api.crateApiBridgeRecoverVault(
+  dataDir: dataDir,
+  recoveryCode: recoveryCode,
+);
+
+/// Restore an encrypted backup into a new directory.
+Future<void> bridgeRestoreVault({
+  required String source,
+  required String destination,
+  required String recoveryCode,
+}) => RustLib.instance.api.crateApiBridgeRestoreVault(
+  source: source,
+  destination: destination,
+  recoveryCode: recoveryCode,
+);
+
+/// Local protection operations, serialized with the opened vault's engine jobs.
+Future<String> bridgeVaultSecurity({
+  required String dataDir,
+  required String action,
+  String? recoveryCode,
+  String? masterKey,
+  String? destination,
+}) => RustLib.instance.api.crateApiBridgeVaultSecurity(
+  dataDir: dataDir,
+  action: action,
+  recoveryCode: recoveryCode,
+  masterKey: masterKey,
+  destination: destination,
 );
 
 /// 关库:取消全部订阅,放掉引擎(库线程随之退出).

@@ -33,41 +33,44 @@ impl FrameCodec {
         Self { content }
     }
 
-    /// 先用 `zrip` 压成 Zstd 帧，再 ChaCha20-Poly1305。认证数据是标志字节。
+    /// 先用 `zrip` 压成 Zstd 帧，再 XChaCha20-Poly1305。认证数据是标志字节。
     pub fn seal(&self, kind: FrameKind, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let compressed =
             zrip::compress(plaintext, ZSTD_LEVEL).map_err(|_| CryptoError::Compress)?;
         let flags = FrameFlags {
             kind,
             compress: Compress::Zstd,
-            aead: AeadAlg::ChaCha20Poly1305,
+            aead: AeadAlg::XChaCha20Poly1305,
         };
         let flag_byte = flags.to_byte();
-        let sealed = aead::seal(self.content.as_bytes(), &[flag_byte], &compressed)?;
-        let mut out = Vec::with_capacity(1 + 12 + sealed.ciphertext.len());
+        let sealed = aead::seal_extended(self.content.as_bytes(), &[flag_byte], &compressed)?;
+        let mut out = Vec::with_capacity(1 + sealed.len());
         out.push(flag_byte);
-        out.extend_from_slice(&sealed.nonce);
-        out.extend_from_slice(&sealed.ciphertext);
+        out.extend_from_slice(&sealed);
         Ok(out)
     }
 
     /// 先核对标志位，再解 AEAD，最后解 Zstd。
     pub fn open(&self, frame: &[u8]) -> Result<OpenedFrame, CryptoError> {
         let (flags, rest) = split_flags(frame)?;
-        if !matches!(flags.aead, AeadAlg::ChaCha20Poly1305) {
-            return Err(CryptoError::BadFlags);
-        }
-        if rest.len() < 12 + 16 {
-            return Err(CryptoError::Truncated);
-        }
-        let (nonce, ciphertext) = rest.split_at(12);
-        let nonce: [u8; 12] = nonce.try_into().expect("split_at yields 12 bytes");
-        let compressed = aead::open(
-            self.content.as_bytes(),
-            &[flags.to_byte()],
-            &nonce,
-            ciphertext,
-        )?;
+        let compressed = match flags.aead {
+            AeadAlg::XChaCha20Poly1305 => {
+                aead::open_extended(self.content.as_bytes(), &[flags.to_byte()], rest)?
+            }
+            AeadAlg::ChaCha20Poly1305 => {
+                if rest.len() < 28 {
+                    return Err(CryptoError::Truncated);
+                }
+                let nonce = rest[..12].try_into().map_err(|_| CryptoError::Truncated)?;
+                aead::open(
+                    self.content.as_bytes(),
+                    &[flags.to_byte()],
+                    &nonce,
+                    &rest[12..],
+                )?
+            }
+            AeadAlg::None => return Err(CryptoError::BadFlags),
+        };
         let plaintext = match flags.compress {
             Compress::None => compressed,
             Compress::Zstd => zrip::decompress(&compressed).map_err(|_| CryptoError::Decompress)?,
@@ -92,6 +95,7 @@ enum Compress {
 enum AeadAlg {
     None,
     ChaCha20Poly1305,
+    XChaCha20Poly1305,
 }
 
 #[derive(Clone, Copy)]
@@ -103,11 +107,11 @@ struct FrameFlags {
 
 impl FrameFlags {
     fn to_byte(self) -> u8 {
-    let kind = match self.kind {
-        FrameKind::Block => 1,
-        FrameKind::Blob => 2,
-        FrameKind::Node => 3,
-    };
+        let kind = match self.kind {
+            FrameKind::Block => 1,
+            FrameKind::Blob => 2,
+            FrameKind::Node => 3,
+        };
         let compress = match self.compress {
             Compress::None => 0,
             Compress::Zstd => 1,
@@ -115,6 +119,7 @@ impl FrameFlags {
         let aead = match self.aead {
             AeadAlg::None => 0,
             AeadAlg::ChaCha20Poly1305 => 1,
+            AeadAlg::XChaCha20Poly1305 => 2,
         };
         kind | (compress << 2) | (aead << 4)
     }
@@ -139,6 +144,7 @@ fn split_flags(frame: &[u8]) -> Result<(FrameFlags, &[u8]), CryptoError> {
     let aead = match (flag_byte >> 4) & 0b11 {
         0 => AeadAlg::None,
         1 => AeadAlg::ChaCha20Poly1305,
+        2 => AeadAlg::XChaCha20Poly1305,
         _ => return Err(CryptoError::BadFlags),
     };
     Ok((
@@ -149,4 +155,25 @@ fn split_flags(frame: &[u8]) -> Result<(FrameFlags, &[u8]), CryptoError> {
         },
         rest,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reads_legacy_frames_and_authenticates_extended_frames() {
+        let key = ContentKey::generate();
+        let compressed = zrip::compress(b"legacy", ZSTD_LEVEL).unwrap();
+        let sealed = aead::seal(key.as_bytes(), &[0x15], &compressed).unwrap();
+        let mut legacy = vec![0x15];
+        legacy.extend_from_slice(&sealed.nonce);
+        legacy.extend_from_slice(&sealed.ciphertext);
+        let codec = FrameCodec::new(key);
+        assert_eq!(codec.open(&legacy).unwrap().plaintext, b"legacy");
+        let mut frame = codec.seal(FrameKind::Block, b"new").unwrap();
+        assert_eq!(frame[0], 0x25);
+        assert_eq!(codec.open(&frame).unwrap().plaintext, b"new");
+        frame[1] ^= 1;
+        assert!(codec.open(&frame).is_err());
+    }
 }

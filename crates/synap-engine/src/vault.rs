@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use synap_store::{MasterCustody, Volume};
+use synap_store::{MasterCustody, MasterKey, Volume};
 
 use crate::config::{ConfigError, VaultConfig};
 
@@ -37,10 +37,19 @@ pub fn create(data_dir: &Path, server_name: &str) -> Result<VaultConfig, VaultEr
 
 /// `serve` 用。没有库就建一个，有库就打开。
 pub fn open_or_create(data_dir: &Path, server_name: &str) -> Result<Opened, VaultError> {
+    open_or_create_with_key(data_dir, server_name, None)
+}
+
+/// Open with a master obtained from a local key store or recovery envelope.
+pub fn open_or_create_with_key(
+    data_dir: &Path,
+    server_name: &str,
+    master: Option<&MasterKey>,
+) -> Result<Opened, VaultError> {
     let has_config = config_exists(data_dir);
     let has_volume = volume_path(data_dir).exists();
     match (has_config, has_volume) {
-        (true, true) => open_existing(data_dir),
+        (true, true) => open_existing(data_dir, master),
         (false, false) => create_new(data_dir, server_name),
         _ => Err(VaultError::Incomplete(data_dir.to_path_buf())),
     }
@@ -66,9 +75,9 @@ fn create_new(data_dir: &Path, server_name: &str) -> Result<Opened, VaultError> 
     })
 }
 
-fn open_existing(data_dir: &Path) -> Result<Opened, VaultError> {
+fn open_existing(data_dir: &Path, master: Option<&MasterKey>) -> Result<Opened, VaultError> {
     let config = VaultConfig::load(data_dir)?;
-    let volume = Volume::open(&volume_path(data_dir), None)
+    let volume = Volume::open(&volume_path(data_dir), master)
         .map_err(|err| VaultError::Store(err.to_string()))?;
     Ok(Opened {
         created: false,

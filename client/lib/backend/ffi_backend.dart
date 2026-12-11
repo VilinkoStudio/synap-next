@@ -4,6 +4,7 @@ import 'dart:io';
 
 import '../bridge_generated/api.dart' as bridge;
 import 'synap_backend.dart';
+import 'vault_security_io.dart';
 
 /// `SynapBackend` 的本地实现：经 `synap-bridge`（FFI）直连本机 Rust 内核（007 §一）。
 ///
@@ -32,7 +33,20 @@ class FfiBackend extends SynapBackend {
 
   Future<void> _openNow() async {
     try {
-      await bridge.bridgeOpenVault(dataDir: dataDir, serverName: serverName);
+      final protection = await vaultProtection(dataDir);
+      if (protection['custody'] == 'external') {
+        final master = await vaultMaster(protection['device_id'] as String);
+        if (master == null) {
+          throw StateError('库已锁定。请在设置的「安全与恢复」中输入恢复码');
+        }
+        await bridge.bridgeOpenProtectedVault(
+          dataDir: dataDir,
+          serverName: serverName,
+          masterKey: master,
+        );
+      } else {
+        await bridge.bridgeOpenVault(dataDir: dataDir, serverName: serverName);
+      }
       _opened = true;
     } catch (e) {
       _openFuture = null;

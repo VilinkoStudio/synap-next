@@ -1,6 +1,6 @@
 //! 把 `redb` 的逻辑地址映射成固定大小的密封页槽。
 //!
-//! 逻辑上每 4096 字节是一块，和打开数据库时的页长相同。槽是 12 字节 nonce、
+//! 逻辑上每 4096 字节是一块，和打开数据库时的页长相同。格式 2 的槽是 24 字节 nonce、
 //! 4096 字节密文和 16 字节标签。缺槽读出来是全零。改写一块就换一把新 nonce。
 
 use std::fs::File;
@@ -10,7 +10,7 @@ use redb::{BackendError, StorageBackend};
 
 use crate::crypto::PageCodec;
 use crate::error::StoreError;
-use crate::volume::{store_logical_len, VolumeFile, CHUNK, HEADER_REGION, SLOT};
+use crate::volume::{slot_size, store_logical_len, VolumeFile, CHUNK, HEADER_REGION};
 
 pub(crate) struct SealedBackend {
     file: std::sync::Arc<VolumeFile>,
@@ -146,7 +146,7 @@ fn set_logical(
         let width = CHUNK as u64;
         if !len.is_multiple_of(width) {
             let index = len / width;
-            if index < sealed_slots(&state.file)? {
+            if index < sealed_slots(&state.file, state.format)? {
                 let mut plain = load_chunk(state, pages, index)?;
                 let keep = usize::try_from(len % width).map_err(|_| StoreError::CorruptVolume)?;
                 plain[keep..].fill(0);
@@ -156,7 +156,7 @@ fn set_logical(
         let slots = len.div_ceil(width);
         let max_physical = HEADER_REGION as u64
             + slots
-                .checked_mul(SLOT as u64)
+                .checked_mul(slot_size(state.format) as u64)
                 .ok_or(StoreError::CorruptVolume)?;
         let current = state.file.metadata()?.len();
         if current > max_physical {
@@ -182,13 +182,19 @@ fn load_chunk(
     pages: &PageCodec,
     index: u64,
 ) -> Result<Vec<u8>, StoreError> {
-    if index >= sealed_slots(&state.file)? {
+    if index >= sealed_slots(&state.file, state.format)? {
         return Ok(vec![0u8; CHUNK]);
     }
-    let mut slot = vec![0u8; SLOT];
-    state.file.seek(SeekFrom::Start(slot_offset(index)?))?;
+    let mut slot = vec![0u8; slot_size(state.format)];
+    state
+        .file
+        .seek(SeekFrom::Start(slot_offset(index, state.format)?))?;
     state.file.read_exact(&mut slot)?;
-    let plain = pages.open(index, &slot)?;
+    let plain = if state.format == 1 {
+        pages.open_legacy(index, &slot)?
+    } else {
+        pages.open(index, &slot)?
+    };
     if plain.len() != CHUNK {
         return Err(StoreError::CorruptVolume);
     }
@@ -201,14 +207,14 @@ fn store_chunk(
     index: u64,
     plain: &[u8],
 ) -> Result<(), StoreError> {
-    let have = sealed_slots(&state.file)?;
+    let have = sealed_slots(&state.file, state.format)?;
     if index > have {
         let zeros = vec![0u8; CHUNK];
         for gap in have..index {
-            write_slot(&mut state.file, pages, gap, &zeros)?;
+            write_slot(&mut state.file, pages, gap, &zeros, state.format)?;
         }
     }
-    write_slot(&mut state.file, pages, index, plain)
+    write_slot(&mut state.file, pages, index, plain, state.format)
 }
 
 fn write_slot(
@@ -216,31 +222,36 @@ fn write_slot(
     pages: &PageCodec,
     index: u64,
     plain: &[u8],
+    format: u8,
 ) -> Result<(), StoreError> {
-    let sealed = pages.seal(index, plain)?;
-    if sealed.len() != SLOT {
+    let sealed = if format == 1 {
+        pages.seal_legacy(index, plain)?
+    } else {
+        pages.seal(index, plain)?
+    };
+    if sealed.len() != slot_size(format) {
         return Err(StoreError::CorruptVolume);
     }
-    file.seek(SeekFrom::Start(slot_offset(index)?))?;
+    file.seek(SeekFrom::Start(slot_offset(index, format)?))?;
     file.write_all(&sealed)?;
     Ok(())
 }
 
-fn sealed_slots(file: &File) -> Result<u64, StoreError> {
+fn sealed_slots(file: &File, format: u8) -> Result<u64, StoreError> {
     let len = file.metadata()?.len();
     if len < HEADER_REGION as u64 {
         return Err(StoreError::CorruptVolume);
     }
     let body = len - HEADER_REGION as u64;
-    if !body.is_multiple_of(SLOT as u64) {
+    if !body.is_multiple_of(slot_size(format) as u64) {
         return Err(StoreError::CorruptVolume);
     }
-    Ok(body / SLOT as u64)
+    Ok(body / slot_size(format) as u64)
 }
 
-fn slot_offset(index: u64) -> Result<u64, StoreError> {
+fn slot_offset(index: u64, format: u8) -> Result<u64, StoreError> {
     index
-        .checked_mul(SLOT as u64)
+        .checked_mul(slot_size(format) as u64)
         .and_then(|off| off.checked_add(HEADER_REGION as u64))
         .ok_or(StoreError::CorruptVolume)
 }
