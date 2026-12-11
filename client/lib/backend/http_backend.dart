@@ -150,6 +150,18 @@ class HttpBackend extends SynapBackend {
   Future<Map<String, dynamic>> projectionInfo(String id) =>
       _detail('projections', id);
 
+  /// `GET /v1/views?id=<id>[&draft=<id>]`（012 §五.3）。
+  @override
+  Future<Map<String, dynamic>> viewInfo(String id, {String? draft}) async {
+    final uri = Uri.parse('$_base/v1/views').replace(queryParameters: {
+      'id': id,
+      if (draft != null && draft.isNotEmpty) 'draft': draft,
+    });
+    final res = await _client.get(uri);
+    _check(res);
+    return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
   Future<Map<String, dynamic>> _detail(String kind, String id) async {
     final uri =
         Uri.parse('$_base/v1/$kind').replace(queryParameters: {'id': id});

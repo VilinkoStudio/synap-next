@@ -150,6 +150,13 @@ class FfiBackend extends SynapBackend {
   }
 
   @override
+  Future<Map<String, dynamic>> viewInfo(String id, {String? draft}) async {
+    await _ensureOpen();
+    final raw = await bridge.bridgeMetadata(kind: 'view', id: id, draft: draft);
+    return _decodeMap(raw);
+  }
+
+  @override
   Future<void> close() async {
     _opened = false;
     _openFuture = null;

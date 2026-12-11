@@ -247,5 +247,12 @@ class _FakeSynapBackend extends SynapBackend {
   Future<Map<String, dynamic>> projectionInfo(String id) async => {'name': id};
 
   @override
+  Future<Map<String, dynamic>> viewInfo(String id, {String? draft}) async => {
+        'id': id,
+        'revision': 'fake',
+        'render': const <String, dynamic>{},
+      };
+
+  @override
   Future<void> close() async {}
 }
