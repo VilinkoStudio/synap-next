@@ -16,6 +16,12 @@ import 'scene_model.dart';
 import 'synap_frame.dart';
 import 'view_matcher.dart';
 
+/// Lens 菜单里「默认八槽卡框」的显式选择：与 `null`（自动匹配）区分开。
+///
+/// 012 §三.1 把默认卡框放在匹配阶梯最后一档；用户显式切到它时，声明式 view 必须
+/// 整体让位（而不是清掉 pin 后又自动命中最高特异性的那条 view）。
+const String kDefaultFrameLens = '__default__';
+
 /// 纯 Flutter 宿主默认渲染兜底（零 UI 插件、直接消费真实 `SynapBackend` + `RangeStore`）。
 ///
 /// 严格对齐：
@@ -487,6 +493,7 @@ class _LiveProjectionViewState extends State<_LiveProjectionView> {
       onContainer: container,
     );
     if (backend == null) return fallback;
+    if (_pinnedViewId == kDefaultFrameLens) return fallback;
 
     final rootMatches = matcher.match(
       slot: 'root',
@@ -768,7 +775,9 @@ class _DefaultRowFrame extends StatelessWidget {
     final target = this.target;
     final viewData = data;
     if (matcher != null && target != null && viewData != null) {
-      bool hasSlot(String slot) => matcher
+      bool hasSlot(String slot) =>
+          pinnedViewId != kDefaultFrameLens &&
+          matcher
           .match(
             slot: slot,
             density: density,
@@ -1169,8 +1178,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
           )
         : null;
 
-    bool hasSlot(String slot) => matcher
-        .match(
+    bool hasSlot(String slot) =>
+        _pinnedViewId != kDefaultFrameLens &&
+        matcher.match(
           slot: slot,
           density: Density.page,
           schema: schemaId,
@@ -1589,8 +1599,10 @@ class _LensMenu extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
     String currentLabel;
-    if (pinnedViewId == null) {
-      currentLabel = '默认卡框';
+    if (pinnedViewId == kDefaultFrameLens) {
+      currentLabel = '默认八槽卡框';
+    } else if (pinnedViewId == null) {
+      currentLabel = '自动匹配';
     } else {
       currentLabel = matches
           .firstWhere(
@@ -1603,10 +1615,10 @@ class _LensMenu extends StatelessWidget {
 
     return PopupMenuButton<String>(
       tooltip: '切换视角 Lens',
-      onSelected: (value) => onPick(value.isEmpty ? null : value),
+      onSelected: onPick,
       itemBuilder: (context) => [
         const PopupMenuItem<String>(
-          value: '',
+          value: kDefaultFrameLens,
           child: Text('默认八槽卡框'),
         ),
         for (final match in matches)

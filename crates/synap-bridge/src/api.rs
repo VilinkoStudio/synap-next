@@ -498,7 +498,7 @@ impl "test.coffee/Brew@1" {
   extract = function(r) return { ratio = r.ratio } end,
 }
 view "test.coffee/brew_card@1" {
-  match = { schema = "test.coffee/brew@1" },
+  match = { schema = "test.coffee/brew@1", traits = { "test.coffee/Brew@1" } },
   slot = "body",
   density = { "card", "page" },
   label = "萃取参数",

@@ -26,6 +26,7 @@ evals/
   plugins/
     mem.lua             摩擦与日志用的记忆插件，和自用的同一份
     eval.lua            汇总库的 eval/run 契约；batch 不装它，目前只被运行时测试当样例
+    coffee.lua          012 声明式 UI 示范：Brew schema + recent 投影 + 两条 view，端到端测试用
   tasks/<id>/
     task.toml           harness 用的元数据：阶段、轮次、超时、是否留作验收
     <prompt>.md         各阶段的提示词，由 task.toml 的 `prompt` 相对任务目录引用
