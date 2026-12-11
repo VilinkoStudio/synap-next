@@ -29,7 +29,9 @@ client/
 ```
 
 `app/lib/src/rust/` 的旧 codegen 输出（`greet` demo）没搬：已被
-`bridge_generated/` 取代。`app/` 与 `web/` 保留到切流完成，之后删除。
+`bridge_generated/` 取代。`app/` 已删除（内容全部并入本包）。`web/`
+暂留：`web/lab/sources/` 还有未落地的实验，先等它搬走再删；删时同步改
+007/008/011 里指向 `web/` 的路径。
 
 ## 构建
 

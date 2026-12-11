@@ -14,12 +14,8 @@ fmt:
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
 
-# FRB codegen：读 app/flutter_rust_bridge.yaml（rust_root 指向 workspace 的 bridge），
-# Dart 只落到 app/lib/bridge_generated/，Rust 侧只扫 crates/synap-bridge/src/api.rs。
-gen:
-    cd app && flutter_rust_bridge_codegen generate
-
-# 同上，读 client/flutter_rust_bridge.yaml，落到 client/lib/bridge_generated/。
+# FRB codegen：读 client/flutter_rust_bridge.yaml（rust_root 指向 workspace 的 bridge），
+# Dart 只落到 client/lib/bridge_generated/，Rust 侧只扫 crates/synap-bridge/src/api.rs。
 gen-client:
     cd client && flutter_rust_bridge_codegen generate
 

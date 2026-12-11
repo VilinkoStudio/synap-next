@@ -78,7 +78,7 @@ jobs:
         run: cargo test --workspace --all-targets
 
       - name: Flutter
-        if: hashFiles('app/pubspec.yaml') != ''
+        if: hashFiles('client/pubspec.yaml') != ''
         uses: subosito/flutter-action@v2
         with:
           # 固定 SDK：新 stable 已把 package:flutter/material.dart 标记弃用，
@@ -86,12 +86,11 @@ jobs:
           flutter-version: 3.44.0
           cache: true
 
-      # 只跑 analyze：flutter test 会触发 native assets，构建 crates/synap-bridge，
-      # 而 bridge 还停在旧的 Runtime/MemKv API 上。bridge 迁到 Engine/Volume 后把
-      # flutter test 加回来。
+      # 只跑 analyze：flutter test 会触发 native assets 构建 bridge；
+      # widget 测试落地后再把 flutter test 加回来。
       - name: flutter analyze
-        if: hashFiles('app/pubspec.yaml') != ''
-        working-directory: app
+        if: hashFiles('client/pubspec.yaml') != ''
+        working-directory: client
         run: |
           flutter pub get
           flutter analyze

@@ -34,12 +34,12 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
             echo "::error::$tag 指向的提交不在 main 上"; exit 1; }
 
-          # app 进仓后，tag 必须与 pubspec 版本一致：Flutter 构建读的是 pubspec
-          if [ -f app/pubspec.yaml ]; then
-            declared="$(sed -n 's/^version:[[:space:]]*//p' app/pubspec.yaml | head -1)"
+          # tag 必须与 pubspec 版本一致：Flutter 构建读的是 pubspec
+          if [ -f client/pubspec.yaml ]; then
+            declared="$(sed -n 's/^version:[[:space:]]*//p' client/pubspec.yaml | head -1)"
             declared="${declared%%+*}"
             test "${tag#v}" = "$declared" || {
-              echo "::error::tag $tag 与 app/pubspec.yaml 的 $declared 不一致"; exit 1; }
+              echo "::error::tag $tag 与 client/pubspec.yaml 的 $declared 不一致"; exit 1; }
           fi
 
       - uses: taiki-e/install-action@v2
@@ -60,7 +60,7 @@ jobs:
         if: hashFiles('Cargo.toml') != ''
         uses: Swatinem/rust-cache@v2
 
-      # 服务端二进制（node / relay）。app 的桌面与移动端打包等 app/ 进仓后再加。
+      # 服务端二进制（node / relay）。客户端打包（client/，web + 各桌面/移动端）后续按需加。
       - name: 构建服务端二进制
         if: hashFiles('Cargo.toml') != ''
         run: |
