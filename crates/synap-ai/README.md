@@ -12,9 +12,21 @@ synap-eval    评测二进制：`synap-eval batch` 按场景跑分阶段会话
 ## 边界
 
 * **不碰内核。** 工具经 `synap_tools::ToolHost` 调用；`HttpToolHost` 走节点 HTTP，
-  宿主里的 AI 面板将来实现同一个 trait 走进程内调用。没有直接读 store 的第二条路。
+  `LibraryToolHost` 直接走进程内 `synap_surface::Library`（给原生 FFI 与节点内后台 Worker 共用）。
+  没有直接读 store 的第二条路。
 * **模型在 trait 后面。** `ChatModel` 只有一次补全；Rig 只在 `rig_model.rs` 出现。
-* **循环只管循环。** 审批、变更集、密钥、自动应用阈值都属于宿主，不在这个包里。
+* **策略在 `PolicyToolHost` 装饰器里。** 内核与循环本身不知道什么是摄入模式、创造模式或审阅门禁；
+  这些由 `PolicyToolHost`（工具白名单、草稿强制、粘性草稿、`ApplyGate` 自动/人工审批）与
+  `HarnessProfile` 装配完成。
+
+## 模块能力
+
+* `Agent`：单次任务循环（供评测与一次性调用）。
+* `AgentSession`：多轮对话状态、粘性草稿（`active_draft`）与协作式取消。
+* `LibraryToolHost`：基于 `synap_surface::Library` 的进程内 `ToolHost`（经 `spawn_blocking` 执行，不阻塞异步调度器）。
+* `PolicyToolHost`：按 `ToolPolicy` 过滤工具面、禁止直写 `main`、按低风险阈值决定自动 `apply` 或拦截进人工审阅，并产出确定性的 `PolicyObservation`。
+* `HarnessProfile` / `SceneContext` / `summarize_describe`：面向场景终端（`docs/013`）的 `Ingest` / `Create` / `Migrate` 装配与轻量目录预热。
+* `SceneQueueWorker` / `QueueStore`：按场景串行、跨场景受限并发的异步队列消费器，带断网/限流指数退避与恢复续跑。
 
 ## 模型
 
@@ -63,8 +75,8 @@ cargo run -p synap-eval -- agent \
 
 ## 还没做
 
-* 宿主的 FFI 接入与 AI 面板（`synap-bridge` 里加 `ai_*` 流式接口）。
-* 变更集：`apply` / 撤销 / 审阅；现在 agent 直接调用 `call` / `construct`。
+* 宿主的 FFI 接入与场景终端界面（`synap-bridge` 与 `client/` 接线）。
+* `std/terminal_entry@1` 队列插件与基于 `ToolHost` 的持久化 `QueueStore` 适配器。
 * `:ask` 与 `jobs.claim/submit/fail`。
 * 节点侧 `--trace`（与用哪个 agent 无关的调用指标）。
 * 模型流式增量；当前是一轮一次完整回复。

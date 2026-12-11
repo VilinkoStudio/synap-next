@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use synap_tools::{specs, ToolHost, ToolSpec};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::error::AiError;
 use crate::model::{ChatMessage, ChatModel, ModelRequest, Usage};
@@ -175,6 +175,12 @@ impl Agent {
         self.tools.clone()
     }
 
+    /// The agent's configuration (prompt, budgets, timeouts).
+    #[must_use]
+    pub fn config(&self) -> &AgentConfig {
+        &self.config
+    }
+
     /// Run a prompt to completion, emitting events as they happen.
     ///
     /// Always returns an [`AgentRun`]: failures still carry turns, tool calls
@@ -188,21 +194,51 @@ impl Agent {
             ChatMessage::system(self.config.system_prompt.clone()),
             ChatMessage::user(prompt),
         ];
+        self.run_messages(&mut messages, events, None).await
+    }
+
+    /// Continue an existing conversation in place until the model stops,
+    /// hits a budget, fails, or `cancel` flips to `true`.
+    ///
+    /// Callers owning a multi-turn conversation (such as [`crate::AgentSession`])
+    /// append the next user turn to `messages` before calling this method.
+    pub(crate) async fn run_messages(
+        &self,
+        messages: &mut Vec<ChatMessage>,
+        events: Option<mpsc::Sender<AgentEvent>>,
+        mut cancel: Option<watch::Receiver<bool>>,
+    ) -> AgentRun {
         let mut usage = Usage::default();
         let mut tool_calls = 0usize;
         let mut text = String::new();
 
         for turn in 1..=self.config.max_turns {
+            if is_cancelled(&cancel) {
+                return fail(
+                    &events,
+                    text,
+                    turn - 1,
+                    tool_calls,
+                    usage,
+                    AiError::Cancelled,
+                )
+                .await;
+            }
             emit(&events, AgentEvent::Turn { turn }).await;
-            let completion = tokio::time::timeout(
+            let completion_fut = tokio::time::timeout(
                 self.config.model_timeout,
                 self.model.complete(ModelRequest {
                     messages: messages.clone(),
                     tools: self.tools(),
                     temperature: self.config.temperature,
                 }),
-            )
-            .await;
+            );
+            let completion = match race_cancel(completion_fut, &mut cancel).await {
+                Race::Cancelled => {
+                    return fail(&events, text, turn, tool_calls, usage, AiError::Cancelled).await;
+                }
+                Race::Done(res) => res,
+            };
             let reply = match completion {
                 Err(_) => {
                     return fail(
@@ -265,6 +301,9 @@ impl Agent {
             }
 
             for call in reply.tool_calls {
+                if is_cancelled(&cancel) {
+                    return fail(&events, text, turn, tool_calls, usage, AiError::Cancelled).await;
+                }
                 tool_calls += 1;
                 if tool_calls > self.config.max_tool_calls {
                     return fail(
@@ -289,11 +328,17 @@ impl Agent {
                     },
                 )
                 .await;
-                let dispatched = tokio::time::timeout(
+                let dispatch_fut = tokio::time::timeout(
                     self.config.tool_timeout,
                     self.host.dispatch(&call.name, call.arguments),
-                )
-                .await;
+                );
+                let dispatched = match race_cancel(dispatch_fut, &mut cancel).await {
+                    Race::Cancelled => {
+                        return fail(&events, text, turn, tool_calls, usage, AiError::Cancelled)
+                            .await;
+                    }
+                    Race::Done(res) => res,
+                };
                 let (content, ok) = match dispatched {
                     Err(_) => (
                         format!(
@@ -348,6 +393,44 @@ impl Agent {
     /// Run without an event stream.
     pub async fn run(&self, prompt: impl Into<String>) -> Result<AgentOutcome, AiError> {
         self.run_with_events(prompt, None).await.into_result()
+    }
+}
+
+enum Race<T> {
+    Done(T),
+    Cancelled,
+}
+
+fn is_cancelled(cancel: &Option<watch::Receiver<bool>>) -> bool {
+    cancel.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+async fn race_cancel<F, T>(fut: F, cancel: &mut Option<watch::Receiver<bool>>) -> Race<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(rx) = cancel.as_mut() else {
+        return Race::Done(fut.await);
+    };
+    if *rx.borrow() {
+        return Race::Cancelled;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(rx) => Race::Cancelled,
+        result = fut => Race::Done(result),
+    }
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            // Sender dropped without cancelling: never resolve so `fut` wins.
+            std::future::pending::<()>().await;
+        }
     }
 }
 

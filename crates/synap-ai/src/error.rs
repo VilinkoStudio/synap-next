@@ -9,4 +9,7 @@ pub enum AiError {
     /// The agent hit its turn or tool budget without finishing.
     #[error("agent stopped: {0}")]
     Stopped(String),
+    /// The caller cancelled the run before completion.
+    #[error("agent cancelled")]
+    Cancelled,
 }
