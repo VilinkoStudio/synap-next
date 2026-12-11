@@ -28,27 +28,6 @@ class HttpBackend extends SynapBackend {
     return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
-  Future<Map<String, dynamic>> health() async {
-    final res = await _client.get(Uri.parse('$_base/healthz'));
-    _check(res);
-    return jsonDecode(res.body) as Map<String, dynamic>;
-  }
-
-  /// `key` 是排序键前缀的 JSON 标量数组，例如 `["fact"]`，与 CLI 的 `--key` 同形。
-  Future<List<dynamic>> rows(String projection,
-      {List<dynamic>? key, int limit = 50}) async {
-    final query = <String, String>{
-      'projection': projection,
-      'limit': '$limit',
-      if (key != null) 'key': jsonEncode(key),
-    };
-    final uri = Uri.parse('$_base/v1/rows').replace(queryParameters: query);
-    final res = await _client.get(uri);
-    _check(res);
-    final body = jsonDecode(res.body) as Map<String, dynamic>;
-    return (body['rows'] as List).toList();
-  }
-
   /// 一次性整组快照读：`{"queries": {...}}` → `{"snapshot":…, "results":…}`。
   /// 与 `WS /v1/watch` 的首帧/后续帧是同一形状，翻译层不另搞一套语义。
   @override
@@ -124,12 +103,6 @@ class HttpBackend extends SynapBackend {
     final body = jsonDecode(res.body);
     if (body is Map && body['id'] is String) return body['id'] as String;
     return body.toString();
-  }
-
-  Future<Map<String, dynamic>> describe() async {
-    final res = await _client.get(Uri.parse('$_base/v1/describe'));
-    _check(res);
-    return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
   /// 元数据目录：插件、Schema、Trait、投影的一行清单（对应 007 §一.5）。

@@ -134,15 +134,6 @@ class StyleController extends ChangeNotifier {
     _appearance = next;
     notifyListeners();
   }
-
-  void cycleAppearance() {
-    final next = switch (_appearance) {
-      ThemeAppearance.system => ThemeAppearance.light,
-      ThemeAppearance.light => ThemeAppearance.dark,
-      ThemeAppearance.dark => ThemeAppearance.system,
-    };
-    setAppearance(next);
-  }
 }
 
 /// 解析启动参数 `--dart-define=PREVIEW_PLATFORM=...` 到 `PlatformStyle`。

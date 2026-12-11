@@ -5,6 +5,7 @@ import '../backend/http_backend.dart';
 import '../backend/synap_backend.dart';
 import '../design/synap_kit.dart';
 import '../design/synap_tokens.dart';
+import '../scene/live_host_views.dart';
 import '../store/range_store.dart';
 import '../views/create_form.dart';
 import '../views/generic_trait_view.dart';
@@ -102,6 +103,22 @@ class _LiveNodePageState extends State<LiveNodePage> {
     } catch (e) {
       if (mounted) setState(() => _status = '连接失败：$e');
     }
+  }
+
+  void _openEntity(BuildContext context, SynapBackend backend, String id) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (ctx) => Scaffold(
+          appBar: AppBar(title: Text('记录 ${shortId(id)}')),
+          body: LiveEntityPageView(
+            backend: backend,
+            entityId: id,
+            catalog: _catalog,
+            onOpenEntity: (nextId) => _openEntity(ctx, backend, nextId),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -223,12 +240,7 @@ class _LiveNodePageState extends State<LiveNodePage> {
                           final id =
                               await openCreateForm(context, backend, _catalog);
                           if (id != null && context.mounted) {
-                            await Navigator.of(context).push(
-                              MaterialPageRoute(
-                                builder: (_) =>
-                                    EntityPage(backend: backend, id: id),
-                              ),
-                            );
+                            _openEntity(context, backend, id);
                           }
                         },
                 ),
@@ -260,6 +272,8 @@ class _LiveNodePageState extends State<LiveNodePage> {
                           backend: backend!,
                           rowKey: rows[i].key,
                           value: rows[i].value,
+                          onOpen: (openId) =>
+                              _openEntity(context, backend, openId),
                         ),
                       ),
               ),

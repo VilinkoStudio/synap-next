@@ -10,14 +10,12 @@ dependencies:
   flutter:
     sdk: flutter
 
-  cupertino_icons: ^1.0.8
   flutter_rust_bridge: 2.13.0
   flutter_localizations:
     sdk: flutter
   fluent_ui: ^4.16.1
   http: ^1.2.0
   web_socket_channel: ^3.0.0
-  path_provider: ^2.1.0
   adwaitter: ^1.0.0-alpha.20
 
 dev_dependencies:
@@ -25,8 +23,6 @@ dev_dependencies:
     sdk: flutter
   flutter_lints: ^6.0.0
   flutter_rust_bridge_hooks: 2.13.0
-  integration_test:
-    sdk: flutter
 
 flutter:
   uses-material-design: true

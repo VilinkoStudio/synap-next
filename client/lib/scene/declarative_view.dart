@@ -1319,6 +1319,7 @@ String _caseKey(Object? value) {
 
 SynapGap _gapOf(Object? raw) => switch ('$raw') {
       'xs' => SynapGap.xs,
+      'sm' => SynapGap.sm,
       'md' => SynapGap.md,
       'lg' => SynapGap.lg,
       _ => SynapGap.sm,

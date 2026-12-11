@@ -91,7 +91,6 @@ class SceneDescriptor {
     this.dotColor,
     this.isContext = false,
     this.entityId,
-    this.wideCanvas = false,
     this.defaultCaptureKind = 'note',
   });
 
@@ -107,9 +106,6 @@ class SceneDescriptor {
   final Color? dotColor;
   final bool isContext;
   final String? entityId;
-
-  /// 阅读/文档型场景居中限宽；磁贴/瀑布流/看板型自然铺开。
-  final bool wideCanvas;
 
   /// 在该场景底部终端直达构造或 AI 归类时的默认倾向类型。
   final String defaultCaptureKind;
@@ -274,18 +270,13 @@ class ViewRegistry {
   ]);
 }
 
-/// 后端运行模式：
-/// - 原生端（Android/iOS/Desktop）：默认内置 FFI 内核，可切远端 HTTP，当前也可走内置演示数据；
-/// - Web 端：无内置内核，只提供远端 HTTP 节点与演示数据。
-enum DataMode { demo, localFfi, remoteHttp }
-
 /// 工作台全局状态：管理当前场景、面包屑深入栈、活跃情景、Lens 偏好与右侧检查面板。
 class WorkspaceState extends ChangeNotifier {
   WorkspaceState({
     required this.bundledBackendAvailable,
     this.bundledInitError,
     required this.initialNodeUrl,
-  }) : _nodeUrl = initialNodeUrl {
+  }) {
     _seedDemoData();
   }
 
@@ -293,8 +284,6 @@ class WorkspaceState extends ChangeNotifier {
   final String? bundledInitError;
   final String initialNodeUrl;
 
-  DataMode _dataMode = DataMode.demo;
-  String _nodeUrl;
   String _activeSceneId = 'home';
 
   /// 当前场景内的面包屑详情栈（把任意实体推到 `Density.page`）。
@@ -335,8 +324,6 @@ class WorkspaceState extends ChangeNotifier {
     super.dispose();
   }
 
-  DataMode get dataMode => _dataMode;
-  String get nodeUrl => _nodeUrl;
   String get activeSceneId => _activeSceneId;
   List<String> get entityStack => List.unmodifiable(_entityStack);
   String? get activeContextId => _activeContextId;
@@ -371,7 +358,6 @@ class WorkspaceState extends ChangeNotifier {
           group: SceneGroup.builtin,
           icon: Icons.grid_view_rounded,
           projectionName: 'sys/home_tiles',
-          wideCanvas: true,
         ),
         SceneDescriptor(
           id: 'today',
@@ -396,7 +382,6 @@ class WorkspaceState extends ChangeNotifier {
           group: SceneGroup.builtin,
           icon: Icons.check_circle_outline_rounded,
           projectionName: 'std/checkable',
-          wideCanvas: true,
           defaultCaptureKind: 'todo',
           lenses: [
             SceneLens(id: 'list', label: '清单', icon: Icons.checklist_rounded),
@@ -440,7 +425,6 @@ class WorkspaceState extends ChangeNotifier {
           group: SceneGroup.user,
           icon: Icons.sticky_note_2_outlined,
           projectionName: 'std/notes_recent',
-          wideCanvas: true,
           lenses: [
             SceneLens(id: 'waterfall', label: '瀑布流', icon: Icons.dashboard_outlined),
             SceneLens(id: 'list', label: '列表', icon: Icons.view_agenda_outlined),
@@ -453,7 +437,6 @@ class WorkspaceState extends ChangeNotifier {
           group: SceneGroup.user,
           icon: Icons.payments_outlined,
           projectionName: 'finance/weekly_summary',
-          wideCanvas: true,
           defaultCaptureKind: 'expense',
           lenses: [
             SceneLens(id: 'board', label: '周看板', icon: Icons.bar_chart_rounded),
@@ -467,7 +450,6 @@ class WorkspaceState extends ChangeNotifier {
           group: SceneGroup.user,
           icon: Icons.coffee_outlined,
           projectionName: 'coffee/brews_recent',
-          wideCanvas: true,
           defaultCaptureKind: 'coffee',
           lenses: [
             SceneLens(id: 'plugin', label: '插件专属卡', icon: Icons.auto_awesome_outlined),
@@ -537,12 +519,6 @@ class WorkspaceState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void inspectEntity(String entityId, {bool openPanel = true}) {
-    _inspectedEntityId = entityId;
-    if (openPanel) _inspectorOpen = true;
-    notifyListeners();
-  }
-
   void toggleInspector([bool? force]) {
     _inspectorOpen = force ?? !_inspectorOpen;
     notifyListeners();
@@ -593,14 +569,6 @@ class WorkspaceState extends ChangeNotifier {
     } else {
       entity.contextIds.add(contextId);
       ctx.memberIds.add(entityId);
-    }
-    notifyListeners();
-  }
-
-  void setDataMode(DataMode mode, {String? nodeUrl}) {
-    _dataMode = mode;
-    if (nodeUrl != null && nodeUrl.trim().isNotEmpty) {
-      _nodeUrl = nodeUrl.trim();
     }
     notifyListeners();
   }

@@ -348,12 +348,3 @@ class RangeStore extends ChangeNotifier {
     super.dispose();
   }
 }
-
-/// 调试用：投影名 → 首屏整组查询，与 lab 查询控制台同形。
-Map<String, dynamic> defaultQueryFor(String projection, {int limit = 5}) => {
-      'main': {
-        'projection': projection,
-        'direction': 'forward',
-        'window': {'kind': 'page', 'limit': limit},
-      },
-    };

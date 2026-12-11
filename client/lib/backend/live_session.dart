@@ -71,8 +71,6 @@ class LiveSessionController extends ChangeNotifier {
   String? get currentEntityId =>
       _entityStack.isEmpty ? null : _entityStack.last;
 
-  bool get isHttpBackend => _backend is HttpBackend;
-
   String get shortRoot {
     final root = _status?['root'];
     if (root is String && root.length >= 8) return root.substring(0, 8);

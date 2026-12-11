@@ -298,9 +298,7 @@ class SynapButton extends StatelessWidget {
       SynapButtonKind.danger => (t.dangerSoft, t.danger, t.danger.withValues(alpha: 0.3)),
     };
 
-    final radius = t.style == PlatformStyle.material
-        ? (compact ? 10.0 : 20.0)
-        : t.controlRadius;
+    final radius = t.controlRadius;
     final padding = compact
         ? const EdgeInsets.symmetric(horizontal: 10, vertical: 6)
         : const EdgeInsets.symmetric(horizontal: 14, vertical: 8);
@@ -912,6 +910,41 @@ class SynapTextField extends StatelessWidget {
           borderSide: BorderSide(color: t.accent, width: 1.4),
         ),
       ),
+    );
+  }
+}
+
+/// 居中限宽的滚动内容画布（Demo 与 Live 场景共用，保证阅读与卡片区排版一致）。
+class SynapScrollCanvas extends StatelessWidget {
+  const SynapScrollCanvas({
+    super.key,
+    required this.maxWidth,
+    required this.children,
+    this.bottomPadding = 64,
+  });
+
+  final double maxWidth;
+  final List<Widget> children;
+  final double bottomPadding;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final hPad = constraints.maxWidth < 600 ? 16.0 : 32.0;
+        return SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(hPad, 24, hPad, bottomPadding),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxWidth),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: children,
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

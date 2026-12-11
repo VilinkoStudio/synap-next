@@ -8,7 +8,6 @@ import '../design/synap_kit.dart';
 import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
 import '../store/range_store.dart';
-import '../views/create_form.dart';
 import '../views/generic_trait_view.dart'
     show fieldLabel, formatTime, isHlc, isTypedRef, prettify, refIdOf, shortId;
 import 'declarative_view.dart';
@@ -39,15 +38,6 @@ class LiveHostStage extends StatelessWidget {
   final LiveSessionController session;
   final VoidCallback onOpenSettings;
   final VoidCallback onSwitchToDemo;
-
-  Future<void> _createNew(BuildContext context, {String? initialSchema}) async {
-    final backend = session.backend;
-    if (backend == null) return;
-    final id = await openCreateForm(context, backend, session.catalog);
-    if (id != null && context.mounted) {
-      session.openEntity(id);
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -159,7 +149,6 @@ class LiveHostStage extends StatelessWidget {
       session: session,
       projection: activeProjection,
       lens: session.projectionLens,
-      onCreateNew: () => _createNew(context),
     );
   }
 }
@@ -266,13 +255,11 @@ class _LiveProjectionView extends StatefulWidget {
     required this.session,
     required this.projection,
     required this.lens,
-    required this.onCreateNew,
   });
 
   final LiveSessionController session;
   final String projection;
   final String lens;
-  final VoidCallback onCreateNew;
 
   @override
   State<_LiveProjectionView> createState() => _LiveProjectionViewState();
@@ -972,7 +959,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     }
 
     if (entity['deleted'] == true) {
-      return _LiveScrollCanvas(
+      return SynapScrollCanvas(
         maxWidth: 760,
         children: [
           SynapSurface(
@@ -987,7 +974,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     }
 
     if (entity['error'] is String) {
-      return _LiveScrollCanvas(
+      return SynapScrollCanvas(
         maxWidth: 760,
         children: [
           SynapSurface(
@@ -1242,7 +1229,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       pageFrame = slotWidget('root', pageFrame);
     }
 
-    return _LiveScrollCanvas(
+    return SynapScrollCanvas(
       maxWidth: 780,
       children: [
         if (lensMatches.isNotEmpty)
@@ -1509,34 +1496,6 @@ class _SynapValueWidget extends StatelessWidget {
       );
     }
     return SelectableText('$v', style: t.textStyle(SynapTextRole.code));
-  }
-}
-
-class _LiveScrollCanvas extends StatelessWidget {
-  const _LiveScrollCanvas({required this.maxWidth, required this.children});
-
-  final double maxWidth;
-  final List<Widget> children;
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final hPad = constraints.maxWidth < 600 ? 16.0 : 32.0;
-        return SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(hPad, 24, hPad, 64),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: maxWidth),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: children,
-              ),
-            ),
-          ),
-        );
-      },
-    );
   }
 }
 

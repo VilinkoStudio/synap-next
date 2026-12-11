@@ -228,7 +228,8 @@ class _HomeScene extends StatelessWidget {
     final japan = state.entityById('ctx_japan');
     final activeCtx = state.activeContext;
 
-    return _ScrollCanvas(
+    return SynapScrollCanvas(
+      bottomPadding: 72,
       maxWidth: 1120,
       children: [
         // 问候标题（所有新建统一走底部悬浮终端）
@@ -524,7 +525,8 @@ class _ContextScene extends StatelessWidget {
     final expenses = members.where((e) => e.amountCny != null).toList();
     final isActive = state.activeContextId == contextId;
 
-    return _ScrollCanvas(
+    return SynapScrollCanvas(
+      bottomPadding: 72,
       maxWidth: 780,
       children: [
         // 顶部元信息条
@@ -825,7 +827,8 @@ class _NotesSceneState extends State<_NotesScene> {
         ? allNotes
         : allNotes.where((e) => e.tags.contains(_selectedTag)).toList();
 
-    return _ScrollCanvas(
+    return SynapScrollCanvas(
+      bottomPadding: 72,
       maxWidth: widget.lens == 'waterfall' ? 1120 : 800,
       children: [
         Text('随手记', style: t.pageTitleStyle),
@@ -897,7 +900,8 @@ class _TodosScene extends StatelessWidget {
     final open = todos.where((e) => e.done == false).toList();
     final done = todos.where((e) => e.done == true).toList();
 
-    return _ScrollCanvas(
+    return SynapScrollCanvas(
+      bottomPadding: 72,
       maxWidth: lens == 'kanban' ? 1160 : 780,
       children: [
         Text('待办清单', style: t.pageTitleStyle),
@@ -1093,7 +1097,8 @@ class _CoffeeScene extends StatelessWidget {
       ..sort((a, b) => b.at.compareTo(a.at));
     final usePlugin = lens != 'fallback';
 
-    return _ScrollCanvas(
+    return SynapScrollCanvas(
+      bottomPadding: 72,
       maxWidth: 1060,
       children: [
         Row(
@@ -1151,7 +1156,8 @@ class _TodayScene extends StatelessWidget {
         .toList()
       ..sort((a, b) => b.at.compareTo(a.at));
 
-    return _ScrollCanvas(
+    return SynapScrollCanvas(
+      bottomPadding: 72,
       maxWidth: 780,
       children: [
         Text('今天 · ${now.month}月${now.day}日', style: t.pageTitleStyle),
@@ -1187,7 +1193,8 @@ class _AttentionScene extends StatelessWidget {
         .toList()
       ..sort((a, b) => b.at.compareTo(a.at));
 
-    return _ScrollCanvas(
+    return SynapScrollCanvas(
+      bottomPadding: 72,
       maxWidth: 780,
       children: [
         Text('待处理', style: t.pageTitleStyle),
@@ -1310,7 +1317,8 @@ class _WeeklyBudgetScene extends StatelessWidget {
         expenses.fold<double>(0, (acc, e) => acc + (e.amountCny ?? 0));
     final avg = expenses.isEmpty ? 0.0 : total / expenses.length;
 
-    return _ScrollCanvas(
+    return SynapScrollCanvas(
+      bottomPadding: 72,
       maxWidth: lens == 'board' ? 980 : 780,
       children: [
         Text('每周账单', style: t.pageTitleStyle),
@@ -1408,7 +1416,8 @@ class _EntityPageStageState extends State<_EntityPageStage> {
         if (widget.state.entityById(id) != null) widget.state.entityById(id)!,
     ];
 
-    return _ScrollCanvas(
+    return SynapScrollCanvas(
+      bottomPadding: 72,
       maxWidth: 760,
       children: [
         // 顶部返回与编辑动作
@@ -1519,33 +1528,6 @@ class _EntityPageStageState extends State<_EntityPageStage> {
 /// ============================================================================
 /// 通用现代笔记排版容器 & 插件迷你图表
 /// ============================================================================
-class _ScrollCanvas extends StatelessWidget {
-  const _ScrollCanvas({required this.maxWidth, required this.children});
-
-  final double maxWidth;
-  final List<Widget> children;
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final hPad = constraints.maxWidth < 600 ? 16.0 : 32.0;
-        return SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(hPad, 24, hPad, 72),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: maxWidth),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: children,
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
 
 /// 轻量两列/三列瀑布流排布（零第三方依赖）。
 class _ResponsiveMasonry extends StatelessWidget {
