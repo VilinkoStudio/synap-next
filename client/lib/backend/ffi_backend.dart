@@ -1,87 +1,103 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import '../bridge_generated/api.dart' as bridge;
 import 'synap_backend.dart';
 
-/// `SynapBackend` 的本地实现：经 `synap-bridge`（FFI）用本机内核（007 §一）。
+/// `SynapBackend` 的本地实现：经 `synap-bridge`（FFI）直连本机 Rust 内核（007 §一）。
 ///
-/// 与 `HttpBackend` 同颗粒度（对照表见 `crates/synap-bridge/src/api.rs` 头注释）：
-/// 进出全是 JSON 字符串，与 HTTP body 同形；watch 帧与 WS 逐字节同形，
-/// Dart 侧同一个解析器。`synap-bridge` 只做翻译，零业务逻辑；
-/// 新语义只在 `synap-engine::EngineLibrary` 落一次。
-/// Web 构建永不 import 本文件（见 `backend_factory.dart` 的条件导出）。
+/// 所有入出载荷与 `HttpBackend` 逐字节同形（JSON 字符串），视图、`RangeStore` 与宿主
+/// 完全无感底层是本地 FFI 还是远端 HTTP。
+/// Web 构建永不 import 本文件（见 `backend_factory.dart` 条件导出）。
 class FfiBackend extends SynapBackend {
-  int _lastSubId = 0;
+  FfiBackend({
+    String? dataDir,
+    this.serverName = 'synap-local',
+  }) : dataDir = dataDir ?? defaultLocalVaultDir();
 
-  /// 打开（没有就建）本机库。`dataDir` 如 app support 目录下的 `synap-vault`。
-  Future<Map<String, dynamic>> openVault({
-    required String dataDir,
-    required String serverName,
-  }) async {
-    final out = await bridge.bridgeOpenVault(dataDir: dataDir, serverName: serverName);
-    return _ok(out);
+  final String dataDir;
+  final String serverName;
+
+  static int _nextSubId = 1;
+  Future<void>? _openFuture;
+  bool _opened = false;
+
+  Future<void> _ensureOpen() {
+    if (_opened) return Future<void>.value();
+    return _openFuture ??= _openNow();
   }
 
-  Map<String, dynamic> _ok(String raw) {
-    final decoded = jsonDecode(raw);
-    if (decoded is Map<String, dynamic> && decoded.containsKey('error')) {
-      throw StateError('bridge: ${decoded['error']}');
+  Future<void> _openNow() async {
+    try {
+      await bridge.bridgeOpenVault(dataDir: dataDir, serverName: serverName);
+      _opened = true;
+    } catch (e) {
+      _openFuture = null;
+      throw StateError('打开本地库失败（$dataDir）：$e');
     }
-    return decoded as Map<String, dynamic>;
+  }
+
+  Map<String, dynamic> _decodeMap(String raw) {
+    final decoded = jsonDecode(raw);
+    if (decoded is Map<String, dynamic>) return decoded;
+    if (decoded is Map) return decoded.cast<String, dynamic>();
+    throw StateError('synap-bridge 返回了非对象 JSON：$raw');
   }
 
   @override
-  Future<Map<String, dynamic>> status() async => _ok(await bridge.bridgeStatus());
+  Future<Map<String, dynamic>> status() async {
+    await _ensureOpen();
+    final raw = await bridge.bridgeStatus();
+    return _decodeMap(raw);
+  }
 
   @override
-  Future<Map<String, dynamic>> catalog() async =>
-      _ok(await bridge.bridgeMetadata(kind: 'catalog'));
+  Future<Map<String, dynamic>> catalog() async {
+    await _ensureOpen();
+    final raw = await bridge.bridgeMetadata(kind: 'catalog');
+    return _decodeMap(raw);
+  }
 
   @override
-  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async =>
-      _ok(await bridge.bridgeRead(queriesJson: jsonEncode(queries)));
+  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async {
+    await _ensureOpen();
+    final raw = await bridge.bridgeRead(queriesJson: jsonEncode(queries));
+    return _decodeMap(raw);
+  }
 
-  /// 单订阅流：取消时发 `bridge_watch_cancel`（对标 WS `unsubscribe`），
-  /// 即释放该区间的 GC Root（007 §一末）。
   @override
-  Stream<WatchFrame> watch(Map<String, dynamic> queries) {
-    final subId = ++_lastSubId;
-    final src = bridge.bridgeWatchStart(
-      subId: BigInt.from(subId),
+  Stream<WatchFrame> watch(Map<String, dynamic> queries) async* {
+    await _ensureOpen();
+    final subId = BigInt.from(_nextSubId++);
+    final rawStream = bridge.bridgeWatchStart(
+      subId: subId,
       queriesJson: jsonEncode(queries),
     );
-    final ctrl = StreamController<WatchFrame>();
-    late final StreamSubscription<String> sub;
-    ctrl.onListen = () {
-      sub = src.listen(
-        (text) {
-          try {
-            final msg = jsonDecode(text);
-            if (msg is Map) ctrl.add(msg.cast<String, dynamic>());
-          } catch (_) {
-            // 坏帧直接丢，不污染窗口。
-          }
-        },
-        onError: ctrl.addError,
-        onDone: ctrl.close,
-        cancelOnError: false,
-      );
-    };
-    ctrl.onCancel = () async {
+    try {
+      await for (final frame in rawStream) {
+        try {
+          final decoded = jsonDecode(frame);
+          if (decoded is Map) yield decoded.cast<String, dynamic>();
+        } catch (_) {
+          // 坏帧丢弃，与 HttpBackend 语义一致。
+        }
+      }
+    } finally {
       try {
-        await sub.cancel();
-      } catch (_) {}
-      try {
-        await bridge.bridgeWatchCancel(subId: BigInt.from(subId));
-      } catch (_) {}
-    };
-    return ctrl.stream;
+        await bridge.bridgeWatchCancel(subId: subId);
+      } catch (_) {
+        // 关库或退出时忽略取消异常。
+      }
+    }
   }
 
   @override
-  Future<Map<String, dynamic>> getEntity(String id) async =>
-      _ok(await bridge.bridgeGetEntity(id: id));
+  Future<Map<String, dynamic>> getEntity(String id) async {
+    await _ensureOpen();
+    final raw = await bridge.bridgeGetEntity(id: id);
+    return _decodeMap(raw);
+  }
 
   @override
   Future<void> callEntity(
@@ -90,6 +106,7 @@ class FfiBackend extends SynapBackend {
     String method,
     Map<String, dynamic> args,
   ) async {
+    await _ensureOpen();
     await bridge.bridgeCallEntity(
       id: id,
       traitName: trait,
@@ -100,51 +117,54 @@ class FfiBackend extends SynapBackend {
 
   @override
   Future<String> createEntity(String schema, Map<String, dynamic> args) async {
-    final out = _ok(await bridge.bridgeCreateEntity(
+    await _ensureOpen();
+    final raw = await bridge.bridgeCreateEntity(
       schema: schema,
       argsJson: jsonEncode(args),
-    ));
-    final id = out['id'];
+    );
+    final map = _decodeMap(raw);
+    final id = map['id'];
     if (id is String) return id;
-    throw StateError('bridge: create did not return an id: $out');
+    return raw;
   }
 
   @override
-  Future<Map<String, dynamic>> schemaInfo(String id) async =>
-      _ok(await bridge.bridgeMetadata(kind: 'schema', id: id));
+  Future<Map<String, dynamic>> schemaInfo(String id) async {
+    await _ensureOpen();
+    final raw = await bridge.bridgeMetadata(kind: 'schema', id: id);
+    return _decodeMap(raw);
+  }
 
   @override
-  Future<Map<String, dynamic>> traitInfo(String id) async =>
-      _ok(await bridge.bridgeMetadata(kind: 'trait', id: id));
+  Future<Map<String, dynamic>> traitInfo(String id) async {
+    await _ensureOpen();
+    final raw = await bridge.bridgeMetadata(kind: 'trait', id: id);
+    return _decodeMap(raw);
+  }
 
   @override
-  Future<Map<String, dynamic>> projectionInfo(String id) async =>
-      _ok(await bridge.bridgeMetadata(kind: 'projection', id: id));
-
-  Future<Map<String, dynamic>> describe() async =>
-      _ok(await bridge.bridgeMetadata(kind: 'describe'));
-
-  Future<Map<String, dynamic>> draft({
-    required String action,
-    String? id,
-    int? n,
-    bool rebase = false,
-    int limit = 20,
-    Map<String, dynamic>? ops,
-  }) async =>
-      _ok(await bridge.bridgeDraft(
-        action: action,
-        id: id,
-        n: n,
-        rebase: rebase,
-        limit: BigInt.from(limit),
-        opsJson: ops == null ? null : jsonEncode(ops),
-      ));
+  Future<Map<String, dynamic>> projectionInfo(String id) async {
+    await _ensureOpen();
+    final raw = await bridge.bridgeMetadata(kind: 'projection', id: id);
+    return _decodeMap(raw);
+  }
 
   @override
   Future<void> close() async {
+    _opened = false;
+    _openFuture = null;
     try {
       await bridge.bridgeCloseVault();
     } catch (_) {}
   }
+}
+
+/// 本地客户端默认数据目录（与 agent 记忆库 `~/.local/share/synap/memory` 隔离）。
+String defaultLocalVaultDir() {
+  final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
+  if (home != null && home.isNotEmpty) {
+    final sep = Platform.pathSeparator;
+    return '$home$sep.local${sep}share${sep}synap${sep}client-vault';
+  }
+  return '${Directory.systemTemp.path}${Platform.pathSeparator}synap-client-vault';
 }

@@ -251,6 +251,12 @@ class _SceneOverviewInspector extends StatelessWidget {
             children: [
               Text(scene.title, style: t.textStyle(SynapTextRole.title)),
               const SizedBox(height: 6),
+              SynapBadge(
+                label: scene.projectionName,
+                tone: SynapTone.accent,
+                icon: Icons.dataset_outlined,
+              ),
+              const SizedBox(height: 8),
               Text(scene.subtitle, style: t.textStyle(SynapTextRole.caption)),
             ],
           ),

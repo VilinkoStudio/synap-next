@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 /// 012 §二.1 四档空间密度：容器与子项之间只传密度，消掉旧的 ViewForm 混杂。
@@ -6,8 +8,60 @@ enum Density { chip, row, card, page }
 /// 012 §二.2 八槽卡框 + `root` 整卡接管。
 enum ViewSlot { root, lead, title, meta, body, media, figures, trail, children }
 
-/// 侧栏场景分组：对应 003 产品形态的「日常入口 / 情景 / 专注工具」。
-enum SceneGroup { daily, contexts, spaces }
+/// 侧栏两层结构：顶部内置默认投影入口 + 下方平铺用户所有场景（不向用户暴露架构术语）。
+enum SceneGroup { builtin, user }
+
+/// 013 §二.1 场景终端队列项六态状态机。
+enum TerminalStatus {
+  pending,
+  processing,
+  awaitingReview,
+  applied,
+  failed,
+  dismissed,
+}
+
+/// 013 §二.1 `std/terminal_entry@1` 队列项实体（按 `sceneId` 分桶投影为 `std/scene_queue`）。
+class TerminalEntry {
+  TerminalEntry({
+    required this.id,
+    required this.sceneId,
+    required this.body,
+    required this.createdAt,
+    this.status = TerminalStatus.pending,
+    this.draftId,
+    this.summary,
+    this.error,
+    this.draftTitle,
+    this.draftKind,
+    List<String>? revisions,
+    List<String>? outputIds,
+  })  : revisions = List<String>.from(revisions ?? const []),
+        outputIds = List<String>.from(outputIds ?? const []);
+
+  final String id;
+  final String sceneId;
+  final String body;
+  final DateTime createdAt;
+  TerminalStatus status;
+  String? draftId;
+  String? summary;
+  String? error;
+  String? draftTitle;
+  String? draftKind;
+  final List<String> revisions;
+  final List<String> outputIds;
+
+  bool get isActiveInQueue =>
+      status == TerminalStatus.pending ||
+      status == TerminalStatus.processing ||
+      status == TerminalStatus.awaitingReview ||
+      status == TerminalStatus.failed;
+
+  bool get needsAttention =>
+      status == TerminalStatus.awaitingReview ||
+      status == TerminalStatus.failed;
+}
 
 /// 场景内可切换的视角（Lens）：同一份数据可切不同插件渲染器。
 @immutable
@@ -32,11 +86,13 @@ class SceneDescriptor {
     required this.subtitle,
     required this.group,
     required this.icon,
+    required this.projectionName,
     this.lenses = const [],
     this.dotColor,
     this.isContext = false,
     this.entityId,
     this.wideCanvas = false,
+    this.defaultCaptureKind = 'note',
   });
 
   final String id;
@@ -44,6 +100,9 @@ class SceneDescriptor {
   final String subtitle;
   final SceneGroup group;
   final IconData icon;
+
+  /// 该场景背后的投影数据源标识（供顶栏/检查面透明呈现，未来直连 `RangeStore`）。
+  final String projectionName;
   final List<SceneLens> lenses;
   final Color? dotColor;
   final bool isContext;
@@ -51,6 +110,9 @@ class SceneDescriptor {
 
   /// 阅读/文档型场景居中限宽；磁贴/瀑布流/看板型自然铺开。
   final bool wideCanvas;
+
+  /// 在该场景底部终端直达构造或 AI 归类时的默认倾向类型。
+  final String defaultCaptureKind;
 }
 
 /// 静态/演示态的实体模型：忠实映射 Synap 内核 `SchemaId + Traits` 结构，
@@ -243,6 +305,7 @@ class WorkspaceState extends ChangeNotifier {
     'ctx_japan': 'doc',
     'notes': 'waterfall',
     'todos': 'list',
+    'weekly_budget': 'board',
     'coffee': 'plugin',
   };
 
@@ -256,6 +319,21 @@ class WorkspaceState extends ChangeNotifier {
   /// 演示用实体池。
   final Map<String, DemoEntity> _entities = {};
   int _nextId = 100;
+
+  /// 013 `std/scene_queue`：各场景终端异步队列项。
+  final List<TerminalEntry> _terminalEntries = [];
+  int _nextEntryId = 1;
+  int _nextDraftId = 1;
+  final List<Timer> _pendingTimers = [];
+
+  @override
+  void dispose() {
+    for (final timer in _pendingTimers) {
+      timer.cancel();
+    }
+    _pendingTimers.clear();
+    super.dispose();
+  }
 
   DataMode get dataMode => _dataMode;
   String get nodeUrl => _nodeUrl;
@@ -284,36 +362,54 @@ class WorkspaceState extends ChangeNotifier {
     return null;
   }
 
-  /// 全部顶层场景清单（日常 / 情景 / 专注工具）。
+  /// 全部顶层场景清单：顶部内置默认投影 + 下方平铺用户所有场景。
   List<SceneDescriptor> get scenes => const [
         SceneDescriptor(
           id: 'home',
           title: '首页概览',
-          subtitle: '由视图实例以 card 密度排布的工作台磁贴',
-          group: SceneGroup.daily,
+          subtitle: '根布局实体的 page 展开，由子视图以 card 密度排布',
+          group: SceneGroup.builtin,
           icon: Icons.grid_view_rounded,
+          projectionName: 'sys/home_tiles',
           wideCanvas: true,
         ),
         SceneDescriptor(
           id: 'today',
           title: '今天',
-          subtitle: '隐式时间情景 · 汇集今日待办与记录',
-          group: SceneGroup.daily,
+          subtitle: '时间投影 · 限定今日区间',
+          group: SceneGroup.builtin,
           icon: Icons.wb_sunny_outlined,
+          projectionName: 'std/temporal (today)',
         ),
         SceneDescriptor(
           id: 'attention',
           title: '待处理',
-          subtitle: '所有带 std/Attention 的跨插件事项',
-          group: SceneGroup.daily,
+          subtitle: 'std/Attention 投影 · 汇集提醒与 AI 待审阅草稿',
+          group: SceneGroup.builtin,
           icon: Icons.inbox_outlined,
+          projectionName: 'std/attention',
+        ),
+        SceneDescriptor(
+          id: 'todos',
+          title: '待办',
+          subtitle: 'std/Checkable 投影 · 支持清单与看板视角',
+          group: SceneGroup.builtin,
+          icon: Icons.check_circle_outline_rounded,
+          projectionName: 'std/checkable',
+          wideCanvas: true,
+          defaultCaptureKind: 'todo',
+          lenses: [
+            SceneLens(id: 'list', label: '清单', icon: Icons.checklist_rounded),
+            SceneLens(id: 'kanban', label: '看板', icon: Icons.view_kanban_outlined),
+          ],
         ),
         SceneDescriptor(
           id: 'ctx_japan',
           title: '日本旅行',
-          subtitle: '情景文档 · 按记录顺序展开，内嵌花费汇总插件卡',
-          group: SceneGroup.contexts,
+          subtitle: '成员流投影（前缀 ctx_japan）+ 内嵌花费汇总集合',
+          group: SceneGroup.user,
           icon: Icons.flight_takeoff_rounded,
+          projectionName: 'std/context_members [ctx_japan]',
           dotColor: Color(0xFF0E9F6E),
           isContext: true,
           entityId: 'ctx_japan',
@@ -325,9 +421,10 @@ class WorkspaceState extends ChangeNotifier {
         SceneDescriptor(
           id: 'ctx_synap',
           title: 'Synap v1',
-          subtitle: '项目情景 · 设计笔记、待办与验收线',
-          group: SceneGroup.contexts,
+          subtitle: '成员流投影（前缀 ctx_synap）· 设计笔记与开发待办',
+          group: SceneGroup.user,
           icon: Icons.layers_outlined,
+          projectionName: 'std/context_members [ctx_synap]',
           dotColor: Color(0xFF3B82F6),
           isContext: true,
           entityId: 'ctx_synap',
@@ -339,9 +436,10 @@ class WorkspaceState extends ChangeNotifier {
         SceneDescriptor(
           id: 'notes',
           title: '随手记',
-          subtitle: '跨情景的笔记流 · 可切换瀑布流与紧凑列表视角',
-          group: SceneGroup.spaces,
+          subtitle: 'std/HasText 投影 · 可切换瀑布流与紧凑列表视角',
+          group: SceneGroup.user,
           icon: Icons.sticky_note_2_outlined,
+          projectionName: 'std/notes_recent',
           wideCanvas: true,
           lenses: [
             SceneLens(id: 'waterfall', label: '瀑布流', icon: Icons.dashboard_outlined),
@@ -349,24 +447,28 @@ class WorkspaceState extends ChangeNotifier {
           ],
         ),
         SceneDescriptor(
-          id: 'todos',
-          title: '待办清单',
-          subtitle: 'std/Checkable 聚合视图 · 支持清单与看板视角',
-          group: SceneGroup.spaces,
-          icon: Icons.check_circle_outline_rounded,
+          id: 'weekly_budget',
+          title: '每周账单',
+          subtitle: 'finance/Expense 投影按周动态计算 · 看板与明细切换',
+          group: SceneGroup.user,
+          icon: Icons.payments_outlined,
+          projectionName: 'finance/weekly_summary',
           wideCanvas: true,
+          defaultCaptureKind: 'expense',
           lenses: [
-            SceneLens(id: 'list', label: '清单', icon: Icons.checklist_rounded),
-            SceneLens(id: 'kanban', label: '看板', icon: Icons.view_kanban_outlined),
+            SceneLens(id: 'board', label: '周看板', icon: Icons.bar_chart_rounded),
+            SceneLens(id: 'rows', label: '流水明细', icon: Icons.receipt_long_outlined),
           ],
         ),
         SceneDescriptor(
           id: 'coffee',
           title: '咖啡冲煮',
-          subtitle: '紧耦合 Schema 插件视图 · 可一键对比降级回默认八槽卡框',
-          group: SceneGroup.spaces,
+          subtitle: 'coffee/Brew 投影 · 紧耦合插件卡与默认八槽卡框对比',
+          group: SceneGroup.user,
           icon: Icons.coffee_outlined,
+          projectionName: 'coffee/brews_recent',
           wideCanvas: true,
+          defaultCaptureKind: 'coffee',
           lenses: [
             SceneLens(id: 'plugin', label: '插件专属卡', icon: Icons.auto_awesome_outlined),
             SceneLens(id: 'fallback', label: '默认八槽卡框', icon: Icons.view_quilt_outlined),
@@ -383,8 +485,17 @@ class WorkspaceState extends ChangeNotifier {
     return _sceneLenses[sceneId] ?? s.lenses.first.id;
   }
 
+  /// 当前场景的活跃终端队列（对应 `std/scene_queue` 前缀 `{sceneId}`）。
+  List<TerminalEntry> queueForScene(String sceneId) =>
+      _terminalEntries.where((e) => e.sceneId == sceneId && e.isActiveInQueue).toList();
+
+  /// 全部进入 `std/Attention` 的待审阅/失败队列项（013 §二.2）。
+  List<TerminalEntry> get attentionTerminalEntries =>
+      _terminalEntries.where((e) => e.needsAttention).toList();
+
   int get attentionCount =>
-      _entities.values.where((e) => e.attentionReason != null && e.done != true).length;
+      _entities.values.where((e) => e.attentionReason != null && e.done != true).length +
+      attentionTerminalEntries.length;
 
   int get openTodoCount =>
       _entities.values.where((e) => e.done == false).length;
@@ -494,16 +605,17 @@ class WorkspaceState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 统一快捷录入（演示 003 §三 `std/Capturable` + 活跃情景自动归集）。
+  /// 统一快捷录入（演示 003 §三 `std/Capturable` + 活跃情景 / 当前场景自动归集）。
   DemoEntity quickCapture({
     required String rawText,
     required String kind,
     required bool attachActiveContext,
+    String? explicitContextId,
   }) {
     final id = 'e_${++_nextId}';
     final now = DateTime.now();
     final trimmed = rawText.trim();
-    final ctxId = attachActiveContext ? _activeContextId : null;
+    final ctxId = explicitContextId ?? (attachActiveContext ? _activeContextId : null);
     final contexts = <String>[?ctxId];
 
     late final DemoEntity created;
@@ -574,6 +686,144 @@ class WorkspaceState extends ChangeNotifier {
     }
     notifyListeners();
     return created;
+  }
+
+  /// 013 §一 确定性直达构造（`/` 命令）：0ms 直接落库，不进 AI 队列。
+  DemoEntity directConstructInScene({
+    required String sceneId,
+    required String rawText,
+    required String kind,
+  }) {
+    final scene =
+        scenes.firstWhere((s) => s.id == sceneId, orElse: () => activeScene);
+    return quickCapture(
+      rawText: rawText,
+      kind: kind,
+      attachActiveContext: !scene.isContext,
+      explicitContextId: scene.isContext ? scene.entityId : null,
+    );
+  }
+
+  /// 013 §二–§三 场景终端自由输入：0ms 立即入队 `pending`，后台异步消化。
+  TerminalEntry enqueueTerminalInput({
+    required String sceneId,
+    required String rawText,
+  }) {
+    final trimmed = rawText.trim();
+    final entry = TerminalEntry(
+      id: 'q_${_nextEntryId++}',
+      sceneId: sceneId,
+      body: trimmed,
+      createdAt: DateTime.now(),
+      status: TerminalStatus.pending,
+    );
+    _terminalEntries.add(entry);
+    notifyListeners();
+
+    // 模拟后台 Queue Worker 异步认领与消化（真实接入后由 synap-ai Worker 驱动）。
+    _scheduleWorkerFor(entry);
+    return entry;
+  }
+
+  void _scheduleWorkerFor(TerminalEntry entry) {
+    final t1 = Timer(const Duration(milliseconds: 280), () {
+      if (entry.status != TerminalStatus.pending) return;
+      entry.status = TerminalStatus.processing;
+      notifyListeners();
+
+      final t2 = Timer(const Duration(milliseconds: 420), () {
+        if (entry.status != TerminalStatus.processing) return;
+        final scene = scenes.firstWhere(
+          (s) => s.id == entry.sceneId,
+          orElse: () => activeScene,
+        );
+        final kind = _inferTerminalKind(entry.body, scene);
+        final needsReview = _shouldHoldForReview(entry.body);
+
+        if (needsReview) {
+          entry.draftId ??= 'd${_nextDraftId++}';
+          entry.draftKind = kind;
+          entry.draftTitle = entry.revisions.isEmpty
+              ? entry.body
+              : '${entry.body}（${entry.revisions.last}）';
+          entry.summary = '已生成草稿 ${entry.draftId}：待审阅后落入「${scene.title}」';
+          entry.status = TerminalStatus.awaitingReview;
+          notifyListeners();
+        } else {
+          final created = directConstructInScene(
+            sceneId: entry.sceneId,
+            rawText: entry.body,
+            kind: kind,
+          );
+          entry.outputIds.add(created.id);
+          entry.summary = '已自动沉淀到「${scene.title}」：${created.title}';
+          entry.status = TerminalStatus.applied;
+          notifyListeners();
+        }
+      });
+      _pendingTimers.add(t2);
+    });
+    _pendingTimers.add(t1);
+  }
+
+  /// 在草稿预览卡中点「应用」：将草稿正式落盘为场景实体。
+  void applyTerminalDraft(String entryId) {
+    final idx = _terminalEntries.indexWhere((e) => e.id == entryId);
+    if (idx < 0) return;
+    final entry = _terminalEntries[idx];
+    if (entry.status != TerminalStatus.awaitingReview) return;
+
+    final scene = scenes.firstWhere(
+      (s) => s.id == entry.sceneId,
+      orElse: () => activeScene,
+    );
+    final created = directConstructInScene(
+      sceneId: entry.sceneId,
+      rawText: entry.draftTitle ?? entry.body,
+      kind: entry.draftKind ?? scene.defaultCaptureKind,
+    );
+    entry.outputIds.add(created.id);
+    entry.summary = '已应用草稿 ${entry.draftId ?? ''}：${created.title}';
+    entry.status = TerminalStatus.applied;
+    notifyListeners();
+  }
+
+  /// 013 §三.3 粘性草稿多轮修正：在同一份 `draft_id` 上追加修正指令重入队列。
+  void reviseTerminalDraft(String entryId, String instruction) {
+    final idx = _terminalEntries.indexWhere((e) => e.id == entryId);
+    if (idx < 0) return;
+    final entry = _terminalEntries[idx];
+    final clean = instruction.trim();
+    if (clean.isEmpty) return;
+
+    entry.revisions.add(clean);
+    entry.status = TerminalStatus.pending;
+    notifyListeners();
+    _scheduleWorkerFor(entry);
+  }
+
+  void dismissTerminalEntry(String entryId) {
+    final idx = _terminalEntries.indexWhere((e) => e.id == entryId);
+    if (idx < 0) return;
+    _terminalEntries[idx].status = TerminalStatus.dismissed;
+    notifyListeners();
+  }
+
+  String _inferTerminalKind(String text, SceneDescriptor scene) {
+    if (RegExp(r'^(待办|todo|TODO|记得|去|买)').hasMatch(text)) return 'todo';
+    if (RegExp(r'(¥|\$|元|块|午饭|晚饭|拉面|机票|酒店|花了)').hasMatch(text) &&
+        RegExp(r'\d').hasMatch(text)) {
+      return 'expense';
+    }
+    if (RegExp(r'(手冲|冲煮|粉水比|水温|豆子|V60|咖啡)').hasMatch(text)) {
+      return 'coffee';
+    }
+    return scene.defaultCaptureKind;
+  }
+
+  bool _shouldHoldForReview(String text) {
+    return RegExp(r'(新建|工具|模板|迁移|以后我要|批量|删除|改|统计)').hasMatch(text) ||
+        text.length >= 36;
   }
 
   void _seedDemoData() {
@@ -795,6 +1045,21 @@ class WorkspaceState extends ChangeNotifier {
         'seconds': 125,
         'curve': [0.3, 0.74, 0.95, 0.82, 0.58, 0.32],
       },
+    );
+
+    // 预置一条 013 `awaiting_review` 粘性草稿示例，演示情景底部终端与「待处理」接缝联动。
+    _terminalEntries.add(
+      TerminalEntry(
+        id: 'q_seed_1',
+        sceneId: 'ctx_japan',
+        body: '把镰仓江之电一日游和伴手礼预算 600 元加进这次行程',
+        createdAt: now.subtract(const Duration(minutes: 12)),
+        status: TerminalStatus.awaitingReview,
+        draftId: 'd0',
+        draftKind: 'expense',
+        draftTitle: '镰仓江之电与伴手礼预算 ¥600',
+        summary: '已生成草稿 d0：拟新增 1 笔预算支出并加入「日本旅行」成员流',
+      ),
     );
   }
 }

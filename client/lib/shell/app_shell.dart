@@ -1,14 +1,18 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../backend/live_session.dart';
 import '../design/platform_style.dart';
 import '../design/synap_kit.dart';
+import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
 import '../scene/demo_scenes.dart';
+import '../scene/live_host_views.dart';
 import '../scene/scene_model.dart';
+import '../views/generic_trait_view.dart' show shortId;
 import 'connection_sheet.dart';
 import 'inspector_panel.dart';
-import 'quick_capture.dart';
+import 'scene_terminal.dart';
 
 /// 响应式断点：只按视口宽度变形，不按 OS 分裂页面。
 const double kCompactBreakpoint = 720;
@@ -23,10 +27,12 @@ class SynapAppShell extends StatefulWidget {
   const SynapAppShell({
     super.key,
     required this.state,
+    required this.liveSession,
     required this.styleController,
   });
 
   final WorkspaceState state;
+  final LiveSessionController liveSession;
   final StyleController styleController;
 
   @override
@@ -37,15 +43,24 @@ class _SynapAppShellState extends State<SynapAppShell> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   bool _sidebarExpanded = true;
 
-  void _openQuickCapture() {
-    showQuickCaptureModal(context, state: widget.state);
+  void _openSearch() {
+    showDialog<void>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.32),
+      builder: (_) => _SearchOnlyDialog(
+        state: widget.state,
+        liveSession: widget.liveSession,
+      ),
+    );
   }
 
-  void _openSettings() {
+  void _openSettings([SettingsTab initialTab = SettingsTab.appearance]) {
     showWorkspaceSettingsDialog(
       context,
       styleController: widget.styleController,
       state: widget.state,
+      liveSession: widget.liveSession,
+      initialTab: initialTab,
     );
   }
 
@@ -53,15 +68,16 @@ class _SynapAppShellState extends State<SynapAppShell> {
   Widget build(BuildContext context) {
     return CallbackShortcuts(
       bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyK, meta: true):
-            _openQuickCapture,
+        const SingleActivator(LogicalKeyboardKey.keyK, meta: true): _openSearch,
         const SingleActivator(LogicalKeyboardKey.keyK, control: true):
-            _openQuickCapture,
+            _openSearch,
       },
       child: Focus(
         autofocus: true,
         child: ListenableBuilder(
-          listenable: Listenable.merge([widget.state, widget.styleController]),
+          listenable: Listenable.merge(
+            [widget.state, widget.liveSession, widget.styleController],
+          ),
           builder: (context, _) {
             return LayoutBuilder(
               builder: (context, constraints) {
@@ -84,8 +100,9 @@ class _SynapAppShellState extends State<SynapAppShell> {
   /// 桌面 / 平板宽屏壳：左场景栏 + 顶栏 + 主画布 + 右侧上下文面板。
   Widget _buildDesktopShell(BuildContext context, {required bool isWide}) {
     final t = SynapTokens.of(context);
+    final live = widget.liveSession.isLive;
     final showPermanentSidebar = isWide && _sidebarExpanded;
-    final showInlineInspector = isWide && widget.state.inspectorOpen;
+    final showInlineInspector = !live && isWide && widget.state.inspectorOpen;
 
     return Scaffold(
       key: _scaffoldKey,
@@ -99,23 +116,28 @@ class _SynapAppShellState extends State<SynapAppShell> {
               child: SafeArea(
                 child: _SceneSidebar(
                   state: widget.state,
+                  liveSession: widget.liveSession,
                   styleController: widget.styleController,
                   onSelectScene: (id) {
-                    widget.state.selectScene(id);
+                    if (live) {
+                      widget.liveSession.selectView(id);
+                    } else {
+                      widget.state.selectScene(id);
+                    }
                     Navigator.of(context).pop();
                   },
-                  onQuickCapture: () {
+                  onSearch: () {
                     Navigator.of(context).pop();
-                    _openQuickCapture();
+                    _openSearch();
                   },
-                  onOpenSettings: () {
+                  onOpenSettings: ([tab = SettingsTab.appearance]) {
                     Navigator.of(context).pop();
-                    _openSettings();
+                    _openSettings(tab);
                   },
                 ),
               ),
             ),
-      endDrawer: showInlineInspector
+      endDrawer: (live || showInlineInspector)
           ? null
           : Drawer(
               width: 320,
@@ -136,9 +158,12 @@ class _SynapAppShellState extends State<SynapAppShell> {
               width: 248,
               child: _SceneSidebar(
                 state: widget.state,
+                liveSession: widget.liveSession,
                 styleController: widget.styleController,
-                onSelectScene: widget.state.selectScene,
-                onQuickCapture: _openQuickCapture,
+                onSelectScene: live
+                    ? widget.liveSession.selectView
+                    : widget.state.selectScene,
+                onSearch: _openSearch,
                 onOpenSettings: _openSettings,
               ),
             ),
@@ -150,6 +175,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
               children: [
                 _HeaderChrome(
                   state: widget.state,
+                  liveSession: widget.liveSession,
                   sidebarVisible: showPermanentSidebar,
                   onToggleSidebar: () {
                     if (isWide) {
@@ -159,20 +185,32 @@ class _SynapAppShellState extends State<SynapAppShell> {
                     }
                   },
                   onToggleInspector: () {
+                    if (live) return;
                     if (isWide) {
                       widget.state.toggleInspector();
                     } else {
                       _scaffoldKey.currentState?.openEndDrawer();
                     }
                   },
-                  onQuickCapture: _openQuickCapture,
                 ),
                 if (!t.flatHeaderBar) const SynapDivider(),
                 Expanded(
-                  child: SceneStage(
-                    state: widget.state,
-                    onQuickCapture: _openQuickCapture,
-                  ),
+                  child: live
+                      ? LiveHostStage(
+                          session: widget.liveSession,
+                          onOpenSettings: () =>
+                              _openSettings(SettingsTab.connection),
+                          onSwitchToDemo: () =>
+                              widget.liveSession.switchMode(BackendMode.demo),
+                        )
+                      : SceneStage(
+                          state: widget.state,
+                          onQuickCapture: _openSearch,
+                        ),
+                ),
+                SceneTerminalDock(
+                  state: widget.state,
+                  liveSession: widget.liveSession,
                 ),
               ],
             ),
@@ -195,17 +233,31 @@ class _SynapAppShellState extends State<SynapAppShell> {
   /// 手机 / 窄屏壳：原生风格顶栏 + 共享画布 + 平台适配底栏 + 场景抽屉。
   Widget _buildCompactShell(BuildContext context) {
     final t = SynapTokens.of(context);
+    final live = widget.liveSession.isLive;
     final state = widget.state;
     final scene = state.activeScene;
     final pageEntity = state.currentPageEntity;
-    final primaryTabs = const [
-      ('home', '首页', Icons.grid_view_rounded),
-      ('ctx_japan', '情景', Icons.flight_takeoff_rounded),
-      ('notes', '随手记', Icons.sticky_note_2_outlined),
-      ('todos', '待办', Icons.check_circle_outline_rounded),
-    ];
-    final currentTabIdx =
-        primaryTabs.indexWhere((tab) => tab.$1 == state.activeSceneId);
+    final primaryTabs = live
+        ? [
+            for (final p in widget.liveSession.projections.take(4))
+              (p, p.split('/').last, Icons.view_stream_outlined),
+          ]
+        : const [
+            ('home', '首页', Icons.grid_view_rounded),
+            ('ctx_japan', '情景', Icons.flight_takeoff_rounded),
+            ('notes', '随手记', Icons.sticky_note_2_outlined),
+            ('todos', '待办', Icons.check_circle_outline_rounded),
+          ];
+    final currentId = live ? widget.liveSession.activeView : state.activeSceneId;
+    final currentTabIdx = primaryTabs.indexWhere((tab) => tab.$1 == currentId);
+    final hasBack = live
+        ? widget.liveSession.currentEntityId != null
+        : pageEntity != null;
+    final appBarTitle = live
+        ? (widget.liveSession.currentEntityId != null
+            ? '记录 ${shortId(widget.liveSession.currentEntityId!)}…'
+            : (widget.liveSession.activeView ?? 'Synap'))
+        : (pageEntity?.title ?? scene.title);
 
     return Scaffold(
       key: _scaffoldKey,
@@ -217,50 +269,59 @@ class _SynapAppShellState extends State<SynapAppShell> {
         child: SafeArea(
           child: _SceneSidebar(
             state: state,
+            liveSession: widget.liveSession,
             styleController: widget.styleController,
             onSelectScene: (id) {
-              state.selectScene(id);
+              if (live) {
+                widget.liveSession.selectView(id);
+              } else {
+                state.selectScene(id);
+              }
               Navigator.of(context).pop();
             },
-            onQuickCapture: () {
+            onSearch: () {
               Navigator.of(context).pop();
-              _openQuickCapture();
+              _openSearch();
             },
-            onOpenSettings: () {
+            onOpenSettings: ([tab = SettingsTab.appearance]) {
               Navigator.of(context).pop();
-              _openSettings();
+              _openSettings(tab);
             },
           ),
         ),
       ),
-      endDrawer: Drawer(
-        width: 310,
-        backgroundColor: t.sidebarBg,
-        surfaceTintColor: Colors.transparent,
-        child: SafeArea(
-          child: InspectorPanel(
-            state: state,
-            onClose: () => Navigator.of(context).pop(),
-          ),
-        ),
-      ),
+      endDrawer: live
+          ? null
+          : Drawer(
+              width: 310,
+              backgroundColor: t.sidebarBg,
+              surfaceTintColor: Colors.transparent,
+              child: SafeArea(
+                child: InspectorPanel(
+                  state: state,
+                  onClose: () => Navigator.of(context).pop(),
+                ),
+              ),
+            ),
       appBar: AppBar(
         backgroundColor: t.chromeBg,
-        leading: pageEntity != null
+        leading: hasBack
             ? IconButton(
                 icon: const Icon(Icons.arrow_back_rounded, size: 20),
-                onPressed: state.popToSceneRoot,
+                onPressed: live
+                    ? widget.liveSession.popToRoot
+                    : state.popToSceneRoot,
               )
             : IconButton(
                 icon: const Icon(Icons.menu_rounded, size: 20),
                 onPressed: () => _scaffoldKey.currentState?.openDrawer(),
               ),
         title: Text(
-          pageEntity?.title ?? scene.title,
+          appBarTitle,
           style: t.textStyle(SynapTextRole.title).copyWith(fontSize: 16),
         ),
         actions: [
-          if (pageEntity == null && scene.lenses.length > 1)
+          if (!live && pageEntity == null && scene.lenses.length > 1)
             PopupMenuButton<String>(
               tooltip: '切换视角',
               icon: Icon(Icons.tune_rounded, size: 19, color: t.textSecondary),
@@ -279,11 +340,12 @@ class _SynapAppShellState extends State<SynapAppShell> {
                   ),
               ],
             ),
-          IconButton(
-            tooltip: '上下文与检查',
-            icon: Icon(Icons.dock_rounded, size: 19, color: t.textSecondary),
-            onPressed: () => _scaffoldKey.currentState?.openEndDrawer(),
-          ),
+          if (!live)
+            IconButton(
+              tooltip: '上下文与检查',
+              icon: Icon(Icons.dock_rounded, size: 19, color: t.textSecondary),
+              onPressed: () => _scaffoldKey.currentState?.openEndDrawer(),
+            ),
         ],
         bottom: t.flatHeaderBar
             ? null
@@ -292,26 +354,35 @@ class _SynapAppShellState extends State<SynapAppShell> {
                 child: SynapDivider(),
               ),
       ),
-      body: SceneStage(state: state, onQuickCapture: _openQuickCapture),
-      floatingActionButton: t.style == PlatformStyle.material
-          ? FloatingActionButton(
-              onPressed: _openQuickCapture,
-              backgroundColor: t.accent,
-              foregroundColor: t.onAccent,
-              child: const Icon(Icons.add_rounded),
-            )
-          : FloatingActionButton.small(
-              onPressed: _openQuickCapture,
-              elevation: 1,
-              backgroundColor: t.accent,
-              foregroundColor: t.onAccent,
-              child: const Icon(Icons.add_rounded),
-            ),
-      bottomNavigationBar: _PlatformBottomBar(
-        tabs: primaryTabs,
-        selectedIndex: currentTabIdx < 0 ? 0 : currentTabIdx,
-        onSelect: (index) => state.selectScene(primaryTabs[index].$1),
+      body: Column(
+        children: [
+          Expanded(
+            child: live
+                ? LiveHostStage(
+                    session: widget.liveSession,
+                    onOpenSettings: () => _openSettings(SettingsTab.connection),
+                    onSwitchToDemo: () =>
+                        widget.liveSession.switchMode(BackendMode.demo),
+                  )
+                : SceneStage(state: state, onQuickCapture: _openSearch),
+          ),
+          SceneTerminalDock(state: state, liveSession: widget.liveSession),
+        ],
       ),
+      bottomNavigationBar: primaryTabs.isEmpty
+          ? null
+          : _PlatformBottomBar(
+              tabs: primaryTabs,
+              selectedIndex: currentTabIdx < 0 ? 0 : currentTabIdx,
+              onSelect: (index) {
+                final id = primaryTabs[index].$1;
+                if (live) {
+                  widget.liveSession.selectView(id);
+                } else {
+                  state.selectScene(id);
+                }
+              },
+            ),
     );
   }
 }
@@ -320,25 +391,29 @@ class _SynapAppShellState extends State<SynapAppShell> {
 class _HeaderChrome extends StatelessWidget {
   const _HeaderChrome({
     required this.state,
+    required this.liveSession,
     required this.sidebarVisible,
     required this.onToggleSidebar,
     required this.onToggleInspector,
-    required this.onQuickCapture,
   });
 
   final WorkspaceState state;
+  final LiveSessionController liveSession;
   final bool sidebarVisible;
   final VoidCallback onToggleSidebar;
   final VoidCallback onToggleInspector;
-  final VoidCallback onQuickCapture;
 
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
+    final live = liveSession.isLive;
     final scene = state.activeScene;
-    final stack = state.entityStack;
+    final stack = live ? liveSession.entityStack : state.entityStack;
+    final rootTitle = live ? (liveSession.activeView ?? 'Synap') : scene.title;
     final activeLens = state.activeLensFor(scene.id);
     final activeCtx = state.activeContext;
+    final isLiveProjection =
+        live && stack.isEmpty && liveSession.activeView != null;
 
     return Container(
       height: t.toolbarHeight,
@@ -362,9 +437,11 @@ class _HeaderChrome extends StatelessWidget {
               child: Row(
                 children: [
                   _BreadcrumbItem(
-                    label: scene.title,
+                    label: rootTitle,
                     isCurrent: stack.isEmpty,
-                    onTap: stack.isEmpty ? null : state.popToSceneRoot,
+                    onTap: stack.isEmpty
+                        ? null
+                        : (live ? liveSession.popToRoot : state.popToSceneRoot),
                   ),
                   for (var i = 0; i < stack.length; i++) ...[
                     Padding(
@@ -373,11 +450,15 @@ class _HeaderChrome extends StatelessWidget {
                           size: 16, color: t.textMuted),
                     ),
                     _BreadcrumbItem(
-                      label: state.entityById(stack[i])?.title ?? stack[i],
+                      label: live
+                          ? '记录 ${shortId(stack[i])}…'
+                          : (state.entityById(stack[i])?.title ?? stack[i]),
                       isCurrent: i == stack.length - 1,
                       onTap: i == stack.length - 1
                           ? null
-                          : () => state.popToDepth(i),
+                          : () => live
+                              ? liveSession.popToDepth(i)
+                              : state.popToDepth(i),
                     ),
                   ],
                 ],
@@ -385,8 +466,26 @@ class _HeaderChrome extends StatelessWidget {
             ),
           ),
 
-          // Lens 视角切换（仅当前场景支持多视角且在场景根层时出现）
-          if (stack.isEmpty && scene.lenses.length > 1) ...[
+          // Lens 视角切换
+          if (isLiveProjection) ...[
+            const SizedBox(width: 8),
+            SynapSegment<String>(
+              value: liveSession.projectionLens,
+              items: const [
+                (
+                  value: 'row',
+                  label: '列表',
+                  icon: Icons.view_agenda_outlined,
+                ),
+                (
+                  value: 'card',
+                  label: '卡片',
+                  icon: Icons.dashboard_outlined,
+                ),
+              ],
+              onChanged: liveSession.setProjectionLens,
+            ),
+          ] else if (!live && stack.isEmpty && scene.lenses.length > 1) ...[
             const SizedBox(width: 8),
             SynapSegment<String>(
               value: activeLens,
@@ -398,8 +497,8 @@ class _HeaderChrome extends StatelessWidget {
             ),
           ],
 
-          // 活跃情景状态胶囊（克制提示当前录入归属）
-          if (activeCtx != null && scene.id != activeCtx.id) ...[
+          // 活跃情景状态胶囊（演示态）
+          if (!live && activeCtx != null && scene.id != activeCtx.id) ...[
             const SizedBox(width: 8),
             SynapBadge(
               label: '活跃 · ${activeCtx.title.split('·').first.trim()}',
@@ -409,19 +508,15 @@ class _HeaderChrome extends StatelessWidget {
             ),
           ],
 
-          const SizedBox(width: 8),
-          SynapIconButton(
-            icon: Icons.bolt_rounded,
-            tooltip: '快捷录入 / 跳转 (⌘K)',
-            onPressed: onQuickCapture,
-          ),
-          const SizedBox(width: 2),
-          SynapIconButton(
-            icon: Icons.dock_rounded,
-            tooltip: '上下文与检查面板',
-            active: state.inspectorOpen,
-            onPressed: onToggleInspector,
-          ),
+          if (!live) ...[
+            const SizedBox(width: 8),
+            SynapIconButton(
+              icon: Icons.dock_rounded,
+              tooltip: '上下文与检查面板',
+              active: state.inspectorOpen,
+              onPressed: onToggleInspector,
+            ),
+          ],
         ],
       ),
     );
@@ -473,27 +568,33 @@ class _BreadcrumbItem extends StatelessWidget {
 class _SceneSidebar extends StatelessWidget {
   const _SceneSidebar({
     required this.state,
+    required this.liveSession,
     required this.styleController,
     required this.onSelectScene,
-    required this.onQuickCapture,
+    required this.onSearch,
     required this.onOpenSettings,
   });
 
   final WorkspaceState state;
+  final LiveSessionController liveSession;
   final StyleController styleController;
   final ValueChanged<String> onSelectScene;
-  final VoidCallback onQuickCapture;
-  final VoidCallback onOpenSettings;
+  final VoidCallback onSearch;
+  final void Function([SettingsTab tab]) onOpenSettings;
 
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
-    final daily =
-        state.scenes.where((s) => s.group == SceneGroup.daily).toList();
-    final contexts =
-        state.scenes.where((s) => s.group == SceneGroup.contexts).toList();
-    final spaces =
-        state.scenes.where((s) => s.group == SceneGroup.spaces).toList();
+    final live = liveSession.isLive;
+    final builtin =
+        state.scenes.where((s) => s.group == SceneGroup.builtin).toList();
+    final userScenes =
+        state.scenes.where((s) => s.group == SceneGroup.user).toList();
+    final modeBadge = switch (liveSession.mode) {
+      BackendMode.localFfi => 'FFI 本地',
+      BackendMode.remoteHttp => 'HTTP 节点',
+      BackendMode.demo => '离线演示',
+    };
 
     return Container(
       color: t.sidebarBg,
@@ -508,21 +609,12 @@ class _SceneSidebar extends StatelessWidget {
               children: [
                 Row(
                   children: [
-                    Container(
-                      width: 24,
-                      height: 24,
-                      decoration: BoxDecoration(
-                        color: t.accent,
-                        borderRadius: BorderRadius.circular(t.controlRadius),
-                      ),
-                      child: Icon(Icons.hub_outlined,
-                          size: 14, color: t.onAccent),
-                    ),
+                    const SynapLogoMark(size: 24),
                     const SizedBox(width: 8),
                     Text(
                       'Synap',
                       style: TextStyle(
-                        fontSize: 14.5,
+                        fontSize: 15,
                         fontWeight: FontWeight.w700,
                         letterSpacing: -0.2,
                         color: t.textPrimary,
@@ -530,25 +622,27 @@ class _SceneSidebar extends StatelessWidget {
                     ),
                     const Spacer(),
                     SynapBadge(
-                      label: state.bundledBackendAvailable ? '本地端' : 'Web',
-                      tone: SynapTone.neutral,
+                      label: modeBadge,
+                      tone: live ? SynapTone.ok : SynapTone.neutral,
+                      onTap: () => onOpenSettings(SettingsTab.connection),
                     ),
                   ],
                 ),
                 const SizedBox(height: 10),
+                // 左上角纯搜索框占位（仅用于搜索，新建统一在底部终端）
                 SynapSurface(
                   subtle: true,
                   padding:
                       const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
                   radius: t.controlRadius,
-                  onTap: onQuickCapture,
+                  onTap: onSearch,
                   child: Row(
                     children: [
                       Icon(Icons.search_rounded, size: 15, color: t.textMuted),
                       const SizedBox(width: 7),
                       Expanded(
                         child: Text(
-                          '搜索或记一句…',
+                          '搜索…',
                           style: TextStyle(fontSize: 12.5, color: t.textMuted),
                         ),
                       ),
@@ -564,155 +658,88 @@ class _SceneSidebar extends StatelessWidget {
             ),
           ),
 
-          // 场景分组列表
+          // 场景列表：真实模式直接按 catalog 发现的投影平铺；演示模式按内置 + 用户场景平铺
           Expanded(
             child: ListView(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              children: [
-                _GroupHeader(title: '日常'),
-                for (final s in daily)
-                  SynapNavTile(
-                    icon: s.icon,
-                    label: s.title,
-                    selected: state.activeSceneId == s.id,
-                    trailing: s.id == 'attention' && state.attentionCount > 0
-                        ? _CountPill(count: state.attentionCount)
-                        : null,
-                    onTap: () => onSelectScene(s.id),
-                  ),
-                const SizedBox(height: 14),
-                _GroupHeader(title: '情景 CONTEXTS'),
-                for (final s in contexts)
-                  SynapNavTile(
-                    icon: s.icon,
-                    dotColor: s.dotColor,
-                    label: s.title,
-                    selected: state.activeSceneId == s.id,
-                    trailing: state.activeContextId == s.id
-                        ? SynapBadge(label: '活跃', tone: SynapTone.ok)
-                        : null,
-                    onTap: () => onSelectScene(s.id),
-                  ),
-                const SizedBox(height: 14),
-                _GroupHeader(title: '工具 SPACES'),
-                for (final s in spaces)
-                  SynapNavTile(
-                    icon: s.icon,
-                    label: s.title,
-                    selected: state.activeSceneId == s.id,
-                    trailing: s.id == 'todos' && state.openTodoCount > 0
-                        ? _CountPill(count: state.openTodoCount)
-                        : null,
-                    onTap: () => onSelectScene(s.id),
-                  ),
-              ],
+              children: live
+                  ? [
+                      if (liveSession.projections.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(10, 12, 10, 8),
+                          child: Text(
+                            '当前库暂无页面\n可在「设置 → 连接与库」切到已有节点',
+                            style: t.textStyle(SynapTextRole.caption)
+                                .copyWith(height: 1.5),
+                          ),
+                        )
+                      else
+                        for (final p in liveSession.projections)
+                          SynapNavTile(
+                            icon: Icons.view_stream_outlined,
+                            label: p,
+                            selected: liveSession.activeView == p,
+                            onTap: () => onSelectScene(p),
+                          ),
+                    ]
+                  : [
+                      for (final s in builtin)
+                        SynapNavTile(
+                          icon: s.icon,
+                          label: s.title,
+                          selected: state.activeSceneId == s.id,
+                          trailing: s.id == 'attention' &&
+                                  state.attentionCount > 0
+                              ? _CountPill(count: state.attentionCount)
+                              : s.id == 'todos' && state.openTodoCount > 0
+                                  ? _CountPill(count: state.openTodoCount)
+                                  : null,
+                          onTap: () => onSelectScene(s.id),
+                        ),
+                      const Padding(
+                        padding: EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 10),
+                        child: SynapDivider(),
+                      ),
+                      for (final s in userScenes)
+                        SynapNavTile(
+                          icon: s.icon,
+                          dotColor: s.dotColor,
+                          label: s.title,
+                          selected: state.activeSceneId == s.id,
+                          trailing: state.activeContextId == s.id
+                              ? const SynapBadge(
+                                  label: '活跃', tone: SynapTone.ok)
+                              : state.queueForScene(s.id).isNotEmpty
+                                  ? _CountPill(
+                                      count:
+                                          state.queueForScene(s.id).length)
+                                  : null,
+                          onTap: () => onSelectScene(s.id),
+                        ),
+                    ],
             ),
           ),
 
           const SynapDivider(),
 
-          // 底部：平台规范一键切换 + 明暗切换 + 连接设置
+          // 底部精简入口：统一进入多页设置框（外观 / 暗色模式 / 连接与库）
           Padding(
-            padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
-            child: Row(
-              children: [
-                Expanded(
-                  child: PopupMenuButton<PlatformStyle>(
-                    tooltip: '切换平台设计规范',
-                    position: PopupMenuPosition.over,
-                    onSelected: styleController.setStyle,
-                    itemBuilder: (_) => [
-                      for (final style in PlatformStyle.values)
-                        PopupMenuItem(
-                          value: style,
-                          child: Row(
-                            children: [
-                              Icon(
-                                style.icon,
-                                size: 16,
-                                color: styleController.style == style
-                                    ? t.accent
-                                    : t.textSecondary,
-                              ),
-                              const SizedBox(width: 8),
-                              Text(style.label),
-                              if (styleController.style == style) ...[
-                                const Spacer(),
-                                Icon(Icons.check_rounded,
-                                    size: 16, color: t.accent),
-                              ],
-                            ],
-                          ),
-                        ),
-                    ],
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: t.surfaceSubtleBg,
-                        borderRadius: BorderRadius.circular(t.controlRadius),
-                        border: Border.all(
-                            color: t.cardBorder, width: t.borderWidth),
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(styleController.effectiveStyle.icon,
-                              size: 15, color: t.accent),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              styleController.style == PlatformStyle.auto
-                                  ? '规范: ${styleController.effectiveStyle.shortLabel}'
-                                  : styleController.style.shortLabel,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
-                                color: t.textPrimary,
-                              ),
-                            ),
-                          ),
-                          Icon(Icons.unfold_more_rounded,
-                              size: 14, color: t.textMuted),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 4),
-                SynapIconButton(
-                  icon: styleController.appearance.icon,
-                  tooltip: '切换明暗 (${styleController.appearance.label})',
-                  size: 16,
-                  onPressed: styleController.cycleAppearance,
-                ),
-                SynapIconButton(
-                  icon: Icons.tune_rounded,
-                  tooltip: '外观与节点连接设置',
-                  size: 16,
-                  onPressed: onOpenSettings,
-                ),
-              ],
+            padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+            child: SynapNavTile(
+              icon: Icons.settings_outlined,
+              label: '设置',
+              selected: false,
+              compact: true,
+              trailing: Text(
+                styleController.effectiveStyle.shortLabel,
+                style: t.textStyle(SynapTextRole.caption),
+              ),
+              onTap: () => onOpenSettings(SettingsTab.appearance),
             ),
           ),
         ],
       ),
-    );
-  }
-}
-
-class _GroupHeader extends StatelessWidget {
-  const _GroupHeader({required this.title});
-
-  final String title;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = SynapTokens.of(context);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
-      child: Text(title, style: t.sectionLabelStyle),
     );
   }
 }
@@ -732,6 +759,107 @@ class _CountPill extends StatelessWidget {
         fontWeight: FontWeight.w600,
         color: t.textMuted,
         fontFeatures: const [FontFeature.tabularFigures()],
+      ),
+    );
+  }
+}
+
+/// 纯搜索弹层（左上角搜索框 / ⌘K 触发）：
+/// 仅负责检索与跳转场景；后端全文倒排索引尚未落地前，先提供场景/投影名快速过滤占位。
+class _SearchOnlyDialog extends StatefulWidget {
+  const _SearchOnlyDialog({
+    required this.state,
+    required this.liveSession,
+  });
+
+  final WorkspaceState state;
+  final LiveSessionController liveSession;
+
+  @override
+  State<_SearchOnlyDialog> createState() => _SearchOnlyDialogState();
+}
+
+class _SearchOnlyDialogState extends State<_SearchOnlyDialog> {
+  final TextEditingController _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SynapTokens.of(context);
+    final q = _ctrl.text.trim().toLowerCase();
+    final live = widget.liveSession.isLive;
+
+    final items = live
+        ? [
+            for (final p in widget.liveSession.projections)
+              (p, p, Icons.view_stream_outlined),
+          ]
+        : [
+            for (final s in widget.state.scenes) (s.id, s.title, s.icon),
+          ];
+
+    final matched = items
+        .where((e) => q.isEmpty || e.$2.toLowerCase().contains(q))
+        .take(6)
+        .toList();
+
+    return Dialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 36),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 500),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SynapTextField(
+                controller: _ctrl,
+                autofocus: true,
+                prefixIcon: Icons.search_rounded,
+                hintText: '搜索场景或投影名称…',
+                onChanged: (_) => setState(() {}),
+              ),
+              const SizedBox(height: 10),
+              if (matched.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 16),
+                  child: Center(
+                    child: Text('未找到匹配场景',
+                        style: t.textStyle(SynapTextRole.caption)),
+                  ),
+                )
+              else
+                for (final item in matched)
+                  SynapNavTile(
+                    icon: item.$3,
+                    label: item.$2,
+                    selected: false,
+                    compact: true,
+                    onTap: () {
+                      if (live) {
+                        widget.liveSession.selectView(item.$1);
+                      } else {
+                        widget.state.selectScene(item.$1);
+                      }
+                      Navigator.of(context).pop();
+                    },
+                  ),
+              const SizedBox(height: 8),
+              const SynapDivider(),
+              const SizedBox(height: 8),
+              Text(
+                '全文内容搜索将在后端倒排索引就绪后自动接入。',
+                style: t.textStyle(SynapTextRole.caption),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

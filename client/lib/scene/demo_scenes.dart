@@ -42,6 +42,7 @@ class SceneStage extends StatelessWidget {
         ),
       'notes' => _NotesScene(state: state, lens: lens),
       'todos' => _TodosScene(state: state, lens: lens),
+      'weekly_budget' => _WeeklyBudgetScene(state: state, lens: lens),
       'coffee' => _CoffeeScene(state: state, lens: lens),
       _ => _HomeScene(state: state, onQuickCapture: onQuickCapture),
     };
@@ -230,31 +231,12 @@ class _HomeScene extends StatelessWidget {
     return _ScrollCanvas(
       maxWidth: 1120,
       children: [
-        // 问候与统一快捷入口
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('首页概览', style: t.pageTitleStyle),
-                  const SizedBox(height: 6),
-                  Text(
-                    '按类型生产，按情景消费 · 以下每个磁贴都是独立视图实例的 card 密度呈现',
-                    style: t.textStyle(SynapTextRole.subtitle),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 12),
-            SynapButton(
-              label: '快速记一条',
-              icon: Icons.add_rounded,
-              kind: SynapButtonKind.primary,
-              onPressed: onQuickCapture,
-            ),
-          ],
+        // 问候标题（所有新建统一走底部悬浮终端）
+        Text('首页概览', style: t.pageTitleStyle),
+        const SizedBox(height: 6),
+        Text(
+          '按类型生产，按情景消费 · 以下每个磁贴都是独立视图实例的 card 密度呈现',
+          style: t.textStyle(SynapTextRole.subtitle),
         ),
         const SizedBox(height: 18),
 
@@ -1172,28 +1154,10 @@ class _TodayScene extends StatelessWidget {
     return _ScrollCanvas(
       maxWidth: 780,
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('今天 · ${now.month}月${now.day}日', style: t.pageTitleStyle),
-                  const SizedBox(height: 6),
-                  Text('隐式时间情景 · 汇集近期发生的记录与待办',
-                      style: t.textStyle(SynapTextRole.subtitle)),
-                ],
-              ),
-            ),
-            SynapButton(
-              label: '记一条',
-              icon: Icons.edit_outlined,
-              kind: SynapButtonKind.primary,
-              compact: true,
-              onPressed: onQuickCapture,
-            ),
-          ],
-        ),
+        Text('今天 · ${now.month}月${now.day}日', style: t.pageTitleStyle),
+        const SizedBox(height: 6),
+        Text('隐式时间情景 · 汇集近期发生的记录与待办',
+            style: t.textStyle(SynapTextRole.subtitle)),
         const SizedBox(height: 20),
         for (var i = 0; i < recent.length; i++) ...[
           if (i > 0) const SizedBox(height: 10),
@@ -1217,6 +1181,7 @@ class _AttentionScene extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
+    final drafts = state.attentionTerminalEntries;
     final items = state.allEntities
         .where((e) => e.attentionReason != null && e.done != true)
         .toList()
@@ -1227,10 +1192,76 @@ class _AttentionScene extends StatelessWidget {
       children: [
         Text('待处理', style: t.pageTitleStyle),
         const SizedBox(height: 6),
-        Text('跨插件共享接缝：记账待核实、读书待整理、待办提醒统一汇总',
+        Text('跨插件共享接缝：AI 待审阅草稿、记账待核实、读书待整理统一汇总',
             style: t.textStyle(SynapTextRole.subtitle)),
         const SizedBox(height: 20),
-        if (items.isEmpty)
+        if (drafts.isNotEmpty) ...[
+          Text('AI 草稿待审阅 (${drafts.length})', style: t.sectionLabelStyle),
+          const SizedBox(height: 8),
+          for (var i = 0; i < drafts.length; i++) ...[
+            if (i > 0) const SizedBox(height: 8),
+            SynapSurface(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      SynapBadge(
+                        label: '草稿 ${drafts[i].draftId ?? ''}',
+                        tone: SynapTone.warn,
+                        icon: Icons.fact_check_outlined,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          drafts[i].draftTitle ?? drafts[i].body,
+                          style: t.textStyle(SynapTextRole.title),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (drafts[i].summary != null) ...[
+                    const SizedBox(height: 6),
+                    Text(drafts[i].summary!,
+                        style: t.textStyle(SynapTextRole.caption)),
+                  ],
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      SynapButton(
+                        label: '应用',
+                        icon: Icons.check_rounded,
+                        kind: SynapButtonKind.primary,
+                        compact: true,
+                        onPressed: () =>
+                            state.applyTerminalDraft(drafts[i].id),
+                      ),
+                      const SizedBox(width: 6),
+                      SynapButton(
+                        label: '前往所属场景',
+                        kind: SynapButtonKind.secondary,
+                        compact: true,
+                        onPressed: () =>
+                            state.selectScene(drafts[i].sceneId),
+                      ),
+                      const Spacer(),
+                      SynapButton(
+                        label: '丢弃',
+                        kind: SynapButtonKind.ghost,
+                        compact: true,
+                        onPressed: () =>
+                            state.dismissTerminalEntry(drafts[i].id),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 22),
+        ],
+        if (items.isEmpty && drafts.isEmpty)
           SynapSurface(
             subtle: true,
             padding: const EdgeInsets.all(24),
@@ -1239,7 +1270,11 @@ class _AttentionScene extends StatelessWidget {
                   style: t.textStyle(SynapTextRole.subtitle)),
             ),
           )
-        else
+        else ...[
+          if (items.isNotEmpty) ...[
+            Text('跨插件提醒 (${items.length})', style: t.sectionLabelStyle),
+            const SizedBox(height: 8),
+          ],
           for (var i = 0; i < items.length; i++) ...[
             if (i > 0) const SizedBox(height: 10),
             renderEntity(
@@ -1249,6 +1284,78 @@ class _AttentionScene extends StatelessWidget {
               density: Density.card,
             ),
           ],
+        ],
+      ],
+    );
+  }
+}
+
+/// ============================================================================
+/// 6.5 每周账单：纯投影驱动动态计算的看板场景（无需独立“小程序/工具”概念）
+/// ============================================================================
+class _WeeklyBudgetScene extends StatelessWidget {
+  const _WeeklyBudgetScene({required this.state, required this.lens});
+
+  final WorkspaceState state;
+  final String lens;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SynapTokens.of(context);
+    final expenses = state.allEntities
+        .where((e) => e.amountCny != null)
+        .toList()
+      ..sort((a, b) => b.at.compareTo(a.at));
+    final total =
+        expenses.fold<double>(0, (acc, e) => acc + (e.amountCny ?? 0));
+    final avg = expenses.isEmpty ? 0.0 : total / expenses.length;
+
+    return _ScrollCanvas(
+      maxWidth: lens == 'board' ? 980 : 780,
+      children: [
+        Text('每周账单', style: t.pageTitleStyle),
+        const SizedBox(height: 6),
+        Text(
+          '由 finance/weekly_summary 投影实时驱动 · 在底部终端直接敲“午饭 48”即刻入账并重算看板',
+          style: t.textStyle(SynapTextRole.subtitle),
+        ),
+        const SizedBox(height: 18),
+        if (lens == 'board') ...[
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              SynapMetric(
+                label: '本周累计支出',
+                value: '¥${total.toStringAsFixed(0)}',
+              ),
+              SynapMetric(
+                label: '记录笔数',
+                value: '${expenses.length}',
+                unit: '笔',
+              ),
+              SynapMetric(
+                label: '单笔均值',
+                value: '¥${avg.toStringAsFixed(0)}',
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          if (expenses.isNotEmpty)
+            _ExpenseSummaryCollectionCard(expenses: expenses),
+          const SizedBox(height: 22),
+          Text('近期流水 (${expenses.length})', style: t.sectionLabelStyle),
+          const SizedBox(height: 8),
+        ],
+        for (var i = 0; i < expenses.length; i++) ...[
+          if (i > 0) const SizedBox(height: 8),
+          renderEntity(
+            context: context,
+            state: state,
+            entity: expenses[i],
+            density: Density.row,
+          ),
+        ],
       ],
     );
   }

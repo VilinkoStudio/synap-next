@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'backend/backend_factory.dart';
+import 'backend/live_session.dart';
 import 'design/platform_style.dart';
 import 'design/synap_tokens.dart';
 import 'scene/scene_model.dart';
@@ -12,12 +13,13 @@ import 'shell/app_shell.dart';
 
 /// synap-client：单包多端统一入口。
 ///
-/// - Web（`dart.library.js_interop`）：纯 Dart 薄客户端，常驻 HTTP 远端节点，无 Rust/FRB；
 /// - 原生端（Android/iOS/Linux/macOS/Windows）：随构建内置 `synap-bridge`（FFI），
-///   可切换远端节点；若 bridge 仍在开发中导致初始化失败，自动安全降级进入 UI 演示模式。
+///   默认直连本地内置库（`~/.local/share/synap/client-vault`），可在设置里切远端节点或离线演示；
+/// - Web（`dart.library.js_interop`）：纯 Dart 薄客户端，无 Rust/FRB，默认走 HTTP 远端节点。
 ///
 /// 启动时可选预览参数：
 ///   `flutter run --dart-define=PREVIEW_PLATFORM=apple|windows|material|linux|web`
+///   `flutter run --dart-define=SYNAP_NODE_URL=http://127.0.0.1:8790`
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
@@ -25,7 +27,7 @@ Future<void> main() async {
   try {
     await initBundledBackend();
   } catch (e) {
-    // bridge 仍在开发或缺少动态库时不阻塞 UI 壳启动。
+    // 缺少动态库或初始化异常时不阻塞 UI 启动，自动降级到远端/演示模式。
     bundledInitError = '$e';
   }
 
@@ -49,11 +51,13 @@ class SynapClientApp extends StatefulWidget {
     super.key,
     required this.nodeUrl,
     this.initialStyle = PlatformStyle.auto,
+    this.initialBackendMode,
     this.bundledInitError,
   });
 
   final String nodeUrl;
   final PlatformStyle initialStyle;
+  final BackendMode? initialBackendMode;
   final String? bundledInitError;
 
   @override
@@ -63,6 +67,7 @@ class SynapClientApp extends StatefulWidget {
 class _SynapClientAppState extends State<SynapClientApp> {
   late final StyleController _styleController;
   late final WorkspaceState _workspaceState;
+  late final LiveSessionController _liveSession;
 
   @override
   void initState() {
@@ -73,10 +78,22 @@ class _SynapClientAppState extends State<SynapClientApp> {
       bundledInitError: widget.bundledInitError,
       initialNodeUrl: widget.nodeUrl,
     );
+    final resolvedMode = widget.initialBackendMode ??
+        (kBundledBackend
+            ? (widget.bundledInitError == null
+                ? BackendMode.localFfi
+                : BackendMode.remoteHttp)
+            : BackendMode.remoteHttp);
+    _liveSession = LiveSessionController(
+      initialNodeUrl: widget.nodeUrl,
+      initialMode: resolvedMode,
+      autoConnect: resolvedMode != BackendMode.demo,
+    );
   }
 
   @override
   void dispose() {
+    _liveSession.dispose();
     _styleController.dispose();
     _workspaceState.dispose();
     super.dispose();
@@ -102,7 +119,6 @@ class _SynapClientAppState extends State<SynapClientApp> {
           ],
           builder: (context, child) {
             final brightness = Theme.of(context).brightness;
-            // 将轻量 AdwTheme / FluentTheme 同步明暗挂在顶层，仅供对应平台规范的薄控件使用。
             return adw.AdwTheme(
               data: buildSynapAdwTheme(brightness),
               child: fluent.FluentTheme(
@@ -113,6 +129,7 @@ class _SynapClientAppState extends State<SynapClientApp> {
           },
           home: SynapAppShell(
             state: _workspaceState,
+            liveSession: _liveSession,
             styleController: _styleController,
           ),
         );

@@ -1,23 +1,35 @@
 import 'package:flutter/material.dart';
 
+import '../backend/live_session.dart';
 import '../design/platform_style.dart';
 import '../design/synap_kit.dart';
+import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
 import '../scene/scene_model.dart';
 import 'live_node_page.dart';
 
-/// 设置弹窗：集中管理「平台设计规范切换」「明暗外观」以及「后端连接模式（内置 FFI / 远端 HTTP）」。
+/// 设置页签索引。
+enum SettingsTab { appearance, connection, catalog, about }
+
+/// 规范的桌面端多页分页设置框（左分类栏 + 右侧设置面板）：
+/// - 外观：平台设计规范、明暗模式；
+/// - 连接与库：本地 FFI / 远端 HTTP / 离线演示、库路径与节点 URL；
+/// - 关于与调试：Synap 标志、架构信息、协议检查器入口。
 Future<void> showWorkspaceSettingsDialog(
   BuildContext context, {
   required StyleController styleController,
   required WorkspaceState state,
+  required LiveSessionController liveSession,
+  SettingsTab initialTab = SettingsTab.appearance,
 }) {
   return showDialog<void>(
     context: context,
-    barrierColor: Colors.black.withValues(alpha: 0.32),
+    barrierColor: Colors.black.withValues(alpha: 0.34),
     builder: (_) => _WorkspaceSettingsDialog(
       styleController: styleController,
       state: state,
+      liveSession: liveSession,
+      initialTab: initialTab,
     ),
   );
 }
@@ -26,10 +38,14 @@ class _WorkspaceSettingsDialog extends StatefulWidget {
   const _WorkspaceSettingsDialog({
     required this.styleController,
     required this.state,
+    required this.liveSession,
+    required this.initialTab,
   });
 
   final StyleController styleController;
   final WorkspaceState state;
+  final LiveSessionController liveSession;
+  final SettingsTab initialTab;
 
   @override
   State<_WorkspaceSettingsDialog> createState() =>
@@ -37,213 +53,504 @@ class _WorkspaceSettingsDialog extends StatefulWidget {
 }
 
 class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
+  late SettingsTab _tab;
   late TextEditingController _urlCtrl;
+  late TextEditingController _vaultCtrl;
+  late BackendMode _selectedMode;
 
   @override
   void initState() {
     super.initState();
-    _urlCtrl = TextEditingController(text: widget.state.nodeUrl);
+    _tab = widget.initialTab;
+    _urlCtrl = TextEditingController(text: widget.liveSession.nodeUrl);
+    _vaultCtrl = TextEditingController(text: widget.liveSession.localVaultDir);
+    _selectedMode = widget.liveSession.mode;
   }
 
   @override
   void dispose() {
     _urlCtrl.dispose();
+    _vaultCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _applyConnection() async {
+    await widget.liveSession.switchMode(
+      _selectedMode,
+      nodeUrl: _urlCtrl.text.trim(),
+      localVaultDir: _vaultCtrl.text.trim(),
+    );
+    if (mounted) Navigator.of(context).pop();
   }
 
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
     final styleCtrl = widget.styleController;
-    final state = widget.state;
 
     return ListenableBuilder(
-      listenable: Listenable.merge([styleCtrl, state]),
+      listenable: Listenable.merge([styleCtrl, widget.state, widget.liveSession]),
       builder: (context, _) {
         return Dialog(
-          insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
+          clipBehavior: Clip.antiAlias,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 620, maxHeight: 680),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 14, 12, 12),
-                  child: Row(
+            constraints: const BoxConstraints(maxWidth: 740, maxHeight: 540),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final narrow = constraints.maxWidth < 560;
+                if (narrow) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Text('外观与连接', style: t.textStyle(SynapTextRole.title)),
-                      const Spacer(),
-                      SynapIconButton(
-                        icon: Icons.close_rounded,
-                        onPressed: () => Navigator.of(context).pop(),
-                      ),
+                      _buildTopBar(t, showTabs: true),
+                      const SynapDivider(),
+                      Expanded(child: _buildActivePane(t)),
                     ],
-                  ),
-                ),
-                const SynapDivider(),
-                Flexible(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.all(18),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        // 1. 平台设计规范切换
-                        Row(
-                          children: [
-                            Text('平台设计规范', style: t.sectionLabelStyle),
-                            const Spacer(),
-                            SynapBadge(
-                              label: '本机：${styleCtrl.nativeStyle.shortLabel}',
-                              tone: SynapTone.neutral,
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          '所有内部场景与插件共享同一份布局代码；这里只切换外壳与原子控件的平台规范。',
-                          style: t.textStyle(SynapTextRole.caption),
-                        ),
-                        const SizedBox(height: 12),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            for (final style in PlatformStyle.values)
-                              SizedBox(
-                                width: 184,
-                                child: SynapSurface(
-                                  selected: styleCtrl.style == style,
-                                  padding: const EdgeInsets.all(10),
-                                  onTap: () => styleCtrl.setStyle(style),
-                                  child: Row(
-                                    children: [
-                                      Icon(
-                                        style.icon,
-                                        size: 18,
-                                        color: styleCtrl.style == style
-                                            ? t.accent
-                                            : t.textSecondary,
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Expanded(
-                                        child: Text(
-                                          style.label,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 13,
-                                            fontWeight: styleCtrl.style == style
-                                                ? FontWeight.w600
-                                                : FontWeight.w400,
-                                            color: t.textPrimary,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 20),
+                  );
+                }
 
-                        // 2. 明暗外观
-                        Text('明暗外观', style: t.sectionLabelStyle),
-                        const SizedBox(height: 8),
-                        SynapSegment<ThemeAppearance>(
-                          value: styleCtrl.appearance,
-                          items: [
-                            for (final a in ThemeAppearance.values)
-                              (value: a, label: a.label, icon: a.icon),
-                          ],
-                          onChanged: styleCtrl.setAppearance,
-                        ),
-                        const SizedBox(height: 22),
-                        const SynapDivider(),
-                        const SizedBox(height: 18),
-
-                        // 3. 数据源与部署形态说明（Web HTTP vs 原生内置 FFI）
-                        Text('后端装配（单包多端 · 007 §一）', style: t.sectionLabelStyle),
-                        const SizedBox(height: 6),
-                        SynapSurface(
-                          subtle: true,
-                          padding: const EdgeInsets.all(12),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  SynapBadge(
-                                    label: state.bundledBackendAvailable
-                                        ? '原生端 · 内置本地内核 (FFI)'
-                                        : 'Web 端 · 纯 Dart HTTP 薄客户端',
-                                    tone: SynapTone.accent,
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                state.bundledBackendAvailable
-                                    ? '当前构建包含本地 synap-bridge（FFI），也可按需切到远端 synap-node（省空间模式）。'
-                                      '当前场景模子使用内存演示数据，不受 bridge 进度阻塞。'
-                                    : 'Web 端不编译 Rust/wasm，常驻通过 HTTP + WebSocket 连接远端 synap-node。'
-                                      '当前场景模子使用内存演示数据，下方可随时直连真实节点验证。',
-                                style: t.textStyle(SynapTextRole.caption)
-                                    .copyWith(height: 1.55),
-                              ),
-                              if (state.bundledInitError != null) ...[
-                                const SizedBox(height: 6),
-                                Text(
-                                  '本地 bridge 初始化提示（已自动降级到 UI 演示态）：${state.bundledInitError}',
-                                  style: t.textStyle(SynapTextRole.caption)
-                                      .copyWith(color: t.warn),
-                                ),
-                              ],
-                            ],
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // 左侧设置分类栏
+                    Container(
+                      width: 192,
+                      color: t.sidebarBg,
+                      padding: const EdgeInsets.fromLTRB(10, 14, 10, 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(10, 2, 8, 12),
+                            child: Text('设置',
+                                style: t.textStyle(SynapTextRole.title)),
                           ),
-                        ),
-                        const SizedBox(height: 12),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: SynapTextField(
-                                controller: _urlCtrl,
-                                hintText: 'http://127.0.0.1:8790',
-                                prefixIcon: Icons.dns_outlined,
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            SynapButton(
-                              label: '打开实时节点工作台',
-                              kind: SynapButtonKind.secondary,
-                              onPressed: () {
-                                state.setDataMode(
-                                  DataMode.remoteHttp,
-                                  nodeUrl: _urlCtrl.text.trim(),
-                                );
-                                Navigator.of(context).pop();
-                                Navigator.of(context).push(
-                                  MaterialPageRoute(
-                                    builder: (_) => LiveNodePage(
-                                      nodeUrl: _urlCtrl.text.trim(),
-                                      initialRemote: true,
-                                    ),
-                                  ),
-                                );
-                              },
-                            ),
-                          ],
-                        ),
-                      ],
+                          SynapNavTile(
+                            icon: Icons.palette_outlined,
+                            label: '外观',
+                            selected: _tab == SettingsTab.appearance,
+                            onTap: () =>
+                                setState(() => _tab = SettingsTab.appearance),
+                          ),
+                          SynapNavTile(
+                            icon: Icons.storage_outlined,
+                            label: '连接与库',
+                            selected: _tab == SettingsTab.connection,
+                            onTap: () =>
+                                setState(() => _tab = SettingsTab.connection),
+                          ),
+                          SynapNavTile(
+                            icon: Icons.schema_outlined,
+                            label: '库与定义',
+                            selected: _tab == SettingsTab.catalog,
+                            onTap: () =>
+                                setState(() => _tab = SettingsTab.catalog),
+                          ),
+                          SynapNavTile(
+                            icon: Icons.info_outline_rounded,
+                            label: '关于与调试',
+                            selected: _tab == SettingsTab.about,
+                            onTap: () =>
+                                setState(() => _tab = SettingsTab.about),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                ),
-              ],
+                    const SynapDivider(vertical: true, pane: true),
+                    // 右侧分页内容区
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _buildTopBar(t, showTabs: false),
+                          const SynapDivider(),
+                          Expanded(child: _buildActivePane(t)),
+                        ],
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
           ),
         );
       },
+    );
+  }
+
+  Widget _buildTopBar(SynapTokens t, {required bool showTabs}) {
+    final title = switch (_tab) {
+      SettingsTab.appearance => '外观',
+      SettingsTab.connection => '连接与库',
+      SettingsTab.catalog => '库与定义',
+      SettingsTab.about => '关于与调试',
+    };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 12, 12, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(title, style: t.textStyle(SynapTextRole.title)),
+              const Spacer(),
+              SynapIconButton(
+                icon: Icons.close_rounded,
+                tooltip: '关闭设置',
+                onPressed: () => Navigator.of(context).pop(),
+              ),
+            ],
+          ),
+          if (showTabs) ...[
+            const SizedBox(height: 10),
+            SynapSegment<SettingsTab>(
+              value: _tab,
+              items: const [
+                (value: SettingsTab.appearance, label: '外观', icon: null),
+                (value: SettingsTab.connection, label: '连接', icon: null),
+                (value: SettingsTab.catalog, label: '定义', icon: null),
+                (value: SettingsTab.about, label: '关于', icon: null),
+              ],
+              onChanged: (v) => setState(() => _tab = v),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildActivePane(SynapTokens t) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(20),
+      child: switch (_tab) {
+        SettingsTab.appearance => _buildAppearancePane(t),
+        SettingsTab.connection => _buildConnectionPane(t),
+        SettingsTab.catalog => _buildCatalogPane(t),
+        SettingsTab.about => _buildAboutPane(t),
+      },
+    );
+  }
+
+  /// 分页 1：外观（暗色模式 + 平台设计规范）
+  Widget _buildAppearancePane(SynapTokens t) {
+    final styleCtrl = widget.styleController;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('明暗模式', style: t.sectionLabelStyle),
+        const SizedBox(height: 8),
+        SynapSegment<ThemeAppearance>(
+          value: styleCtrl.appearance,
+          items: [
+            for (final a in ThemeAppearance.values)
+              (value: a, label: a.label, icon: a.icon),
+          ],
+          onChanged: styleCtrl.setAppearance,
+        ),
+        const SizedBox(height: 24),
+        Row(
+          children: [
+            Text('平台设计规范', style: t.sectionLabelStyle),
+            const Spacer(),
+            SynapBadge(
+              label: '当前本机：${styleCtrl.nativeStyle.shortLabel}',
+              tone: SynapTone.neutral,
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Text(
+          '外壳与基础控件贴合对应平台设计规范；内部页面与默认兜底渲染全平台共享同一套代码。',
+          style: t.textStyle(SynapTextRole.caption),
+        ),
+        const SizedBox(height: 12),
+        for (final style in PlatformStyle.values) ...[
+          SynapSurface(
+            selected: styleCtrl.style == style,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            onTap: () => styleCtrl.setStyle(style),
+            child: Row(
+              children: [
+                Icon(
+                  style.icon,
+                  size: 18,
+                  color: styleCtrl.style == style ? t.accent : t.textSecondary,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        style.label,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: styleCtrl.style == style
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: t.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        style.description,
+                        style: t.textStyle(SynapTextRole.caption),
+                      ),
+                    ],
+                  ),
+                ),
+                if (styleCtrl.style == style)
+                  Icon(Icons.check_rounded, size: 17, color: t.accent),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
+      ],
+    );
+  }
+
+  /// 分页 2：连接与库（本地 FFI / 远端 HTTP / 离线演示）
+  Widget _buildConnectionPane(SynapTokens t) {
+    final modeItems = <({BackendMode value, String label, IconData? icon})>[
+      if (widget.state.bundledBackendAvailable)
+        (
+          value: BackendMode.localFfi,
+          label: '本地内核 (FFI)',
+          icon: Icons.memory_rounded,
+        ),
+      const (
+        value: BackendMode.remoteHttp,
+        label: '远端节点 (HTTP)',
+        icon: Icons.dns_outlined,
+      ),
+      const (
+        value: BackendMode.demo,
+        label: '离线演示',
+        icon: Icons.palette_outlined,
+      ),
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('数据源模式', style: t.sectionLabelStyle),
+        const SizedBox(height: 8),
+        SynapSegment<BackendMode>(
+          value: _selectedMode,
+          items: modeItems,
+          onChanged: (v) => setState(() => _selectedMode = v),
+        ),
+        const SizedBox(height: 16),
+        if (_selectedMode == BackendMode.localFfi) ...[
+          Text('本地数据目录', style: t.sectionLabelStyle),
+          const SizedBox(height: 6),
+          SynapTextField(
+            controller: _vaultCtrl,
+            prefixIcon: Icons.folder_outlined,
+            hintText: '~/.local/share/synap/client-vault',
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '默认目录与 agent 记忆库（~/.local/share/synap/memory）相互隔离。',
+            style: t.textStyle(SynapTextRole.caption),
+          ),
+        ] else if (_selectedMode == BackendMode.remoteHttp) ...[
+          Text('远端 synap-node 地址', style: t.sectionLabelStyle),
+          const SizedBox(height: 6),
+          SynapTextField(
+            controller: _urlCtrl,
+            prefixIcon: Icons.dns_outlined,
+            hintText: 'http://127.0.0.1:8790',
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '通过 HTTP 读取与 WebSocket watch 订阅同步投影窗口。',
+            style: t.textStyle(SynapTextRole.caption),
+          ),
+        ] else
+          SynapSurface(
+            subtle: true,
+            padding: const EdgeInsets.all(12),
+            child: Text(
+              '离线演示模式使用内置内存场景数据，可随时查看排版效果与 013 场景终端草稿审阅交互。',
+              style: t.textStyle(SynapTextRole.caption).copyWith(height: 1.55),
+            ),
+          ),
+        if (widget.state.bundledInitError != null) ...[
+          const SizedBox(height: 12),
+          SynapSurface(
+            subtle: true,
+            padding: const EdgeInsets.all(10),
+            child: Text(
+              '本地 FFI 初始化提示：${widget.state.bundledInitError}',
+              style: t.textStyle(SynapTextRole.caption).copyWith(color: t.warn),
+            ),
+          ),
+        ],
+        const SizedBox(height: 20),
+        SynapButton(
+          label: '应用并连接',
+          icon: Icons.check_rounded,
+          kind: SynapButtonKind.primary,
+          onPressed: _applyConnection,
+        ),
+      ],
+    );
+  }
+
+  /// 分页 3：库与定义（原侧栏里的 catalog 元数据统一收到设置里）
+  Widget _buildCatalogPane(SynapTokens t) {
+    final session = widget.liveSession;
+    if (!session.isLive) {
+      return SynapSurface(
+        subtle: true,
+        padding: const EdgeInsets.all(14),
+        child: Text(
+          '当前处于离线演示模式。切换到「本地内核 (FFI)」或「远端节点 (HTTP)」后，'
+          '这里会展示当前库实际加载的插件、Schema、Trait 与投影定义。',
+          style: t.textStyle(SynapTextRole.caption).copyWith(height: 1.55),
+        ),
+      );
+    }
+
+    Widget group(String title, List<String> items) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('$title (${items.length})', style: t.sectionLabelStyle),
+          const SizedBox(height: 8),
+          if (items.isEmpty)
+            Text('暂无', style: t.textStyle(SynapTextRole.caption))
+          else
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final item in items)
+                  SynapBadge(label: item, tone: SynapTone.neutral),
+              ],
+            ),
+        ],
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '当前库：${session.serverName} · root ${session.shortRoot}',
+                style: t.textStyle(SynapTextRole.subtitle),
+              ),
+            ),
+            SynapButton(
+              label: '刷新',
+              icon: Icons.refresh_rounded,
+              kind: SynapButtonKind.ghost,
+              compact: true,
+              onPressed: session.connect,
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        group('投影 Projections', session.projections),
+        const SizedBox(height: 16),
+        group(
+          '数据类型 Schemas',
+          [for (final s in session.schemas) '${s['id'] ?? s['name'] ?? s}'],
+        ),
+        const SizedBox(height: 16),
+        group(
+          '能力 Traits',
+          [for (final tr in session.traits) '${tr['id'] ?? tr['name'] ?? tr}'],
+        ),
+        const SizedBox(height: 16),
+        group(
+          '插件 Plugins',
+          [for (final p in session.plugins) '${p['name'] ?? p['id'] ?? p}'],
+        ),
+      ],
+    );
+  }
+
+  /// 分页 4：关于与调试
+  Widget _buildAboutPane(SynapTokens t) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SynapSurface(
+          subtle: true,
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            children: [
+              const SynapLogoMark(size: 44),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Synap', style: t.textStyle(SynapTextRole.title)),
+                    const SizedBox(height: 4),
+                    Text(
+                      '单包多端客户端 · 零 UI 插件默认兜底宿主',
+                      style: t.textStyle(SynapTextRole.caption),
+                    ),
+                  ],
+                ),
+              ),
+              SynapBadge(
+                label: widget.state.bundledBackendAvailable ? 'Native' : 'Web',
+                tone: SynapTone.accent,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        Text('开发者工具', style: t.sectionLabelStyle),
+        const SizedBox(height: 8),
+        SynapSurface(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('协议检查器 (Lab)',
+                        style: t.textStyle(SynapTextRole.subtitle)),
+                    const SizedBox(height: 2),
+                    Text(
+                      '直接调试 HTTP 查询、WebSocket 订阅帧与原始元数据目录。',
+                      style: t.textStyle(SynapTextRole.caption),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              SynapButton(
+                label: '打开',
+                kind: SynapButtonKind.secondary,
+                compact: true,
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => LiveNodePage(
+                        nodeUrl: _urlCtrl.text.trim(),
+                        initialRemote: true,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

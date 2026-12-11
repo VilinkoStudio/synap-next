@@ -1,0 +1,271 @@
+import 'package:flutter/foundation.dart';
+
+import '../store/range_store.dart';
+import 'backend_factory.dart';
+import 'http_backend.dart';
+import 'synap_backend.dart';
+
+/// 客户端当前数据源模式：
+/// - `localFfi`：原生端内置 Rust 内核（`synap-bridge`）；
+/// - `remoteHttp`：远端 `synap-node`（Web 端默认；原生端可随时切换）；
+/// - `demo`：离线内存演示模式（供无节点/UI 布局测试使用）。
+enum BackendMode { localFfi, remoteHttp, demo }
+
+/// 真实后端会话控制器：用同一套 `SynapBackend` + `RangeStore` 驱动无插件默认宿主视图。
+class LiveSessionController extends ChangeNotifier {
+  LiveSessionController({
+    required this.initialNodeUrl,
+    String? initialLocalVaultDir,
+    BackendMode? initialMode,
+    this.autoConnect = true,
+  })  : _nodeUrl = initialNodeUrl,
+        _localVaultDir = initialLocalVaultDir ?? defaultBundledVaultDir,
+        _mode = initialMode ??
+            (kBundledBackend ? BackendMode.localFfi : BackendMode.remoteHttp) {
+    if (autoConnect && _mode != BackendMode.demo) {
+      connect();
+    }
+  }
+
+  final String initialNodeUrl;
+  final bool autoConnect;
+
+  BackendMode _mode;
+  String _nodeUrl;
+  String _localVaultDir;
+
+  SynapBackend? _backend;
+  RangeStore? _store;
+
+  bool _connecting = false;
+  String? _error;
+  Map<String, dynamic>? _status;
+  Map<String, dynamic>? _catalog;
+  List<String> _projections = const [];
+
+  /// 当前选中的真实投影名（空库时为 null，进入起步引导页）。
+  String? _activeView;
+
+  /// 投影列表视角：`row`（紧凑行）| `card`（卡片瀑布流）
+  String _projectionLens = 'row';
+
+  /// 实体详情面包屑栈（点击任意 `$ref` 推进到 `Density.page`）。
+  final List<String> _entityStack = [];
+
+  int _connectGen = 0;
+
+  BackendMode get mode => _mode;
+  bool get isLive => _mode != BackendMode.demo;
+  String get nodeUrl => _nodeUrl;
+  String get localVaultDir => _localVaultDir;
+  SynapBackend? get backend => _backend;
+  RangeStore? get store => _store;
+  bool get connecting => _connecting;
+  String? get error => _error;
+  Map<String, dynamic>? get status => _status;
+  Map<String, dynamic>? get catalog => _catalog;
+  List<String> get projections => _projections;
+  String? get activeView => _activeView;
+  String get projectionLens => _projectionLens;
+  List<String> get entityStack => List.unmodifiable(_entityStack);
+  String? get currentEntityId =>
+      _entityStack.isEmpty ? null : _entityStack.last;
+
+  bool get isHttpBackend => _backend is HttpBackend;
+
+  String get shortRoot {
+    final root = _status?['root'];
+    if (root is String && root.length >= 8) return root.substring(0, 8);
+    return '-';
+  }
+
+  String get serverName {
+    final name = _status?['server_name'];
+    if (name is String && name.isNotEmpty) return name;
+    return _mode == BackendMode.localFfi ? 'synap-local' : _nodeUrl;
+  }
+
+  List<Map<String, dynamic>> get schemas {
+    final list = _catalog?['schemas'];
+    if (list is! List) return const [];
+    return [
+      for (final item in list)
+        if (item is Map) item.cast<String, dynamic>(),
+    ];
+  }
+
+  List<Map<String, dynamic>> get traits {
+    final list = _catalog?['traits'];
+    if (list is! List) return const [];
+    return [
+      for (final item in list)
+        if (item is Map) item.cast<String, dynamic>(),
+    ];
+  }
+
+  List<Map<String, dynamic>> get plugins {
+    final list = _catalog?['plugins'];
+    if (list is! List) return const [];
+    return [
+      for (final item in list)
+        if (item is Map) item.cast<String, dynamic>(),
+    ];
+  }
+
+  Future<void> switchMode(
+    BackendMode next, {
+    String? nodeUrl,
+    String? localVaultDir,
+  }) async {
+    if (next == BackendMode.localFfi && !kBundledBackend) {
+      next = BackendMode.remoteHttp;
+    }
+    _mode = next;
+    if (nodeUrl != null && nodeUrl.trim().isNotEmpty) {
+      _nodeUrl = nodeUrl.trim();
+    }
+    if (localVaultDir != null && localVaultDir.trim().isNotEmpty) {
+      _localVaultDir = localVaultDir.trim();
+    }
+    if (_mode == BackendMode.demo) {
+      await _teardownBackend();
+      _connecting = false;
+      _error = null;
+      notifyListeners();
+      return;
+    }
+    await connect();
+  }
+
+  Future<void> connect() async {
+    if (_mode == BackendMode.demo) return;
+    final gen = ++_connectGen;
+    _connecting = true;
+    _error = null;
+    notifyListeners();
+
+    await _teardownBackend();
+
+    final backend = (_mode == BackendMode.remoteHttp || !kBundledBackend)
+        ? HttpBackend(baseUrl: _nodeUrl)
+        : createDefaultBackend(_nodeUrl, dataDir: _localVaultDir);
+    _backend = backend;
+
+    try {
+      final status = await backend.status();
+      final catalog = await backend.catalog();
+      if (gen != _connectGen) {
+        await backend.close();
+        return;
+      }
+
+      final projs = <String>[
+        for (final p in (catalog['projections'] as List? ?? const []))
+          if (p is Map && p['name'] is String) p['name'] as String,
+      ]..sort();
+
+      _status = status;
+      _catalog = catalog;
+      _projections = projs;
+      _connecting = false;
+      _error = null;
+
+      // 自动落在默认时间流或首个真实投影上（不再停留于开发者“首页概览”）
+      if (_activeView == null || !projs.contains(_activeView)) {
+        _activeView = projs.contains('sys/timeline')
+            ? 'sys/timeline'
+            : projs.contains('mem/recent')
+                ? 'mem/recent'
+                : (projs.isNotEmpty ? projs.first : null);
+      }
+
+      if (_activeView != null) {
+        _openProjectionStore(_activeView!);
+      }
+      notifyListeners();
+    } catch (e) {
+      if (gen != _connectGen) return;
+      _connecting = false;
+      _error = '$e';
+      _status = null;
+      _catalog = null;
+      _projections = const [];
+      notifyListeners();
+    }
+  }
+
+  void selectView(String viewId) {
+    _activeView = viewId;
+    _entityStack.clear();
+    if (_backend != null) {
+      _openProjectionStore(viewId);
+    }
+    notifyListeners();
+  }
+
+  void setProjectionLens(String lens) {
+    if (_projectionLens == lens) return;
+    _projectionLens = lens;
+    notifyListeners();
+  }
+
+  void openEntity(String entityId) {
+    if (_entityStack.isNotEmpty && _entityStack.last == entityId) return;
+    _entityStack.add(entityId);
+    notifyListeners();
+  }
+
+  void popToRoot() {
+    if (_entityStack.isEmpty) return;
+    _entityStack.clear();
+    notifyListeners();
+  }
+
+  void popToDepth(int depth) {
+    if (depth < 0 || depth >= _entityStack.length) return;
+    _entityStack.removeRange(depth + 1, _entityStack.length);
+    notifyListeners();
+  }
+
+  void _openProjectionStore(String projection) {
+    final backend = _backend;
+    if (backend == null) return;
+    if (_store != null && _store!.projection == projection) {
+      return;
+    }
+    _disposeStore();
+    final store = RangeStore(backend: backend, projection: projection);
+    store.addListener(_onStoreChanged);
+    _store = store;
+    store.start();
+  }
+
+  void _onStoreChanged() {
+    notifyListeners();
+  }
+
+  void _disposeStore() {
+    _store?.removeListener(_onStoreChanged);
+    _store?.dispose();
+    _store = null;
+  }
+
+  Future<void> _teardownBackend() async {
+    _disposeStore();
+    final prev = _backend;
+    _backend = null;
+    if (prev != null) {
+      try {
+        await prev.close();
+      } catch (_) {}
+    }
+  }
+
+  @override
+  void dispose() {
+    _connectGen++;
+    _disposeStore();
+    _backend?.close();
+    super.dispose();
+  }
+}
