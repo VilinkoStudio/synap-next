@@ -46,5 +46,9 @@ abstract class SynapBackend {
   Future<Map<String, dynamic>> traitInfo(String id);
   Future<Map<String, dynamic>> projectionInfo(String id);
 
+  /// 单条声明式 `view` 详情（012 §五.3）：元数据 + 规范化 `render` AST。
+  /// 可带草稿 ID 预览未发布的定义；客户端按 `(id, revision)` 缓存。
+  Future<Map<String, dynamic>> viewInfo(String id, {String? draft});
+
   Future<void> close();
 }
