@@ -1,3 +1,4 @@
+import '../backend/workspace_pages.dart';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -32,11 +33,15 @@ const String kDefaultFrameLens = '__default__';
 class LiveHostStage extends StatelessWidget {
   const LiveHostStage({
     super.key,
+    this.showProjectionHeading = true,
+    this.onEntityTitle,
     required this.session,
     required this.onOpenSettings,
     required this.onSwitchToDemo,
   });
 
+  final bool showProjectionHeading;
+  final ValueChanged<String>? onEntityTitle;
   final LiveSessionController session;
   final VoidCallback onOpenSettings;
   final VoidCallback onSwitchToDemo;
@@ -131,13 +136,15 @@ class LiveHostStage extends StatelessWidget {
         key: ValueKey(entityId),
         backend: session.backend!,
         entityId: entityId,
+        onTitle: onEntityTitle,
         catalog: session.catalog,
         onOpenEntity: session.openEntity,
       );
     }
 
     // 2. 无投影空库 → 居中起步引导页
-    final activeProjection = session.activeView;
+    final page = session.pageById(session.activeView);
+    final activeProjection = page?.projection ?? session.activeView;
     if (activeProjection == null) {
       return _LiveEmptyWelcome(
         session: session,
@@ -146,11 +153,13 @@ class LiveHostStage extends StatelessWidget {
       );
     }
 
-    // 3. 任意投影视图（RangeStore 实时订阅 + 列表/卡片 Lens 切换）
+    // 3. 任意投影视图（RangeStore 实时订阅 + 宿主容器 Lens）
     return LiveProjectionView(
       session: session,
       projection: activeProjection,
+      page: page,
       lens: session.projectionLens,
+      showHeading: showProjectionHeading,
     );
   }
 }
@@ -256,9 +265,11 @@ class LiveProjectionView extends StatefulWidget {
   const LiveProjectionView({
     super.key,
     this.store,
+    this.page,
     this.previewBackend,
     this.previewCatalog,
     this.onOpenEntity,
+    this.showHeading = true,
     this.onLensChanged,
     required this.session,
     required this.projection,
@@ -266,9 +277,11 @@ class LiveProjectionView extends StatefulWidget {
   });
 
   final RangeStore? store;
+  final WorkspacePage? page;
   final SynapBackend? previewBackend;
   final Map<String, dynamic>? previewCatalog;
   final ValueChanged<String>? onOpenEntity;
+  final bool showHeading;
   final ValueChanged<String>? onLensChanged;
   final LiveSessionController session;
   final String projection;
@@ -283,7 +296,7 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
   ViewMatcher? _matcher;
   Map<String, dynamic>? _catalogRef;
   final _choice = SavedViewChoice();
-  String? get _pinnedViewId => _choice.value;
+  String? get _pinnedViewId => _choice.value ?? widget.page?.viewId;
   void _choiceChanged() => setState(() {});
 
   @override
@@ -299,7 +312,7 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
             widget.session.projections.contains('synap.settings/view_preferences')
         ? widget.session.backend
         : null,
-    'projection/${widget.projection}');
+    'projection/${widget.page?.id ?? widget.projection}');
 
   @override
   void didUpdateWidget(LiveProjectionView oldWidget) {
@@ -375,7 +388,7 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(widget.projection,
+                                if (widget.showHeading) Text(widget.page?.title ?? widget.projection,
                                     style: t.pageTitleStyle),
                                 const SizedBox(height: 4),
                                 Text(
@@ -827,8 +840,10 @@ class LiveEntityPageView extends StatefulWidget {
     required this.entityId,
     required this.onOpenEntity,
     this.catalog,
+    this.onTitle,
   });
 
+  final ValueChanged<String>? onTitle;
   final SynapBackend backend;
   final String entityId;
   final ValueChanged<String> onOpenEntity;
@@ -899,6 +914,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         }
       }
       if (!mounted) return;
+      final titled = traits is Map ? traits['std/Titled@1'] : null;
+      final title = titled is Map ? titled['title'] : null;
+      if(title is String && title.isNotEmpty) widget.onTitle?.call(title);
       setState(() {
         _entity = entity;
         _schema = schema;

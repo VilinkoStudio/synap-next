@@ -53,7 +53,7 @@ class Win32Window {
   void SetQuitOnClose(bool quit_on_close);
 
   // Return a RECT representing the bounds of the current client area.
-  RECT GetClientArea();
+  virtual RECT GetClientArea();
 
  protected:
   // Processes and route salient window messages for mouse handling,

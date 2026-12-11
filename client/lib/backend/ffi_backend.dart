@@ -11,11 +11,9 @@ import 'vault_security_io.dart';
 /// 所有入出载荷与 `HttpBackend` 逐字节同形（JSON 字符串），视图、`RangeStore` 与宿主
 /// 完全无感底层是本地 FFI 还是远端 HTTP。
 /// Web 构建永不 import 本文件（见 `backend_factory.dart` 条件导出）。
-class FfiBackend extends SynapBackend implements PluginManagement {
-  FfiBackend({
-    String? dataDir,
-    this.serverName = 'synap-local',
-  }) : dataDir = dataDir ?? defaultLocalVaultDir();
+class FfiBackend extends SynapBackend with ContextCapture implements PluginManagement {
+  FfiBackend({String? dataDir, this.serverName = 'synap-local'})
+    : dataDir = dataDir ?? defaultLocalVaultDir();
 
   final String dataDir;
   final String serverName;
@@ -83,29 +81,45 @@ class FfiBackend extends SynapBackend implements PluginManagement {
   }
 
   @override
-  Stream<WatchFrame> watch(Map<String, dynamic> queries) async* {
-    await _ensureOpen();
+  Stream<WatchFrame> watch(Map<String, dynamic> queries) {
     final subId = BigInt.from(_nextSubId++);
-    final rawStream = bridge.bridgeWatchStart(
-      subId: subId,
-      queriesJson: jsonEncode(queries),
-    );
-    try {
-      await for (final frame in rawStream) {
+    late final StreamController<WatchFrame> frames;
+    StreamSubscription<String>? subscription;
+    var cancelled = false;
+    frames = StreamController<WatchFrame>(
+      onListen: () async {
         try {
-          final decoded = jsonDecode(frame);
-          if (decoded is Map) yield decoded.cast<String, dynamic>();
-        } catch (_) {
-          // 坏帧丢弃，与 HttpBackend 语义一致。
+          await _ensureOpen();
+          if (cancelled) return;
+          subscription = bridge.bridgeWatchStart(
+            subId: subId,
+            queriesJson: jsonEncode(queries),
+          ).listen((frame) {
+            try {
+              final value = jsonDecode(frame);
+              if (value is Map) frames.add(value.cast<String, dynamic>());
+            } on FormatException {
+              // Ignore malformed frames from the transport.
+            }
+          }, onError: frames.addError, onDone: frames.close);
+        } catch (error, stack) {
+          if (!cancelled) {
+            frames.addError(error, stack);
+            await frames.close();
+          }
         }
-      }
-    } finally {
-      try {
-        await bridge.bridgeWatchCancel(subId: subId);
-      } catch (_) {
-        // 关库或退出时忽略取消异常。
-      }
-    }
+      },
+      onCancel: () async {
+        cancelled = true;
+        if (subscription == null) return;
+        try {
+          await bridge.bridgeWatchCancel(subId: subId);
+        } finally {
+          await subscription?.cancel();
+        }
+      },
+    );
+    return frames.stream;
   }
 
   @override
@@ -120,7 +134,7 @@ class FfiBackend extends SynapBackend implements PluginManagement {
     String id,
     String trait,
     String method,
-    Map<String, dynamic> args,
+    Map<String, dynamic> args, {String? draft}
   ) async {
     await _ensureOpen();
     await bridge.bridgeCallEntity(
@@ -128,15 +142,17 @@ class FfiBackend extends SynapBackend implements PluginManagement {
       traitName: trait,
       method: method,
       argsJson: jsonEncode(args),
+      draft: draft,
     );
   }
 
   @override
-  Future<String> createEntity(String schema, Map<String, dynamic> args) async {
+  Future<String> createEntity(String schema, Map<String, dynamic> args, {String? draft}) async {
     await _ensureOpen();
     final raw = await bridge.bridgeCreateEntity(
       schema: schema,
       argsJson: jsonEncode(args),
+      draft: draft,
     );
     final map = _decodeMap(raw);
     final id = map['id'];
@@ -218,7 +234,8 @@ class FfiBackend extends SynapBackend implements PluginManagement {
 
 /// 本地客户端默认数据目录（与 agent 记忆库 `~/.local/share/synap/memory` 隔离）。
 String defaultLocalVaultDir() {
-  final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
+  final home =
+      Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
   if (home != null && home.isNotEmpty) {
     final sep = Platform.pathSeparator;
     return '$home$sep.local${sep}share${sep}synap${sep}client-vault';

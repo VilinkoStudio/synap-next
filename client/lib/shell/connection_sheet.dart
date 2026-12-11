@@ -20,7 +20,7 @@ enum SettingsTab { appearance, connection, data, security, ai, catalog, about }
 /// 规范的桌面端多页分页设置框（左分类栏 + 右侧设置面板）：
 /// - 外观：平台设计规范、明暗模式；
 /// - 连接与库：本地 FFI / 远端 HTTP / 离线演示、库路径与节点 URL；
-/// - AI 终端：内置场景终端 Worker 开关与 OpenAI-compatible 端点配置；
+/// - AI 终端：场景终端整理助手的 OpenAI-compatible 端点配置（配好即自动整理）；
 /// - 插件与定义：实时目录元数据；
 /// - 关于与调试：Synap 标志、协议检查器入口。
 Future<void> showWorkspaceSettingsDialog(
@@ -70,7 +70,6 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
   late TextEditingController _vaultCtrl;
   late BackendMode _selectedMode;
 
-  late bool _aiEnabled;
   late TextEditingController _aiBaseUrlCtrl;
   late TextEditingController _aiKeyCtrl;
   late TextEditingController _aiModelCtrl;
@@ -86,7 +85,6 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
     _urlCtrl = TextEditingController(text: widget.liveSession.nodeUrl);
     _vaultCtrl = TextEditingController(text: widget.liveSession.localVaultDir);
     _selectedMode = widget.liveSession.mode;
-    _aiEnabled = widget.aiController.enabled;
     _aiBaseUrlCtrl = TextEditingController(text: widget.aiController.baseUrl);
     _aiKeyCtrl = TextEditingController();
     _aiModelCtrl = TextEditingController(text: widget.aiController.model);
@@ -112,7 +110,9 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
       if (mounted) Navigator.of(context).pop();
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$error')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('$error')));
       }
     }
   }
@@ -123,13 +123,19 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
     final styleCtrl = widget.styleController;
 
     return ListenableBuilder(
-      listenable: Listenable.merge(
-        [styleCtrl, widget.state, widget.liveSession, widget.aiController],
-      ),
+      listenable: Listenable.merge([
+        styleCtrl,
+        widget.state,
+        widget.liveSession,
+        widget.aiController,
+      ]),
       builder: (context, _) {
         return Dialog(
           clipBehavior: Clip.antiAlias,
-          insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+          insetPadding: const EdgeInsets.symmetric(
+            horizontal: 24,
+            vertical: 28,
+          ),
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 740, maxHeight: 540),
             child: LayoutBuilder(
@@ -159,8 +165,10 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                         children: [
                           Padding(
                             padding: const EdgeInsets.fromLTRB(10, 2, 8, 12),
-                            child: Text('设置',
-                                style: t.textStyle(SynapTextRole.title)),
+                            child: Text(
+                              '设置',
+                              style: t.textStyle(SynapTextRole.title),
+                            ),
                           ),
                           SynapNavTile(
                             icon: Icons.palette_outlined,
@@ -182,7 +190,9 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                             selected: _tab == SettingsTab.ai,
                             trailing: widget.aiController.isConfigured
                                 ? const SynapBadge(
-                                    label: '已启用', tone: SynapTone.ok)
+                                    label: '已启用',
+                                    tone: SynapTone.ok,
+                                  )
                                 : null,
                             onTap: () => setState(() => _tab = SettingsTab.ai),
                           ),
@@ -190,7 +200,8 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                             icon: Icons.import_export,
                             label: '数据与备份',
                             selected: _tab == SettingsTab.data,
-                            onTap: () => setState(() => _tab = SettingsTab.data),
+                            onTap: () =>
+                                setState(() => _tab = SettingsTab.data),
                           ),
                           SynapNavTile(
                             icon: Icons.lock_outline,
@@ -292,7 +303,9 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
         SettingsTab.appearance => _buildAppearancePane(t),
         SettingsTab.connection => _buildConnectionPane(t),
         SettingsTab.data => VaultDataPane(
-          key: ValueKey('${widget.liveSession.mode}/${widget.liveSession.localVaultDir}'),
+          key: ValueKey(
+            '${widget.liveSession.mode}/${widget.liveSession.localVaultDir}',
+          ),
           session: widget.liveSession,
         ),
         SettingsTab.security => VaultSecurityPane(
@@ -456,12 +469,13 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
           ),
         ],
         const SizedBox(height: 20),
-        if (_selectedMode != BackendMode.localFfi) SynapButton(
-          label: '应用并连接',
-          icon: Icons.check_rounded,
-          kind: SynapButtonKind.primary,
-          onPressed: widget.liveSession.connecting ? null : _applyConnection,
-        ),
+        if (_selectedMode != BackendMode.localFfi)
+          SynapButton(
+            label: '应用并连接',
+            icon: Icons.check_rounded,
+            kind: SynapButtonKind.primary,
+            onPressed: widget.liveSession.connecting ? null : _applyConnection,
+          ),
       ],
     );
   }
@@ -471,11 +485,13 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
     final ai = widget.aiController;
     if (!ai.ready) {
       _loadedAi = false;
-      return Text(ai.lastError ?? (widget.liveSession.isLive ? '正在加载当前库的模型配置…' : '请先连接要配置的库。'));
+      return Text(
+        ai.lastError ??
+            (widget.liveSession.isLive ? '正在加载当前库的模型配置…' : '请先连接要配置的库。'),
+      );
     }
     if (!_loadedAi) {
       _loadedAi = true;
-      _aiEnabled = ai.enabled;
       _aiBaseUrlCtrl.text = ai.baseUrl;
       _aiModelCtrl.text = ai.model;
       _aiKeyCtrl.clear();
@@ -483,33 +499,45 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SynapSurface(
-          subtle: true,
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('在本机为此库启用 AI Worker',
-                        style: t.textStyle(SynapTextRole.subtitle)),
-                    const SizedBox(height: 2),
-                    Text(
-                      '关闭时终端仍可 0ms 写入或使用 /new；开启后后台按场景串行消费输入并生成可预览草稿。',
-                      style: t.textStyle(SynapTextRole.caption),
-                    ),
-                  ],
+        if (!ai.supported)
+          SynapSurface(
+            subtle: true,
+            padding: const EdgeInsets.all(12),
+            child: Text(
+              '当前连接下本机不启动整理（仅本地内核库在本机消化）。模型配置随当前库同步。',
+              style: t.textStyle(SynapTextRole.caption),
+            ),
+          )
+        else if (ai.isConfigured)
+          SynapSurface(
+            subtle: true,
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.check_circle_outline_rounded,
+                  size: 17,
+                  color: t.accent,
                 ),
-              ),
-              const SizedBox(width: 12),
-              SynapSwitch(
-                value: _aiEnabled,
-                onChanged: ai.supported ? (v) => setState(() => _aiEnabled = v) : null,
-              ),
-            ],
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '整理助手运行中：终端输入按场景串行消化，产出可预览草稿。',
+                    style: t.textStyle(SynapTextRole.caption),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          SynapSurface(
+            subtle: true,
+            padding: const EdgeInsets.all(12),
+            child: Text(
+              '尚未配置模型：终端输入照常 0ms 入队排队，填好下方 Base URL、Model 与 API Key 并保存后自动开始整理。',
+              style: t.textStyle(SynapTextRole.caption),
+            ),
           ),
-        ),
         const SizedBox(height: 16),
         Text('OpenAI-compatible Base URL', style: t.sectionLabelStyle),
         const SizedBox(height: 6),
@@ -540,8 +568,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
           ],
         ),
         const SizedBox(height: 14),
-        Text('API Key（随当前库同步和导出）',
-            style: t.sectionLabelStyle),
+        Text('API Key（随当前库同步和导出）', style: t.sectionLabelStyle),
         const SizedBox(height: 6),
         TextField(
           controller: _aiKeyCtrl,
@@ -554,8 +581,10 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
             isDense: true,
             filled: true,
             fillColor: t.surfaceSubtleBg,
-            contentPadding:
-                const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: 10,
+            ),
             enabledBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(t.controlRadius),
               borderSide: BorderSide(color: t.border, width: t.borderWidth),
@@ -578,25 +607,26 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
           label: '保存并生效',
           icon: Icons.check_rounded,
           kind: SynapButtonKind.primary,
-          onPressed: _savingAi ? null : () async {
-            setState(() => _savingAi = true);
-            try {
-              await ai.configure(
-                enabled: _aiEnabled,
-                baseUrl: _aiBaseUrlCtrl.text.trim(),
-                apiKey: _aiKeyCtrl.text.trim(),
-                model: _aiModelCtrl.text.trim(),
-              );
-              if (mounted) {
-                _aiKeyCtrl.clear();
-                setState(() => _aiMessage = '模型配置已保存到当前库。');
-              }
-            } catch (e) {
-              if (mounted) setState(() => _aiMessage = '配置失败：$e');
-            } finally {
-              if (mounted) setState(() => _savingAi = false);
-            }
-          },
+          onPressed: _savingAi
+              ? null
+              : () async {
+                  setState(() => _savingAi = true);
+                  try {
+                    await ai.configure(
+                      baseUrl: _aiBaseUrlCtrl.text.trim(),
+                      apiKey: _aiKeyCtrl.text.trim(),
+                      model: _aiModelCtrl.text.trim(),
+                    );
+                    if (mounted) {
+                      _aiKeyCtrl.clear();
+                      setState(() => _aiMessage = '模型配置已保存到当前库。');
+                    }
+                  } catch (e) {
+                    if (mounted) setState(() => _aiMessage = '配置失败：$e');
+                  } finally {
+                    if (mounted) setState(() => _savingAi = false);
+                  }
+                },
         ),
       ],
     );
@@ -678,7 +708,9 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
         ),
         const SizedBox(height: 20),
         VaultDiagnosticsPane(
-          key: ValueKey('${widget.liveSession.mode}/${widget.liveSession.localVaultDir}/${widget.liveSession.nodeUrl}'),
+          key: ValueKey(
+            '${widget.liveSession.mode}/${widget.liveSession.localVaultDir}/${widget.liveSession.nodeUrl}',
+          ),
           session: widget.liveSession,
         ),
         const SizedBox(height: 20),
@@ -692,8 +724,10 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('协议检查器 (Lab)',
-                        style: t.textStyle(SynapTextRole.subtitle)),
+                    Text(
+                      '协议检查器 (Lab)',
+                      style: t.textStyle(SynapTextRole.subtitle),
+                    ),
                     const SizedBox(height: 2),
                     Text(
                       '直接调试 HTTP 查询、WebSocket 订阅帧与原始元数据目录。',
@@ -728,10 +762,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
 }
 
 class _ModelPickerDialog extends StatefulWidget {
-  const _ModelPickerDialog({
-    required this.models,
-    required this.initialModel,
-  });
+  const _ModelPickerDialog({required this.models, required this.initialModel});
 
   final List<String> models;
   final String initialModel;
@@ -779,8 +810,11 @@ class _ModelPickerDialogState extends State<_ModelPickerDialog> {
                     ),
                   ),
                   IconButton(
-                    icon: Icon(Icons.close_rounded,
-                        size: 18, color: t.textMuted),
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 18,
+                      color: t.textMuted,
+                    ),
                     onPressed: () => Navigator.of(context).pop(),
                   ),
                 ],

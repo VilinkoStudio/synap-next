@@ -63,3 +63,44 @@ abstract interface class PluginManagement {
   Future<Map<String, dynamic>> captureDraft(String action, [String? id]);
   Future<Map<String, dynamic>> applyReviewedDraft(String draft);
 }
+
+/// Commit the record and its context membership as a single draft.
+mixin ContextCapture on SynapBackend {
+  Future<Map<String, dynamic>> captureDraft(String action, [String? id]);
+  @override
+  Future<String> createEntity(
+    String schema,
+    Map<String, dynamic> args, {
+    String? draft,
+  });
+  @override
+  Future<void> callEntity(
+    String id,
+    String trait,
+    String method,
+    Map<String, dynamic> args, {
+    String? draft,
+  });
+
+  Future<String> captureInContext(
+    String schema,
+    Map<String, dynamic> args,
+    String contextId,
+  ) async {
+    final draft = (await captureDraft('open'))['id'] as String;
+    try {
+      final id = await createEntity(schema, args, draft: draft);
+      await callEntity(contextId, 'std/Context@1', 'add_member', {
+        'member': {r'$ref': id},
+      }, draft: draft);
+      final result = await captureDraft('apply', draft);
+      if (result['applied'] != true) throw StateError('情景已修改，请重新保存');
+      return id;
+    } catch (_) {
+      try {
+        await captureDraft('discard', draft);
+      } catch (_) {}
+      rethrow;
+    }
+  }
+}

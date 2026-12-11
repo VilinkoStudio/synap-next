@@ -152,6 +152,7 @@ class SynapNavTile extends StatefulWidget {
 
 class _SynapNavTileState extends State<SynapNavTile> {
   bool _hovered = false;
+  bool _focused = false;
 
   @override
   Widget build(BuildContext context) {
@@ -161,82 +162,97 @@ class _SynapNavTileState extends State<SynapNavTile> {
     final bg = selected
         ? t.selectedBg
         : _hovered
-            ? t.hoverBg
-            : Colors.transparent;
+        ? t.hoverBg
+        : Colors.transparent;
 
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 110),
-          curve: Curves.easeOut,
-          height: widget.compact ? 32 : 36,
-          margin: const EdgeInsets.symmetric(vertical: 1),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(t.navRadius),
+    return Semantics(
+      button: true,
+      selected: selected,
+      child: FocusableActionDetector(
+        mouseCursor: SystemMouseCursors.click,
+        onShowHoverHighlight: (value) => setState(() => _hovered = value),
+        onShowFocusHighlight: (value) => setState(() => _focused = value),
+        actions: {
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onTap();
+              return null;
+            },
           ),
-          child: Stack(
-            alignment: Alignment.centerLeft,
-            children: [
-              // Windows WinUI 3 标志性左侧强调竖条
-              if (selected && t.navIndicator == NavIndicatorStyle.leftBar)
-                Positioned(
-                  left: 2,
-                  top: 8,
-                  bottom: 8,
-                  child: Container(
-                    width: 3,
-                    decoration: BoxDecoration(
-                      color: t.accent,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-              Padding(
-                padding: EdgeInsets.only(
-                  left: t.navIndicator == NavIndicatorStyle.leftBar ? 12 : 10,
-                  right: 10,
-                ),
-                child: Row(
-                  children: [
-                    if (widget.dotColor != null)
-                      Container(
-                        width: 8,
-                        height: 8,
-                        margin: const EdgeInsets.symmetric(horizontal: 4),
-                        decoration: BoxDecoration(
-                          color: widget.dotColor,
-                          shape: BoxShape.circle,
-                        ),
-                      )
-                    else
-                      Icon(widget.icon, size: 17, color: fg),
-                    const SizedBox(width: 9),
-                    Expanded(
-                      child: Text(
-                        widget.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                          color: selected ? t.textPrimary : t.textSecondary,
-                        ),
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 110),
+            curve: Curves.easeOut,
+            height: widget.compact ? 32 : 36,
+            margin: const EdgeInsets.symmetric(vertical: 1),
+            decoration: BoxDecoration(
+              color: bg,
+              border: _focused ? Border.all(color: t.accent, width: 2) : null,
+              borderRadius: BorderRadius.circular(t.navRadius),
+            ),
+            child: Stack(
+              alignment: Alignment.centerLeft,
+              children: [
+                // Windows WinUI 3 标志性左侧强调竖条
+                if (selected && t.navIndicator == NavIndicatorStyle.leftBar)
+                  Positioned(
+                    left: 2,
+                    top: 8,
+                    bottom: 8,
+                    child: Container(
+                      width: 3,
+                      decoration: BoxDecoration(
+                        color: t.accent,
+                        borderRadius: BorderRadius.circular(2),
                       ),
                     ),
-                    if (widget.trailing != null) ...[
-                      const SizedBox(width: 6),
-                      widget.trailing!,
+                  ),
+                Padding(
+                  padding: EdgeInsets.only(
+                    left: t.navIndicator == NavIndicatorStyle.leftBar ? 12 : 10,
+                    right: 10,
+                  ),
+                  child: Row(
+                    children: [
+                      if (widget.dotColor != null)
+                        Container(
+                          width: 8,
+                          height: 8,
+                          margin: const EdgeInsets.symmetric(horizontal: 4),
+                          decoration: BoxDecoration(
+                            color: widget.dotColor,
+                            shape: BoxShape.circle,
+                          ),
+                        )
+                      else
+                        Icon(widget.icon, size: 17, color: fg),
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Text(
+                          widget.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: selected
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                            color: selected ? t.textPrimary : t.textSecondary,
+                          ),
+                        ),
+                      ),
+                      if (widget.trailing != null) ...[
+                        const SizedBox(width: 6),
+                        widget.trailing!,
+                      ],
                     ],
-                  ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -870,7 +886,12 @@ class SynapTextField extends StatelessWidget {
     this.hintText,
     this.prefixIcon,
     this.autofocus = false,
+    this.focusNode,
+    this.minLines,
     this.maxLines = 1,
+    this.enabled = true,
+    this.textInputAction,
+    this.onEditingComplete,
     this.onChanged,
     this.onSubmitted,
   });
@@ -879,7 +900,12 @@ class SynapTextField extends StatelessWidget {
   final String? hintText;
   final IconData? prefixIcon;
   final bool autofocus;
+  final FocusNode? focusNode;
+  final int? minLines;
   final int maxLines;
+  final bool enabled;
+  final TextInputAction? textInputAction;
+  final VoidCallback? onEditingComplete;
   final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
 
@@ -889,7 +915,12 @@ class SynapTextField extends StatelessWidget {
     return TextField(
       controller: controller,
       autofocus: autofocus,
+      focusNode: focusNode,
+      minLines: minLines,
       maxLines: maxLines,
+      enabled: enabled,
+      textInputAction: textInputAction,
+      onEditingComplete: onEditingComplete,
       onChanged: onChanged,
       onSubmitted: onSubmitted,
       style: TextStyle(fontSize: 14, color: t.textPrimary),

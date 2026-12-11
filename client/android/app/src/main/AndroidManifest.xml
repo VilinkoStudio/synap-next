@@ -2,7 +2,7 @@
     <application
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:label="synap_app"
+        android:label="Synap"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity

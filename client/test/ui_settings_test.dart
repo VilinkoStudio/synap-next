@@ -71,45 +71,37 @@ class _ModelBackend implements SynapBackend {
 }
 
 void main() {
-  test(
-    'host preferences restore, worker preference stays scoped to its vault',
-    () async {
-      SharedPreferences.setMockInitialValues({});
-      final settings = await UiSettings.open();
-      await settings.saveConnection(
-        'remoteHttp',
-        'https://node.example',
-        'vault-one',
-      );
-      await settings.setWorker('vault-one', true);
-      final restored = await UiSettings.open();
-      expect(restored.connection, (
-        mode: 'remoteHttp',
-        url: 'https://node.example',
-        vault: 'vault-one',
-      ));
-      expect(restored.workerEnabled('vault-one'), isTrue);
-      expect(restored.workerEnabled('vault-two'), isFalse);
-    },
-  );
+  test('host preferences restore connection', () async {
+    SharedPreferences.setMockInitialValues({});
+    final settings = await UiSettings.open();
+    await settings.saveConnection(
+      'remoteHttp',
+      'https://node.example',
+      'vault-one',
+    );
+    final restored = await UiSettings.open();
+    expect(restored.connection, (
+      mode: 'remoteHttp',
+      url: 'https://node.example',
+      vault: 'vault-one',
+    ));
+  });
 
   testWidgets(
     'remote settings load, save, preserve key and reset on vault switch',
     (tester) async {
       final backend = _ModelBackend();
       final other = _ModelBackend();
-      final controller = AiController(null);
+      final controller = AiController();
       controller.bind(_RemoteSession(backend));
       await tester.pump();
       expect(controller.ready, isTrue);
       await controller.configure(
-        enabled: false,
         baseUrl: 'https://one',
         apiKey: 'test-key',
         model: 'first',
       );
       await controller.configure(
-        enabled: false,
         baseUrl: 'https://one',
         apiKey: '',
         model: 'second',
@@ -117,7 +109,6 @@ void main() {
       expect(backend.fields!['api_key'], 'test-key');
       await expectLater(
         controller.configure(
-          enabled: false,
           baseUrl: 'https://two',
           apiKey: '',
           model: 'second',

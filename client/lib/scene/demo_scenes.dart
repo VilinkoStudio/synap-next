@@ -14,20 +14,24 @@ class SceneStage extends StatelessWidget {
     super.key,
     required this.state,
     required this.onQuickCapture,
+    this.sceneId,
+    this.entityId,
   });
 
+  final String? sceneId;
+  final String? entityId;
   final WorkspaceState state;
   final VoidCallback onQuickCapture;
 
   @override
   Widget build(BuildContext context) {
     // 若面包屑栈非空，说明用户点开了某个实体 → 推到 `Density.page`
-    final pageEntity = state.currentPageEntity;
+    final pageEntity = sceneId == null ? state.currentPageEntity : entityId == null ? null : state.entityById(entityId!);
     if (pageEntity != null) {
       return _EntityPageStage(state: state, entity: pageEntity);
     }
 
-    final scene = state.activeScene;
+    final scene = state.scenes.firstWhere((s) => s.id == sceneId, orElse: () => state.activeScene);
     final lens = state.activeLensFor(scene.id);
 
     return switch (scene.id) {
@@ -185,7 +189,7 @@ Widget renderEntity({
     trail: trail,
     selected: selected,
     embedded: embedded,
-    onTap: onTap ?? () => state.openEntity(entity.id),
+    onTap: onTap ?? () => (DemoPageNavigation.maybeOf(context)?.openEntity ?? state.openEntity)(entity.id),
   );
 }
 
@@ -246,7 +250,7 @@ class _HomeScene extends StatelessWidget {
           SynapSurface(
             subtle: true,
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-            onTap: () => state.selectScene(activeCtx.id),
+            onTap: () => (DemoPageNavigation.maybeOf(context)?.openScene ?? state.selectScene)(activeCtx.id),
             child: Row(
               children: [
                 Container(
@@ -269,7 +273,7 @@ class _HomeScene extends StatelessWidget {
                   label: '进入情景',
                   kind: SynapButtonKind.ghost,
                   compact: true,
-                  onPressed: () => state.selectScene(activeCtx.id),
+                  onPressed: () => (DemoPageNavigation.maybeOf(context)?.openScene ?? state.selectScene)(activeCtx.id),
                 ),
               ],
             ),
@@ -291,7 +295,7 @@ class _HomeScene extends StatelessWidget {
                   title: japan.title,
                   badge: japan.stage ?? '情景',
                   badgeTone: SynapTone.ok,
-                  onOpen: () => state.selectScene('ctx_japan'),
+                  onOpen: () => (DemoPageNavigation.maybeOf(context)?.openScene ?? state.selectScene)('ctx_japan'),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -327,7 +331,7 @@ class _HomeScene extends StatelessWidget {
                 title: '待办清单',
                 badge: '${openTodos.length} 未完成',
                 badgeTone: SynapTone.accent,
-                onOpen: () => state.selectScene('todos'),
+                onOpen: () => (DemoPageNavigation.maybeOf(context)?.openScene ?? state.selectScene)('todos'),
                 child: Column(
                   children: [
                     if (openTodos.isEmpty)
@@ -356,7 +360,7 @@ class _HomeScene extends StatelessWidget {
                 title: '待处理 · Attention',
                 badge: '${attention.length} 项',
                 badgeTone: SynapTone.warn,
-                onOpen: () => state.selectScene('attention'),
+                onOpen: () => (DemoPageNavigation.maybeOf(context)?.openScene ?? state.selectScene)('attention'),
                 child: Column(
                   children: [
                     for (var i = 0; i < attention.length; i++) ...[
@@ -379,7 +383,7 @@ class _HomeScene extends StatelessWidget {
                 title: '近期随手记',
                 badge: '${recentNotes.length} 篇',
                 badgeTone: SynapTone.neutral,
-                onOpen: () => state.selectScene('notes'),
+                onOpen: () => (DemoPageNavigation.maybeOf(context)?.openScene ?? state.selectScene)('notes'),
                 child: Column(
                   children: [
                     for (var i = 0; i < recentNotes.length; i++) ...[
@@ -590,7 +594,7 @@ class _ContextScene extends StatelessWidget {
               kind: SynapButtonKind.ghost,
               compact: true,
               onPressed: () {
-                if (!isActive) state.toggleActiveContext(contextId);
+                if (!isActive && DemoPageNavigation.maybeOf(context)==null) state.toggleActiveContext(contextId);
                 onQuickCapture();
               },
             ),
@@ -657,8 +661,7 @@ class _ExpenseSummaryCollectionCard extends StatelessWidget {
             children: [
               Icon(Icons.bar_chart_rounded, size: 17, color: t.accent),
               const SizedBox(width: 8),
-              Text('内嵌集合插件 · 花费汇总', style: t.textStyle(SynapTextRole.title)),
-              const Spacer(),
+              Expanded(child: Text('内嵌集合插件 · 花费汇总', style: t.textStyle(SynapTextRole.title))),
               SynapBadge(label: '活查询 · ${expenses.length} 笔', tone: SynapTone.ok),
             ],
           ),
@@ -677,8 +680,8 @@ class _ExpenseSummaryCollectionCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              Text('按类别自动聚合（原始账单保留在下方时间顺序中）',
-                  style: t.textStyle(SynapTextRole.caption)),
+              Expanded(child: Text('按类别自动聚合（原始账单保留在下方时间顺序中）',
+                  style: t.textStyle(SynapTextRole.caption))),
             ],
           ),
           const SizedBox(height: 14),
@@ -1250,7 +1253,7 @@ class _AttentionScene extends StatelessWidget {
                         kind: SynapButtonKind.secondary,
                         compact: true,
                         onPressed: () =>
-                            state.selectScene(drafts[i].sceneId),
+                            (DemoPageNavigation.maybeOf(context)?.openScene ?? state.selectScene)(drafts[i].sceneId),
                       ),
                       const Spacer(),
                       SynapButton(
@@ -1495,7 +1498,7 @@ class _EntityPageStageState extends State<_EntityPageStage> {
                     state: widget.state,
                     entity: widget.state.entityById(cid)!,
                     density: Density.chip,
-                    onTap: () => widget.state.selectScene(cid),
+                    onTap: () => (DemoPageNavigation.maybeOf(context)?.openScene ?? widget.state.selectScene)(cid),
                   ),
             ],
           ),
@@ -1682,4 +1685,14 @@ double _contextExpenseTotal(WorkspaceState state, String contextId) {
     sum += state.entityById(id)?.amountCny ?? 0;
   }
   return sum;
+}
+
+
+class DemoPageNavigation extends InheritedWidget {
+  const DemoPageNavigation({super.key, required this.openScene, required this.openEntity, required super.child});
+  final ValueChanged<String> openScene;
+  final ValueChanged<String> openEntity;
+  static DemoPageNavigation? maybeOf(BuildContext context) => context.getInheritedWidgetOfExactType<DemoPageNavigation>();
+  @override
+  bool updateShouldNotify(DemoPageNavigation oldWidget) => false;
 }

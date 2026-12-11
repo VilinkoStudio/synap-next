@@ -7,8 +7,13 @@ import '../backend/synap_backend.dart';
 ///
 /// 只填参数不填派生字段；`construct: null`（自动组合或无签名旧构造器）
 /// 明确提示没有通用表单，不回退到 JSON 手写。
-Future<String?> openCreateForm(BuildContext context, SynapBackend backend,
-    Map<String, dynamic>? catalog) {
+Future<String?> openCreateForm(
+  BuildContext context,
+  SynapBackend backend,
+  Map<String, dynamic>? catalog, {
+  String initialText = '',
+  Future<String> Function(String, Map<String, dynamic>)? create,
+}) {
   final schemas = <String>[
     for (final s in (catalog?['schemas'] as List? ?? const []))
       if (s is Map && s['id'] is String) s['id'] as String,
@@ -20,8 +25,14 @@ Future<String?> openCreateForm(BuildContext context, SynapBackend backend,
   }
   var schema = schemas.firstWhere((s) => s.startsWith('lab/'),
       orElse: () => schemas.first);
+  if (initialText.isNotEmpty) {
+    final matched = schemas.where((s) => s.contains(initialText)).firstOrNull;
+    final note = schemas.where((s) => s == 'synap.workspace/note@1').firstOrNull;
+    schema = matched ?? note ?? schema;
+  }
   return showDialog<String>(
     context: context,
+    useRootNavigator:false,
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setLocal) => AlertDialog(
         title: const Text('新建记录'),
@@ -51,6 +62,8 @@ Future<String?> openCreateForm(BuildContext context, SynapBackend backend,
                     key: ValueKey(schema),
                     backend: backend,
                     schema: schema,
+                    initialText: initialText,
+                    create: create ?? backend.createEntity,
                     onCreated: (id) => Navigator.pop(ctx, id),
                   ),
                 ),
@@ -111,10 +124,14 @@ class _ArgForm extends StatefulWidget {
       {super.key,
       required this.backend,
       required this.schema,
+      required this.initialText,
+      required this.create,
       required this.onCreated});
 
   final SynapBackend backend;
   final String schema;
+  final String initialText;
+  final Future<String> Function(String, Map<String,dynamic>) create;
   final void Function(String id) onCreated;
 
   @override
@@ -150,6 +167,15 @@ class _ArgFormState extends State<_ArgForm> {
       if (!mounted) return;
       setState(() => _info = info);
       _checkSupport();
+      final args = _args;
+      if (args != null && widget.initialText.isNotEmpty) {
+        final field = ['title', 'text', 'body', ...args.keys].where(
+          (name) => args.containsKey(name) && _ArgType.parse('${args[name]}').isText,
+        ).firstOrNull;
+        if (field != null) {
+          _text[field] = TextEditingController(text: widget.initialText);
+        }
+      }
     } catch (e) {
       if (mounted) setState(() => _error = '读 schema 定义失败：$e');
     }
@@ -230,7 +256,8 @@ class _ArgFormState extends State<_ArgForm> {
         if (text.isEmpty) continue;
         out[name] = _encode(name, type, text);
       }
-      final id = await widget.backend.createEntity(widget.schema, out);
+      final id = await widget.create(widget.schema, out);
+      if(!mounted)return;
       widget.onCreated(id);
     } catch (e) {
       setState(() {

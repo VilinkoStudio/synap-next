@@ -17,18 +17,10 @@ class UiSettings {
       values.asNameMap()[text(name)];
 
   String? text(String name) => preferences.getString('ui.$name');
-  bool workerEnabled(String vault) =>
-      preferences.getBool('ui.worker.$vault') ?? false;
 
   Future<void> setText(String name, String value) async {
     if (!await preferences.setString('ui.$name', value)) {
       throw StateError('保存本机偏好失败');
-    }
-  }
-
-  Future<void> setWorker(String vault, bool value) async {
-    if (!await preferences.setBool('ui.worker.$vault', value)) {
-      throw StateError('保存本机 Worker 开关失败');
     }
   }
 
@@ -44,10 +36,14 @@ class UiSettings {
     }
   }
 
-  List<String> get recentVaults => preferences.getStringList('ui.recentVaults') ?? const [];
+  List<String> get recentVaults =>
+      preferences.getStringList('ui.recentVaults') ?? const [];
 
   Future<void> rememberVault(String directory) async {
-    final recent = [directory, ...recentVaults.where((path) => path != directory)].take(10).toList();
+    final recent = [
+      directory,
+      ...recentVaults.where((path) => path != directory),
+    ].take(10).toList();
     if (!await preferences.setStringList('ui.recentVaults', recent)) {
       throw StateError('保存最近使用的库失败');
     }

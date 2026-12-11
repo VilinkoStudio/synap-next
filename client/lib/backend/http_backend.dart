@@ -10,7 +10,7 @@ import 'synap_backend.dart';
 /// 对应 `crates/synap-http/src/api.rs` 的路由表。读取原语是 `read`（HTTP，
 /// 一次性整组快照）与 `watch`（`WS /v1/watch`，首帧与后续帧同形）。
 /// Web 端（kIsWeb）与手机连节点模式（007 §一 RemoteBackend）都走这里。
-class HttpBackend extends SynapBackend implements PluginManagement {
+class HttpBackend extends SynapBackend with ContextCapture implements PluginManagement {
   HttpBackend({required this.baseUrl, http.Client? client})
       : _client = client ?? http.Client();
 
@@ -44,34 +44,38 @@ class HttpBackend extends SynapBackend implements PluginManagement {
   /// 单订阅流：连上即订阅，首帧整窗快照，后续帧同形。
   /// 取消订阅时发 `unsubscribe` 并关 socket，即释放 GC Root。
   @override
-  Stream<WatchFrame> watch(Map<String, dynamic> queries) async* {
+  Stream<WatchFrame> watch(Map<String, dynamic> queries) => Stream.multi((frames) {
     final ch = WebSocketChannel.connect(Uri.parse(watchUrl));
-    try {
-      await ch.ready;
-    } catch (e) {
-      throw StateError('watch 连接失败：$e');
-    }
     const subId = 's1';
-    ch.sink.add(jsonEncode({'type': 'subscribe', 'id': subId, 'queries': queries}));
-    try {
-      await for (final event in ch.stream) {
-        final text = event is String ? event : event.toString();
-        try {
-          final msg = jsonDecode(text);
-          if (msg is Map) yield msg.cast<String, dynamic>();
-        } catch (_) {
-          // 坏帧直接丢，不污染窗口。
-        }
+    var cancelled = false;
+    var subscribed = false;
+    final subscription = ch.stream.listen((event) {
+      try {
+        final frame = jsonDecode(event.toString());
+        if (frame is Map) frames.add(frame.cast<String, dynamic>());
+      } on FormatException {
+        // Ignore malformed transport frames.
       }
-    } finally {
+    }, onError: frames.addError, onDone: frames.close);
+    ch.ready.then((_) {
+      if (cancelled) return;
+      ch.sink.add(jsonEncode({'type': 'subscribe', 'id': subId, 'queries': queries}));
+      subscribed = true;
+    }, onError: (Object error) {
+      // Connection errors also arrive on ch.stream.
+    });
+    frames.onCancel = () async {
+      cancelled = true;
       try {
-        ch.sink.add(jsonEncode({'type': 'unsubscribe', 'id': subId}));
-      } catch (_) {}
-      try {
+        if (subscribed) {
+          ch.sink.add(jsonEncode({'type': 'unsubscribe', 'id': subId}));
+        }
+      } finally {
         await ch.sink.close();
-      } catch (_) {}
-    }
-  }
+        await subscription.cancel();
+      }
+    };
+  });
 
   @override
   Future<Map<String, dynamic>> getEntity(String id) async {
@@ -83,9 +87,9 @@ class HttpBackend extends SynapBackend implements PluginManagement {
 
   @override
   Future<void> callEntity(
-      String id, String trait, String method, Map<String, dynamic> args) async {
+      String id, String trait, String method, Map<String, dynamic> args, {String? draft}) async {
     final res = await _client.post(
-      Uri.parse('$_base/v1/entities/${Uri.encodeComponent(id)}/calls'),
+      Uri.parse('$_base/v1/entities/${Uri.encodeComponent(id)}/calls').replace(queryParameters: draft == null ? null : {'draft': draft}),
       headers: {'content-type': 'application/json'},
       body: jsonEncode({'trait': trait, 'method': method, 'args': args}),
     );
@@ -93,9 +97,9 @@ class HttpBackend extends SynapBackend implements PluginManagement {
   }
 
   @override
-  Future<String> createEntity(String schema, Map<String, dynamic> args) async {
+  Future<String> createEntity(String schema, Map<String, dynamic> args, {String? draft}) async {
     final res = await _client.post(
-      Uri.parse('$_base/v1/entities'),
+      Uri.parse('$_base/v1/entities').replace(queryParameters: draft == null ? null : {'draft': draft}),
       headers: {'content-type': 'application/json'},
       body: jsonEncode({'schema': schema, 'args': args}),
     );
@@ -106,13 +110,6 @@ class HttpBackend extends SynapBackend implements PluginManagement {
   }
 
   /// 元数据目录：插件、Schema、Trait、投影的一行清单（对应 007 §一.5）。
-  @override
-  Future<Map<String, dynamic>> catalog() async {
-    final res = await _client.get(Uri.parse('$_base/v1/catalog')).timeout(const Duration(seconds: 15));
-    _check(res);
-    return jsonDecode(res.body) as Map<String, dynamic>;
-  }
-
   @override
   Future<Map<String, dynamic>> captureDraft(String action, [String? id]) async {
     final uri = Uri.parse('$_base/v1/drafts');
@@ -125,6 +122,13 @@ class HttpBackend extends SynapBackend implements PluginManagement {
     };
     _check(response);
     return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  @override
+  Future<Map<String, dynamic>> catalog() async {
+    final res = await _client.get(Uri.parse('$_base/v1/catalog')).timeout(const Duration(seconds: 15));
+    _check(res);
+    return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
   @override

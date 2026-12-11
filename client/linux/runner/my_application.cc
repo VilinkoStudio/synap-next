@@ -1,4 +1,5 @@
 #include "my_application.h"
+#include "workspace_header.h"
 
 #include <flutter_linux/flutter_linux.h>
 #ifdef GDK_WINDOWING_X11
@@ -42,14 +43,15 @@ static void my_application_activate(GApplication* application) {
     }
   }
 #endif
+  GtkHeaderBar* header_bar = nullptr;
   if (use_header_bar) {
-    GtkHeaderBar* header_bar = GTK_HEADER_BAR(gtk_header_bar_new());
+    header_bar = GTK_HEADER_BAR(gtk_header_bar_new());
     gtk_widget_show(GTK_WIDGET(header_bar));
-    gtk_header_bar_set_title(header_bar, "synap_app");
+    gtk_header_bar_set_title(header_bar, "Synap");
     gtk_header_bar_set_show_close_button(header_bar, TRUE);
     gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
   } else {
-    gtk_window_set_title(window, "synap_app");
+    gtk_window_set_title(window, "Synap");
   }
 
   gtk_window_set_default_size(window, 1280, 720);
@@ -72,6 +74,8 @@ static void my_application_activate(GApplication* application) {
   g_signal_connect_swapped(view, "first-frame", G_CALLBACK(first_frame_cb),
                            self);
   gtk_widget_realize(GTK_WIDGET(view));
+
+  connect_workspace_header(view, window, header_bar);
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 

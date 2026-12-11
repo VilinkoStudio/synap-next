@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../store/range_store.dart';
@@ -5,6 +7,7 @@ import '../store/ui_settings.dart';
 import 'backend_factory.dart';
 import 'http_backend.dart';
 import 'synap_backend.dart';
+import 'workspace_pages.dart';
 
 /// 客户端当前数据源模式：
 /// - `localFfi`：原生端内置 Rust 内核（`synap-bridge`）；
@@ -20,10 +23,11 @@ class LiveSessionController extends ChangeNotifier {
     BackendMode? initialMode,
     this.autoConnect = true,
     this.settings,
-  })  : _nodeUrl = initialNodeUrl,
-        _localVaultDir = initialLocalVaultDir ?? defaultBundledVaultDir,
-        _mode = initialMode ??
-            (kBundledBackend ? BackendMode.localFfi : BackendMode.remoteHttp) {
+  }) : _nodeUrl = initialNodeUrl,
+       _localVaultDir = initialLocalVaultDir ?? defaultBundledVaultDir,
+       _mode =
+           initialMode ??
+           (kBundledBackend ? BackendMode.localFfi : BackendMode.remoteHttp) {
     _projectionLens.addListener(notifyListeners);
     if (autoConnect && _mode != BackendMode.demo) {
       connect();
@@ -47,7 +51,26 @@ class LiveSessionController extends ChangeNotifier {
   Map<String, dynamic>? _catalog;
   List<String> _projections = const [];
 
-  /// 当前选中的真实投影名（空库时为 null，进入起步引导页）。
+  StreamSubscription<List<WorkspacePage>>? _directory;
+  List<WorkspacePage> _registered = const [];
+  int _catalogRequest = 0;
+
+  List<WorkspacePage> get pages => projections.contains(workspacePages)
+      ? _registered
+      : [
+          for (final entry in builtinPageTitles.entries)
+            if (projections.contains(entry.key))
+              (
+                id: entry.key,
+                title: entry.value,
+                projection: entry.key,
+                viewId: null,
+              ),
+        ];
+  WorkspacePage? pageById(String? id) =>
+      pages.where((p) => p.id == id).firstOrNull;
+
+  /// Page identity is independent of the projection it queries.
   String? _activeView;
 
   /// 投影列表视角：`row`（紧凑行）| `card`（卡片瀑布流）
@@ -57,13 +80,13 @@ class LiveSessionController extends ChangeNotifier {
   final List<String> _entityStack = [];
 
   int _connectGen = 0;
-  int _catalogRequest = 0;
 
   BackendMode get mode => _mode;
   bool get isLive => _mode != BackendMode.demo;
   String get nodeUrl => _nodeUrl;
   String get _viewPreferenceKey => _mode == BackendMode.localFfi
-      ? 'activeView.local.$_localVaultDir' : 'activeView.remote.$_nodeUrl';
+      ? 'activeView.local.$_localVaultDir'
+      : 'activeView.remote.$_nodeUrl';
   String get localVaultDir => _localVaultDir;
   SynapBackend? get backend => _backend;
   RangeStore? get store => _store;
@@ -131,6 +154,7 @@ class LiveSessionController extends ChangeNotifier {
     final nextDir = dir.isEmpty ? _localVaultDir : dir;
     if (_connecting) throw StateError('正在连接，请稍后再试');
     final previous = (mode: _mode, url: _nodeUrl, directory: _localVaultDir);
+    _entityStack.clear();
     _mode = next;
     _nodeUrl = nextUrl;
     _localVaultDir = nextDir;
@@ -203,18 +227,42 @@ class LiveSessionController extends ChangeNotifier {
       _connecting = false;
       _error = null;
 
-      // 自动落在默认时间流或首个真实投影上（不再停留于开发者“首页概览”）
       _activeView = settings?.text(_viewPreferenceKey);
-      if (_activeView == null || !projs.contains(_activeView)) {
-        _activeView = projs.contains('sys/timeline')
-            ? 'sys/timeline'
-            : projs.contains('mem/recent')
-                ? 'mem/recent'
-                : (projs.isNotEmpty ? projs.first : null);
-      }
-
-      if (_activeView != null) {
-        _openProjectionStore(_activeView!);
+      if (projs.contains(workspacePages)) {
+        _connecting = true;
+        final initial = await readWorkspacePages(backend);
+        if (!identical(backend, _backend) || gen != _connectGen) return;
+        _registered = initial;
+        _connecting = false;
+        _resolvePage();
+        _directory = watchWorkspacePages(backend).listen(
+          (pages) {
+            if (!identical(backend, _backend) || listEquals(pages, _registered)) {
+              return;
+            }
+            _registered = pages;
+            _connecting = false;
+            _error = null;
+            _resolvePage();
+            notifyListeners();
+            unawaited(
+              refreshCatalog().catchError((Object error) {
+                if (identical(backend, _backend)) {
+                  _error = '$error';
+                  notifyListeners();
+                }
+              }),
+            );
+          },
+          onError: (Object error) {
+            if (!identical(backend, _backend)) return;
+            _connecting = false;
+            _error = '$error';
+            notifyListeners();
+          },
+        );
+      } else {
+        _resolvePage();
       }
       notifyListeners();
     } catch (e) {
@@ -243,12 +291,30 @@ class LiveSessionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _resolvePage() {
+    final current = pageById(_activeView);
+    // Older clients saved projection names. Resolve those only to listed pages.
+    final next =
+        current ??
+        pages.where((p) => p.projection == _activeView).firstOrNull ??
+        pages.firstOrNull;
+    if (current == null) _entityStack.clear();
+    _activeView = next?.id;
+    if (next == null) {
+      _disposeStore();
+    } else {
+      _openProjectionStore(next.projection);
+    }
+  }
+
   void selectView(String viewId) {
+    final page = pageById(viewId);
+    if (page == null) return;
     _activeView = viewId;
     settings?.setText(_viewPreferenceKey, viewId);
     _entityStack.clear();
     if (_backend != null) {
-      _openProjectionStore(viewId);
+      _openProjectionStore(page.projection);
     }
     notifyListeners();
   }
@@ -278,7 +344,10 @@ class LiveSessionController extends ChangeNotifier {
   void _openProjectionStore(String projection) {
     final backend = _backend;
     if (backend == null) return;
-    _projectionLens.bind(_projections.contains('synap.settings/view_preferences') ? backend : null, 'layout/$projection');
+    _projectionLens.bind(
+      _projections.contains('synap.settings/view_preferences') ? backend : null,
+      'layout/$_activeView',
+    );
     if (_store != null && _store!.projection == projection) {
       return;
     }
@@ -300,6 +369,12 @@ class LiveSessionController extends ChangeNotifier {
   }
 
   Future<void> _teardownBackend() async {
+    _directory?.cancel();
+    _directory = null;
+    _registered = const [];
+    _activeView = null;
+    _projections = const [];
+    _catalog = null;
     _projectionLens.bind(null, '');
     _disposeStore();
     final prev = _backend;
@@ -314,9 +389,12 @@ class LiveSessionController extends ChangeNotifier {
   @override
   void dispose() {
     _connectGen++;
+    _directory?.cancel();
     _projectionLens.dispose();
     _disposeStore();
-    _backend?.close();
+    final backend = _backend;
+    _backend = null;
+    backend?.close();
     super.dispose();
   }
 }

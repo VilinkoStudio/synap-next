@@ -1,6 +1,7 @@
 import 'package:adwaitter/adwaitter.dart' as adw;
 import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:synap_client/backend/live_session.dart';
@@ -16,6 +17,8 @@ void main() {
       version: '0.1.0', buildNumber: '1', buildSignature: '');
   });
   testWidgets('桌面端场景切换、Lens 切换与五端平台规范渲染均不报错', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -67,7 +70,9 @@ void main() {
     expect(find.text('协议检查器 (Lab)'), findsOneWidget);
   });
 
-  testWidgets('窄屏移动端布局与场景终端直达录入正常运作', (tester) async {
+  testWidgets('iPhone 录入、切换标签和返回保留各自的浏览位置', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -81,20 +86,69 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('首页'), findsOneWidget);
-    expect(find.text('情景'), findsOneWidget);
-
+    expect(find.text('今天'), findsWidgets);
+    await tester.tap(find.byTooltip('记一条'));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField).last, '/todo 测试同步录入');
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('直达写入'));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.text('待办').last);
+    await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(find.text('测试同步录入'), findsOneWidget);
+
+    await tester.tap(find.text('情景').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('日本旅行').first);
+    await tester.pumpAndSettle();
+    expect(find.text('内嵌集合插件 · 花费汇总'), findsOneWidget);
+    await tester.tap(find.text('浏览').last);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText), '待办');
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ListTile, '待办').first);
+    await tester.pumpAndSettle();
+    expect(find.text('测试同步录入'), findsOneWidget);
+    await tester.tap(find.text('情景').last);
+    await tester.pumpAndSettle();
+    expect(find.text('内嵌集合插件 · 花费汇总'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('当前录入情景'), findsOneWidget);
   });
 
-  testWidgets('Linux (Adwaitter) 真实 GTK4 控件与场景终端草稿审阅全通', (tester) async {
+  testWidgets('Android 导航从底栏切为平板侧栏时保留当前页面', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      const SynapClientApp(
+        nodeUrl: 'http://localhost',
+        initialBackendMode: BackendMode.demo,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final tabs = find.byType(NavigationBar);
+    expect(
+      find.descendant(of: tabs, matching: find.byType(NavigationDestination)),
+      findsNWidgets(3),
+    );
+    await tester.tap(find.descendant(of: tabs, matching: find.text('情景')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('日本旅行').first);
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(880, 860);
+    await tester.pumpAndSettle();
+    expect(find.byType(NavigationRail), findsOneWidget);
+    expect(find.text('内嵌集合插件 · 花费汇总'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('当前录入情景'), findsOneWidget);
+  });
+
+  testWidgets('Linux (Adwaitter) 页面导航与场景终端草稿审阅', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -132,8 +186,9 @@ void main() {
     expect(find.text('所属情景'), findsWidgets);
   });
 
-  testWidgets('无 UI 插件默认兜底详情页：真实 Trait 渲染、未知 Trait 展示与 Checkable 写回',
-      (tester) async {
+  testWidgets('无 UI 插件默认兜底详情页：真实 Trait 渲染、未知 Trait 展示与 Checkable 写回', (
+    tester,
+  ) async {
     final backend = _FakeSynapBackend();
     String? openedRef;
 
@@ -181,24 +236,28 @@ class _FakeSynapBackend extends SynapBackend {
   String? lastCallMethod;
 
   @override
-  Future<Map<String, dynamic>> status() async =>
-      {'server_name': 'fake-local', 'root': 'abcdef1234567890'};
+  Future<Map<String, dynamic>> status() async => {
+    'server_name': 'fake-local',
+    'root': 'abcdef1234567890',
+  };
 
   @override
   Future<Map<String, dynamic>> catalog() async => {
-        'plugins': const [],
-        'schemas': const [
-          {'id': 'mem/note@1'},
-        ],
-        'traits': const [],
-        'projections': const [
-          {'name': 'mem/recent'},
-        ],
-      };
+    'plugins': const [],
+    'schemas': const [
+      {'id': 'mem/note@1'},
+    ],
+    'traits': const [],
+    'projections': const [
+      {'name': 'mem/recent'},
+    ],
+  };
 
   @override
-  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async =>
-      {'snapshot': 's1', 'results': const {}};
+  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async => {
+    'snapshot': 's1',
+    'results': const {},
+  };
 
   @override
   Stream<WatchFrame> watch(Map<String, dynamic> queries) =>
@@ -206,24 +265,24 @@ class _FakeSynapBackend extends SynapBackend {
 
   @override
   Future<Map<String, dynamic>> getEntity(String id) async => {
-        'id': id,
-        'schema': 'mem/note@1',
-        'heads': 1,
-        'traits': {
-          'std/Titled@1': {'title': '零插件默认详情验证'},
-          'std/HasText@1': {'body': '这是通过纯 Flutter 宿主默认卡框渲染的正文。'},
-          'std/Checkable@1': {'done': done},
-          'std/Tagged@1': {
-            'tags': ['宿主', '兜底'],
-          },
-          'custom/Experiment@1': {
-            'latency_ms': 42,
-            'parent': {r'$ref': '01a263a0-0000-7000-8000-000000000099'},
-          },
-        },
-        'fields': {'kind': 'fact'},
-        'history': const [],
-      };
+    'id': id,
+    'schema': 'mem/note@1',
+    'heads': 1,
+    'traits': {
+      'std/Titled@1': {'title': '零插件默认详情验证'},
+      'std/HasText@1': {'body': '这是通过纯 Flutter 宿主默认卡框渲染的正文。'},
+      'std/Checkable@1': {'done': done},
+      'std/Tagged@1': {
+        'tags': ['宿主', '兜底'],
+      },
+      'custom/Experiment@1': {
+        'latency_ms': 42,
+        'parent': {r'$ref': '01a263a0-0000-7000-8000-000000000099'},
+      },
+    },
+    'fields': {'kind': 'fact'},
+    'history': const [],
+  };
 
   @override
   Future<void> callEntity(
@@ -253,10 +312,10 @@ class _FakeSynapBackend extends SynapBackend {
 
   @override
   Future<Map<String, dynamic>> viewInfo(String id, {String? draft}) async => {
-        'id': id,
-        'revision': 'fake',
-        'render': const <String, dynamic>{},
-      };
+    'id': id,
+    'revision': 'fake',
+    'render': const <String, dynamic>{},
+  };
 
   @override
   Future<void> close() async {}

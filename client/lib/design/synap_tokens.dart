@@ -3,6 +3,7 @@ import 'dart:ui' show lerpDouble;
 import 'package:adwaitter/adwaitter.dart' as adw;
 import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 
 import 'platform_style.dart';
 
@@ -662,7 +663,7 @@ SynapTokens _webTokens(bool dark) {
 ThemeData buildSynapThemeData(PlatformStyle style, Brightness brightness) {
   final tokens = tokensFor(style, brightness);
   final targetPlatform = switch (style) {
-    PlatformStyle.apple => TargetPlatform.macOS,
+    PlatformStyle.apple => defaultTargetPlatform==TargetPlatform.iOS?TargetPlatform.iOS:TargetPlatform.macOS,
     PlatformStyle.windows => TargetPlatform.windows,
     PlatformStyle.material => TargetPlatform.android,
     PlatformStyle.linux => TargetPlatform.linux,

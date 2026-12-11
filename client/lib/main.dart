@@ -12,6 +12,7 @@ import 'design/platform_style.dart';
 import 'design/synap_tokens.dart';
 import 'scene/scene_model.dart';
 import 'shell/app_shell.dart';
+import 'shell/workspace_history.dart';
 
 /// synap-client：单包多端统一入口。
 ///
@@ -77,6 +78,7 @@ class _SynapClientAppState extends State<SynapClientApp> {
   late final WorkspaceState _workspaceState;
   late final LiveSessionController _liveSession;
   late final AiController _aiController;
+  late final WorkspaceRouter _router;
 
   @override
   void initState() {
@@ -113,7 +115,15 @@ class _SynapClientAppState extends State<SynapClientApp> {
       initialMode: resolvedMode,
       autoConnect: resolvedMode != BackendMode.demo,
     );
-    _aiController = AiController(settings);
+    _aiController = AiController();
+    _router = WorkspaceRouter(
+      SynapAppShell(
+        state: _workspaceState,
+        liveSession: _liveSession,
+        aiController: _aiController,
+        styleController: _styleController,
+      ),
+    );
     _liveSession.addListener(_bindAi);
     _bindAi();
   }
@@ -131,6 +141,7 @@ class _SynapClientAppState extends State<SynapClientApp> {
   @override
   void dispose() {
     _liveSession.removeListener(_bindAi);
+    _router.dispose();
     _aiController.dispose();
     _liveSession.dispose();
     _styleController.dispose();
@@ -146,12 +157,15 @@ class _SynapClientAppState extends State<SynapClientApp> {
         final effectiveStyle = _styleController.effectiveStyle;
         final appearance = _styleController.appearance;
 
-        return MaterialApp(
+        return MaterialApp.router(
+          routerDelegate: _router,
+          routeInformationParser: const WorkspaceLocationParser(),
           title: 'Synap',
           debugShowCheckedModeBanner: false,
           themeMode: appearance.themeMode,
           theme: buildSynapThemeData(effectiveStyle, Brightness.light),
           darkTheme: buildSynapThemeData(effectiveStyle, Brightness.dark),
+          supportedLocales: const [Locale('zh'), Locale('en')],
           localizationsDelegates: const [
             ...GlobalMaterialLocalizations.delegates,
             FluentLocalizations.delegate,
@@ -166,12 +180,6 @@ class _SynapClientAppState extends State<SynapClientApp> {
               ),
             );
           },
-          home: SynapAppShell(
-            state: _workspaceState,
-            liveSession: _liveSession,
-            aiController: _aiController,
-            styleController: _styleController,
-          ),
         );
       },
     );

@@ -23,7 +23,7 @@ client/
   lib/views/generic_trait_view.dart # 通用 Trait 视图（web fallback_view 转正，011）
   lib/views/create_form.dart       # 按 construct.args 的新建表单
   lib/views/lab_pages.dart         # 查询/订阅/目录检查器（调试入口）
-  lib/shell/                       # 应用壳：SynapAppShell（宽度分三档）+ 连接页/检查器/终端
+  lib/shell/                       # 应用壳、共享投影目录、移动导航和录入、连接页/检查器/终端
   lib/bridge_generated/            # FRB 产物（`just gen-client` 再生）
   hook/build.dart                  # 原生端随构建编 ../crates/synap-bridge
 ```
@@ -32,6 +32,12 @@ client/
 `bridge_generated/` 取代。`app/` 已删除（内容全部并入本包）。`web/`
 暂留：`web/lab/sources/` 还有未落地的实验，先等它搬走再删；删时同步改
 007/008/011 里指向 `web/` 的路径。
+
+## 导航
+
+桌面侧栏列出当前库可浏览的页面，每个页面由对应投影提供数据。Linux 的 GTK3 标题栏、macOS 工具栏和 Windows 标题栏都可以打开目录搜索。Web 将投影与记录路径写入地址栏，支持刷新、前进和后退。
+
+iOS 和 Android 共用「今天」「情景」「浏览」三个入口，每个入口保留自己的返回路径。投影从「浏览」进入。「记一条」允许只为本次录入选择情景。记录与情景成员关系在同一草稿中提交。页面和投影渲染器由桌面、移动端共用。
 
 ## 构建
 
