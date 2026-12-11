@@ -19,6 +19,20 @@ lint:
 gen:
     cd app && flutter_rust_bridge_codegen generate
 
+# 同上，读 client/flutter_rust_bridge.yaml，落到 client/lib/bridge_generated/。
+gen-client:
+    cd client && flutter_rust_bridge_codegen generate
+
+# Web 薄客户端：纯 Dart，不编 Rust；节点托管 build/web（008 §二）。
+client-web *args:
+    cd client && flutter build web --release {{args}}
+
+# 桌面/手机：hook 随构建编 synap-bridge（含后端），默认 FfiBackend。
+client-linux *args:
+    cd client && flutter build linux --release {{args}}
+
+ #bridge-check:
+ #    cargo check --manifest-path crates/synap-bridge/Cargo.toml
 bridge-check:
     cargo check --manifest-path crates/synap-bridge/Cargo.toml
 

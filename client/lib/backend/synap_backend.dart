@@ -1,0 +1,50 @@
+/// `SynapBackend`：007 §一的窄腰，视图 / RangeStore / 宿主只依赖它。
+///
+/// 方法与 002 架构的窄腰一一对应，只有 6 类：
+/// open/close、读取原语（get/range/watch）、dispatch 写入口、
+/// inspect_entity、元数据目录、sync/export 触发。
+/// 本文件只收敛 UI 真正用到的子集；新能力先进契约，再同时出现在两种传输上。
+library;
+
+/// 订阅帧：`watch` 产出的已解码消息，与 `read` 的结果同形（006 §10.4）。
+/// `type` 为 `snapshot`（整窗快照）或 `error`（`{code, message}`，如
+/// `stale_cursor` / `query_too_large`），未知类型由调用方丢掉。
+typedef WatchFrame = Map<String, dynamic>;
+
+abstract class SynapBackend {
+  /// 节点状态（`/v1/status`）：server 名、root 缩写等；FFI 侧为本地库状态。
+  Future<Map<String, dynamic>> status();
+
+  /// 元数据目录：插件 / Schema / Trait / 投影的一行清单（007 §一.5）。
+  /// UI 启动清单，不带 AI 的写作指南。
+  Future<Map<String, dynamic>> catalog();
+
+  /// 一次性整组快照读：`{"queries": {...}}` → `{"snapshot", "results"}`。
+  Future<Map<String, dynamic>> read(Map<String, dynamic> queries);
+
+  /// 订阅推送：首帧是整窗快照，后续帧同形。
+  /// 取消订阅即释放该区间的 GC Root（007 §一末）；本地 Drop 流发送端，
+  /// 远端关闭 WebSocket。调用方必须在滚走 / 切投影 / dispose 时取消。
+  Stream<WatchFrame> watch(Map<String, dynamic> queries);
+
+  /// 实体详情：当前实际具备的 Trait、状态与 history（007 §一.4）。
+  Future<Map<String, dynamic>> getEntity(String id);
+
+  /// 唯一写入口：Trait 写方法调用。
+  Future<void> callEntity(
+    String id,
+    String trait,
+    String method,
+    Map<String, dynamic> args,
+  );
+
+  /// 唯一写入口：按 Schema 构造。
+  Future<String> createEntity(String schema, Map<String, dynamic> args);
+
+  /// 按需元数据详情；可带草稿 ID 看未发布的定义（007 §一.5）。
+  Future<Map<String, dynamic>> schemaInfo(String id);
+  Future<Map<String, dynamic>> traitInfo(String id);
+  Future<Map<String, dynamic>> projectionInfo(String id);
+
+  Future<void> close();
+}

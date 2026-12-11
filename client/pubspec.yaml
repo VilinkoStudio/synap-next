@@ -1,0 +1,33 @@
+name: synap_client
+description: Synap single client package. One UI on SynapBackend; io bundles the kernel via FFI, web is a pure-Dart thin client over synap-http.
+publish_to: 'none'
+version: 0.1.0
+
+environment:
+  sdk: ^3.12.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  cupertino_icons: ^1.0.8
+  flutter_rust_bridge: 2.13.0
+  flutter_localizations:
+    sdk: flutter
+  fluent_ui: ^4.16.1
+  yaru: ^10.2.0
+  rfw: ^2.0.0
+  http: ^1.2.0
+  web_socket_channel: ^3.0.0
+  path_provider: ^2.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  flutter_rust_bridge_hooks: 2.13.0
+  integration_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

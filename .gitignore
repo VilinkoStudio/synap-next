@@ -22,8 +22,17 @@ web/.dart_tool/
 web/.flutter-plugins
 web/.flutter-plugins-dependencies
 web/build/
+client/.dart_tool/
+client/.flutter-plugins
+client/.flutter-plugins-dependencies
+client/build/
+client/android/.gradle/
+client/android/local.properties
+client/ios/Pods/
+client/macos/Pods/
 # flutter_rust_bridge 运行时下载物，不进仓
-app/android/app/src/main/jniLibs/
+ app/android/app/src/main/jniLibs/
+client/android/app/src/main/jniLibs/
 
 # 评测运行产物（默认输出到仓库根 runs/，evals/runs/ 留给手动跑）
 /runs/
