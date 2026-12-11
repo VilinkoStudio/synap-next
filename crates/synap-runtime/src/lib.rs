@@ -20,6 +20,7 @@ mod revision;
 mod task;
 mod text;
 mod types;
+mod view_validate;
 
 pub use describe::AUTHORING_GUIDE;
 pub use engine::{BatchOp, DraftApply, Engine, EngineError, Issue, BATCH_OP_LIMIT};

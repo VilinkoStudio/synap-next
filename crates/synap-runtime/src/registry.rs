@@ -162,6 +162,7 @@ impl Definitions {
         definitions.validate_delegation()?;
         definitions.validate_projections()?;
         definitions.collect_traits()?;
+        definitions.validate_views()?;
         Ok(definitions)
     }
 
@@ -571,6 +572,79 @@ impl Definitions {
             }
         }
         Ok(())
+    }
+
+    /// 安装期校验全部视图：`match` 引用、字段路径、窄腰动作与组件白名单。
+    fn validate_views(&self) -> Result<(), PluginError> {
+        let env = self.view_env();
+        for plugin in &self.plugins {
+            crate::view_validate::validate_views(plugin.views(), &env)?;
+        }
+        Ok(())
+    }
+
+    /// 从当前定义（含本批安装的全部插件）抽出校验用的形状快照。
+    fn view_env(&self) -> crate::view_validate::ViewEnv {
+        use crate::view_validate::{MethodShape, SchemaShape, TraitShape, ViewEnv};
+
+        let mut env = ViewEnv::default();
+        for (id, site) in &self.traits {
+            let def = &self.plugins[site.0].declarations().traits[site.1];
+            let write = def
+                .write
+                .iter()
+                .map(|(name, method)| {
+                    let required = method
+                        .args
+                        .iter()
+                        .filter(|(_, spec)| !matches!(spec, TypeSpec::Optional(_)))
+                        .map(|(arg, _)| arg.clone())
+                        .collect();
+                    (
+                        name.clone(),
+                        MethodShape {
+                            args: method.args.keys().cloned().collect(),
+                            required,
+                        },
+                    )
+                })
+                .collect();
+            env.traits.insert(
+                id.clone(),
+                TraitShape {
+                    read: def.read.keys().cloned().collect(),
+                    write,
+                },
+            );
+        }
+        for (name, resolved) in &self.schemas {
+            let (_, def) = self.schema_def(resolved);
+            let construct_args = def
+                .construct_args
+                .as_ref()
+                .map(|args| args.keys().cloned().collect());
+            let mut readonly_traits = BTreeSet::new();
+            for ((trait_id, schema), site) in &self.impls {
+                if schema != name {
+                    continue;
+                }
+                if let ImplSite::Explicit(site) = site {
+                    // 扩展 Impl 来自别的插件：静态上只读，写方法不能落到它上面。
+                    if site.0 != resolved.site.0 {
+                        readonly_traits.insert(trait_id.clone());
+                    }
+                }
+            }
+            env.schemas.insert(
+                name.clone(),
+                SchemaShape {
+                    construct_args,
+                    readonly_traits,
+                },
+            );
+        }
+        env.projections = self.revisions.projections.keys().cloned().collect();
+        env
     }
 
     fn schema(&self, name: &VersionedName) -> Result<&ResolvedSchema, PluginError> {

@@ -147,17 +147,26 @@ fn with_view(field: &str) -> String {
 const DRAFTS: &str = r#"
 plugin "drafts" { api = 1 }
 
+trait "drafts/Note@1" {
+  read = { title = "text" },
+}
+
 schema "drafts/note" {
   fields = { title = "text" },
   args = { title = "text" },
   construct = function(args) return { title = args.title } end,
 }
 
+impl "drafts/Note@1" {
+  schema = "drafts/note@1",
+  extract = function(r) return { title = r.title } end,
+}
+
 view "drafts/note_card@1" {
-  match = { schema = "drafts/note@1" },
+  match = { schema = "drafts/note@1", traits = { "drafts/Note@1" } },
   slot = "body",
   density = { "card" },
-  render = ui.text(ui.get("title"), { role = "title" }),
+  render = ui.text(ui.get("Note.title"), { role = "title" }),
 }
 "#;
 
