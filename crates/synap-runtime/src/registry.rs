@@ -107,6 +107,8 @@ impl Revisions {
                             .projections
                             .insert(name.clone(), record.revision());
                     }
+                    // 视图不参与投影与实体读取，记录本身已在 `records` 里。
+                    DefKey::View(_) => {}
                 }
                 revisions
                     .records
