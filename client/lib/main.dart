@@ -4,6 +4,7 @@ import 'package:fluent_ui/fluent_ui.dart' show FluentLocalizations;
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
+import 'backend/ai_controller.dart';
 import 'backend/backend_factory.dart';
 import 'backend/live_session.dart';
 import 'design/platform_style.dart';
@@ -68,6 +69,7 @@ class _SynapClientAppState extends State<SynapClientApp> {
   late final StyleController _styleController;
   late final WorkspaceState _workspaceState;
   late final LiveSessionController _liveSession;
+  late final AiController _aiController;
 
   @override
   void initState() {
@@ -89,10 +91,14 @@ class _SynapClientAppState extends State<SynapClientApp> {
       initialMode: resolvedMode,
       autoConnect: resolvedMode != BackendMode.demo,
     );
+    _aiController = AiController(
+      autoStart: resolvedMode == BackendMode.localFfi,
+    );
   }
 
   @override
   void dispose() {
+    _aiController.dispose();
     _liveSession.dispose();
     _styleController.dispose();
     _workspaceState.dispose();
@@ -130,6 +136,7 @@ class _SynapClientAppState extends State<SynapClientApp> {
           home: SynapAppShell(
             state: _workspaceState,
             liveSession: _liveSession,
+            aiController: _aiController,
             styleController: _styleController,
           ),
         );

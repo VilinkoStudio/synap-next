@@ -136,3 +136,52 @@ Stream<String> bridgeWatchStart({
 /// 取消即释放该区间的 GC Root(007 §一末).
 Future<void> bridgeWatchCancel({required BigInt subId}) =>
     RustLib.instance.api.crateApiBridgeWatchCancel(subId: subId);
+
+/// 配置并启停进程内 AI 队列 Worker（013）。
+Future<String> bridgeAiConfigure({
+  required bool enabled,
+  required String baseUrl,
+  required String apiKey,
+  required String model,
+}) => RustLib.instance.api.crateApiBridgeAiConfigure(
+  enabled: enabled,
+  baseUrl: baseUrl,
+  apiKey: apiKey,
+  model: model,
+);
+
+/// 读当前 AI 配置与队列快照。
+Future<String> bridgeAiStatus() =>
+    RustLib.instance.api.crateApiBridgeAiStatus();
+
+/// 将场景终端输入 0ms 写入 AI 异步队列。
+Future<String> bridgeAiEnqueue({
+  required String sceneId,
+  String? sceneTitle,
+  required String text,
+  String? intentHint,
+}) => RustLib.instance.api.crateApiBridgeAiEnqueue(
+  sceneId: sceneId,
+  sceneTitle: sceneTitle,
+  text: text,
+  intentHint: intentHint,
+);
+
+/// 订阅 AI 队列与实时工具调用轨迹。
+Stream<String> bridgeAiWatchStart({required BigInt subId}) =>
+    RustLib.instance.api.crateApiBridgeAiWatchStart(subId: subId);
+
+/// 取消 AI 队列订阅。
+Future<void> bridgeAiWatchCancel({required BigInt subId}) =>
+    RustLib.instance.api.crateApiBridgeAiWatchCancel(subId: subId);
+
+/// 对 `awaiting_review` 的 AI 草稿执行人工操作：`apply` | `discard` | `revise`。
+Future<String> bridgeAiDraftAction({
+  required String itemId,
+  required String action,
+  String? followUp,
+}) => RustLib.instance.api.crateApiBridgeAiDraftAction(
+  itemId: itemId,
+  action: action,
+  followUp: followUp,
+);

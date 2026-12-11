@@ -13,6 +13,9 @@ synap-store = { path = "../synap-store" }
 synap-runtime = { path = "../synap-runtime" }
 synap-engine = { path = "../synap-engine" }
 synap-surface = { path = "../synap-surface" }
+synap-tools = { path = "../synap-tools" }
+synap-ai = { path = "../synap-ai" }
+async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros"] }

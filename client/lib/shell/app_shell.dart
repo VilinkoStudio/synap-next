@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../backend/ai_controller.dart';
 import '../backend/live_session.dart';
 import '../design/platform_style.dart';
 import '../design/synap_kit.dart';
@@ -28,11 +29,13 @@ class SynapAppShell extends StatefulWidget {
     super.key,
     required this.state,
     required this.liveSession,
+    required this.aiController,
     required this.styleController,
   });
 
   final WorkspaceState state;
   final LiveSessionController liveSession;
+  final AiController aiController;
   final StyleController styleController;
 
   @override
@@ -60,6 +63,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
       styleController: widget.styleController,
       state: widget.state,
       liveSession: widget.liveSession,
+      aiController: widget.aiController,
       initialTab: initialTab,
     );
   }
@@ -76,7 +80,12 @@ class _SynapAppShellState extends State<SynapAppShell> {
         autofocus: true,
         child: ListenableBuilder(
           listenable: Listenable.merge(
-            [widget.state, widget.liveSession, widget.styleController],
+            [
+              widget.state,
+              widget.liveSession,
+              widget.aiController,
+              widget.styleController,
+            ],
           ),
           builder: (context, _) {
             return LayoutBuilder(
@@ -211,6 +220,8 @@ class _SynapAppShellState extends State<SynapAppShell> {
                 SceneTerminalDock(
                   state: widget.state,
                   liveSession: widget.liveSession,
+                  aiController: widget.aiController,
+                  onOpenAiSettings: () => _openSettings(SettingsTab.ai),
                 ),
               ],
             ),
@@ -366,7 +377,12 @@ class _SynapAppShellState extends State<SynapAppShell> {
                   )
                 : SceneStage(state: state, onQuickCapture: _openSearch),
           ),
-          SceneTerminalDock(state: state, liveSession: widget.liveSession),
+          SceneTerminalDock(
+            state: state,
+            liveSession: widget.liveSession,
+            aiController: widget.aiController,
+            onOpenAiSettings: () => _openSettings(SettingsTab.ai),
+          ),
         ],
       ),
       bottomNavigationBar: primaryTabs.isEmpty
