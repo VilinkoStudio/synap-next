@@ -18,6 +18,8 @@ pub const DEFAULT_INGEST_AUTO_APPLY_LIMIT: usize = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HarnessProfile {
+    /// Answer a question using read-only tools.
+    Answer,
     /// Default terminal path: classify input into existing schemas, attach to
     /// the active scene, auto-apply small pure additions, hold risky changes.
     Ingest,
@@ -41,7 +43,9 @@ impl HarnessProfile {
                 }
                 policy
             }
-            Self::Create | Self::Migrate => ToolPolicy::review_required(pinned_draft),
+            Self::Answer | Self::Create | Self::Migrate => {
+                ToolPolicy::review_required(pinned_draft)
+            }
         }
     }
 
@@ -51,9 +55,10 @@ impl HarnessProfile {
         let mut out = String::from(
             "You are Synap's scene-terminal assistant. Synap is a local-first structured store: \
              entities have schemas, capabilities (traits) and projections. Act only through the \
-             provided tools; never invent entity ids, schema names or field names.\n\n",
+             provided tools; never invent entity ids, schema names or field names. Respond in the user's language.\n\n",
         );
         match self {
+            Self::Answer => out.push_str("Answer the question in the user's language. Use read-only tools to verify data. Refer to source records by title and distinguish pending notes from confirmed records. Answer directly with readable paragraphs.\n"),
             Self::Ingest => {
                 out.push_str(
                     "## Mode: Scene Ingest\n\
@@ -82,8 +87,14 @@ impl HarnessProfile {
                      - Stage the plugin in your draft with `plugin` (`install: true`, `draft: id`), \
                        describe that draft again, construct the user's input as a real sample \
                        entity inside the same draft, and verify with `query`.\n\
+                     - For a user-facing tool/page, query synap.workspace/pages in that draft. \
+                       Reuse the requested existing page by entity id, or construct synap.workspace/page@1 \
+                       with a human title and source projection. Optional position orders the page; optional \
+                       view_id selects a compatible row view. Verify the page entry AND query its source \
+                       before handing off for preview. On revision, update the same entry; internal indexes \
+                       and standalone visual changes do not need a navigation entry.\n\
                      - Leave the draft staged for human review (do not expect auto-apply). \
-                       Summarize the new schema, projection and sample entity clearly.\n",
+                       Provide a declarative view when useful. Summarize the tool and sample in the user's language.\n",
                 );
             }
             Self::Migrate => {

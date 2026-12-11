@@ -133,6 +133,10 @@ impl ToolPolicy {
 /// Hosts and queue workers read this instead of parsing the model's prose.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicyObservation {
+    /// Observed changes immediately before an automatic apply.
+    pub changes: Option<Value>,
+    /// Main-root entities read for an answer, with display titles.
+    pub sources: std::collections::BTreeMap<String, String>,
     /// The last draft opened, targeted, or held during the run.
     pub draft_id: Option<String>,
     /// True if a draft was successfully published to `main`.
@@ -257,6 +261,15 @@ impl PolicyToolHost {
         }
     }
 
+    fn check_page_creation(&self, schema: &str) -> Result<(), ToolError> {
+        if schema.split('@').next() == Some("synap.workspace/page")
+            && matches!(self.policy.draft_policy, DraftPolicy::RequireDraft { apply: ApplyGate::AutoIfLowRisk { .. }, .. })
+        {
+            return Err(ToolError::status(403, "Use Create mode to register a workspace page for review"));
+        }
+        Ok(())
+    }
+
     // A queue item can present one draft for review. Keep subsequent writes on
     // that draft once this run has staged a deletion.
     fn deletion_review_target(&self) -> Option<String> {
@@ -332,11 +345,12 @@ impl PolicyToolHost {
             .inner
             .draft(DraftCommand::Changeset {
                 id: draft_id.to_owned(),
-                limit: 1,
+                limit: max_created,
             })
             .await?;
         let reason = assess_low_risk(&changeset, max_created);
         let root = changeset["root"].as_str().map(str::to_owned);
+        self.state.lock().expect("policy state lock poisoned").changes = Some(changeset);
         if let Some(reason) = reason {
             return Ok(self.record_held(draft_id, reason));
         }
@@ -434,10 +448,26 @@ impl ToolHost for PolicyToolHost {
     }
 
     async fn get(&self, args: GetArgs) -> Result<Value, ToolError> {
-        self.inner.get(args).await
+        let id = args.entity.clone();
+        let main = args.draft.is_none();
+        let result = self.inner.get(args).await?;
+        if main {
+            let title = result
+                .pointer("/traits/std~1Titled@1/title")
+                .and_then(Value::as_str)
+                .or_else(|| result.pointer("/fields/title").and_then(Value::as_str))
+                .unwrap_or("相关记录");
+            self.state
+                .lock()
+                .expect("policy state lock poisoned")
+                .sources
+                .insert(id, title.into());
+        }
+        Ok(result)
     }
 
     async fn construct(&self, args: ConstructArgs) -> Result<Value, ToolError> {
+        self.check_page_creation(&args.schema)?;
         self.check_write_draft(names::CONSTRUCT, args.draft.as_deref())?;
         if let Some(draft) = &args.draft {
             self.record_draft(draft);
@@ -492,6 +522,13 @@ impl ToolHost for PolicyToolHost {
     }
 
     async fn draft(&self, command: DraftCommand) -> Result<Value, ToolError> {
+        if let DraftCommand::Batch { ops, .. } = &command {
+            for op in ops.as_array().into_iter().flatten() {
+                if let Some(schema) = op.get("schema").and_then(Value::as_str) {
+                    self.check_page_creation(schema)?;
+                }
+            }
+        }
         let held = self.deletion_review_target();
         match &self.policy.draft_policy {
             DraftPolicy::Unrestricted => self.run_draft(command).await,
@@ -686,6 +723,21 @@ mod tests {
                 _ => Ok(json!({ "ok": true })),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn navigation_entries_cannot_be_auto_ingested_in_a_batch_or_directly() {
+        let host = PolicyToolHost::new(
+            Arc::new(FakeHost::with_changeset(json!({}))),
+            ToolPolicy::ingest(4),
+        );
+        let entry = ConstructArgs {
+            schema: "synap.workspace/page@1".into(), args: json!({}), draft: Some("d1".into()),
+        };
+        assert!(host.construct(entry).await.is_err());
+        assert!(host.draft(DraftCommand::Batch {
+            id: "d1".into(), ops: json!([{"op":"construct","schema":"synap.workspace/page@1","args":{}}]),
+        }).await.is_err());
     }
 
     #[tokio::test]

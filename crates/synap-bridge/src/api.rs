@@ -57,7 +57,10 @@ impl Bridge {
 
     fn opened(&self) -> Result<std::sync::Arc<EngineLibrary>, String> {
         self.library.clone().ok_or_else(|| {
-            json_error("internal", "vault is not open; call bridge_open_vault first")
+            json_error(
+                "internal",
+                "vault is not open; call bridge_open_vault first",
+            )
         })
     }
 }
@@ -146,9 +149,10 @@ fn open_bridge_vault(
     if let Ok(old) = bridge.ai() {
         old.stop_worker();
     }
-    bridge.ai_by_vault
-        .entry(data_dir.clone())
-        .or_insert_with(|| Arc::new(AiRuntime::new()));
+    match AiRuntime::open(session.library.clone()) {
+        Ok(ai) => { bridge.ai_by_vault.insert(data_dir.clone(), Arc::new(ai)); }
+        Err(error) => eprintln!("terminal unavailable: {error}"),
+    }
     bridge.opened_at = Some(Instant::now());
     bridge.server_name = name.clone();
     bridge.data_dir = data_dir;
@@ -306,16 +310,24 @@ pub fn bridge_close_vault() {
     if let Some(library) = bridge.library.take() {
         library.close();
     }
+    bridge.ai_by_vault.clear();
     bridge.opened_at = None;
 }
 
 /// `GET /v1/status` 的镜像.
 pub fn bridge_status() -> Result<String, String> {
-    let bridge = BRIDGE.lock().map_err(|_| json_error("internal", "bridge lock"))?;
+    let bridge = BRIDGE
+        .lock()
+        .map_err(|_| json_error("internal", "bridge lock"))?;
     let library = bridge.opened()?;
     let root = library.root().map_err(|err| json_error("internal", err))?;
-    let custody = library.custody().map_err(|err| json_error("internal", err))?;
-    let uptime_ms = bridge.opened_at.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+    let custody = library
+        .custody()
+        .map_err(|err| json_error("internal", err))?;
+    let uptime_ms = bridge
+        .opened_at
+        .map(|t| t.elapsed().as_millis() as u64)
+        .unwrap_or(0);
     drop(bridge);
     Ok(serde_json::json!({
         "service": "synap-bridge",
@@ -394,7 +406,15 @@ pub fn bridge_read(queries_json: String) -> Result<String, String> {
         .lock()
         .map_err(|_| json_error("internal", "bridge lock"))?
         .opened()?;
-    let out = library.read_group(&queries).map_err(lib_error)?;
+    // Existing callers send a map of named queries. A draft snapshot carries
+    // its root alongside that map without reserving any user query names.
+    let out = if queries.is_array() {
+        let (draft, group): (String, serde_json::Value) = serde_json::from_value(queries)
+            .map_err(|err| json_error("invalid_query", format!("invalid draft query: {err}")))?;
+        library.read_group_in(&group, Some(&draft))
+    } else {
+        library.read_group(&queries)
+    }.map_err(lib_error)?;
     Ok(out.to_string())
 }
 
@@ -423,7 +443,9 @@ pub fn bridge_create_entity(
         .map_err(|_| json_error("internal", "bridge lock"))?
         .opened()?;
     let id = match non_empty(draft) {
-        Some(draft) => library.create_in(&schema, args, Some(&draft)).map_err(lib_error)?,
+        Some(draft) => library
+            .create_in(&schema, args, Some(&draft))
+            .map_err(lib_error)?,
         None => library.create_entity(&schema, args).map_err(lib_error)?,
     };
     Ok(serde_json::json!({"id": id}).to_string())
@@ -458,7 +480,9 @@ pub fn bridge_call_entity(
         Some(draft) => library
             .call_in(&id, &trait_name, &method, args, Some(&draft))
             .map_err(lib_error)?,
-        None => library.call_entity(&id, &trait_name, &method, args).map_err(lib_error)?,
+        None => library
+            .call_entity(&id, &trait_name, &method, args)
+            .map_err(lib_error)?,
     }
     Ok(serde_json::json!({"id": id}).to_string())
 }
@@ -557,9 +581,8 @@ pub fn bridge_draft(
         _ => None,
     };
     let id = non_empty(id);
-    let command =
-        DraftCommand::from_parts(action, id.as_deref(), n, rebase, limit as usize, ops)
-            .map_err(lib_error)?;
+    let command = DraftCommand::from_parts(action, id.as_deref(), n, rebase, limit as usize, ops)
+        .map_err(lib_error)?;
     let library = BRIDGE
         .lock()
         .map_err(|_| json_error("internal", "bridge lock"))?
@@ -695,13 +718,21 @@ pub fn bridge_ai_configure(
     api_key: String,
     model: String,
 ) -> Result<String, String> {
-    let bridge = BRIDGE.lock().map_err(|_| json_error("internal", "bridge lock"))?;
+    let bridge = BRIDGE
+        .lock()
+        .map_err(|_| json_error("internal", "bridge lock"))?;
     if bridge.data_dir != data_dir {
-        return Err(json_error("stale_session", "the selected vault has changed"));
+        return Err(json_error(
+            "stale_session",
+            "the selected vault has changed",
+        ));
     }
     let ai = bridge.ai()?;
     {
-        let mut cfg = ai.config.lock().map_err(|_| json_error("internal", "ai lock"))?;
+        let mut cfg = ai
+            .config
+            .lock()
+            .map_err(|_| json_error("internal", "ai lock"))?;
         *cfg = AiConfigState {
             enabled,
             base_url,
@@ -714,15 +745,23 @@ pub fn bridge_ai_configure(
         bridge.library.clone(),
         bridge.server_name.clone(),
     );
-    let cfg = ai.config.lock().map_err(|_| json_error("internal", "ai lock"))?;
+    let cfg = ai
+        .config
+        .lock()
+        .map_err(|_| json_error("internal", "ai lock"))?;
     Ok(ai.store.snapshot_json(&cfg))
 }
 
 /// 读当前 AI 配置与队列快照。
 pub fn bridge_ai_status() -> Result<String, String> {
-    let bridge = BRIDGE.lock().map_err(|_| json_error("internal", "bridge lock"))?;
+    let bridge = BRIDGE
+        .lock()
+        .map_err(|_| json_error("internal", "bridge lock"))?;
     let ai = bridge.ai()?;
-    let cfg = ai.config.lock().map_err(|_| json_error("internal", "ai lock"))?;
+    let cfg = ai
+        .config
+        .lock()
+        .map_err(|_| json_error("internal", "ai lock"))?;
     Ok(ai.store.snapshot_json(&cfg))
 }
 
@@ -734,14 +773,19 @@ pub fn bridge_ai_enqueue(
     intent_hint: Option<String>,
 ) -> Result<String, String> {
     let hint = match intent_hint.as_deref().unwrap_or("auto") {
+        "answer" => IntentHint::Answer,
         "ingest" => IntentHint::Ingest,
         "create" => IntentHint::Create,
         "migrate" => IntentHint::Migrate,
         _ => IntentHint::Auto,
     };
-    let bridge = BRIDGE.lock().map_err(|_| json_error("internal", "bridge lock"))?;
+    let bridge = BRIDGE
+        .lock()
+        .map_err(|_| json_error("internal", "bridge lock"))?;
     let ai = bridge.ai()?;
-    let entry = ai.enqueue(scene_id, scene_title, text, hint);
+    let entry = ai
+        .enqueue(scene_id, scene_title, text, hint)
+        .map_err(|e| json_error("terminal", e))?;
     serde_json::to_string(&entry).map_err(|e| json_error("internal", e.to_string()))
 }
 
@@ -771,7 +815,9 @@ pub fn bridge_ai_draft_action(
     action: String,
     follow_up: Option<String>,
 ) -> Result<String, String> {
-    let bridge = BRIDGE.lock().map_err(|_| json_error("internal", "bridge lock"))?;
+    let bridge = BRIDGE
+        .lock()
+        .map_err(|_| json_error("internal", "bridge lock"))?;
     let ai = bridge.ai()?;
     let library = bridge.opened()?;
     ai.draft_action(&library, &item_id, &action, follow_up)
@@ -788,7 +834,10 @@ mod tests {
     /// 错误帧的 `code` 走同一张表,快照帧的键与 WS 逐字节同形.
     #[test]
     fn error_and_snapshot_frames_match_wire() {
-        let err = lib_error(LibraryError { status: 409, message: "stale".to_owned() });
+        let err = lib_error(LibraryError {
+            status: 409,
+            message: "stale".to_owned(),
+        });
         let parsed: serde_json::Value = serde_json::from_str(&err).unwrap();
         assert_eq!(parsed["error"]["code"], "stale_cursor");
 
@@ -916,18 +965,33 @@ view "test.coffee/brew_card@1" {
     #[test]
     fn worker_configuration_is_scoped_to_the_open_vault() {
         let _session = SESSION_TEST.lock().unwrap();
-        let root = std::env::temp_dir().join(format!("synap-worker-settings-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("synap-worker-settings-{}", std::process::id()));
         let first = root.join("first").display().to_string();
         let second = root.join("second").display().to_string();
         bridge_open_vault(first.clone(), "first".into()).unwrap();
-        bridge_ai_configure(first.clone(), false, "https://example.test".into(), "test-key".into(), "test-model".into()).unwrap();
+        bridge_ai_configure(
+            first.clone(),
+            false,
+            "https://example.test".into(),
+            "test-key".into(),
+            "test-model".into(),
+        )
+        .unwrap();
         bridge_ai_enqueue("scene".into(), None, "first vault".into(), None).unwrap();
         bridge_close_vault();
         bridge_open_vault(second, "second".into()).unwrap();
-        assert!(bridge_ai_configure(first, false, String::new(), String::new(), String::new()).is_err());
+        assert!(
+            bridge_ai_configure(first.clone(), false, String::new(), String::new(), String::new()).is_err()
+        );
         let status: serde_json::Value = serde_json::from_str(&bridge_ai_status().unwrap()).unwrap();
         assert_eq!(status["config"]["has_api_key"], false);
         assert!(status["entries"].as_array().unwrap().is_empty());
+        bridge_close_vault();
+        bridge_open_vault(first, "first".into()).unwrap();
+        let restored: serde_json::Value = serde_json::from_str(&bridge_ai_status().unwrap()).unwrap();
+        assert_eq!(restored["entries"][0]["text"], "first vault");
+        assert_eq!(restored["entries"][0]["status"], "pending");
         bridge_close_vault();
         std::fs::remove_dir_all(root).unwrap();
     }

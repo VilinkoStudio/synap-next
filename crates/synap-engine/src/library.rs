@@ -87,6 +87,7 @@ enum Job {
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
     ReadGroup {
+        draft: Option<String>,
         queries: serde_json::Value,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
@@ -153,6 +154,8 @@ pub fn plugin_sources(data_dir: &Path) -> Result<Vec<Vec<u8>>, VaultError> {
     let mut sources = vec![
         STDLIB.as_bytes().to_vec(),
         include_bytes!("ui_settings.lua").to_vec(),
+        include_bytes!("workspace.lua").to_vec(),
+        include_bytes!("terminal.lua").to_vec(),
     ];
     let dir = data_dir.join("plugins");
     if !dir.exists() {
@@ -222,7 +225,10 @@ impl EngineLibrary {
             .name("synap-engine".to_owned())
             .spawn(move || {
                 let borrowed: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
-                match Engine::open(volume, &borrowed, 0) {
+                match Engine::open(volume, &borrowed, 0).and_then(|mut engine| {
+                    seed_workspace_pages(&mut engine)?;
+                    Ok(engine)
+                }) {
                     Ok(engine) => {
                         // 首帧无空隙：先发布当前根，订阅从 Receiver 拿到起点再读首帧；唤醒只合并，不轮询。
                         // 读根失败就保持初始 `None`，不等于是“无根”。
@@ -363,8 +369,8 @@ fn engine_thread(
                     draft.as_deref(),
                 ));
             }
-            Job::ReadGroup { queries, reply } => {
-                let _ = reply.send(read_group(&engine, &queries));
+            Job::ReadGroup { queries, draft, reply } => {
+                let _ = reply.send(read_group(&engine, &queries, draft.as_deref()));
             }
             Job::Metadata {
                 query,
@@ -495,13 +501,32 @@ fn broadcast_main(engine: &Engine, watch_tx: &tokio::sync::watch::Sender<Option<
 fn read_group(
     engine: &Engine,
     queries: &serde_json::Value,
+    draft: Option<&str>,
 ) -> Result<serde_json::Value, LibraryError> {
-    synap_runtime::read_group(engine, &serde_json::json!({ "queries": queries })).map_err(|err| {
+    synap_runtime::read_group_at(engine, &serde_json::json!({ "queries": queries }), &root_name(draft)).map_err(|err| {
         LibraryError {
             status: err.status,
             message: err.message,
         }
     })
+}
+
+fn seed_workspace_pages(engine: &mut Engine) -> Result<(), synap_runtime::EngineError> {
+    let schema = VersionedName::parse("synap.workspace/page@1").expect("builtin page schema");
+    if engine.registry().schema_revision(&schema).is_none() {
+        return Ok(());
+    }
+    for (id, title, projection, position) in [
+        ("00000000-0000-7000-8000-000000000101", "时间线", "sys/timeline", -30),
+        ("00000000-0000-7000-8000-000000000102", "待处理", "synap.workspace/attention", -20),
+        ("00000000-0000-7000-8000-000000000103", "全部情景", "synap.workspace/contexts", -10),
+    ] {
+        let args = synap_runtime::from_json(&serde_json::json!({
+            "title": title, "projection": projection, "position": position
+        })).expect("builtin page arguments");
+        engine.ensure_preset(id.parse().expect("builtin page id"), &schema, &args)?;
+    }
+    Ok(())
 }
 
 fn read_custody(engine: &Engine) -> Result<String, String> {
@@ -788,9 +813,19 @@ impl EngineLibrary {
         &self,
         queries: &serde_json::Value,
     ) -> Result<serde_json::Value, LibraryError> {
+        self.read_group_in(queries, None)
+    }
+
+    /// Read the same keyed projection windows used by the client in a draft.
+    pub fn read_group_in(
+        &self,
+        queries: &serde_json::Value,
+        draft: Option<&str>,
+    ) -> Result<serde_json::Value, LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(
             Job::ReadGroup {
+                draft: draft_target(draft)?,
                 queries: queries.clone(),
                 reply,
             },
@@ -1199,6 +1234,124 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         TempDir(path)
+    }
+
+    #[test]
+    fn pages_are_registered_in_the_draft_and_survive_reopen() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let library = open_session(&dir.0, "pages").unwrap().library;
+        let query = json!({"pages": {"projection":"synap.workspace/pages"}});
+        let snapshot = library.read_group(&query).unwrap();
+        let defaults = snapshot["results"]["pages"]["rows"].as_array().unwrap();
+        assert_eq!(defaults.len(), 3);
+        let timeline = defaults[0]["value"]["id"]["$ref"].as_str().unwrap();
+        library.call_entity(timeline, "synap.workspace/Page@1", "set_listed", json!({"listed":false})).unwrap();
+
+        let draft = library.draft(DraftCommand::Open).unwrap()["id"].as_str().unwrap().to_owned();
+        let page = library.create_in("synap.workspace/page@1",
+            json!({"title":"记录","projection":"sys/timeline","position":10}), Some(&draft)).unwrap();
+        let staged = library.read_group_in(&query, Some(&draft)).unwrap();
+        let rows = staged["results"]["pages"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[2]["key"].is_string());
+        assert_eq!(rows[2]["value"]["id"]["$ref"], page);
+        assert_eq!(library.read_group(&query).unwrap()["results"]["pages"]["rows"].as_array().unwrap().len(), 2);
+        library.draft(DraftCommand::Apply { id: draft, rebase: false }).unwrap();
+        drop(library);
+        let library = open_session(&dir.0, "pages").unwrap().library;
+        assert_eq!(library.read_group(&query).unwrap()["results"]["pages"]["rows"].as_array().unwrap(), rows);
+    }
+
+    #[test]
+    fn workspace_attention_contains_only_unfinished_items_with_reasons() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let library = open_session(&dir.0, "attention").unwrap().library;
+        let source = r#"
+            plugin "inbox_test" { api = 1 }
+            schema "inbox_test/task" {
+              compose = { title = "std/Title@1", check = "std/Check@1", attention = "std/Attention@1" },
+              args = { title = "text", reason = "text", done = "bool" },
+              construct = function(a)
+                return { title = a.title, reason = a.reason, done = a.done,
+                         since = { physical_ms = 120, logical = 0, node_id = 1 } }
+              end,
+            }
+        "#;
+        library.plugin(source, true, None).unwrap();
+        for (title, reason, done) in [
+            ("检查车票", "待确认", false),
+            ("已处理", "待确认", true),
+            ("无提醒", "", false),
+        ] {
+            library
+                .create_entity(
+                    "inbox_test/task@1",
+                    json!({ "title": title, "reason": reason, "done": done }),
+                )
+                .unwrap();
+        }
+        let result = library.read_group(&json!({
+            "attention": {"projection":"synap.workspace/attention", "window":{"kind":"page","limit":5}}
+        })).unwrap();
+        let rows = result["results"]["attention"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["value"]["title"], "检查车票");
+        assert_eq!(rows[0]["value"]["reason"], "待确认");
+    }
+
+    #[test]
+    fn workspace_directory_and_capture_share_context_membership() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let library = open_session(&dir.0, "mobile").unwrap().library;
+        let context = library
+            .create_entity("std/context@1", json!({"title":"旅行"}))
+            .unwrap();
+        let result = library.read_group(&json!({
+            "contexts":{"projection":"synap.workspace/contexts","window":{"kind":"page","limit":5}},
+            "attention":{"projection":"synap.workspace/attention","window":{"kind":"page","limit":5}}
+        })).unwrap();
+        assert_eq!(
+            result["results"]["contexts"]["rows"][0]["value"],
+            json!({"id":{"$ref":context},"title":"旅行"})
+        );
+        assert_eq!(result["results"]["attention"]["rows"], json!([]));
+        let draft = library.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let note = library
+            .create_in(
+                "synap.workspace/note@1",
+                json!({"title":"车票","text":"机场线"}),
+                Some(&draft),
+            )
+            .unwrap();
+        library
+            .call_in(
+                &context,
+                "std/Context@1",
+                "add_member",
+                json!({"member":{"$ref":note}}),
+                Some(&draft),
+            )
+            .unwrap();
+        assert!(library.get_entity(&note).is_err());
+        assert_eq!(
+            library
+                .draft(DraftCommand::Apply {
+                    id: draft,
+                    rebase: false
+                })
+                .unwrap()["applied"],
+            true
+        );
+        assert_eq!(
+            library.get_entity(&context).unwrap()["traits"]["std/Context@1"]["members"][0]["$ref"],
+            note
+        );
     }
 
     #[test]

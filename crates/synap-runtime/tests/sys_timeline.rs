@@ -120,3 +120,54 @@ schema "demo/item" {
     assert_eq!(rows[1]["value"]["id"]["$ref"], id1.to_string());
     assert_eq!(rows[1]["value"]["title"], "第一条");
 }
+
+#[test]
+fn sys_timeline_excludes_client_internals_but_keeps_notes_and_user_schemas() {
+    let plugins: &[(&str, &[&str])] = &[
+        ("synap.terminal", &["entry@2"]),
+        ("synap.settings", &["model_service@1", "view_preference@1"]),
+        ("synap.workspace", &["page@1", "page_config@1", "note@1"]),
+        ("user", &["page@1"]),
+    ];
+    let sources: Vec<_> = plugins
+        .iter()
+        .map(|&(ns, names)| {
+            let mut source = format!("plugin \"{ns}\" {{ api = 1 }}\n");
+            for name in names {
+                source.push_str(&format!(
+                    "schema \"{ns}/{name}\" {{ fields = {{ title = 'text' }} }}\n"
+                ));
+            }
+            source
+        })
+        .collect();
+    let temp = TempFile::new();
+    let volume = Volume::create(&temp.path, MasterCustody::Embedded)
+        .unwrap()
+        .volume;
+    let sources: Vec<_> = sources.iter().map(String::as_bytes).collect();
+    let mut engine = Engine::open_with_workers(volume, &sources, 1, 1).unwrap();
+    for &(ns, names) in plugins {
+        for name in names {
+            let schema = format!("{ns}/{name}");
+            let args = synap_runtime::from_json(&json!({"title": name})).unwrap();
+            engine
+                .create(&VersionedName::parse(&schema).unwrap(), &args)
+                .unwrap();
+        }
+    }
+    let frame = read_group(
+        &engine,
+        &json!({"queries": {"main": {
+            "projection": SYS_TIMELINE, "window": {"kind": "page", "limit": 20}
+        }}}),
+    )
+    .unwrap();
+    let schemas: Vec<_> = frame["results"]["main"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["value"]["schema"].as_str().unwrap())
+        .collect();
+    assert_eq!(schemas, ["user/page", "synap.workspace/note"]);
+}

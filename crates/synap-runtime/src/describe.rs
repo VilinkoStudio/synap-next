@@ -49,6 +49,9 @@ projection "me.course/failing" {
   index = true,                                      -- key tuple (scalars only), covering value
 }
 -- A `view` is pure UI data: `render` must be a ui.* tree, never a Lua function.
+-- To publish a workspace page when synap.workspace/page@1 is installed, construct it in the
+-- same draft with { title, projection, position?, view_id? }. Query synap.workspace/pages to
+-- find existing entries and verify registration. Internal projections need no page.
 -- Clients list views from `catalog.views` and fetch one by id (`/v1/views`).
 -- view "me.course/failing_card@1" {
 --   match   = { projection = "me.course/failing" }, -- at least one of schema/projection/traits

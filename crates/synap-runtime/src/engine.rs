@@ -837,7 +837,8 @@ impl Engine {
         args: &CanonicalValue,
     ) -> Result<EntityId, EngineError> {
         let entity = EntityId::new();
-        self.insert_new(MAIN_ROOT, entity, schema, args)?;
+        let now = self.clock.next();
+        self.insert_new(MAIN_ROOT, entity, schema, args, now)?;
         Ok(entity)
     }
 
@@ -1393,14 +1394,30 @@ impl Engine {
         }
     }
 
+    /// Install a host preset once. A fixed genesis clock makes separately
+    /// initialized replicas produce the same initial block for a preset ID.
+    /// Existing heads, including tombstones, preserve subsequent user choices.
+    pub fn ensure_preset(
+        &mut self,
+        entity: EntityId,
+        schema: &VersionedName,
+        args: &CanonicalValue,
+    ) -> Result<(), EngineError> {
+        if self.volume.view(MAIN_ROOT)?.heads(&entity)?.is_empty() {
+            let genesis = Hlc { physical_ms: 0, logical: 0, node_id: 0 };
+            self.insert_new(MAIN_ROOT, entity, schema, args, genesis)?;
+        }
+        Ok(())
+    }
+
     fn insert_new(
         &mut self,
         root: &str,
         entity: EntityId,
         schema: &VersionedName,
         args: &CanonicalValue,
+        now: Hlc,
     ) -> Result<(), EngineError> {
-        let now = self.clock.next();
         let payload = self.registry.construct_at(schema, args, now)?;
         let version = self
             .registry

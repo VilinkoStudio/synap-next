@@ -328,6 +328,17 @@ impl Agent {
                     },
                 )
                 .await;
+                if !self.tools.iter().any(|tool| tool.name == call.name) {
+                    return fail(
+                        &events,
+                        text,
+                        turn,
+                        tool_calls,
+                        usage,
+                        AiError::Stopped(format!("unavailable tool: {}", call.name)),
+                    )
+                    .await;
+                }
                 let dispatch_fut = tokio::time::timeout(
                     self.config.tool_timeout,
                     self.host.dispatch(&call.name, call.arguments),

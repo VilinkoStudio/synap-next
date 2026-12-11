@@ -37,8 +37,8 @@ pub use manifest::{
 pub use plugin::{Interpreter, Limits, Plugin, HOST_API};
 pub use pool::{Pool, PoolError};
 pub use read::{
-    QueryError, MAX_QUERIES_PER_GROUP, MAX_RESULT_BYTES, MAX_ROWS_PER_GROUP, MAX_WINDOW_ROWS,
-    read_group, read_group_at,
+    read_group, read_group_at, QueryError, MAX_QUERIES_PER_GROUP, MAX_RESULT_BYTES,
+    MAX_ROWS_PER_GROUP, MAX_WINDOW_ROWS,
 };
 pub use registry::{Definitions, ProjectionMeta, Registry, SELF_PARTITION};
 pub use task::{Budget, Task, TaskOutcome};

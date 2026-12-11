@@ -3,15 +3,14 @@
 //! 复用 `synap-ai::SceneQueueWorker` + `LibraryToolHost` + `RigModel`，
 //! 让本地客户端无需通过 HTTP 回环即可直接驱动场景终端的异步 AI 消化与草稿审阅。
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use synap_ai::{
-    AgentEvent, ChatModel, IntentHint, ItemOutcome, LibraryToolHost, QueueItem, QueueStore,
+    AgentEvent, ChatModel, HarnessProfile, IntentHint, LibraryToolHost, QueueItem, QueueStore,
     RigModel, SceneQueueWorker, WorkerConfig, WorkerEvent,
 };
 use synap_engine::EngineLibrary;
@@ -19,8 +18,6 @@ use synap_surface::{DraftCommand, Library};
 use tokio::sync::{mpsc, watch, Notify};
 
 use crate::frb_generated::StreamSink;
-
-const MAX_STEPS_PER_ENTRY: usize = 64;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AiConfigState {
@@ -32,6 +29,8 @@ pub struct AiConfigState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiStepTrace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
     pub kind: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,13 +39,17 @@ pub struct AiStepTrace {
     pub ok: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StoredEntry {
     pub id: String,
     pub scene_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scene_title: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub revisions: Vec<String>,
     pub intent_hint: IntentHint,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -57,42 +60,128 @@ pub struct StoredEntry {
     pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub sources: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<serde_json::Value>,
     pub outputs: Vec<String>,
     pub attempts: u16,
+    #[serde(default)]
     pub steps: Vec<AiStepTrace>,
 }
 
 impl StoredEntry {
+    fn set_profile(&mut self, profile: HarnessProfile) {
+        self.profile = Some(format!("{profile:?}").to_lowercase());
+        self.intent_hint = match profile {
+            HarnessProfile::Answer => IntentHint::Answer,
+            HarnessProfile::Create => IntentHint::Create,
+            HarnessProfile::Migrate => IntentHint::Migrate,
+            HarnessProfile::Ingest => IntentHint::Ingest,
+        };
+    }
+
     fn to_queue_item(&self, recent_items: Vec<String>) -> QueueItem {
         QueueItem {
             id: self.id.clone(),
             scene_id: self.scene_id.clone(),
             scene_title: self.scene_title.clone(),
-            text: self.text.clone(),
-            intent_hint: self.intent_hint,
+            text: std::iter::once(self.text.clone())
+                .chain(self.revisions.iter().map(|r| format!("[用户补充修正] {r}")))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            intent_hint: match (self.intent_hint, self.profile.as_deref()) {
+                // Early snapshots kept the resolved mode only in profile.
+                (IntentHint::Auto, Some("answer")) => IntentHint::Answer,
+                (IntentHint::Auto, Some("ingest")) => IntentHint::Ingest,
+                (IntentHint::Auto, Some("create")) => IntentHint::Create,
+                (IntentHint::Auto, Some("migrate")) => IntentHint::Migrate,
+                (hint, _) => hint,
+            },
             active_draft: self.draft_id.clone(),
             recent_items,
             attempts: self.attempts,
         }
     }
 
-    fn push_step(&mut self, step: AiStepTrace) {
-        if self.steps.len() >= MAX_STEPS_PER_ENTRY {
-            self.steps.remove(0);
-        }
-        self.steps.push(step);
+    fn push_step(
+        &mut self,
+        kind: &str,
+        title: impl Into<String>,
+        detail: Option<String>,
+        ok: Option<bool>,
+    ) {
+        let at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|time| u64::try_from(time.as_millis()).ok());
+        self.steps.push(AiStepTrace {
+            at_ms,
+            kind: kind.into(),
+            title: title.into(),
+            detail,
+            ok,
+        });
     }
 }
 
-#[derive(Default)]
 pub struct BridgeQueueStore {
+    library: Arc<EngineLibrary>,
     entries: Mutex<Vec<StoredEntry>>,
     watchers: Mutex<HashMap<u64, StreamSink<String>>>,
 }
 
 impl BridgeQueueStore {
-    pub fn new() -> Self {
-        Self::default()
+    fn open(library: Arc<EngineLibrary>) -> Result<Self, String> {
+        let rows = library
+            .rows("synap.terminal/entries", None, i64::MAX as usize)
+            .map_err(|e| e.message)?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let id = row["id"]["$ref"].as_str().ok_or("missing entry id")?;
+            let mut entry: StoredEntry =
+                match serde_json::from_str(row["snapshot"].as_str().unwrap_or("")) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        let original = library.get_entity(id).map_err(|e| e.message)?;
+                        let fields = &original["fields"];
+                        StoredEntry {
+                            text: fields["body"].as_str().unwrap_or("").into(),
+                            scene_id: fields["scene"].as_str().unwrap_or("").into(),
+                            status: "failed".into(),
+                            error: Some(format!("队列状态无法读取，原文已保留：{error}")),
+                            ..Default::default()
+                        }
+                    }
+                };
+            entry.id = id.to_owned();
+            if entry.status == "processing" {
+                entry.status = "failed".into();
+                entry.error = Some("上次整理被中断，请先核对已有记录".into());
+            }
+            entries.push(entry);
+        }
+        Ok(Self {
+            library,
+            entries: Mutex::new(entries),
+            watchers: Mutex::default(),
+        })
+    }
+
+    fn save(&self, entry: &StoredEntry) -> Result<(), String> {
+        let mut stored = serde_json::to_value(entry).map_err(|e| e.to_string())?;
+        stored
+            .as_object_mut()
+            .expect("entry object")
+            .remove("steps");
+        self.library
+            .call_entity(
+                &entry.id,
+                "synap.terminal/Entry@2",
+                "save",
+                json!({"snapshot": stored.to_string(), "status":entry.status}),
+            )
+            .map_err(|e| e.message)
     }
 
     pub fn snapshot_json(&self, config: &AiConfigState) -> String {
@@ -111,15 +200,18 @@ impl BridgeQueueStore {
     }
 
     pub fn notify_all(&self, config: &AiConfigState) {
-        let payload = self.snapshot_json(config);
         let mut guard = self.watchers.lock().expect("ai watchers lock");
+        if guard.is_empty() {
+            return;
+        }
+        let payload = self.snapshot_json(config);
         guard.retain(|_, sink| sink.add(payload.clone()).is_ok());
     }
 
     pub fn add_watcher(&self, id: u64, sink: StreamSink<String>, config: &AiConfigState) {
-        let payload = self.snapshot_json(config);
-        if sink.add(payload).is_ok() {
-            self.watchers.lock().expect("ai watchers lock").insert(id, sink);
+        let mut watchers = self.watchers.lock().expect("ai watchers lock");
+        if sink.add(self.snapshot_json(config)).is_ok() {
+            watchers.insert(id, sink);
         }
     }
 
@@ -129,155 +221,155 @@ impl BridgeQueueStore {
 
     pub fn enqueue(
         &self,
-        id: String,
         scene_id: String,
         scene_title: Option<String>,
         text: String,
         intent_hint: IntentHint,
+        parent_id: Option<String>,
         config: &AiConfigState,
-    ) -> StoredEntry {
-        let entry = StoredEntry {
-            id,
+    ) -> Result<StoredEntry, String> {
+        let mut entry = StoredEntry {
+            id: String::new(),
+            parent_id,
             scene_id,
             scene_title,
             text,
+            revisions: Vec::new(),
             intent_hint,
             status: "pending".to_owned(),
             profile: None,
             draft_id: None,
             summary: None,
             error: None,
+            sources: Default::default(),
+            changes: None,
             outputs: Vec::new(),
             attempts: 0,
             steps: Vec::new(),
         };
         {
             let mut guard = self.entries.lock().expect("ai entries lock");
+            entry.id = self
+                .library
+                .create_entity(
+                    "synap.terminal/entry@2",
+                    json!({"snapshot": serde_json::to_string(&entry).map_err(|e| e.to_string())?, "body":entry.text, "scene":entry.scene_id}),
+                )
+                .map_err(|e| e.message)?;
             guard.push(entry.clone());
         }
         self.notify_all(config);
-        entry
+        Ok(entry)
     }
 
     pub fn apply_worker_event(&self, event: WorkerEvent, config: &AiConfigState) {
         {
             let mut guard = self.entries.lock().expect("ai entries lock");
+            let id = match &event {
+                WorkerEvent::Routing { item_id }
+                | WorkerEvent::Started { item_id, .. }
+                | WorkerEvent::Agent { item_id, .. }
+                | WorkerEvent::Finished { item_id, .. } => item_id,
+            };
+            let Some(e) = guard.iter_mut().find(|e| e.id == *id) else {
+                return;
+            };
             match event {
-                WorkerEvent::Started {
-                    item_id, profile, ..
-                } => {
-                    if let Some(e) = guard.iter_mut().find(|e| e.id == item_id) {
-                        e.status = "processing".to_owned();
-                        e.profile = Some(format!("{profile:?}").to_lowercase());
-                        e.error = None;
-                        e.push_step(AiStepTrace {
-                            kind: "start".to_owned(),
-                            title: format!("已认领（{} 模式）", e.profile.as_deref().unwrap_or("ingest")),
-                            detail: None,
-                            ok: Some(true),
-                        });
-                    }
+                WorkerEvent::Routing { .. } => {
+                    e.push_step("routing", "正在判断输入意图", None, None)
                 }
-                WorkerEvent::Agent { item_id, event, .. } => {
-                    if let Some(e) = guard.iter_mut().find(|e| e.id == item_id) {
-                        match event {
-                            AgentEvent::Turn { turn } => e.push_step(AiStepTrace {
-                                kind: "turn".to_owned(),
-                                title: format!("第 {turn} 轮思考"),
-                                detail: None,
-                                ok: None,
-                            }),
-                            AgentEvent::ToolCall {
-                                name, arguments, ..
-                            } => e.push_step(AiStepTrace {
-                                kind: "tool_call".to_owned(),
-                                title: format!("调用工具 {name}"),
-                                detail: Some(clip_str(&arguments.to_string(), 140)),
-                                ok: None,
-                            }),
-                            AgentEvent::ToolResult {
-                                name, ok, output, ..
-                            } => e.push_step(AiStepTrace {
-                                kind: "tool_result".to_owned(),
-                                title: format!("工具 {name} {}", if ok { "成功" } else { "失败" }),
-                                detail: Some(clip_str(&output, 140)),
-                                ok: Some(ok),
-                            }),
-                            AgentEvent::Text { text } => {
-                                let clean = text.trim();
-                                if !clean.is_empty() {
-                                    e.push_step(AiStepTrace {
-                                        kind: "text".to_owned(),
-                                        title: "模型回复".to_owned(),
-                                        detail: Some(clip_str(clean, 160)),
-                                        ok: Some(true),
-                                    });
-                                }
-                            }
-                            AgentEvent::Done {
-                                turns,
-                                tool_calls,
-                                ..
-                            } => e.push_step(AiStepTrace {
-                                kind: "done".to_owned(),
-                                title: format!("执行完成（{turns} 轮，{tool_calls} 次工具调用）"),
-                                detail: None,
-                                ok: Some(true),
-                            }),
-                            AgentEvent::Error { message, .. } => e.push_step(AiStepTrace {
-                                kind: "error".to_owned(),
-                                title: "运行出错".to_owned(),
-                                detail: Some(clip_str(&message, 160)),
-                                ok: Some(false),
-                            }),
-                        }
-                    }
+                WorkerEvent::Started { profile, .. } => {
+                    let mode = match profile {
+                        HarnessProfile::Answer => "问答",
+                        HarnessProfile::Ingest => "记入",
+                        HarnessProfile::Create => "创建",
+                        HarnessProfile::Migrate => "迁移",
+                    };
+                    e.push_step("start", format!("开始{mode}"), None, Some(true));
                 }
+                WorkerEvent::Agent { event, .. } => match event {
+                    AgentEvent::Turn { turn } => {
+                        e.push_step("turn", format!("第 {turn} 轮思考"), None, None)
+                    }
+                    AgentEvent::ToolCall {
+                        name, arguments, ..
+                    } => e.push_step(
+                        "tool_call",
+                        format!("调用工具 {name}"),
+                        Some(clip_str(&arguments.to_string(), 140)),
+                        None,
+                    ),
+                    AgentEvent::ToolResult {
+                        name, ok, output, ..
+                    } => e.push_step(
+                        "tool_result",
+                        format!("工具 {name} {}", if ok { "成功" } else { "失败" }),
+                        Some(clip_str(&output, 140)),
+                        Some(ok),
+                    ),
+                    AgentEvent::Text { text } if !text.trim().is_empty() => e.push_step(
+                        "text",
+                        "模型回复",
+                        Some(clip_str(text.trim(), 160)),
+                        Some(true),
+                    ),
+                    AgentEvent::Text { .. } => {}
+                    AgentEvent::Done {
+                        turns, tool_calls, ..
+                    } => e.push_step(
+                        "done",
+                        format!("执行完成（{turns} 轮，{tool_calls} 次工具调用）"),
+                        None,
+                        Some(true),
+                    ),
+                    AgentEvent::Error { message, .. } => e.push_step(
+                        "error",
+                        "运行出错",
+                        Some(clip_str(&message, 160)),
+                        Some(false),
+                    ),
+                },
                 WorkerEvent::Finished {
-                    item_id, outcome, ..
+                    outcome: synap_ai::ItemOutcome::Retrying { reason },
+                    ..
+                } => e.push_step("retry", "等待重试", Some(reason), Some(false)),
+                WorkerEvent::Finished {
+                    outcome: synap_ai::ItemOutcome::Failed { reason },
+                    ..
                 } => {
-                    if let Some(e) = guard.iter_mut().find(|e| e.id == item_id) {
-                        match outcome {
-                            ItemOutcome::Applied { outputs, summary } => {
-                                e.status = "applied".to_owned();
-                                e.outputs = outputs;
-                                e.summary = Some(summary);
-                            }
-                            ItemOutcome::AwaitingReview { draft_id, summary } => {
-                                e.status = "awaiting_review".to_owned();
-                                e.draft_id = Some(draft_id);
-                                e.summary = Some(summary);
-                            }
-                            ItemOutcome::Retrying { reason } => {
-                                e.status = "pending".to_owned();
-                                e.error = Some(reason);
-                            }
-                            ItemOutcome::Failed { reason } => {
-                                e.status = "failed".to_owned();
-                                e.error = Some(reason);
-                            }
-                        }
+                    // A storage error while finalizing may still leave the entry claimed.
+                    if e.status == "processing" {
+                        e.status = "failed".into();
+                        e.error = Some(reason.clone());
                     }
+                    e.push_step("error", "整理失败", Some(reason), Some(false));
                 }
+                WorkerEvent::Finished { .. } => {}
             }
         }
         self.notify_all(config);
     }
 
-    pub fn update_entry<F>(&self, item_id: &str, f: F, config: &AiConfigState) -> Option<StoredEntry>
+    pub fn update_entry<F>(&self, item_id: &str, f: F, config: &AiConfigState) -> Result<(), String>
     where
         F: FnOnce(&mut StoredEntry),
     {
-        let out = {
-            let mut guard = self.entries.lock().expect("ai entries lock");
-            let entry = guard.iter_mut().find(|e| e.id == item_id)?;
-            f(entry);
-            Some(entry.clone())
-        };
-        if out.is_some() {
-            self.notify_all(config);
-        }
-        out
+        self.persist_update(item_id, f)?;
+        self.notify_all(config);
+        Ok(())
+    }
+
+    fn persist_update(&self, id: &str, edit: impl FnOnce(&mut StoredEntry)) -> Result<(), String> {
+        let mut entries = self.entries.lock().expect("ai entries lock");
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or("unknown entry")?;
+        let mut next = entry.clone();
+        edit(&mut next);
+        self.save(&next)?;
+        *entry = next;
+        Ok(())
     }
 
     pub fn get_entry(&self, item_id: &str) -> Option<StoredEntry> {
@@ -291,22 +383,36 @@ impl QueueStore for BridgeQueueStore {
     async fn fetch_pending(&self) -> Result<Vec<QueueItem>, String> {
         let guard = self.entries.lock().expect("ai entries lock");
         let mut out = Vec::new();
-        for entry in guard.iter() {
-            if entry.status != "pending" {
+        let mut blocked: HashSet<_> = guard
+            .iter()
+            .filter(|e| e.status == "processing")
+            .map(|e| &e.scene_id)
+            .collect();
+        for (index, entry) in guard.iter().enumerate() {
+            if entry.status != "pending" || !blocked.insert(&entry.scene_id) {
                 continue;
             }
-            let recent: Vec<String> = guard
+            let mut recent: Vec<String> = guard[..index]
                 .iter()
                 .filter(|other| other.scene_id == entry.scene_id && other.id != entry.id)
                 .rev()
                 .take(4)
-                .filter_map(|other| {
-                    other
-                        .summary
-                        .clone()
-                        .or_else(|| Some(clip_str(&other.text, 60)))
-                })
+                .map(|other| clip_str(other.summary.as_deref().unwrap_or(&other.text), 240))
                 .collect();
+            let mut parent = entry.parent_id.as_ref();
+            let mut thread = Vec::new();
+            let mut older = &guard[..index];
+            while let Some(pos) = parent.and_then(|id| older.iter().rposition(|e| &e.id == id)) {
+                let previous = &older[pos];
+                older = &older[..pos];
+                thread.push(format!(
+                    "Question: {}\nAnswer: {}",
+                    previous.text,
+                    previous.summary.as_deref().unwrap_or("")
+                ));
+                parent = previous.parent_id.as_ref();
+            }
+            recent.extend(thread.into_iter().rev());
             out.push(entry.to_queue_item(recent));
         }
         Ok(out)
@@ -320,8 +426,31 @@ impl QueueStore for BridgeQueueStore {
         if entry.status != "pending" {
             return Ok(false);
         }
-        entry.status = "processing".to_owned();
+        let mut claimed = entry.clone();
+        claimed.status = "processing".into();
+        self.save(&claimed)?;
+        *entry = claimed;
         Ok(true)
+    }
+
+    async fn routed(&self, id: &str, profile: HarnessProfile) -> Result<(), String> {
+        self.persist_update(id, |entry| {
+            entry.set_profile(profile);
+            entry.error = None;
+        })
+    }
+
+    async fn mark_answered(
+        &self,
+        id: &str,
+        summary: String,
+        sources: std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.persist_update(id, |entry| {
+            entry.sources = sources;
+            entry.status = "answered".into();
+            entry.summary = Some(summary);
+        })
     }
 
     async fn mark_applied(
@@ -329,14 +458,14 @@ impl QueueStore for BridgeQueueStore {
         item_id: &str,
         outputs: Vec<String>,
         summary: String,
+        changes: Option<serde_json::Value>,
     ) -> Result<(), String> {
-        let mut guard = self.entries.lock().expect("ai entries lock");
-        if let Some(entry) = guard.iter_mut().find(|e| e.id == item_id) {
-            entry.status = "applied".to_owned();
+        self.persist_update(item_id, |entry| {
+            entry.status = "applied".into();
+            entry.changes = changes;
             entry.outputs = outputs;
             entry.summary = Some(summary);
-        }
-        Ok(())
+        })
     }
 
     async fn mark_awaiting_review(
@@ -346,52 +475,44 @@ impl QueueStore for BridgeQueueStore {
         draft_id: String,
         summary: String,
     ) -> Result<(), String> {
-        let mut guard = self.entries.lock().expect("ai entries lock");
-        if let Some(entry) = guard.iter_mut().find(|e| e.id == item_id) {
+        self.persist_update(item_id, |entry| {
             entry.status = "awaiting_review".to_owned();
             entry.draft_id = Some(draft_id);
             entry.summary = Some(summary);
-        }
-        Ok(())
+        })
     }
 
     async fn mark_retry(&self, item_id: &str, reason: String) -> Result<(), String> {
-        let mut guard = self.entries.lock().expect("ai entries lock");
-        if let Some(entry) = guard.iter_mut().find(|e| e.id == item_id) {
+        self.persist_update(item_id, |entry| {
             entry.status = "pending".to_owned();
             entry.attempts = entry.attempts.saturating_add(1);
             entry.error = Some(reason);
-        }
-        Ok(())
+        })
     }
 
     async fn mark_failed(&self, item_id: &str, reason: String) -> Result<(), String> {
-        let mut guard = self.entries.lock().expect("ai entries lock");
-        if let Some(entry) = guard.iter_mut().find(|e| e.id == item_id) {
+        self.persist_update(item_id, |entry| {
             entry.status = "failed".to_owned();
             entry.error = Some(reason);
-        }
-        Ok(())
+        })
     }
 }
 
 pub struct AiRuntime {
     pub config: Mutex<AiConfigState>,
     pub store: Arc<BridgeQueueStore>,
-    next_id: AtomicU64,
     shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
     wakeup: Mutex<Option<Arc<Notify>>>,
 }
 
 impl AiRuntime {
-    pub fn new() -> Self {
-        Self {
+    pub fn open(library: Arc<EngineLibrary>) -> Result<Self, String> {
+        Ok(Self {
             config: Mutex::new(AiConfigState::default()),
-            store: Arc::new(BridgeQueueStore::new()),
-            next_id: AtomicU64::new(1),
+            store: Arc::new(BridgeQueueStore::open(library)?),
             shutdown_tx: Mutex::new(None),
             wakeup: Mutex::new(None),
-        }
+        })
     }
 
     pub fn stop_worker(&self) {
@@ -428,7 +549,19 @@ impl AiRuntime {
             },
             cfg.model.trim(),
         ));
-        let host = Arc::new(LibraryToolHost::new(lib).with_server_name(server_name));
+        self.start_worker(
+            rt,
+            model,
+            Arc::new(LibraryToolHost::new(lib).with_server_name(server_name)),
+        );
+    }
+
+    fn start_worker(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Runtime,
+        model: Arc<dyn ChatModel>,
+        host: Arc<LibraryToolHost>,
+    ) {
         let (tx, mut rx) = mpsc::channel::<WorkerEvent>(128);
         let worker = SceneQueueWorker::new(
             model,
@@ -462,16 +595,15 @@ impl AiRuntime {
         scene_title: Option<String>,
         text: String,
         intent_hint: IntentHint,
-    ) -> StoredEntry {
-        let id = format!("ai_q_{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+    ) -> Result<StoredEntry, String> {
         let cfg = self.config.lock().expect("ai config lock").clone();
         let entry = self
             .store
-            .enqueue(id, scene_id, scene_title, text, intent_hint, &cfg);
+            .enqueue(scene_id, scene_title, text, intent_hint, None, &cfg)?;
         if let Some(notify) = self.wakeup.lock().expect("wakeup lock").as_ref() {
             notify.notify_one();
         }
-        entry
+        Ok(entry)
     }
 
     pub fn draft_action(
@@ -486,51 +618,111 @@ impl AiRuntime {
             return Err(format!("unknown queue item `{item_id}`"));
         };
 
+        if matches!(action, "revise" | "apply" | "preview") && entry.status != "awaiting_review" {
+            return Err("这份草稿当前无法审阅".into());
+        }
         match action {
+            "retry" if entry.status == "failed" => {
+                self.store.update_entry(
+                    item_id,
+                    |e| {
+                        e.status = "pending".into();
+                        e.error = None;
+                        e.attempts = 0;
+                    },
+                    &cfg,
+                )?;
+                if let Some(wakeup) = self.wakeup.lock().expect("wakeup").as_ref() {
+                    wakeup.notify_one();
+                }
+                Ok(json!({"ok":true}).to_string())
+            }
+            "follow_up" => {
+                let text = follow_up
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("empty question")?;
+                let child = self.store.enqueue(
+                    entry.scene_id,
+                    entry.scene_title,
+                    text,
+                    IntentHint::Answer,
+                    Some(entry.id),
+                    &cfg,
+                )?;
+                if let Some(wakeup) = self.wakeup.lock().expect("wakeup").as_ref() {
+                    wakeup.notify_one();
+                }
+                serde_json::to_string(&child).map_err(|e| e.to_string())
+            }
+            "preview" => {
+                let draft_id = entry.draft_id.ok_or("missing draft")?;
+                library
+                    .draft(DraftCommand::Changeset {
+                        id: draft_id,
+                        limit: 12,
+                    })
+                    .map(|v| v.to_string())
+                    .map_err(|e| e.message)
+            }
             "apply" => {
                 let draft_id = entry
                     .draft_id
                     .clone()
                     .ok_or_else(|| "entry has no draft_id".to_owned())?;
+                let changes = library
+                    .draft(DraftCommand::Changeset {
+                        id: draft_id.clone(),
+                        limit: 12,
+                    })
+                    .map_err(|e| e.message)?;
                 let out = library
                     .draft(DraftCommand::Apply {
                         id: draft_id,
                         rebase: true,
                     })
                     .map_err(|e| e.message)?;
+                if out["applied"] != true {
+                    return Err(format!("主库已有改动，请重新查看草稿：{}", out["warning"]));
+                }
                 self.store.update_entry(
                     item_id,
                     |e| {
                         e.status = "applied".to_owned();
-                        e.summary = Some("草稿已应用到主库".to_owned());
-                        e.push_step(AiStepTrace {
-                            kind: "done".to_owned(),
-                            title: "人工确认并应用草稿".to_owned(),
-                            detail: None,
-                            ok: Some(true),
-                        });
+                        if let Some(sample) = changes
+                            .pointer("/entities/sample")
+                            .and_then(|v| v.as_array())
+                        {
+                            e.outputs = sample
+                                .iter()
+                                .filter(|s| !s["after"].is_null())
+                                .filter_map(|s| s["id"].as_str().map(str::to_owned))
+                                .collect();
+                        }
+                        e.changes = Some(changes);
+                        e.push_step("done", "人工确认并应用草稿", None, Some(true));
                     },
                     &cfg,
-                );
+                )?;
                 Ok(out.to_string())
             }
             "discard" => {
-                if let Some(draft_id) = entry.draft_id.clone() {
-                    let _ = library.draft(DraftCommand::Discard { id: draft_id });
+                if let Some(draft_id) = entry
+                    .draft_id
+                    .clone()
+                    .filter(|_| entry.status == "awaiting_review")
+                {
+                    library
+                        .draft(DraftCommand::Discard { id: draft_id })
+                        .map_err(|e| e.message)?;
                 }
                 self.store.update_entry(
                     item_id,
                     |e| {
                         e.status = "dismissed".to_owned();
-                        e.push_step(AiStepTrace {
-                            kind: "done".to_owned(),
-                            title: "已丢弃草稿".to_owned(),
-                            detail: None,
-                            ok: Some(true),
-                        });
+                        e.push_step("done", "已丢弃草稿", None, Some(true));
                     },
                     &cfg,
-                );
+                )?;
                 Ok(json!({"ok": true}).to_string())
             }
             "revise" => {
@@ -541,18 +733,13 @@ impl AiRuntime {
                 self.store.update_entry(
                     item_id,
                     |e| {
-                        e.text = format!("{}\n\n[用户补充修正] {note}", e.text);
+                        e.revisions.push(note.clone());
                         e.status = "pending".to_owned();
                         e.error = None;
-                        e.push_step(AiStepTrace {
-                            kind: "turn".to_owned(),
-                            title: format!("用户追加修正：{note}"),
-                            detail: None,
-                            ok: None,
-                        });
+                        e.push_step("revision", "已提交修正", Some(note), None);
                     },
                     &cfg,
-                );
+                )?;
                 if let Some(notify) = self.wakeup.lock().expect("wakeup lock").as_ref() {
                     notify.notify_one();
                 }
@@ -572,4 +759,236 @@ fn clip_str(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}…", &s[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use synap_ai::{ModelError, ModelReply, ModelRequest};
+
+    struct QuestionModel;
+
+    struct RecoveringClassifier(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl ChatModel for RecoveringClassifier {
+        async fn complete(&self, request: ModelRequest) -> Result<ModelReply, ModelError> {
+            if request.tools.is_empty() {
+                let Some(synap_ai::ChatMessage::User { content }) = request.messages.last() else {
+                    panic!("missing routing context");
+                };
+                assert!(content.contains("旅行") && content.contains("synap.workspace/note"));
+                if !self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(ModelError::new("classification unavailable"));
+                }
+            } else {
+                assert!(
+                    self.0.load(std::sync::atomic::Ordering::SeqCst),
+                    "ran an agent before routing succeeded"
+                );
+            }
+            QuestionModel.complete(request).await
+        }
+        fn name(&self) -> &str {
+            "recovering-classifier"
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_classification_backs_off_and_manual_retry_routes_again() {
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+        let path =
+            std::env::temp_dir().join(format!("terminal-retry-{}", synap_core::EntityId::new()));
+        let session = synap_engine::open_session(&path, "retry").unwrap();
+        let ai = AiRuntime::open(session.library.clone()).unwrap();
+        let model = Arc::new(RecoveringClassifier(AtomicBool::new(false)));
+        let worker = SceneQueueWorker::new(
+            model.clone(),
+            Arc::new(LibraryToolHost::new(session.library.clone())),
+            ai.store.clone(),
+            WorkerConfig {
+                max_attempts: 2,
+                base_backoff: Duration::from_millis(100),
+                ..Default::default()
+            },
+        );
+        let id = ai
+            .enqueue(
+                "travel".into(),
+                Some("旅行".into()),
+                "花了多少钱？".into(),
+                IntentHint::Auto,
+            )
+            .unwrap()
+            .id;
+        assert_eq!(worker.tick().await.unwrap(), 1);
+        let pending = ai.store.get_entry(&id).unwrap();
+        assert_eq!(
+            (pending.status.as_str(), pending.attempts, pending.profile),
+            ("pending", 1, None)
+        );
+        assert_eq!(pending.intent_hint, IntentHint::Auto);
+        assert_eq!(worker.tick().await.unwrap(), 0);
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        assert_eq!(worker.tick().await.unwrap(), 1);
+        let failed = ai.store.get_entry(&id).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.error.unwrap().contains("classification unavailable"));
+        assert!(failed.profile.is_none() && failed.outputs.is_empty());
+        ai.draft_action(&session.library, &id, "retry", None)
+            .unwrap();
+        model.0.store(true, Ordering::SeqCst);
+        assert_eq!(worker.tick().await.unwrap(), 1);
+        let answered = ai.store.get_entry(&id).unwrap();
+        assert_eq!(answered.profile.as_deref(), Some("answer"));
+        assert_eq!(answered.status, "answered");
+        assert!(answered.error.is_none() && answered.outputs.is_empty());
+        session.library.close();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[async_trait]
+    impl ChatModel for QuestionModel {
+        async fn complete(&self, request: ModelRequest) -> Result<ModelReply, ModelError> {
+            let text = if request.tools.is_empty() {
+                "answer"
+            } else {
+                assert!(request.tools.iter().all(|t| matches!(
+                    t.name.as_str(),
+                    "describe" | "search" | "query" | "get" | "status"
+                )));
+                "共 35 元。"
+            };
+            Ok(ModelReply {
+                text: Some(text.into()),
+                ..Default::default()
+            })
+        }
+        fn name(&self) -> &str {
+            "terminal-test"
+        }
+    }
+
+    #[test]
+    fn legacy_queue_accepts_new_inputs_and_resumes_saved_entries() {
+        const LEGACY: &str = r#"
+plugin "synap.terminal" { api = 1 }
+schema "synap.terminal/entry" {
+  fields = { snapshot = "text" }, args = { snapshot = "text" },
+  construct = function(a) return { snapshot = a.snapshot } end,
+}
+trait "synap.terminal/Entry@1" {
+  read = { snapshot = "text" }, write = { save = { args = { snapshot = "text" } } },
+}
+impl "synap.terminal/Entry@1" {
+  schema = "synap.terminal/entry@1",
+  extract = function(r) return { snapshot = r.snapshot } end,
+  save = function(r,a) r.snapshot = a.snapshot return r end,
+}
+projection "synap.terminal/entries" {
+  from = "synap.terminal/Entry@1",
+  map = function(t) return { t.id }, { id = t.id, snapshot = t.Entry.snapshot } end,
+  index = true,
+}"#;
+        let path =
+            std::env::temp_dir().join(format!("legacy-terminal-{}", synap_core::EntityId::new()));
+        let volume = synap_engine::vault::open_or_create(&path, "legacy")
+            .unwrap()
+            .into_volume();
+        let mut old = synap_runtime::Engine::open(volume, &[LEGACY.as_bytes()], 0).unwrap();
+        let previous = StoredEntry {
+            scene_id: "travel".into(),
+            text: "旧记录".into(),
+            status: "pending".into(),
+            ..Default::default()
+        };
+        let args = synap_runtime::from_json(
+            &json!({"snapshot": serde_json::to_string(&previous).unwrap()}),
+        )
+        .unwrap();
+        let id = old
+            .create(
+                &synap_runtime::VersionedName::parse("synap.terminal/entry@1").unwrap(),
+                &args,
+            )
+            .unwrap()
+            .to_string();
+        drop(old);
+        let session = synap_engine::open_session(&path, "legacy").unwrap();
+        let ai = AiRuntime::open(session.library.clone()).unwrap();
+        let fresh = ai
+            .enqueue("travel".into(), None, "你好".into(), IntentHint::Auto)
+            .unwrap();
+        let restored = ai.store.get_entry(&id).unwrap();
+        assert_eq!(restored.text, "旧记录");
+        ai.store.save(&restored).unwrap();
+        ai.store.save(&fresh).unwrap();
+        assert_eq!(
+            BridgeQueueStore::open(session.library.clone())
+                .unwrap()
+                .get_entry(&fresh.id)
+                .unwrap()
+                .text,
+            "你好"
+        );
+        session.library.close();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn persisted_inputs_route_to_readonly_answers_and_threaded_followups() {
+        let path =
+            std::env::temp_dir().join(format!("terminal-dialog-{}", synap_core::EntityId::new()));
+        let session = synap_engine::open_session(&path, "terminal").unwrap();
+        let ai = Arc::new(AiRuntime::open(session.library.clone()).unwrap());
+        let first = ai
+            .enqueue("travel".into(), None, "多少钱？".into(), IntentHint::Auto)
+            .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        ai.start_worker(
+            &rt,
+            Arc::new(QuestionModel),
+            Arc::new(LibraryToolHost::new(session.library.clone())),
+        );
+        let wait_for_answer = |id: &str| {
+            rt.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        let entry = ai.store.get_entry(id).unwrap();
+                        if entry.status == "answered" {
+                            break;
+                        }
+                        assert_ne!(entry.status, "failed", "{:?}", entry.error);
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            })
+        };
+        wait_for_answer(&first.id);
+        let child: StoredEntry = serde_json::from_str(
+            &ai.draft_action(
+                &session.library,
+                &first.id,
+                "follow_up",
+                Some("昨天呢？".into()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        wait_for_answer(&child.id);
+        ai.stop_worker();
+        drop(rt);
+        let restored = BridgeQueueStore::open(session.library.clone()).unwrap();
+        let entry = restored.get_entry(&child.id).unwrap();
+        assert_eq!(entry.parent_id.as_deref(), Some(first.id.as_str()));
+        assert_eq!(entry.summary.as_deref(), Some("共 35 元。"));
+        assert_eq!(entry.status, "answered");
+        session.library.close();
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

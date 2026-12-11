@@ -16,21 +16,60 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use synap_tools::ToolHost;
-use tokio::sync::{mpsc, watch, Notify, Semaphore};
+use tokio::sync::{mpsc, watch, Notify};
+use tokio::task::JoinSet;
 
 use crate::agent::{Agent, AgentConfig, AgentEvent};
 use crate::error::AiError;
 use crate::harness::{summarize_describe, HarnessProfile, SceneContext};
-use crate::model::ChatModel;
+use crate::model::{ChatMessage, ChatModel, ModelRequest};
 use crate::policy::PolicyToolHost;
+
+/// Classify free text without tools or any access to the vault.
+pub async fn classify_input(
+    model: &dyn ChatModel,
+    text: &str,
+    timeout: Duration,
+) -> Result<HarnessProfile, AiError> {
+    let request = ModelRequest {
+        messages: vec![
+            ChatMessage::system("Classify the latest input using its scene, recent items and available schemas. Return exactly one word: answer (questions, greetings or conversation), create (build a reusable tool, or track structured data that needs a new schema), migrate (bulk changes or schema migration), ingest (capture or correct a record using an existing schema)."),
+            ChatMessage::user(text),
+        ],
+        tools: vec![],
+        temperature: None,
+    };
+    let routed = tokio::time::timeout(timeout, model.complete(request)).await;
+    let reply = routed
+        .map_err(|_| AiError::Model("classification timed out".into()))?
+        .map_err(|e| AiError::Model(e.to_string()))?;
+    match reply
+        .text
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "answer" => Ok(HarnessProfile::Answer),
+        "create" => Ok(HarnessProfile::Create),
+        "migrate" => Ok(HarnessProfile::Migrate),
+        "ingest" => Ok(HarnessProfile::Ingest),
+        _ => Err(AiError::Model(
+            "classification returned an unknown intent".into(),
+        )),
+    }
+}
 
 /// Optional routing hint attached to a queued terminal entry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntentHint {
-    /// Let the worker default to [`HarnessProfile::Ingest`].
+    /// Route with scene context after claiming the entry.
     #[default]
     Auto,
+    /// An explicit follow-up question.
+    Answer,
     /// Explicitly run in [`HarnessProfile::Ingest`] mode.
     Ingest,
     /// Explicitly run in [`HarnessProfile::Create`] mode.
@@ -42,11 +81,13 @@ pub enum IntentHint {
 impl IntentHint {
     /// Map the hint to a concrete [`HarnessProfile`].
     #[must_use]
-    pub fn profile(self) -> HarnessProfile {
+    pub fn profile(self) -> Option<HarnessProfile> {
         match self {
-            Self::Auto | Self::Ingest => HarnessProfile::Ingest,
-            Self::Create => HarnessProfile::Create,
-            Self::Migrate => HarnessProfile::Migrate,
+            Self::Auto => None,
+            Self::Answer => Some(HarnessProfile::Answer),
+            Self::Ingest => Some(HarnessProfile::Ingest),
+            Self::Create => Some(HarnessProfile::Create),
+            Self::Migrate => Some(HarnessProfile::Migrate),
         }
     }
 }
@@ -82,6 +123,8 @@ pub enum ItemOutcome {
         /// Short summary from the assistant.
         summary: String,
     },
+    /// A read-only or explanatory response.
+    Answered { summary: String },
     /// A draft is staged and awaiting human review.
     AwaitingReview {
         /// Local draft id ready for preview.
@@ -104,6 +147,8 @@ pub enum ItemOutcome {
 /// Lifecycle notification emitted by [`SceneQueueWorker`] for UI / logging.
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
+    /// The claimed auto input is awaiting classification.
+    Routing { item_id: String },
     /// Worker claimed `item_id` in `scene_id` and started processing.
     Started {
         /// Queue item id.
@@ -146,12 +191,26 @@ pub trait QueueStore: Send + Sync {
     /// worker already claimed or dismissed it.
     async fn claim(&self, item_id: &str, worker_id: &str) -> Result<bool, String>;
 
+    /// Record routing before model or tool execution.
+    async fn routed(&self, _item_id: &str, _profile: HarnessProfile) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Complete an input that produced a reply without applying changes.
+    async fn mark_answered(
+        &self,
+        item_id: &str,
+        summary: String,
+        sources: BTreeMap<String, String>,
+    ) -> Result<(), String>;
+
     /// Mark `item_id` as applied to `main` with its resulting entity refs.
     async fn mark_applied(
         &self,
         item_id: &str,
         outputs: Vec<String>,
         summary: String,
+        changes: Option<serde_json::Value>,
     ) -> Result<(), String>;
 
     /// Mark `item_id` as waiting for user review on local `draft_id`.
@@ -263,95 +322,83 @@ impl SceneQueueWorker {
     ///
     /// Returns an error if [`QueueStore::fetch_pending`] fails.
     pub async fn tick(&self) -> Result<usize, String> {
-        let pending = self.store.fetch_pending().await?;
-        if pending.is_empty() {
-            return Ok(0);
-        }
-
-        // Pick the head pending item per distinct scene that is neither
-        // in-flight nor currently backed off.
-        let now = Instant::now();
-        let mut selected = Vec::new();
-        let mut seen_scenes = HashSet::new();
-        {
-            let in_flight = self
-                .in_flight_scenes
-                .lock()
-                .expect("in_flight lock poisoned");
-            let backoff = self.backoff_until.lock().expect("backoff lock poisoned");
-            for item in pending {
-                if !seen_scenes.insert(item.scene_id.clone()) {
-                    continue;
-                }
-                if in_flight.contains(&item.scene_id) {
-                    continue;
-                }
-                if backoff.get(&item.id).is_some_and(|until| *until > now) {
-                    continue;
-                }
-                selected.push(item);
+        let mut jobs = JoinSet::new();
+        let mut processed = 0;
+        for item in self.pending_heads().await? {
+            if jobs.len() == self.config.max_concurrent_scenes.max(1) {
+                processed += usize::from(matches!(jobs.join_next().await, Some(Ok(true))));
             }
+            self.spawn(&mut jobs, item);
         }
-
-        if selected.is_empty() {
-            return Ok(0);
-        }
-
-        let semaphore = Arc::new(Semaphore::new(self.config.max_concurrent_scenes.max(1)));
-        let mut handles = Vec::with_capacity(selected.len());
-        for item in selected {
-            let permit = semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("worker semaphore closed unexpectedly");
-            {
-                self.in_flight_scenes
-                    .lock()
-                    .expect("in_flight lock poisoned")
-                    .insert(item.scene_id.clone());
-            }
-            let ctx = JobContext {
-                model: Arc::clone(&self.model),
-                host: Arc::clone(&self.host),
-                store: Arc::clone(&self.store),
-                config: self.config.clone(),
-                in_flight_scenes: Arc::clone(&self.in_flight_scenes),
-                backoff_until: Arc::clone(&self.backoff_until),
-                events: self.events.clone(),
-            };
-            handles.push(tokio::spawn(async move {
-                let _permit = permit;
-                ctx.process_item(item).await
-            }));
-        }
-
-        let mut processed = 0usize;
-        for handle in handles {
-            if matches!(handle.await, Ok(true)) {
-                processed += 1;
-            }
+        while let Some(result) = jobs.join_next().await {
+            processed += usize::from(matches!(result, Ok(true)));
         }
         Ok(processed)
     }
 
-    /// Continuously drain pending items until `shutdown` flips to `true`.
+    async fn pending_heads(&self) -> Result<Vec<QueueItem>, String> {
+        let pending = self.store.fetch_pending().await?;
+        let in_flight = self
+            .in_flight_scenes
+            .lock()
+            .expect("in_flight lock poisoned");
+        let backoff = self.backoff_until.lock().expect("backoff lock poisoned");
+        let now = Instant::now();
+        let mut seen = HashSet::new();
+        Ok(pending
+            .into_iter()
+            .filter(|item| {
+                seen.insert(item.scene_id.clone())
+                    && !in_flight.contains(&item.scene_id)
+                    && !backoff.get(&item.id).is_some_and(|until| *until > now)
+            })
+            .collect())
+    }
+
+    fn spawn(&self, jobs: &mut JoinSet<bool>, item: QueueItem) {
+        if !self
+            .in_flight_scenes
+            .lock()
+            .expect("in_flight lock poisoned")
+            .insert(item.scene_id.clone())
+        {
+            return;
+        }
+        let ctx = JobContext {
+            model: Arc::clone(&self.model),
+            host: Arc::clone(&self.host),
+            store: Arc::clone(&self.store),
+            config: self.config.clone(),
+            in_flight_scenes: Arc::clone(&self.in_flight_scenes),
+            backoff_until: Arc::clone(&self.backoff_until),
+            events: self.events.clone(),
+        };
+        jobs.spawn(ctx.process_item(item));
+    }
+
+    /// Refill free scene slots on enqueue or completion, including while another
+    /// scene is waiting for its model. Finish already claimed work on shutdown.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
-        loop {
-            if *shutdown.borrow() {
-                return;
-            }
-            let _ = self.tick().await;
-            tokio::select! {
-                _ = self.wakeup.notified() => {}
-                _ = tokio::time::sleep(self.config.poll_interval) => {}
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        return;
+        let limit = self.config.max_concurrent_scenes.max(1);
+        let mut jobs = JoinSet::new();
+        while !*shutdown.borrow() {
+            if jobs.len() < limit {
+                if let Ok(pending) = self.pending_heads().await {
+                    for item in pending.into_iter().take(limit - jobs.len()) {
+                        self.spawn(&mut jobs, item);
                     }
                 }
             }
+            tokio::select! {
+                _ = jobs.join_next(), if !jobs.is_empty() => {}
+                _ = self.wakeup.notified() => {}
+                _ = tokio::time::sleep(self.config.poll_interval) => {}
+                changed = shutdown.changed() => {
+                    if changed.is_err() { break; }
+                }
+            }
         }
+        while jobs.join_next().await.is_some() {}
     }
 }
 
@@ -385,7 +432,68 @@ impl JobContext {
             return false;
         }
 
-        let profile = item.intent_hint.profile();
+        let hint = item.intent_hint.profile();
+        if hint.is_none() {
+            self.emit(WorkerEvent::Routing {
+                item_id: item.id.clone(),
+            })
+            .await;
+        }
+        let catalog = if hint.is_none() || hint == Some(HarnessProfile::Ingest) {
+            self.host
+                .describe_in(item.active_draft.as_deref())
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let profile = if let Some(profile) = hint {
+            profile
+        } else {
+            let schemas: Vec<_> = catalog
+                .as_ref()
+                .and_then(|c| c["schemas"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s["id"].as_str())
+                .collect();
+            let context = serde_json::json!({
+                "scene_id": item.scene_id,
+                "scene_title": item.scene_title,
+                "recent_items": item.recent_items,
+                "available_schemas": schemas,
+                "input": item.text,
+            });
+            match classify_input(
+                self.model.as_ref(),
+                &context.to_string(),
+                self.config.agent_config.model_timeout,
+            )
+            .await
+            {
+                Ok(profile) => profile,
+                Err(error) => {
+                    let outcome = self.handle_error(item, &error).await;
+                    self.emit(WorkerEvent::Finished {
+                        item_id: item.id.clone(),
+                        scene_id: item.scene_id.clone(),
+                        outcome,
+                    })
+                    .await;
+                    return true;
+                }
+            }
+        };
+        if let Err(reason) = self.store.routed(&item.id, profile).await {
+            let outcome = self.handle_error(item, &AiError::Stopped(reason)).await;
+            self.emit(WorkerEvent::Finished {
+                item_id: item.id.clone(),
+                scene_id: item.scene_id.clone(),
+                outcome,
+            })
+            .await;
+            return true;
+        }
         self.emit(WorkerEvent::Started {
             item_id: item.id.clone(),
             scene_id: item.scene_id.clone(),
@@ -394,11 +502,7 @@ impl JobContext {
         .await;
 
         let catalog_summary = if profile == HarnessProfile::Ingest {
-            self.host
-                .describe_in(item.active_draft.as_deref())
-                .await
-                .ok()
-                .map(|val| summarize_describe(&val))
+            catalog.as_ref().map(summarize_describe)
         } else {
             None
         };
@@ -416,8 +520,17 @@ impl JobContext {
         let mut agent_config = self.config.agent_config.clone();
         agent_config.system_prompt =
             profile.system_prompt(&scene_ctx, self.config.extra_instructions.as_deref());
-        let agent = Agent::new(Arc::clone(&self.model), guarded.clone(), agent_config)
-            .with_tools(guarded.tools());
+        let mut tools = guarded.tools();
+        if profile == HarnessProfile::Answer {
+            tools.retain(|tool| {
+                matches!(
+                    tool.name.as_str(),
+                    "describe" | "get" | "search" | "query" | "status"
+                )
+            });
+        }
+        let agent =
+            Agent::new(Arc::clone(&self.model), guarded.clone(), agent_config).with_tools(tools);
 
         let (agent_tx, forwarder) = self.spawn_event_forwarder(&item.id, &item.scene_id);
         let run = agent.run_with_events(item.text.clone(), agent_tx).await;
@@ -427,6 +540,18 @@ impl JobContext {
 
         let obs = guarded.observation();
         let outcome = match run.error {
+            Some(err) if obs.applied || obs.has_writes() || item.active_draft.is_some() => {
+                // The model can disconnect after the tool has already committed.
+                // Preserve that result (or its live draft) before allowing another attempt.
+                let mut observed = obs;
+                observed.held_for_review |= item.active_draft.is_some();
+                let note = if observed.applied {
+                    format!("改动已写入，回复中断：{err}")
+                } else {
+                    format!("草稿已保留，整理中断：{err}")
+                };
+                self.handle_success(item, &note, observed).await
+            }
             Some(err) => self.handle_error(item, &err).await,
             None => self.handle_success(item, &run.outcome.text, obs).await,
         };
@@ -453,10 +578,18 @@ impl JobContext {
         let summary = compact_summary(reply_text, obs.review_reason.as_deref());
 
         if obs.applied {
-            let _ = self
+            if let Err(reason) = self
                 .store
-                .mark_applied(&item.id, obs.created_entities.clone(), summary.clone())
-                .await;
+                .mark_applied(
+                    &item.id,
+                    obs.created_entities.clone(),
+                    summary.clone(),
+                    obs.changes,
+                )
+                .await
+            {
+                return ItemOutcome::Failed { reason };
+            }
             return ItemOutcome::Applied {
                 outputs: obs.created_entities,
                 summary,
@@ -466,7 +599,7 @@ impl JobContext {
         let needs_review = obs.held_for_review || obs.has_writes();
         if needs_review {
             if let Some(draft_id) = obs.draft_id {
-                let _ = self
+                if let Err(reason) = self
                     .store
                     .mark_awaiting_review(
                         &item.id,
@@ -474,19 +607,21 @@ impl JobContext {
                         draft_id.clone(),
                         summary.clone(),
                     )
-                    .await;
+                    .await
+                {
+                    return ItemOutcome::Failed { reason };
+                }
                 return ItemOutcome::AwaitingReview { draft_id, summary };
             }
         }
 
-        // Pure query / no-op reply still finishes cleanly without leaving a dangling queue item.
-        let _ = self
+        match self
             .store
-            .mark_applied(&item.id, Vec::new(), summary.clone())
-            .await;
-        ItemOutcome::Applied {
-            outputs: Vec::new(),
-            summary,
+            .mark_answered(&item.id, summary.clone(), obs.sources)
+            .await
+        {
+            Ok(()) => ItemOutcome::Answered { summary },
+            Err(reason) => ItemOutcome::Failed { reason },
         }
     }
 
@@ -504,14 +639,28 @@ impl JobContext {
                 .lock()
                 .expect("backoff lock poisoned")
                 .insert(item.id.clone(), Instant::now() + delay);
-            let _ = self.store.mark_retry(&item.id, reason.clone()).await;
-            return ItemOutcome::Retrying { reason };
+            match self.store.mark_retry(&item.id, reason.clone()).await {
+                Ok(()) => return ItemOutcome::Retrying { reason },
+                Err(error) => {
+                    self.backoff_until
+                        .lock()
+                        .expect("backoff lock poisoned")
+                        .remove(&item.id);
+                    return ItemOutcome::Failed {
+                        reason: format!("{reason} (saving retry: {error})"),
+                    };
+                }
+            }
         }
         self.backoff_until
             .lock()
             .expect("backoff lock poisoned")
             .remove(&item.id);
-        let _ = self.store.mark_failed(&item.id, reason.clone()).await;
+        if let Err(error) = self.store.mark_failed(&item.id, reason.clone()).await {
+            return ItemOutcome::Failed {
+                reason: format!("{reason} (saving failure: {error})"),
+            };
+        }
         ItemOutcome::Failed { reason }
     }
 
@@ -604,11 +753,21 @@ mod tests {
             Ok(true)
         }
 
+        async fn mark_answered(
+            &self,
+            id: &str,
+            summary: String,
+            _sources: BTreeMap<String, String>,
+        ) -> Result<(), String> {
+            self.mark_applied(id, Vec::new(), summary, None).await
+        }
+
         async fn mark_applied(
             &self,
             item_id: &str,
             outputs: Vec<String>,
             summary: String,
+            _changes: Option<serde_json::Value>,
         ) -> Result<(), String> {
             self.items
                 .lock()
@@ -878,6 +1037,10 @@ mod tests {
     async fn create_mode_stages_draft_for_human_review() {
         let model = Arc::new(ScriptedModel::new(vec![
             Ok(ModelReply {
+                text: Some("create".into()),
+                ..Default::default()
+            }),
+            Ok(ModelReply {
                 text: None,
                 tool_calls: vec![
                     ModelToolCall {
@@ -909,8 +1072,8 @@ mod tests {
         let store = Arc::new(MemoryQueueStore::with_items(vec![item(
             "q2",
             "scene-gym",
-            "track bench press",
-            IntentHint::Create,
+            "build a bench press tracker",
+            IntentHint::Auto,
         )]));
 
         let worker = SceneQueueWorker::new(model, host, store.clone(), WorkerConfig::default());
@@ -948,9 +1111,9 @@ mod tests {
             changeset: json!({}),
         });
         let store = Arc::new(MemoryQueueStore::with_items(vec![
-            item("q1", "scene-1", "first in scene-1", IntentHint::Auto),
-            item("q2", "scene-1", "second in scene-1", IntentHint::Auto),
-            item("q3", "scene-2", "first in scene-2", IntentHint::Auto),
+            item("q1", "scene-1", "first in scene-1", IntentHint::Ingest),
+            item("q2", "scene-1", "second in scene-1", IntentHint::Ingest),
+            item("q3", "scene-2", "first in scene-2", IntentHint::Ingest),
         ]));
 
         let worker = SceneQueueWorker::new(
@@ -972,6 +1135,83 @@ mod tests {
         // Pass 2 drains q2.
         assert_eq!(worker.tick().await.expect("pass 2"), 1);
         assert!(store.items.lock().expect("lock poisoned").is_empty());
+    }
+
+    #[tokio::test]
+    async fn new_scene_can_route_while_another_classifier_is_stalled() {
+        #[derive(Default)]
+        struct GatedModel {
+            entered: Notify,
+            release: Notify,
+        }
+
+        #[async_trait]
+        impl ChatModel for GatedModel {
+            async fn complete(&self, request: ModelRequest) -> Result<ModelReply, ModelError> {
+                let reply = if request.tools.is_empty() {
+                    if let Some(ChatMessage::User { content }) = request.messages.last() {
+                        if content.contains("slow scene") {
+                            self.entered.notify_one();
+                            self.release.notified().await;
+                        }
+                    }
+                    "answer"
+                } else {
+                    "answered"
+                };
+                Ok(ModelReply {
+                    text: Some(reply.into()),
+                    ..Default::default()
+                })
+            }
+            fn name(&self) -> &str {
+                "gated"
+            }
+        }
+        let model = Arc::new(GatedModel::default());
+        let store = Arc::new(MemoryQueueStore::with_items(vec![item(
+            "s",
+            "slow scene",
+            "first",
+            IntentHint::Auto,
+        )]));
+        let worker = SceneQueueWorker::new(
+            model.clone(),
+            Arc::new(StubHost {
+                changeset: json!({}),
+            }),
+            store.clone(),
+            WorkerConfig::default(),
+        );
+        let wake = worker.wakeup_handle();
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(async move { worker.run(rx).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            model.entered.notified().await;
+            store
+                .items
+                .lock()
+                .unwrap()
+                .push(item("f", "fast scene", "second", IntentHint::Auto));
+            wake.notify_one();
+            loop {
+                if store
+                    .applied
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(id, _, _)| id == "f")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("new scene waited for the stalled classifier");
+        stop.send(true).unwrap();
+        model.release.notify_one();
+        task.await.unwrap();
     }
 
     #[tokio::test]
