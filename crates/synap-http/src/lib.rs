@@ -200,7 +200,15 @@ view "test.draftui/card@1" {
     }
 
     async fn get(router: Router, path: &str) -> (StatusCode, String) {
-        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        request(router, "GET", path).await
+    }
+
+    async fn request(router: Router, method: &str, path: &str) -> (StatusCode, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
         let resp = router.oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
@@ -295,6 +303,95 @@ view "test.draftui/card@1" {
 
         let (status, _) = get(router, "/v1/views").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "id is required");
+    }
+
+    #[tokio::test]
+    async fn delete_targets_main_or_explicit_draft() {
+        let dir = temp_dir();
+        let session = synap_engine::open_session(&dir, "delete-test").unwrap();
+        let lib = &session.library;
+        lib.plugin(VIEW_PLUGIN, true, None).unwrap();
+        let entity = lib
+            .create_entity("test.coffee/brew@1", serde_json::json!({"ratio": 16.0}))
+            .unwrap();
+        let draft = lib.draft(DraftCommand::Open).unwrap();
+        let router = build_app_router(Arc::new(
+            NodeState::new("test".into(), dir.display().to_string()).with_library(lib.clone()),
+        ));
+        let path = format!("/v1/entities/{entity}");
+        let preview = format!("{path}?draft={}", draft["id"].as_str().unwrap());
+        for (target, expected) in [
+            (format!("{path}?draft="), StatusCode::BAD_REQUEST),
+            (format!("{path}?draft=missing"), StatusCode::NOT_FOUND),
+            (
+                "/v1/entities/01932222-2222-7222-8222-222222222222".into(),
+                StatusCode::NOT_FOUND,
+            ),
+            (preview.clone(), StatusCode::OK),
+            (preview.clone(), StatusCode::CONFLICT),
+        ] {
+            let (status, body) = request(router.clone(), "DELETE", &target).await;
+            assert_eq!(status, expected, "{target}: {body}");
+            if status.is_success() {
+                assert_eq!(
+                    json(&body),
+                    serde_json::json!({"id":entity, "deleted":true})
+                );
+            }
+        }
+        assert_eq!(
+            json(&get(router.clone(), &preview).await.1)["deleted"],
+            true
+        );
+        assert_eq!(json(&get(router.clone(), &path).await.1)["deleted"], false);
+        let (status, body) = request(router.clone(), "DELETE", &path).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json(&body),
+            serde_json::json!({"id":entity, "deleted":true})
+        );
+        assert_eq!(lib.get_entity(&entity).unwrap()["deleted"], true);
+        assert_eq!(
+            request(router, "DELETE", &path).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_apply_keeps_a_concurrently_staged_delete_for_review() {
+        let dir = temp_dir();
+        let session = synap_engine::open_session(&dir, "review-test").unwrap();
+        let lib = &session.library;
+        lib.plugin(VIEW_PLUGIN, true, None).unwrap();
+        let entity = lib
+            .create_entity("test.coffee/brew@1", serde_json::json!({"ratio": 16.0}))
+            .unwrap();
+        let draft = lib.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let reviewed = lib
+            .draft(DraftCommand::Changeset {
+                id: draft.clone(),
+                limit: 1,
+            })
+            .unwrap();
+        lib.delete_in(&entity, Some(&draft)).unwrap();
+        let router = build_app_router(Arc::new(
+            NodeState::new("test".into(), dir.display().to_string()).with_library(lib.clone()),
+        ));
+        let apply = Request::post(format!("/v1/drafts/{draft}/apply"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"expected_root":reviewed["root"]}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            router.oneshot(apply).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(lib.get_entity(&entity).unwrap()["deleted"], false);
+        assert_eq!(lib.get_in(&entity, Some(&draft)).unwrap()["deleted"], true);
     }
 
     #[tokio::test]

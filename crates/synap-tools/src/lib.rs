@@ -47,7 +47,7 @@ pub mod descriptions {
     /// `plugin`.
     pub const PLUGIN: &str = "Check or install one plugin. Without install, check it in a throwaway draft and return the changeset; the draft you name is untouched. With install and a draft id, stage the definitions in that draft only, returning its changeset so you can apply later. With install and no draft, check, install and apply; main is unchanged if anything fails.";
     /// `draft`.
-    pub const DRAFT: &str = "Draft lifecycle. `open` returns an id; `list` lists open ids. `changeset`, `undo`, `apply`, `discard` and `batch` act only on the `id` you name, never on a session current draft. `apply` fast-forwards, or replays when main moved; an `applied: false` warning is not a publish. `batch` writes an ordered `construct`/`call` list atomically as one step, and later steps bind earlier results with `{\"$batch\": name}`.";
+    pub const DRAFT: &str = "Draft lifecycle. `open` returns an id; `list` lists open ids. `changeset`, `undo`, `apply`, `discard` and `batch` act only on the `id` you name, never on a session current draft. `apply` fast-forwards, or replays when main moved; an `applied: false` warning is not a publish. `batch` writes an ordered `construct`/`call`/`delete` list atomically as one step, and a delete op is {\"op\":\"delete\",\"entity\":\"<id>\"}. Later steps bind earlier results with `{\"$batch\": name}`.";
     /// `status`.
     pub const STATUS: &str = "Node status: server name, version, data dir, uptime, open vault.";
 }

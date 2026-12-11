@@ -55,6 +55,11 @@ enum Job {
         draft: Option<String>,
         reply: mpsc::Sender<Result<String, LibraryError>>,
     },
+    Delete {
+        entity: EntityId,
+        draft: Option<String>,
+        reply: mpsc::Sender<Result<(), LibraryError>>,
+    },
     Call {
         entity: EntityId,
         trait_id: TraitId,
@@ -308,6 +313,16 @@ fn engine_thread(
                     broadcast_main(&engine, &watch_tx);
                 }
             }
+            Job::Delete { entity, draft, reply } => {
+                let result = match draft.as_deref() {
+                    Some(id) => engine.delete_in_draft(id, entity),
+                    None => engine.delete(entity),
+                };
+                if draft.is_none() && result.is_ok() {
+                    broadcast_main(&engine, &watch_tx);
+                }
+                let _ = reply.send(result.map_err(engine_error));
+            }
             Job::Call {
                 entity,
                 trait_id,
@@ -546,6 +561,15 @@ fn draft_command(
             .map(|()| serde_json::json!({ "ok": true }))
             .map_err(engine_error),
         DraftCommand::Changeset { id, limit } => engine.changeset(&id, limit).map_err(engine_error),
+        DraftCommand::ApplyIfCurrent { id, rebase, root } => {
+            let current = engine.volume().draft_record(&id)
+                .map_err(|err| engine_error(err.into()))?;
+            if current.hash().hex() != root {
+                return Err(LibraryError { status: 409, message: "draft changed after review".into() });
+            }
+            // Both the check and publication run in this single library job.
+            draft_command(engine, DraftCommand::Apply { id, rebase })
+        }
         DraftCommand::Apply { id, rebase } => {
             match engine.apply_draft(&id, rebase).map_err(engine_error)? {
                 synap_runtime::DraftApply::Applied => Ok(serde_json::json!({ "applied": true })),
@@ -971,6 +995,18 @@ impl Library for EngineLibrary {
         )
     }
 
+    fn delete_in(&self, entity: &str, draft: Option<&str>) -> Result<(), LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::Delete {
+                entity: parse_entity(entity)?,
+                draft: draft_target(draft)?,
+                reply,
+            },
+            rx,
+        )
+    }
+
     fn call_in(
         &self,
         entity: &str,
@@ -1089,9 +1125,13 @@ fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
         | synap_runtime::EngineError::UnknownPlugin(_)
         | synap_runtime::EngineError::UnknownView(_)
         | synap_runtime::EngineError::Store(StoreError::DraftMissing(_)) => 404,
-        synap_runtime::EngineError::MultipleHeads { .. }
+        synap_runtime::EngineError::RuntimeDefinition(_) => 403,
+        synap_runtime::EngineError::Deleted(_)
+        | synap_runtime::EngineError::MultipleHeads { .. }
         | synap_runtime::EngineError::PluginConflict(_)
-        | synap_runtime::EngineError::Store(StoreError::DraftStale) => 409,
+        | synap_runtime::EngineError::Store(
+            StoreError::ExpectedRootMismatch { .. } | StoreError::DraftStale,
+        ) => 409,
         synap_runtime::EngineError::AmbiguousSchema(_)
         | synap_runtime::EngineError::Plugin(_)
         | synap_runtime::EngineError::Draft(_)

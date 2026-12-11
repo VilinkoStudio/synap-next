@@ -63,6 +63,7 @@ pub(crate) fn block(entity: EntityId, parents: Vec<BlockHash>, payload: &[u8]) -
                 logical: 0,
                 node_id: 1,
             },
+            author: None,
             is_tombstone: false,
         },
         payload: payload.to_vec(),

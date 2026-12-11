@@ -99,6 +99,12 @@ pub enum EngineError {
     /// 实体不存在。
     #[error("entity `{0}` does not exist")]
     EntityNotFound(EntityId),
+    /// An existing entity already has a tombstone head.
+    #[error("entity `{0}` is already deleted")]
+    Deleted(EntityId),
+    /// Internal definitions may only be changed through definition operations.
+    #[error("cannot delete runtime definition `{0}`")]
+    RuntimeDefinition(EntityId),
     /// 单实体多 Head 需要 merge，本层还没实现。
     #[error("entity `{entity}` has {heads} heads; merge is not implemented")]
     MultipleHeads {
@@ -368,40 +374,115 @@ fn migration_summary(steps: &[DraftStep]) -> serde_json::Value {
 /// 不是放大单次写入；超限就拆成多批。
 pub const BATCH_OP_LIMIT: usize = 256;
 
-/// `batch_in_draft` 的一个操作。JSON 形态见 006 §13.5。
+/// A draft batch instruction. Entity strings on the wire may name earlier bindings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchOp {
-    /// `construct` 或 `call`。
-    pub op: String,
-    /// 构造目标（`call` 不用）。
+#[serde(from = "BatchInput", tag = "op", rename_all = "lowercase")]
+pub enum BatchOp {
+    /// Construct a new entity and optionally bind its ID.
+    Construct {
+        schema: String,
+        args: serde_json::Value,
+        bind: Option<String>,
+    },
+    /// Invoke a trait method on an existing or bound entity.
+    Call {
+        entity: String,
+        #[serde(rename = "trait")]
+        trait_id: String,
+        method: String,
+        args: serde_json::Value,
+    },
+    /// Append a tombstone to an existing entity.
+    Delete {
+        #[serde(serialize_with = "serialize_entity")]
+        entity: EntityId,
+    },
+    /// Delete an entity constructed earlier in this batch.
+    #[serde(rename = "delete")]
+    DeleteBound { entity: String },
+    /// Keep semantic validation errors indexed and undoable in the draft log.
+    #[serde(skip)]
+    Invalid(String),
+}
+
+fn serialize_entity<S: serde::Serializer>(
+    entity: &EntityId,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(entity)
+}
+
+#[derive(Deserialize)]
+struct BatchInput {
+    op: String,
+    schema: Option<String>,
+    entity: Option<String>,
+    #[serde(rename = "trait")]
+    trait_id: Option<String>,
+    method: Option<String>,
     #[serde(default)]
-    pub schema: Option<String>,
-    /// `call` 的目标：实体 id，或本批前面 `bind` 的名字。
-    #[serde(default)]
-    pub entity: Option<String>,
-    /// `call` 用，形如 `std/Checkable@1`。
-    #[serde(default, rename = "trait")]
-    pub trait_id: Option<String>,
-    /// `call` 的写方法名。
-    #[serde(default)]
-    pub method: Option<String>,
-    /// 构造参数或写方法参数。`{"$batch": name}` 引用本批前面绑定的实体。
-    #[serde(default)]
-    pub args: serde_json::Value,
-    /// 只允许 `construct`。后继步骤用这个名字引用新建的实体。
-    #[serde(default)]
-    pub bind: Option<String>,
+    args: serde_json::Value,
+    bind: Option<String>,
+}
+
+impl From<BatchInput> for BatchOp {
+    fn from(input: BatchInput) -> Self {
+        let BatchInput {
+            op,
+            schema,
+            entity,
+            trait_id,
+            method,
+            args,
+            bind,
+        } = input;
+        if bind.is_some() && op != "construct" {
+            return Self::Invalid("only construct can bind a name".into());
+        }
+        match op.as_str() {
+            "construct" => match schema {
+                Some(schema) => Self::Construct { schema, args, bind },
+                None => Self::Invalid("construct needs `schema`".into()),
+            },
+            "call" => match (entity, trait_id, method) {
+                (Some(entity), Some(trait_id), Some(method)) => Self::Call {
+                    entity,
+                    trait_id,
+                    method,
+                    args,
+                },
+                _ => Self::Invalid("call needs `entity`, `trait` and `method`".into()),
+            },
+            "delete" => match entity {
+                Some(target) => match target.parse() {
+                    Ok(entity) => Self::Delete { entity },
+                    Err(_) => Self::DeleteBound { entity: target },
+                },
+                None => Self::Invalid("delete needs `entity`".into()),
+            },
+            _ => Self::Invalid(format!("unknown op `{op}`, want construct, call or delete")),
+        }
+    }
 }
 
 /// 回放用的已解析操作：实体 id 已固定，参数是规范字节。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ResolvedBatchOp {
-    tool: String,
-    schema: Option<String>,
-    entity: String,
-    trait_id: Option<String>,
-    method: Option<String>,
-    args_hex: String,
+#[serde(tag = "tool", rename_all = "lowercase")]
+enum ResolvedBatchOp {
+    Construct {
+        schema: String,
+        entity: String,
+        args_hex: String,
+    },
+    Call {
+        entity: String,
+        trait_id: String,
+        method: String,
+        args_hex: String,
+    },
+    Delete {
+        entity: String,
+    },
 }
 
 /// 读某实体的当前头块。Tombstone 与多 Head 的处理与写入路径一致。
@@ -419,7 +500,7 @@ fn head_block(
                 .block(hash)?
                 .ok_or(EngineError::EntityNotFound(entity))?;
             if block.header.is_tombstone {
-                return Err(EngineError::EntityNotFound(entity));
+                return Err(EngineError::Deleted(entity));
             }
             Ok((*hash, block))
         }
@@ -449,6 +530,7 @@ fn build_construct_block(
             schema_id: schema.name.clone(),
             schema_version: version,
             hlc: now,
+            author: None,
             is_tombstone: false,
         },
         payload: payload.encode(),
@@ -468,7 +550,7 @@ fn build_call_block(
     now: Hlc,
 ) -> Result<Block, EngineError> {
     if head.header.is_tombstone {
-        return Err(EngineError::EntityNotFound(entity));
+        return Err(EngineError::Deleted(entity));
     }
     let schema = registry
         .sole_schema(&head.header.schema_id)
@@ -485,6 +567,7 @@ fn build_call_block(
             schema_id: head.header.schema_id.clone(),
             schema_version: version,
             hlc: now,
+            author: None,
             is_tombstone: false,
         },
         payload: new.encode(),
@@ -873,6 +956,98 @@ impl Engine {
         result
     }
 
+    /// Append a tombstone to a live entity on main.
+    pub fn delete(&mut self, entity: EntityId) -> Result<(), EngineError> {
+        self.delete_at(MAIN_ROOT, entity, None)
+    }
+
+    /// Append a tombstone and its undoable operation to the same draft transaction.
+    pub fn delete_in_draft(&mut self, draft: &str, entity: EntityId) -> Result<(), EngineError> {
+        let root = Volume::draft_root_name(draft);
+        self.check_draft_root(&root)?;
+        let id = entity.to_string();
+        let step = DraftStep {
+            tool: "delete".into(),
+            args: json!({"entity": id}),
+            ok: true,
+            error: None,
+            created: vec![],
+            reads: vec![id.clone()],
+            writes: vec![id],
+            queries: vec![],
+            root_after: None,
+        };
+        let commit = DraftStepCommit {
+            draft: draft.into(),
+            step: step.clone(),
+            now_ms: now_ms(),
+        };
+        let result = self.delete_at(&root, entity, Some(commit));
+        if let Err(error) = &result {
+            self.volume.push_draft_step(
+                draft,
+                DraftStep {
+                    ok: false,
+                    error: Some(error.to_string()),
+                    ..step
+                },
+                now_ms(),
+            )?;
+        }
+        result
+    }
+
+    fn delete_at(
+        &mut self,
+        root: &str,
+        entity: EntityId,
+        step: Option<DraftStepCommit>,
+    ) -> Result<(), EngineError> {
+        let expected = self.volume.root(root)?;
+        let (hash, head) = head_block(&self.volume, root, entity)?;
+        let tombstone = self.tombstone(hash, &head)?;
+        let batch = CommitBatch::of_blocks(vec![tombstone]);
+        let driver = if root == MAIN_ROOT {
+            EngineDriver::new(self)
+        } else {
+            self.driver_for_registry(root, &self.registry_at(root)?)?
+        };
+        match step {
+            Some(step) => {
+                self.volume
+                    .commit_draft_step_with_driver(expected, batch, Some(&driver), step)?
+            }
+            None => self
+                .volume
+                .commit_with_driver(root, expected, batch, &driver)?,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn tombstone(
+        &mut self,
+        parent: BlockHash,
+        head: &Block,
+    ) -> Result<Block, EngineError> {
+        let entity = head.header.entity_id;
+        if is_runtime_block(&head.header.schema_id) {
+            return Err(EngineError::RuntimeDefinition(entity));
+        }
+        if head.header.is_tombstone {
+            return Err(EngineError::Deleted(entity));
+        }
+        Ok(Block {
+            header: BlockHeader {
+                parents: vec![parent],
+                hlc: self.clock.after(&[head.header.hlc]),
+                author: Some(*self.volume.device_id().as_bytes()),
+                is_tombstone: true,
+                ..head.header.clone()
+            },
+            payload: Vec::new(),
+        })
+    }
+
     /// 原子批量写入一份草稿：按顺序执行，后一步可用前一步 `bind` 的实体；
     /// 整批成功记一步，任一步失败则根不动，只记一步失败日志。
     ///
@@ -938,103 +1113,118 @@ impl Engine {
         let mut results = Vec::new();
         for (index, op) in ops.iter().enumerate() {
             let at = |msg: String| (index, EngineError::Draft(msg));
-            if let Some(name) = op.bind.as_deref() {
-                if name.is_empty() {
-                    return Err(at("empty bind name".to_owned()));
+            let resolve = |target: &str| {
+                bound
+                    .get(target)
+                    .copied()
+                    .or_else(|| target.parse().ok())
+                    .ok_or_else(|| {
+                        at(format!(
+                            "`{target}` is neither a bound name nor an entity id"
+                        ))
+                    })
+            };
+            let current_head = |entity: EntityId| {
+                if let Some(head) = pending.get(&entity) {
+                    Ok(head.clone())
+                } else {
+                    head_block(&self.volume, root, entity).map_err(|err| (index, err))
                 }
-                if op.op.as_str() != "construct" {
-                    return Err(at("only construct can bind a name".to_owned()));
-                }
-                if bound.contains_key(name) {
-                    return Err(at(format!("duplicate bind name `{name}`")));
-                }
-            }
-            match op.op.as_str() {
-                "construct" => {
-                    let Some(schema_text) = op.schema.as_deref() else {
-                        return Err(at("construct needs `schema`".to_owned()));
-                    };
-                    let schema =
-                        VersionedName::parse(schema_text).map_err(|err| at(err.to_string()))?;
-                    let args_json = resolve_batch_refs(&op.args, &bound).map_err(at)?;
-                    let args = crate::text::from_json(&args_json).map_err(at)?;
-                    let entity = EntityId::new();
-                    let now = self.clock.next();
-                    let block = build_construct_block(registry, entity, &schema, &args, now)
-                        .map_err(|err| (index, err))?;
-                    let hash = block
-                        .hash()
-                        .map_err(|err| (index, EngineError::Codec(err)))?;
-                    resolved.push(ResolvedBatchOp {
-                        tool: "construct".to_owned(),
-                        schema: Some(schema.to_string()),
-                        entity: entity.to_string(),
-                        trait_id: None,
-                        method: None,
-                        args_hex: hex_bytes(&args.encode()),
-                    });
-                    if let Some(name) = op.bind.as_deref() {
-                        bound.insert(name.to_owned(), entity);
+            };
+            let (entity, block, action) = match op {
+                BatchOp::Construct { schema, args, bind } => {
+                    if let Some(name) = bind {
+                        if name.is_empty() {
+                            return Err(at("empty bind name".into()));
+                        }
+                        if bound.contains_key(name) {
+                            return Err(at(format!("duplicate bind name `{name}`")));
+                        }
                     }
-                    pending.insert(entity, (hash, block.clone()));
-                    blocks.push(block);
+                    let schema = VersionedName::parse(schema).map_err(|err| at(err.to_string()))?;
+                    let args =
+                        crate::text::from_json(&resolve_batch_refs(args, &bound).map_err(at)?)
+                            .map_err(at)?;
+                    let entity = EntityId::new();
+                    let block =
+                        build_construct_block(registry, entity, &schema, &args, self.clock.next())
+                            .map_err(|err| (index, err))?;
+                    if let Some(name) = bind {
+                        bound.insert(name.clone(), entity);
+                    }
                     created.push(entity.to_string());
-                    writes.push(entity.to_string());
-                    results.push(json!({ "index": index, "entity": entity.to_string() }));
+                    (
+                        entity,
+                        block,
+                        ResolvedBatchOp::Construct {
+                            schema: schema.to_string(),
+                            entity: entity.to_string(),
+                            args_hex: hex_bytes(&args.encode()),
+                        },
+                    )
                 }
-                "call" => {
-                    let Some(entity_text) = op.entity.as_deref() else {
-                        return Err(at("call needs `entity`".to_owned()));
-                    };
-                    let entity = match bound.get(entity_text) {
-                        Some(id) => *id,
-                        None => entity_text.parse::<EntityId>().map_err(|_| {
-                            at(format!(
-                                "`{entity_text}` is neither a bound name nor an entity id"
-                            ))
-                        })?,
-                    };
-                    let Some(trait_text) = op.trait_id.as_deref() else {
-                        return Err(at("call needs `trait`".to_owned()));
-                    };
-                    let trait_id = crate::types::parse_trait(trait_text)
+                BatchOp::Call {
+                    entity,
+                    trait_id,
+                    method,
+                    args,
+                } => {
+                    let entity = resolve(entity)?;
+                    let trait_id = crate::types::parse_trait(trait_id)
                         .map_err(|err| (index, EngineError::Plugin(err)))?;
-                    let Some(method) = op.method.as_deref() else {
-                        return Err(at("call needs `method`".to_owned()));
-                    };
-                    let args_json = resolve_batch_refs(&op.args, &bound).map_err(at)?;
-                    let args = crate::text::from_json(&args_json).map_err(at)?;
-                    let (head_hash, head) = if let Some((hash, block)) = pending.get(&entity) {
-                        (*hash, block.clone())
-                    } else {
-                        head_block(&self.volume, root, entity).map_err(|err| (index, err))?
-                    };
-                    let now = self.clock.after(&[head.header.hlc]);
+                    let args =
+                        crate::text::from_json(&resolve_batch_refs(args, &bound).map_err(at)?)
+                            .map_err(at)?;
+                    let (hash, head) = current_head(entity)?;
                     let block = build_call_block(
-                        registry, entity, head_hash, &head, &trait_id, method, &args, now,
+                        registry,
+                        entity,
+                        hash,
+                        &head,
+                        &trait_id,
+                        method,
+                        &args,
+                        self.clock.after(&[head.header.hlc]),
                     )
                     .map_err(|err| (index, err))?;
-                    let hash = block
-                        .hash()
-                        .map_err(|err| (index, EngineError::Codec(err)))?;
-                    resolved.push(ResolvedBatchOp {
-                        tool: "call".to_owned(),
-                        schema: None,
-                        entity: entity.to_string(),
-                        trait_id: Some(trait_id.to_string()),
-                        method: Some(method.to_owned()),
-                        args_hex: hex_bytes(&args.encode()),
-                    });
-                    pending.insert(entity, (hash, block.clone()));
-                    blocks.push(block);
                     reads.push(entity.to_string());
-                    writes.push(entity.to_string());
-                    results.push(json!({ "index": index, "entity": entity.to_string() }));
+                    (
+                        entity,
+                        block,
+                        ResolvedBatchOp::Call {
+                            entity: entity.to_string(),
+                            trait_id: trait_id.to_string(),
+                            method: method.clone(),
+                            args_hex: hex_bytes(&args.encode()),
+                        },
+                    )
                 }
-                other => {
-                    return Err(at(format!("unknown op `{other}`, want construct or call")));
+                BatchOp::Delete { .. } | BatchOp::DeleteBound { .. } => {
+                    let entity = match op {
+                        BatchOp::Delete { entity } => *entity,
+                        BatchOp::DeleteBound { entity } => resolve(entity)?,
+                        _ => unreachable!(),
+                    };
+                    let (hash, head) = current_head(entity)?;
+                    reads.push(entity.to_string());
+                    (
+                        entity,
+                        self.tombstone(hash, &head).map_err(|err| (index, err))?,
+                        ResolvedBatchOp::Delete {
+                            entity: entity.to_string(),
+                        },
+                    )
                 }
-            }
+                BatchOp::Invalid(message) => return Err(at(message.clone())),
+            };
+            let hash = block
+                .hash()
+                .map_err(|err| (index, EngineError::Codec(err)))?;
+            resolved.push(action);
+            pending.insert(entity, (hash, block.clone()));
+            blocks.push(block);
+            writes.push(entity.to_string());
+            results.push(json!({ "index": index, "entity": entity.to_string() }));
         }
         let step = DraftStepCommit {
             draft: draft.to_owned(),
@@ -1060,30 +1250,46 @@ impl Engine {
     /// 重放一批已解析操作：实体 id 沿用日志里的，时间戳重新取。
     fn replay_batch(&mut self, root: &str, ops: &[ResolvedBatchOp]) -> Result<(), EngineError> {
         let registry = self.registry_at(root)?;
+        let parse_id = |text: &str| {
+            text.parse::<EntityId>()
+                .map_err(|e| EngineError::Draft(e.to_string()))
+        };
         for op in ops {
-            let entity: EntityId = op.entity.parse().map_err(|_| {
-                EngineError::Draft(format!(
-                    "cannot replay batch: `{}` is not an entity id",
-                    op.entity
-                ))
-            })?;
-            let value = CanonicalValue::decode(&unhex(&op.args_hex)?)?;
-            match op.tool.as_str() {
-                "construct" => {
-                    let schema = VersionedName::parse(op.schema.as_deref().unwrap_or(""))
-                        .map_err(EngineError::Plugin)?;
-                    self.insert_with(&registry, root, entity, &schema, &value, None)?;
+            match op {
+                ResolvedBatchOp::Construct {
+                    schema,
+                    entity,
+                    args_hex,
+                } => {
+                    let args = CanonicalValue::decode(&unhex(args_hex)?)?;
+                    self.insert_with(
+                        &registry,
+                        root,
+                        parse_id(entity)?,
+                        &VersionedName::parse(schema)?,
+                        &args,
+                        None,
+                    )?;
                 }
-                "call" => {
-                    let trait_id = crate::types::parse_trait(op.trait_id.as_deref().unwrap_or(""))
-                        .map_err(EngineError::Plugin)?;
-                    let method = op.method.as_deref().unwrap_or("");
-                    self.write_with(&registry, root, entity, &trait_id, method, &value, None)?;
+                ResolvedBatchOp::Call {
+                    entity,
+                    trait_id,
+                    method,
+                    args_hex,
+                } => {
+                    let args = CanonicalValue::decode(&unhex(args_hex)?)?;
+                    self.write_with(
+                        &registry,
+                        root,
+                        parse_id(entity)?,
+                        &crate::types::parse_trait(trait_id)?,
+                        method,
+                        &args,
+                        None,
+                    )?;
                 }
-                other => {
-                    return Err(EngineError::Draft(format!(
-                        "cannot replay batch op `{other}`"
-                    )));
+                ResolvedBatchOp::Delete { entity } => {
+                    self.delete_at(root, parse_id(entity)?, None)?
                 }
             }
         }
@@ -1207,6 +1413,7 @@ impl Engine {
                 schema_id: schema.name.clone(),
                 schema_version: version,
                 hlc: now,
+                author: None,
                 is_tombstone: false,
             },
             payload: payload.encode(),
@@ -1224,28 +1431,10 @@ impl Engine {
         method: &str,
         args: &CanonicalValue,
     ) -> Result<(), EngineError> {
-        let view = self.volume.view(root)?;
-        let heads = view.heads(&entity)?;
-        let head = match heads.as_slice() {
-            [] => return Err(EngineError::EntityNotFound(entity)),
-            [hash] => view
-                .block(hash)?
-                .ok_or(EngineError::EntityNotFound(entity))?,
-            _ => {
-                return Err(EngineError::MultipleHeads {
-                    entity,
-                    heads: heads.len(),
-                });
-            }
-        };
-        drop(view);
-
+        let (head_hash, head) = head_block(&self.volume, root, entity)?;
         let schema = self
             .schema_for_block(&head.header.schema_id, head.header.schema_version)?
             .ok_or_else(|| EngineError::UnknownSchema(head.header.schema_id.to_string()))?;
-        if head.header.is_tombstone {
-            return Err(EngineError::EntityNotFound(entity));
-        }
         let old = CanonicalValue::decode(&head.payload)?;
         let now = self.clock.after(&[head.header.hlc]);
         let new = self
@@ -1258,10 +1447,11 @@ impl Engine {
         let block = Block {
             header: BlockHeader {
                 entity_id: entity,
-                parents: heads,
+                parents: vec![head_hash],
                 schema_id: head.header.schema_id,
                 schema_version: version,
                 hlc: now,
+                author: None,
                 is_tombstone: false,
             },
             payload: new.encode(),
@@ -1335,6 +1525,11 @@ impl Engine {
                 let value = CanonicalValue::decode(&unhex(args["args"].as_str().unwrap_or(""))?)?;
                 let registry = self.registry_at(root)?;
                 self.insert_with(&registry, root, entity, &schema, &value, None)
+            }
+            "delete" => {
+                let entity = args["entity"].as_str().unwrap_or("").parse::<EntityId>()
+                    .map_err(|err| EngineError::Draft(err.to_string()))?;
+                self.delete_at(root, entity, None)
             }
             "remove_view" => {
                 let id = VersionedName::parse(args["view"].as_str().unwrap_or(""))?;
@@ -1937,6 +2132,10 @@ impl Engine {
             .iter()
             .map(|step| {
                 let mut item = json!({ "tool": step.tool, "ok": step.ok });
+                if step.ok && step.tool == "batch" && step.args["ops"].as_array()
+                    .is_some_and(|ops| ops.iter().any(|op| op["tool"] == "delete")) {
+                    item["contains_delete"] = json!(true);
+                }
                 if let Some(plugin) = step.args.get("plugin").and_then(|value| value.as_str()) {
                     item["plugin"] = json!(plugin);
                     item["reload_on_open"] = json!(self.startup_plugins.contains(plugin));
@@ -1958,6 +2157,7 @@ impl Engine {
         Ok(json!({
             "draft": id,
             "main_moved": main_moved,
+            "root": current.hash().hex(),
             "steps": step_json,
             "definitions": definitions,
             "migration": migration,
@@ -2075,6 +2275,9 @@ impl Engine {
         let Some(block) = view.block(hash)? else {
             return Ok(serde_json::Value::Null);
         };
+        if block.header.is_tombstone || is_runtime_block(&block.header.schema_id) {
+            return Ok(serde_json::Value::Null);
+        }
         let Ok(value) = CanonicalValue::decode(&block.payload) else {
             return Ok(serde_json::Value::Null);
         };
@@ -2166,6 +2369,7 @@ impl Engine {
                             schema_id: head.header.schema_id.clone(),
                             schema_version: target,
                             hlc: head.header.hlc,
+                            author: None,
                             is_tombstone: false,
                         },
                         payload: payload.encode(),

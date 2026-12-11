@@ -124,6 +124,10 @@ Future<String> bridgeCreateEntity({
   draft: draft,
 );
 
+/// Append a tombstone on the selected root, mirroring HTTP DELETE.
+Future<String> bridgeDeleteEntity({required String id, String? draft}) =>
+    RustLib.instance.api.crateApiBridgeDeleteEntity(id: id, draft: draft);
+
 /// `POST /v1/entities/{id}/calls` 的镜像.
 Future<String> bridgeCallEntity({
   required String id,

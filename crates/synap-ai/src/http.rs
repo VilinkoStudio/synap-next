@@ -225,6 +225,10 @@ impl ToolHost for HttpToolHost {
                 )
                 .await
             }
+            DraftCommand::ApplyIfCurrent { id, rebase, root } => {
+                self.post_json(&format!("/v1/drafts/{id}/apply"),
+                    &serde_json::json!({ "rebase": rebase, "expected_root": root })).await
+            }
             DraftCommand::Apply { id, rebase } => {
                 self.post_json(
                     &format!("/v1/drafts/{id}/apply"),

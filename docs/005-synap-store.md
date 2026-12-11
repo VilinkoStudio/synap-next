@@ -76,7 +76,7 @@ flowchart TB
 
 ## 4. 删除：v1 只有 Tombstone
 
-* **逻辑删除：** 写入 `is_tombstone = true` 的新块，`parents` 指向旧 Head。同步后全端生效，彻底避免离线设备将旧块重新同步回来的“幽灵复活”。
+* **逻辑删除：** 写入 `is_tombstone = true` 的空载荷块，沿用单一 Head 的 Schema 和版本，`parents` 指向该 Head，`author` 记录设备公钥。多 Head 或已删实体返回冲突。接收带作者的墓碑需要支持格式 2 的对端。同步后全端生效，彻底避免离线设备将旧块重新同步回来的“幽灵复活”。
 * **Pruning 移出 v1：** 掏空 Payload 会导致原 `BlockHash` 无法自证，需要在 Header 中引入独立 `payload_hash` 承诺与因果稳定窗口判定，v1 不提前背这套复杂度。
 
 ## 5. 引擎升级：真相不迁移，派生可重建

@@ -15,7 +15,7 @@ use synap_surface::{DraftCommand, LibraryError, MetadataQuery, NodeState};
 pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route("/v1/entities", post(create_entity))
-        .route("/v1/entities/{id}", get(get_entity))
+        .route("/v1/entities/{id}", get(get_entity).delete(delete_entity))
         .route("/v1/entities/{id}/calls", post(call_entity))
         .route("/v1/search", get(search))
         .route("/v1/rows", get(rows))
@@ -99,6 +99,7 @@ struct UndoBody {
 
 #[derive(Debug, Deserialize)]
 struct ApplyBody {
+    expected_root: Option<String>,
     #[serde(default = "yes")]
     rebase: bool,
 }
@@ -129,6 +130,16 @@ async fn create_entity(
         .create_in(&body.schema, body.args, draft_of(&query))
         .map_err(fail)?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
+}
+
+async fn delete_entity(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<DraftQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    library.delete_in(&id, draft_of(&query)).map_err(fail)?;
+    Ok(Json(serde_json::json!({ "id": id, "deleted": true })))
 }
 
 async fn call_entity(
@@ -446,9 +457,16 @@ async fn apply_draft(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     draft(
         &state,
-        DraftCommand::Apply {
-            id,
-            rebase: body.rebase,
+        match body.expected_root {
+            Some(root) => DraftCommand::ApplyIfCurrent {
+                id,
+                rebase: body.rebase,
+                root,
+            },
+            None => DraftCommand::Apply {
+                id,
+                rebase: body.rebase,
+            },
         },
     )
     .map(Json)

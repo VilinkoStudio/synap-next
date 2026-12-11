@@ -319,14 +319,20 @@ impl Engine {
         heads: &[Block],
         registry: &crate::Registry,
     ) -> Result<Block, EngineError> {
+        let Some(payload) = payload else {
+            let [head] = heads else {
+                return Err(EngineError::MultipleHeads {
+                    entity,
+                    heads: heads.len(),
+                });
+            };
+            return self.tombstone(head.hash()?, head);
+        };
         let version = registry
             .schema_revision(schema)
             .ok_or_else(|| EngineError::UnknownSchema(schema.to_string()))?;
         let parent_hlcs: Vec<Hlc> = heads.iter().map(|block| block.header.hlc).collect();
-        let (payload, tombstone) = match payload {
-            Some(payload) => (registry.restamp(schema, &payload)?.encode(), false),
-            None => (Vec::new(), true),
-        };
+        let payload = registry.restamp(schema, &payload)?.encode();
         let block = Block {
             header: BlockHeader {
                 entity_id: entity,
@@ -334,7 +340,8 @@ impl Engine {
                 schema_id: schema.name.clone(),
                 schema_version: version,
                 hlc: self.next_hlc(&parent_hlcs),
-                is_tombstone: tombstone,
+                author: None,
+                is_tombstone: false,
             },
             payload,
         };

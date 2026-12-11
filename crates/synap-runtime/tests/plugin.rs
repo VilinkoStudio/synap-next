@@ -391,6 +391,7 @@ fn plugin_blocks_load_with_the_same_path() {
                 logical: 0,
                 node_id: 0,
             },
+            author: None,
             is_tombstone: false,
         },
         payload: STDLIB.as_bytes().to_vec(),

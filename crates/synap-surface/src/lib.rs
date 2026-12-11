@@ -111,6 +111,12 @@ pub enum DraftCommand {
     Undo { id: String, n: Option<u32> },
     /// Publish one draft, replaying the log when main moved if `rebase`.
     Apply { id: String, rebase: bool },
+    /// Publish only the draft root inspected by the caller.
+    ApplyIfCurrent {
+        id: String,
+        rebase: bool,
+        root: String,
+    },
     /// Drop one draft.
     Discard { id: String },
     /// Atomically write `ops` into one draft (006 §13.5).
@@ -170,7 +176,7 @@ impl DraftCommand {
             DraftCommand::List => DraftAction::List,
             DraftCommand::Changeset { .. } => DraftAction::Changeset,
             DraftCommand::Undo { .. } => DraftAction::Undo,
-            DraftCommand::Apply { .. } => DraftAction::Apply,
+            DraftCommand::Apply { .. } | DraftCommand::ApplyIfCurrent { .. } => DraftAction::Apply,
             DraftCommand::Discard { .. } => DraftAction::Discard,
             DraftCommand::Batch { .. } => DraftAction::Batch,
         }
@@ -188,6 +194,14 @@ fn invalid(message: &str) -> LibraryError {
 pub trait Library: VaultFacts {
     /// 按 Schema 造一条实体，返回它的 id。
     fn create_entity(&self, schema: &str, args: serde_json::Value) -> Result<String, LibraryError>;
+
+    /// Append a tombstone on main.
+    fn delete_entity(&self, entity: &str) -> Result<(), LibraryError> {
+        self.delete_in(entity, None)
+    }
+
+    /// Append a tombstone on main or the specified draft.
+    fn delete_in(&self, entity: &str, draft: Option<&str>) -> Result<(), LibraryError>;
 
     /// 对一条实体调用 Trait 写方法。
     fn call_entity(

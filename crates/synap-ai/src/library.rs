@@ -203,6 +203,10 @@ mod tests {
     }
 
     impl Library for StubLibrary {
+        fn delete_in(&self, _: &str, _: Option<&str>) -> Result<(), LibraryError> {
+            unreachable!("the AI tool host deletes through draft.batch")
+        }
+
         fn stage_remove_view(&self, _: &str, _: &str) -> Result<Value, LibraryError> {
             unreachable!("the tool host does not remove views")
         }

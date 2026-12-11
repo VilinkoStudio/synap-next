@@ -729,7 +729,7 @@ flowchart LR
   C -->|有提醒或报错| BACK[停下，交回给 AI 或人]
 ```
 
-重放的不是差异，而是操作本身：`construct`、`call`、`plugin`。每一条在新的 main 上重新走一遍构造函数、写方法、兼容性检查与迁移，所以结果在语义上一定成立；草稿开出之后 main 上新建的实体，也会被重放的那次插件安装一起迁移。新实体的 id 与 `ask` 的结果沿用日志里的，时间戳重新取。
+重放的不是差异，而是操作本身：`construct`、`call`、`delete`、`batch`、`plugin`。每一条在新的 main 上重新走一遍构造函数、写方法、兼容性检查与迁移，所以结果在语义上一定成立；草稿开出之后 main 上新建的实体，也会被重放的那次插件安装一起迁移。新实体的 id 与 `ask` 的结果沿用日志里的，时间戳重新取。
 
 重放的结果分三种：
 
@@ -759,7 +759,9 @@ flowchart LR
 
 导入一段外部对话时，调用方本来要先创建会话，接住实体 ID，再逐条创建消息。只把这些请求打包发过去并不够：中途失败会留下一半对话。`batch` 是现有 `draft` 的一个操作，不另设 `stage`、导入事务或脚本执行入口。
 
-输入是一个已有的草稿 ID 和一份有大小上限（256 个操作）的有序操作列表，只接受现有的 `construct` 和 Trait `call`。每个操作是 `{ op, schema?, entity?, trait?, method?, args?, bind? }`：`construct` 带 `schema` 与 `args`，`call` 带 `entity`、`trait`、`method` 与 `args`；`construct` 可用 `bind` 给新建实体起批内名，后续步骤用 `{"$batch": name}` 拿到它的实体 ID 字符串——怎么用由构造/写方法决定，通常是 `synap.ref(id)` 转成引用。名字只在本批有效，不入库，不允许重名、前向引用或跨批引用。到库里已存在实体的引用直接写 `{"$ref": id}`，与其它参数的写法一致。绑定后的参数仍按原签名校验，不绕过 Schema 或 Trait。例：先构造 `chat/session@1`，命名为 `session`，再构造八条 `chat/message@1`，每条都用 `{"session": {"$batch": "session"}}` 传会话参数，`construct` 里用 `synap.ref` 转成引用。
+输入是一个已有的草稿 ID 和一份有大小上限（256 个操作）的有序操作列表，支持 `construct`、Trait `call` 和 `delete`。每个操作是 `{ op, schema?, entity?, trait?, method?, args?, bind? }`：`construct` 带 `schema` 与 `args`，`call` 带 `entity`、`trait`、`method` 与 `args`；`delete` 带 `entity`（实体 ID 或本批已绑定的名字）。`construct` 可用 `bind` 给新建实体起批内名，后续步骤用 `{"$batch": name}` 拿到它的实体 ID 字符串——怎么用由构造/写方法决定，通常是 `synap.ref(id)` 转成引用。名字只在本批有效，不入库，不允许重名、前向引用或跨批引用。到库里已存在实体的引用直接写 `{"$ref": id}`，与其它参数的写法一致。绑定后的参数仍按原签名校验，不绕过 Schema 或 Trait。例：先构造 `chat/session@1`，命名为 `session`，再构造八条 `chat/message@1`，每条都用 `{"session": {"$batch": "session"}}` 传会话参数，`construct` 里用 `synap.ref` 转成引用。
+
+Ingest 模式下，包含成功删除步骤的草稿进入人工审阅，即使同一草稿先创建再删除导致净删除计数为零。自动应用仅发布审查过的草稿根，期间草稿发生修改则交回审阅。
 
 成功返回 `{"results": [{"index", "entity"}]}`，按操作顺序列出各步的目标实体 ID。整批作为一个草稿步骤提交（工具名为 `batch`），`changeset` 可审阅这批改动，`undo` 一步撤掉整批。
 

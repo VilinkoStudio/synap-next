@@ -252,6 +252,7 @@ pub fn definition_block(record: &DefinitionRecord) -> Block {
                 logical: 0,
                 node_id: 0,
             },
+            author: None,
             is_tombstone: false,
         },
         payload: record.canonical.clone(),

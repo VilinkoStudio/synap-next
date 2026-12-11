@@ -1128,6 +1128,7 @@ fn tombstone(engine: &Engine, entity: synap_core::EntityId) {
                 logical: 0,
                 node_id: 7,
             },
+            author: None,
             is_tombstone: true,
         },
         payload: Vec::new(),

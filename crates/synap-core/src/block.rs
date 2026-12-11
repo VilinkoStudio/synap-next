@@ -13,6 +13,8 @@ pub struct BlockHeader {
     pub schema_version: BlockHash,
     /// 跨端偏序。
     pub hlc: Hlc,
+    /// Originating device public key when recorded in the canonical block.
+    pub author: Option<[u8; 32]>,
     /// 逻辑删除。v1 的删除只追加这样一块。
     pub is_tombstone: bool,
 }

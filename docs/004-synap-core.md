@@ -23,7 +23,7 @@
 ```rust
 pub struct BlockHeader {
     /// 块格式版本。规范化编码按版本冻结，引擎永远能读所有历史版本，
-    /// 从不改写旧块；原型期固定为 0，允许破坏性修改（见 005 §5）
+    /// 从不改写旧块；无作者的块编码为 1，带作者的块编码为 2（见 005 §5）
     pub format: u16,
     pub entity_id: EntityId,
     /// 本 Entity 的祖先哈希；规范化编码前必须按字典序排序去重
@@ -36,6 +36,8 @@ pub struct BlockHeader {
     /// 定义本身也以块进库（schema_id 为 `sys/definition`），此时本字段全零
     pub schema_version: BlockHash,
     pub hlc: Hlc,
+    /// 写入设备的公钥。格式 2 在原有布局末尾追加这 32 字节，参与哈希。
+    pub author: Option<[u8; 32]>,
     pub is_tombstone: bool,
 }
 

@@ -146,6 +146,8 @@ pub struct PolicyObservation {
     pub created_entities: Vec<String>,
     /// Entity ids modified by `call` during the run.
     pub called_entities: Vec<String>,
+    /// Entities targeted by successful batch deletions.
+    pub deleted_entities: Vec<String>,
     /// True if a plugin was staged via `plugin { install: true }`.
     pub plugin_staged: bool,
 }
@@ -154,7 +156,10 @@ impl PolicyObservation {
     /// True if the run mutated any draft or entity.
     #[must_use]
     pub fn has_writes(&self) -> bool {
-        !self.created_entities.is_empty() || !self.called_entities.is_empty() || self.plugin_staged
+        !self.created_entities.is_empty()
+            || !self.called_entities.is_empty()
+            || !self.deleted_entities.is_empty()
+            || self.plugin_staged
     }
 }
 
@@ -252,10 +257,23 @@ impl PolicyToolHost {
         }
     }
 
+    // A queue item can present one draft for review. Keep subsequent writes on
+    // that draft once this run has staged a deletion.
+    fn deletion_review_target(&self) -> Option<String> {
+        let state = self.state.lock().expect("policy state lock poisoned");
+        if state.held_for_review && !state.deleted_entities.is_empty() {
+            state.draft_id.clone()
+        } else {
+            None
+        }
+    }
+
     fn check_write_draft(&self, tool: &str, draft: Option<&str>) -> Result<(), ToolError> {
         let DraftPolicy::RequireDraft { pinned_draft, .. } = &self.policy.draft_policy else {
             return Ok(());
         };
+        let held = self.deletion_review_target();
+        let pinned_draft = pinned_draft.as_ref().or(held.as_ref());
         let Some(draft_id) = draft else {
             return Err(ToolError::status(
                 403,
@@ -290,6 +308,7 @@ impl PolicyToolHost {
     fn record_held(&self, draft_id: &str, reason: String) -> Value {
         let mut state = self.state.lock().expect("policy state lock poisoned");
         state.draft_id = Some(draft_id.to_owned());
+        state.applied = false;
         state.held_for_review = true;
         state.review_reason = Some(reason.clone());
         json!({
@@ -303,11 +322,12 @@ impl PolicyToolHost {
         })
     }
 
-    async fn evaluate_auto_apply(
+    async fn apply_low_risk(
         &self,
         draft_id: &str,
         max_created: usize,
-    ) -> Result<Option<String>, ToolError> {
+        rebase: bool,
+    ) -> Result<Value, ToolError> {
         let changeset = self
             .inner
             .draft(DraftCommand::Changeset {
@@ -315,7 +335,25 @@ impl PolicyToolHost {
                 limit: 1,
             })
             .await?;
-        Ok(assess_low_risk(&changeset, max_created))
+        let reason = assess_low_risk(&changeset, max_created);
+        let root = changeset["root"].as_str().map(str::to_owned);
+        if let Some(reason) = reason {
+            return Ok(self.record_held(draft_id, reason));
+        }
+        let Some(root) = root else {
+            return Ok(self.record_held(draft_id, "changeset lacks a reviewable root".into()));
+        };
+        match self
+            .run_draft(DraftCommand::ApplyIfCurrent {
+                id: draft_id.to_owned(),
+                rebase,
+                root,
+            })
+            .await
+        {
+            Err(err) if err.status == Some(409) => Ok(self.record_held(draft_id, err.to_string())),
+            other => other,
+        }
     }
 }
 
@@ -347,9 +385,20 @@ fn assess_low_risk(changeset: &Value, max_created: usize) -> Option<String> {
     };
     let created = entities.get("created").and_then(Value::as_u64).unwrap_or(0) as usize;
     let changed = entities.get("changed").and_then(Value::as_u64).unwrap_or(0);
-    let deleted = entities.get("deleted").and_then(Value::as_u64).unwrap_or(0);
+    let Some(deleted) = entities.get("deleted").and_then(Value::as_u64) else {
+        return Some("changeset did not report a deletion count".into());
+    };
     if deleted > 0 {
         return Some(format!("draft deletes {deleted} entit(ies)"));
+    }
+    // A construct followed by delete has no net entity delta, but still
+    // publishes a tombstone. Inspect the surviving (undoable) steps as well.
+    if changeset["steps"].as_array().is_some_and(|steps| {
+        steps.iter().any(|step| {
+            step["ok"] == true && (step["tool"] == "delete" || step["contains_delete"] == true)
+        })
+    }) {
+        return Some("draft contains a deletion".to_owned());
     }
     if changed > 0 {
         return Some(format!("draft modifies {changed} existing entit(ies)"));
@@ -443,22 +492,15 @@ impl ToolHost for PolicyToolHost {
     }
 
     async fn draft(&self, command: DraftCommand) -> Result<Value, ToolError> {
+        let held = self.deletion_review_target();
         match &self.policy.draft_policy {
-            DraftPolicy::Unrestricted => {
-                let is_apply = matches!(command, DraftCommand::Apply { .. });
-                let is_batch = matches!(command, DraftCommand::Batch { .. });
-                let is_open = matches!(command, DraftCommand::Open);
-                let target_id = command_draft_id(&command).map(str::to_owned);
-                let out = self.inner.draft(command).await?;
-                self.record_draft_result(is_open, is_apply, is_batch, target_id.as_deref(), &out);
-                Ok(out)
-            }
+            DraftPolicy::Unrestricted => self.run_draft(command).await,
             DraftPolicy::RequireDraft {
                 apply,
                 pinned_draft,
             } => match &command {
                 DraftCommand::Open => {
-                    if let Some(pinned) = pinned_draft {
+                    if let Some(pinned) = pinned_draft.as_ref().or(held.as_ref()) {
                         return Err(ToolError::status(
                             403,
                             format!(
@@ -466,12 +508,14 @@ impl ToolHost for PolicyToolHost {
                             ),
                         ));
                     }
-                    let out = self.inner.draft(command).await?;
-                    self.record_draft_result(true, false, false, None, &out);
-                    Ok(out)
+                    self.run_draft(command).await
                 }
-                DraftCommand::Apply { id, .. } => {
-                    if let Some(pinned) = pinned_draft {
+                DraftCommand::ApplyIfCurrent { .. } => Err(ToolError::status(
+                    403,
+                    "conditional apply is reserved for the host",
+                )),
+                DraftCommand::Apply { id, rebase } => {
+                    if let Some(pinned) = pinned_draft.as_ref().or(held.as_ref()) {
                         if id != pinned {
                             return Err(ToolError::status(
                                 403,
@@ -480,31 +524,20 @@ impl ToolHost for PolicyToolHost {
                         }
                     }
                     match *apply {
-                        ApplyGate::Allow => {
-                            let id = id.clone();
-                            let out = self.inner.draft(command).await?;
-                            self.record_draft_result(false, true, false, Some(&id), &out);
-                            Ok(out)
-                        }
+                        ApplyGate::Allow => self.run_draft(command).await,
                         ApplyGate::HostOnly => {
                             Ok(self
                                 .record_held(id, "host review is required in this mode".to_owned()))
                         }
                         ApplyGate::AutoIfLowRisk { max_created } => {
-                            if let Some(reason) = self.evaluate_auto_apply(id, max_created).await? {
-                                return Ok(self.record_held(id, reason));
-                            }
-                            let id = id.clone();
-                            let out = self.inner.draft(command).await?;
-                            self.record_draft_result(false, true, false, Some(&id), &out);
-                            Ok(out)
+                            self.apply_low_risk(id, max_created, *rebase).await
                         }
                     }
                 }
                 DraftCommand::Undo { id, .. }
                 | DraftCommand::Discard { id }
                 | DraftCommand::Batch { id, .. } => {
-                    if let Some(pinned) = pinned_draft {
+                    if let Some(pinned) = pinned_draft.as_ref().or(held.as_ref()) {
                         if id != pinned {
                             return Err(ToolError::status(
                                 403,
@@ -514,11 +547,7 @@ impl ToolHost for PolicyToolHost {
                             ));
                         }
                     }
-                    let is_batch = matches!(command, DraftCommand::Batch { .. });
-                    let id = id.clone();
-                    let out = self.inner.draft(command).await?;
-                    self.record_draft_result(false, false, is_batch, Some(&id), &out);
-                    Ok(out)
+                    self.run_draft(command).await
                 }
                 DraftCommand::List | DraftCommand::Changeset { .. } => {
                     self.inner.draft(command).await
@@ -529,35 +558,62 @@ impl ToolHost for PolicyToolHost {
 }
 
 impl PolicyToolHost {
-    fn record_draft_result(
-        &self,
-        is_open: bool,
-        is_apply: bool,
-        is_batch: bool,
-        target_id: Option<&str>,
-        out: &Value,
-    ) {
+    async fn run_draft(&self, command: DraftCommand) -> Result<Value, ToolError> {
+        let mut out = self.inner.draft(command.clone()).await?;
         let mut state = self.state.lock().expect("policy state lock poisoned");
-        if is_open {
-            if let Some(id) = out.get("id").and_then(Value::as_str) {
-                state.draft_id = Some(id.to_owned());
-            }
-        } else if let Some(id) = target_id {
+        if let DraftCommand::Open = command {
+            state.draft_id = out["id"].as_str().map(str::to_owned);
+        } else if let Some(id) = command_draft_id(&command) {
             state.draft_id = Some(id.to_owned());
         }
-        if is_apply && out.get("applied").and_then(Value::as_bool).unwrap_or(true) {
-            state.applied = true;
-            state.held_for_review = false;
-        }
-        if is_batch {
-            if let Some(results) = out.get("results").and_then(Value::as_array) {
-                for item in results {
-                    if let Some(entity) = item.get("entity").and_then(Value::as_str) {
-                        state.created_entities.push(entity.to_owned());
+        match command {
+            DraftCommand::Apply { .. } | DraftCommand::ApplyIfCurrent { .. }
+                if out["applied"] == true =>
+            {
+                state.applied = true;
+                state.held_for_review = false;
+            }
+            DraftCommand::Batch { ops, .. } => {
+                if let (Some(ops), Some(results)) = (ops.as_array(), out["results"].as_array()) {
+                    for (op, result) in ops.iter().zip(results) {
+                        let Some(entity) = result["entity"].as_str() else {
+                            continue;
+                        };
+                        match op["op"].as_str() {
+                            Some("construct") => state.created_entities.push(entity.into()),
+                            Some("call") => state.called_entities.push(entity.into()),
+                            Some("delete") => state.deleted_entities.push(entity.into()),
+                            _ => {}
+                        }
                     }
                 }
+                if matches!(
+                    self.policy.draft_policy,
+                    DraftPolicy::RequireDraft {
+                        apply: ApplyGate::AutoIfLowRisk { .. },
+                        ..
+                    }
+                ) && ops
+                    .as_array()
+                    .is_some_and(|ops| ops.iter().any(|op| op["op"] == "delete"))
+                {
+                    state.applied = false;
+                    state.held_for_review = true;
+                    state.review_reason = Some("draft contains a deletion".into());
+                    out["held_for_review"] = json!(true);
+                }
             }
+            DraftCommand::Discard { .. }
+                if state.held_for_review && !state.deleted_entities.is_empty() =>
+            {
+                state.deleted_entities.clear();
+                state.held_for_review = false;
+                state.review_reason = None;
+                state.draft_id = None;
+            }
+            _ => {}
         }
+        Ok(out)
     }
 }
 
@@ -567,6 +623,7 @@ fn command_draft_id(command: &DraftCommand) -> Option<&str> {
         DraftCommand::Changeset { id, .. }
         | DraftCommand::Undo { id, .. }
         | DraftCommand::Apply { id, .. }
+        | DraftCommand::ApplyIfCurrent { id, .. }
         | DraftCommand::Discard { id }
         | DraftCommand::Batch { id, .. } => Some(id.as_str()),
     }
@@ -619,7 +676,7 @@ mod tests {
                 DraftCommand::Changeset { .. } => {
                     Ok(self.changeset.lock().expect("lock poisoned").clone())
                 }
-                DraftCommand::Apply { id, .. } => {
+                DraftCommand::Apply { id, .. } | DraftCommand::ApplyIfCurrent { id, .. } => {
                     self.applied.lock().expect("lock poisoned").push(id);
                     Ok(json!({ "applied": true }))
                 }
@@ -635,6 +692,7 @@ mod tests {
     async fn ingest_policy_blocks_plugin_and_main_writes() {
         let inner = Arc::new(FakeHost::with_changeset(json!({
             "definitions": [],
+            "root": "inspected-root",
             "entities": { "created": 1, "changed": 0, "deleted": 0 }
         })));
         let host = PolicyToolHost::new(inner.clone(), ToolPolicy::ingest(2));
@@ -682,6 +740,28 @@ mod tests {
         assert!(obs.applied);
         assert!(!obs.held_for_review);
         assert_eq!(obs.created_entities, vec!["ent-1"]);
+    }
+
+    #[tokio::test]
+    async fn ingest_holds_the_delete_batch_even_without_an_apply_request() {
+        let inner = Arc::new(FakeHost::with_changeset(json!({
+            "root": "reviewed", "entities": { "created": 0, "changed": 0, "deleted": 1 }
+        })));
+        let host = PolicyToolHost::new(inner.clone(), ToolPolicy::ingest(2));
+        let reply = host.draft(DraftCommand::Batch {
+            id: "d1".into(), ops: json!([{"op": "delete", "entity": "ent-batch"}]),
+        }).await.unwrap();
+        assert_eq!(reply["held_for_review"], true);
+        assert!(host.draft(DraftCommand::Open).await.is_err());
+        assert!(host.draft(DraftCommand::Apply { id: "other".into(), rebase: true }).await.is_err());
+        let reply = host.draft(DraftCommand::Apply { id: "d1".into(), rebase: true }).await.unwrap();
+        assert_eq!(reply["applied"], false);
+        assert!(inner.applied.lock().unwrap().is_empty());
+        let observed = host.observation();
+        assert!(observed.created_entities.is_empty());
+        assert_eq!(observed.deleted_entities, vec!["ent-batch"]);
+        assert!(observed.held_for_review);
+        assert_eq!(observed.draft_id.as_deref(), Some("d1"));
     }
 
     #[tokio::test]

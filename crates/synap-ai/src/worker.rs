@@ -711,7 +711,7 @@ mod tests {
             match command {
                 DraftCommand::Open => Ok(json!({ "id": "d-auto" })),
                 DraftCommand::Changeset { .. } => Ok(self.changeset.clone()),
-                DraftCommand::Apply { .. } => Ok(json!({ "applied": true })),
+                DraftCommand::Apply { .. } | DraftCommand::ApplyIfCurrent { .. } => Ok(json!({ "applied": true })),
                 _ => Ok(json!({ "ok": true })),
             }
         }
@@ -808,6 +808,7 @@ mod tests {
         let host = Arc::new(StubHost {
             changeset: json!({
                 "definitions": [],
+                "root":"inspected-root",
                 "entities": { "created": 1, "changed": 0, "deleted": 0 }
             }),
         });
@@ -826,6 +827,51 @@ mod tests {
         assert_eq!(applied[0].0, "q1");
         assert_eq!(applied[0].1, vec!["created-1"]);
         assert_eq!(applied[0].2, "Saved lunch note.");
+    }
+
+    #[tokio::test]
+    async fn ingest_delete_batch_awaits_human_review_even_for_zero_net_change() {
+        let commands = [
+            json!({"action":"open"}),
+            json!({"action":"batch","id":"d-auto","ops":[{"op":"delete","entity":"created-1"}]}),
+            json!({"action":"apply","id":"d-auto"}),
+        ];
+        let model = Arc::new(ScriptedModel::new(vec![
+            Ok(ModelReply {
+                tool_calls: commands
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, arguments)| ModelToolCall {
+                        id: i.to_string(),
+                        name: "draft".into(),
+                        arguments,
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            Ok(ModelReply {
+                text: Some("Staged deletion.".into()),
+                ..Default::default()
+            }),
+        ]));
+        let host = Arc::new(StubHost {
+            changeset: json!({
+                "steps":[{"tool":"batch","ok":true,"contains_delete":true}],
+                "entities":{"created":0,"changed":0,"deleted":0}
+            }),
+        });
+        let store = Arc::new(MemoryQueueStore::with_items(vec![item(
+            "q-delete",
+            "scene-a",
+            "remove note",
+            IntentHint::Ingest,
+        )]));
+        let worker = SceneQueueWorker::new(model, host, store.clone(), WorkerConfig::default());
+        assert_eq!(worker.tick().await.unwrap(), 1);
+        let reviews = store.reviews.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].1, "d-auto");
+        assert!(store.applied.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

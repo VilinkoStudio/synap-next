@@ -65,12 +65,8 @@ fn name(text: &str) -> synap_runtime::VersionedName {
 }
 
 fn construct(schema: &str, args: serde_json::Value, bind: Option<&str>) -> BatchOp {
-    BatchOp {
-        op: "construct".to_owned(),
-        schema: Some(schema.to_owned()),
-        entity: None,
-        trait_id: None,
-        method: None,
+    BatchOp::Construct {
+        schema: schema.into(),
         args,
         bind: bind.map(str::to_owned),
     }
@@ -82,14 +78,11 @@ fn trait_id(text: &str) -> synap_core::TraitId {
 }
 
 fn call(entity: &str, trait_id: &str, method: &str, args: serde_json::Value) -> BatchOp {
-    BatchOp {
-        op: "call".to_owned(),
-        schema: None,
-        entity: Some(entity.to_owned()),
-        trait_id: Some(trait_id.to_owned()),
-        method: Some(method.to_owned()),
+    BatchOp::Call {
+        entity: entity.into(),
+        trait_id: trait_id.into(),
+        method: method.into(),
         args,
-        bind: None,
     }
 }
 
@@ -349,15 +342,7 @@ fn batch_rejects_bad_shapes() {
     let err = engine
         .batch_in_draft(
             &draft,
-            vec![BatchOp {
-                op: "drop".to_owned(),
-                schema: None,
-                entity: None,
-                trait_id: None,
-                method: None,
-                args: json!({}),
-                bind: None,
-            }],
+            vec![serde_json::from_value(json!({"op":"drop"})).unwrap()],
         )
         .unwrap_err();
     assert!(err.to_string().contains("batch op 0"), "{err}");

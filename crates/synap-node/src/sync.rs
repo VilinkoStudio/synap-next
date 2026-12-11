@@ -617,6 +617,7 @@ mod live_tests {
                         logical: 0,
                         node_id: 1,
                     },
+                    author: None,
                     is_tombstone: false,
                 },
                 payload: n.to_le_bytes().to_vec(),

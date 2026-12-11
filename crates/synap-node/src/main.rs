@@ -54,7 +54,9 @@ enum Commands {
     /// 库里的定义、实体数、问题与写插件说明。
     Describe(RemoteArgs),
     /// 读一条实体：字段、能力值和历史。
-    Get(GetArgs),
+    Get(EntityArgs),
+    /// 逻辑删除实体，可用 --draft 暂存。
+    Delete(EntityArgs),
     /// 试一个插件源码。不带 `--install` 只检查不落盘；`--install` 加 `--draft` 暂存进那份草稿，不带 `--draft` 则装上并应用；失败则 main 不变。
     Plugin(PluginArgs),
     /// 让节点新建一条实体。
@@ -126,7 +128,7 @@ struct ServeArgs {
 }
 
 #[derive(Debug, Clone, clap::Args)]
-struct GetArgs {
+struct EntityArgs {
     #[clap(flatten)]
     remote: RemoteArgs,
     /// 实体 id。
@@ -284,6 +286,14 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&body)?);
             Ok(())
         }
+        Commands::Delete(args) => {
+            let path = args
+                .remote
+                .data_path(&format!("/v1/entities/{}", encode_query(&args.id)))?;
+            let body = client::send_json(&args.remote.url, "DELETE", &path, None)?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+            Ok(())
+        }
         Commands::Plugin(args) => {
             let source = std::fs::read_to_string(&args.file)?;
             let payload = serde_json::json!({
@@ -428,6 +438,10 @@ fn draft_command(args: DraftArgs) -> anyhow::Result<()> {
             "POST",
             &format!("/v1/drafts/{id}/undo"),
             Some(&serde_json::json!({ "n": n })),
+        )?,
+        DraftCommand::ApplyIfCurrent { id, rebase, root } => client::send_json(
+            &args.remote.url, "POST", &format!("/v1/drafts/{id}/apply"),
+            Some(&serde_json::json!({ "rebase": rebase, "expected_root": root })),
         )?,
         DraftCommand::Apply { id, rebase } => client::send_json(
             &args.remote.url,

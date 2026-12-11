@@ -9,6 +9,7 @@
 //! | `POST /v1/read` | `bridge_read` |
 //! | `GET /v1/entities/{id}` | `bridge_get_entity` |
 //! | `POST /v1/entities` | `bridge_create_entity` (201 形状 `{"id"}`) |
+//! | `DELETE /v1/entities/{id}` | `bridge_delete_entity` |
 //! | `POST /v1/entities/{id}/calls` | `bridge_call_entity` |
 //! | `GET /v1/catalog|describe|schemas|traits|projections|views` | `bridge_metadata` |
 //! | `POST /v1/plugins` | `bridge_plugin` |
@@ -426,6 +427,18 @@ pub fn bridge_create_entity(
         None => library.create_entity(&schema, args).map_err(lib_error)?,
     };
     Ok(serde_json::json!({"id": id}).to_string())
+}
+
+/// Append a tombstone on the selected root, mirroring HTTP DELETE.
+pub fn bridge_delete_entity(id: String, draft: Option<String>) -> Result<String, String> {
+    let library = BRIDGE
+        .lock()
+        .map_err(|_| json_error("internal", "bridge lock"))?
+        .opened()?;
+    library
+        .delete_in(&id, draft.as_deref())
+        .map_err(lib_error)?;
+    Ok(serde_json::json!({"id": id, "deleted": true}).to_string())
 }
 
 /// `POST /v1/entities/{id}/calls` 的镜像.
@@ -863,6 +876,41 @@ view "test.coffee/brew_card@1" {
         assert_eq!(no_id["error"]["code"], serde_json::json!("invalid_query"));
 
         bridge_close_vault();
+    }
+
+    #[test]
+    fn bridge_delete_preserves_an_explicit_draft_target() {
+        let _session = SESSION_TEST.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("synap-bridge-delete-{}", synap_core::EntityId::new()));
+        bridge_open_vault(dir.display().to_string(), "test".into()).unwrap();
+        let library = BRIDGE.lock().unwrap().opened().unwrap();
+        library
+            .plugin(
+                r#"plugin "notes" { api = 1 }
+            schema "notes/test" { fields = { title = "text" } }"#,
+                true,
+                None,
+            )
+            .unwrap();
+        let id = library
+            .create_entity("notes/test@1", serde_json::json!({"title":"note"}))
+            .unwrap();
+        assert_eq!(library.delete_in(&id, Some("")).unwrap_err().status, 400);
+        let draft = library.draft(DraftCommand::Open).unwrap();
+        let draft = draft["id"].as_str().unwrap();
+        let out = bridge_delete_entity(id.clone(), Some(draft.into())).unwrap();
+        assert_eq!(
+            parse_json(&out).unwrap(),
+            serde_json::json!({"id":id, "deleted":true})
+        );
+        assert_eq!(library.get_in(&id, Some(draft)).unwrap()["deleted"], true);
+        assert_eq!(library.get_entity(&id).unwrap()["deleted"], false);
+        assert!(bridge_delete_entity(id.clone(), Some(String::new())).is_err());
+        library.delete_entity(&id).unwrap();
+        assert_eq!(library.delete_in(&id, None).unwrap_err().status, 409);
+        drop(library);
+        bridge_close_vault();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
