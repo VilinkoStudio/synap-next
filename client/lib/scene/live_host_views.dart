@@ -1703,7 +1703,14 @@ class _LiveEmbeddedEntityState extends State<_LiveEmbeddedEntity> {
       title: _error == null ? widget.ref : '无法加载嵌入记录',
       meta: _error == null
           ? const <Widget>[]
-          : [Text(_error!, style: t.textStyle(SynapTextRole.caption))],
+          : [
+              Text(
+                _error!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: t.textStyle(SynapTextRole.caption),
+              ),
+            ],
       onTap: () => widget.onOpenEntity(widget.ref),
     );
   }
