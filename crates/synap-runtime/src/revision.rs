@@ -1122,12 +1122,27 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
         },
         "projection" => {
             let name = take_str(&mut cur)?;
-            let count = take_u32(&mut cur)?;
-            let mut traits = Vec::new();
-            for _ in 0..count {
-                traits.push(take_trait(&mut cur)?);
+            let after_name = cur;
+            let parsed = (|| -> Result<_, PluginError> {
+                let mut next = after_name;
+                let count = take_u32(&mut next)?;
+                let mut traits = Vec::new();
+                for _ in 0..count {
+                    traits.push(take_trait(&mut next)?);
+                }
+                let functions = take_functions(&mut next)?;
+                Ok((traits, functions))
+            })();
+            if let Ok((traits, functions)) = parsed {
+                return Ok((owner, Shape::Projection { name, traits }, functions));
             }
-            Shape::Projection { name, traits }
+            // 兼容旧版单 Trait 投影定义块（没有 traits 数组长度前缀）。
+            cur = after_name;
+            let trait_id = take_trait(&mut cur)?;
+            Shape::Projection {
+                name,
+                traits: vec![trait_id],
+            }
         }
         "view" => {
             let id = take_name(&mut cur)?;
@@ -1170,17 +1185,22 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
             )));
         }
     };
-    let count = take_u32(&mut cur)?;
+    let functions = take_functions(&mut cur)?;
+    Ok((owner, shape, functions))
+}
+
+fn take_functions(cur: &mut &[u8]) -> Result<BTreeMap<String, String>, PluginError> {
+    let count = take_u32(cur)?;
     let mut functions = BTreeMap::new();
     for _ in 0..count {
-        let name = take_str(&mut cur)?;
-        let source = take_str(&mut cur)?;
+        let name = take_str(cur)?;
+        let source = take_str(cur)?;
         functions.insert(name, source);
     }
     if !cur.is_empty() {
         return Err(PluginError::manifest("definition block has trailing bytes"));
     }
-    Ok((owner, shape, functions))
+    Ok(functions)
 }
 
 fn put_str(buf: &mut Vec<u8>, text: &str) {
@@ -1352,6 +1372,31 @@ mod tests {
         let new = note(&[("note", "text"), ("extra", "text?")], &[]);
         assert_ne!(old.revision(), new.revision());
         assert!(old.ensure_compatible(&new).is_ok());
+    }
+
+    #[test]
+    fn decodes_legacy_single_trait_projection_definition_block() {
+        let mut legacy = Vec::new();
+        put_str(&mut legacy, MAGIC);
+        put_str(&mut legacy, "synap.workspace");
+        put_str(&mut legacy, "projection");
+        put_str(&mut legacy, "synap.workspace/pages");
+        put_trait(&mut legacy, &crate::types::parse_trait("synap.workspace/Page@1").unwrap());
+        put_u32(&mut legacy, 1);
+        put_str(&mut legacy, "map");
+        put_str(&mut legacy, "function(t) return { t.id }, { id = t.id } end");
+
+        let decoded = DefinitionRecord::decode(&legacy).unwrap();
+        assert_eq!(decoded.owner(), "synap.workspace");
+        assert_eq!(decoded.key(), &DefKey::Projection("synap.workspace/pages".to_owned()));
+        match &decoded.shape {
+            Shape::Projection { name, traits } => {
+                assert_eq!(name, "synap.workspace/pages");
+                assert_eq!(traits.len(), 1);
+                assert_eq!(traits[0].to_string(), "synap.workspace/Page@1");
+            }
+            other => panic!("unexpected shape: {other:?}"),
+        }
     }
 }
 

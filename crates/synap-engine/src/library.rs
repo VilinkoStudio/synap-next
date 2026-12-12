@@ -227,7 +227,12 @@ impl EngineLibrary {
             .spawn(move || {
                 let borrowed: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
                 match Engine::open(volume, &borrowed, 0).and_then(|mut engine| {
-                    seed_workspace_pages(&mut engine)?;
+                    if let Err(err) = seed_workspace_pages(&mut engine) {
+                        for issue in engine.issues() {
+                            eprintln!("synap-engine startup issue: {}: {}", issue.subject, issue.message);
+                        }
+                        return Err(err);
+                    }
                     Ok(engine)
                 }) {
                     Ok(engine) => {
@@ -535,6 +540,67 @@ fn seed_workspace_pages(engine: &mut Engine) -> Result<(), synap_runtime::Engine
         }))
         .expect("builtin page arguments");
         engine.ensure_preset(id.parse().expect("builtin page id"), &schema, &args)?;
+    }
+
+    migrate_legacy_workspace_pages(engine)?;
+    Ok(())
+}
+
+/// 升级旧版库里已预种的工作区页面：
+/// - 为早期的「时间线」「待处理」补上 `tags = ["日常"]`（不覆盖已有标签）；
+/// - 若「待处理」从未被用户改过（仍停留在创世 HLC）且为默认列出，收起为 `listed = false`；
+/// - 若旧的「全部情景」中转页从未被用户改过，将其标为删除，避免在侧栏和设置里残留。
+fn migrate_legacy_workspace_pages(engine: &mut Engine) -> Result<(), synap_runtime::EngineError> {
+    let tagged_trait = TraitId::parse("std/Tagged", 1).expect("std/Tagged@1");
+    let page_trait =
+        TraitId::parse("synap.workspace/Page", 1).expect("synap.workspace/Page@1");
+    let daily_tags = synap_runtime::from_json(&serde_json::json!({ "tags": ["日常"] }))
+        .expect("daily tags args");
+
+    let is_untouched_genesis = |engine: &Engine, entity: synap_core::EntityId| -> Result<bool, synap_runtime::EngineError> {
+        let view = engine.volume().view(synap_store::MAIN_ROOT)?;
+        let heads = view.heads(&entity)?;
+        if heads.len() != 1 {
+            return Ok(false);
+        }
+        let Some(block) = view.block(&heads[0])? else {
+            return Ok(false);
+        };
+        Ok(!block.header.is_tombstone
+            && block.header.hlc.physical_ms == 0
+            && block.header.hlc.logical == 0
+            && block.header.hlc.node_id == 0)
+    };
+
+    for (raw_id, hide_if_untouched) in [
+        ("00000000-0000-7000-8000-000000000101", false),
+        ("00000000-0000-7000-8000-000000000102", true),
+    ] {
+        let entity: synap_core::EntityId = raw_id.parse().expect("builtin page id");
+        let Ok(doc) = engine.get_entity_at(synap_store::MAIN_ROOT, entity) else {
+            continue;
+        };
+        if doc["deleted"] == true {
+            continue;
+        }
+        let has_tags = doc["traits"]["std/Tagged@1"]["tags"]
+            .as_array()
+            .is_some_and(|tags| !tags.is_empty());
+        let untouched = is_untouched_genesis(engine, entity)?;
+        if !has_tags {
+            engine.write(entity, &tagged_trait, "set_tags", &daily_tags)?;
+        }
+        if hide_if_untouched && untouched && doc["traits"]["synap.workspace/Page@1"]["listed"] == true {
+            let hide = synap_runtime::from_json(&serde_json::json!({ "listed": false }))
+                .expect("set_listed false args");
+            engine.write(entity, &page_trait, "set_listed", &hide)?;
+        }
+    }
+
+    let contexts_page: synap_core::EntityId =
+        "00000000-0000-7000-8000-000000000103".parse().expect("legacy contexts page id");
+    if is_untouched_genesis(engine, contexts_page)? {
+        engine.delete(contexts_page)?;
     }
     Ok(())
 }
@@ -1470,6 +1536,176 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["value"]["title"], "买牛奶");
         assert_eq!(rows[0]["value"]["tags"], json!(["生活"]));
+    }
+
+    #[test]
+    fn old_vault_upgrades_workspace_and_migrates_daily_pages() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let old_std = include_str!("../../synap-runtime/stdlib/std.lua")
+            .replace("    tags = \"std/Tags@1?\",\n", "")
+            .replace("  doc = \"情景：标题 + 正文 + 可选时间 + 可选分组标签 + 成员\",", "  doc = \"情景：标题 + 正文 + 可选时间 + 成员\",");
+        let old_std = old_std.split("-- 允许对未携带初始标签的旧情景随时打标签").next().unwrap();
+        let old_workspace = r#"
+plugin "synap.workspace" { api = 1 }
+schema "synap.workspace/note" {
+  compose = { title = "std/Title@1", body = "std/Text@1" },
+  args = { title = "text", text = "text" },
+  construct = function(a) return { title = a.title, body = a.text } end,
+}
+projection "synap.workspace/contexts" {
+  from = "std/Context@1",
+  map = function(t)
+    local title = t.Titled and t.Titled.title or ""
+    return { title }, { id = t.id, title = title }
+  end,
+  index = true,
+}
+projection "synap.workspace/attention" {
+  from = "std/Attention@1",
+  filter = function(t) return t.Attention.reason ~= "" and not (t.Checkable and t.Checkable.done) end,
+  map = function(t)
+    return { t.Attention.since.physical_ms }, { id = t.id, title = t.Titled and t.Titled.title or "", reason = t.Attention.reason }
+  end,
+  index = true,
+}
+trait "synap.workspace/Page@1" {
+  read = { projection = "text", position = "i64", view_id = "text?", listed = "bool" },
+  write = {
+    configure = { args = { projection = "text", position = "i64", view_id = "text?" } },
+    set_listed = { args = { listed = "bool" } },
+  },
+}
+schema "synap.workspace/page" {
+  compose = { title = "std/Title@1" },
+  fields = { projection = "text", position = "i64", view_id = "text?", listed = "bool" },
+  args = { title = "text", projection = "text", position = "i64?", view_id = "text?" },
+  construct = function(a)
+    if a.title == "" or a.projection == "" then error("page requires title and projection") end
+    return { title = a.title, projection = a.projection, position = a.position or 0,
+             view_id = a.view_id, listed = true }
+  end,
+}
+impl "synap.workspace/Page@1" {
+  schema = "synap.workspace/page@1",
+  extract = function(r)
+    return { projection = r.projection, position = r.position, view_id = r.view_id, listed = r.listed }
+  end,
+  configure = function(r, a)
+    if a.projection == "" then error("page requires projection") end
+    r.projection, r.position, r.view_id = a.projection, a.position, a.view_id
+    return r
+  end,
+  set_listed = function(r, a) r.listed = a.listed return r end,
+}
+projection "synap.workspace/pages" {
+  from = "synap.workspace/Page@1",
+  filter = function(t) return t.Page.listed end,
+  map = function(t)
+    return { t.Page.position, t.id }, { id = t.id, title = t.Titled.title,
+      projection = t.Page.projection, view_id = t.Page.view_id }
+  end,
+  index = true,
+}
+"#;
+        {
+            let opened = vault::open_or_create(&dir.0, "old").unwrap();
+            let mut engine = Engine::open(
+                opened.into_volume(),
+                &[old_std.as_bytes(), old_workspace.as_bytes()],
+                0,
+            )
+            .unwrap();
+            let page_schema = VersionedName::parse("synap.workspace/page@1").unwrap();
+            for (id, title, proj, pos) in [
+                ("00000000-0000-7000-8000-000000000101", "时间线", "sys/timeline", -30),
+                ("00000000-0000-7000-8000-000000000102", "待处理", "synap.workspace/attention", -20),
+                ("00000000-0000-7000-8000-000000000103", "全部情景", "synap.workspace/contexts", -10),
+            ] {
+                let args = synap_runtime::from_json(&json!({
+                    "title": title, "projection": proj, "position": pos
+                }))
+                .unwrap();
+                engine.ensure_preset(id.parse().unwrap(), &page_schema, &args).unwrap();
+            }
+            assert!(engine.issues().is_empty(), "{:?}", engine.issues());
+
+            // 模拟 e00e1b0 之前写入盘的旧版单 Trait 投影定义块（无 traits 长度前缀），
+            // 确保升级时既不会阻塞其它插件安装，也不会丢掉投影。
+            let mut legacy_proj = Vec::new();
+            let push_str = |buf: &mut Vec<u8>, s: &str| {
+                buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            };
+            push_str(&mut legacy_proj, "synap-def-v1");
+            push_str(&mut legacy_proj, "synap.workspace");
+            push_str(&mut legacy_proj, "projection");
+            push_str(&mut legacy_proj, "synap.workspace/pages");
+            push_str(&mut legacy_proj, "synap.workspace/Page");
+            legacy_proj.extend_from_slice(&1u16.to_le_bytes());
+            legacy_proj.extend_from_slice(&1u32.to_le_bytes());
+            push_str(&mut legacy_proj, "map");
+            push_str(
+                &mut legacy_proj,
+                "function(t) return { t.Page.position, t.id }, { id = t.id, title = t.Titled.title, projection = t.Page.projection, view_id = t.Page.view_id } end",
+            );
+            let legacy_id: synap_core::EntityId =
+                "00000000-0000-7000-8000-000000000999".parse().unwrap();
+            let block = synap_core::Block {
+                header: synap_core::BlockHeader {
+                    entity_id: legacy_id,
+                    parents: Vec::new(),
+                    schema_id: synap_core::SchemaId::parse("sys/definition").unwrap(),
+                    schema_version: synap_core::BlockHash::ZERO,
+                    hlc: synap_core::Hlc {
+                        physical_ms: 0,
+                        logical: 0,
+                        node_id: 0,
+                    },
+                    author: None,
+                    is_tombstone: false,
+                },
+                payload: legacy_proj,
+            };
+            let hash = block.hash().unwrap();
+            let mut batch = synap_store::CommitBatch::default();
+            batch
+                .defs
+                .push((b"projection synap.workspace/pages".to_vec(), Some(hash)));
+            batch.blocks.push(block);
+            engine
+                .volume()
+                .commit(synap_store::MAIN_ROOT, None, batch)
+                .unwrap();
+        }
+
+        let library = open_session(&dir.0, "old").unwrap().library;
+        let desc = library.metadata(MetadataQuery::Describe, None).unwrap();
+        let issues = desc["issues"].as_array().unwrap();
+        assert!(issues.is_empty(), "upgrade issues: {issues:?}");
+        let pages = library
+            .read_group(&json!({
+                "pages": {"projection": "synap.workspace/pages", "window": {"kind": "page", "limit": 20}},
+                "all": {"projection": "synap.workspace/all_pages", "window": {"kind": "page", "limit": 20}}
+            }))
+            .unwrap();
+        let listed = pages["results"]["pages"]["rows"].as_array().unwrap();
+        let titles: Vec<_> = listed
+            .iter()
+            .map(|r| r["value"]["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, vec!["时间线", "今日", "待办"]);
+        for row in listed {
+            assert_eq!(row["value"]["tags"], json!(["日常"]), "{row:?}");
+        }
+        let all = pages["results"]["all"]["rows"].as_array().unwrap();
+        assert_eq!(all.len(), 4);
+        let attention = all
+            .iter()
+            .find(|r| r["value"]["title"] == "待处理")
+            .unwrap();
+        assert_eq!(attention["value"]["listed"], false);
+        assert_eq!(attention["value"]["tags"], json!(["日常"]));
     }
 
     #[test]

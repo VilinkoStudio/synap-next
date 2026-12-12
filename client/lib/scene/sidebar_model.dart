@@ -55,7 +55,7 @@ class SidebarGroup {
 /// - 分组键取 `tags.firstOrNull`；
 /// - 「日常」组永远排第一（同类内页面按 position 升序、情景按标题）；
 /// - 其他标签组按标签名稳定排序；
-/// - 无标签情景进「情景」组，无标签页面进「页面」组（空组省略）。
+/// - 未打标签的情景与自定义视图统一归入「情景」组，不再在界面拆出「页面」概念。
 List<SidebarGroup> buildSidebarGroups({
   required List<WorkspacePage> pages,
   required List<WorkspaceContext> contexts,
@@ -66,7 +66,7 @@ List<SidebarGroup> buildSidebarGroups({
       byTag.putIfAbsent(key, () => []).add(item);
 
   for (final page in pages) {
-    put(page.tags.isNotEmpty ? page.tags.first : '页面', SidebarPageItem(page));
+    put(page.tags.isNotEmpty ? page.tags.first : '情景', SidebarPageItem(page));
   }
   for (final context in contexts) {
     put(
@@ -100,14 +100,12 @@ List<SidebarGroup> buildSidebarGroups({
 
   add('日常');
 
-  final tags = byTag.keys.where((key) => key != '情景' && key != '页面').toList()
-    ..sort();
+  final tags = byTag.keys.where((key) => key != '情景').toList()..sort();
   for (final key in tags) {
     add(key);
   }
   // 情景组常驻：即使还没有情景，也保留「+」入口。
   add('情景', keepEmpty: true);
-  add('页面');
   return groups;
 }
 

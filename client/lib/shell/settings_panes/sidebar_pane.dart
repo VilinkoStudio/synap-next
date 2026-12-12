@@ -28,10 +28,10 @@ class SidebarPane extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('侧栏页面', style: t.sectionLabelStyle),
+            Text('侧栏入口', style: t.sectionLabelStyle),
             const SizedBox(height: 6),
             Text(
-              '完整页面目录来自 synap.workspace/all_pages。关掉的页面会从侧栏隐藏，但数据与投影仍然可用。',
+              '控制日常入口与自定义视图是否在侧栏显示；隐藏后数据与投影仍完整保留。',
               style: t.textStyle(SynapTextRole.caption),
             ),
             const SizedBox(height: 12),

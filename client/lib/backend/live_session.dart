@@ -73,7 +73,7 @@ class LiveSessionController extends ChangeNotifier {
                 projection: entry.key,
                 viewId: null,
                 window: null,
-                tags: const <String>[],
+                tags: const <String>['日常'],
                 position: 0,
                 listed: true,
               ),

@@ -157,8 +157,8 @@ void main() {
     expect(contextItem.memberCount, 2);
   });
 
-  test('未分组页面进「页面」组，页面组为空时省略、情景组常驻', () {
-    final withoutPages = buildSidebarGroups(
+  test('未打标签的自定义视图并入「情景」组，不再拆出「页面」组', () {
+    final withoutUntagged = buildSidebarGroups(
       pages: [
         _page('p1', '日常页', tags: ['日常']),
       ],
@@ -166,17 +166,20 @@ void main() {
         _context('c1', '情景', tags: ['日常']),
       ],
     );
-    expect(withoutPages.map((group) => group.key), ['日常', '情景']);
+    expect(withoutUntagged.map((group) => group.key), ['日常', '情景']);
+    expect(withoutUntagged.last.items, isEmpty);
 
-    final withPages = buildSidebarGroups(
+    final withUntagged = buildSidebarGroups(
       pages: [
         _page('p1', '日常页', tags: ['日常']),
-        _page('p2', '散页', position: 3),
+        _page('p2', '咖啡记录', position: 3),
       ],
-      contexts: [],
+      contexts: [
+        _context('c2', '读书架'),
+      ],
     );
-    expect(withPages.map((group) => group.key), ['日常', '情景', '页面']);
-    expect(withPages.last.items.single.title, '散页');
+    expect(withUntagged.map((group) => group.key), ['日常', '情景']);
+    expect(withUntagged.last.items.map((item) => item.title), ['咖啡记录', '读书架']);
   });
 
   test('listed 页面目录与 all_pages 完整目录来自同一份行数据', () async {

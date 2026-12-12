@@ -32,6 +32,7 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
   String? _error;
   bool _loading = true;
   bool _saving = false;
+  int? _knownMemberCount;
 
   SynapBackend? get _backend => widget.session.backend;
 
@@ -39,6 +40,8 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
   void initState() {
     super.initState();
     widget.ai?.addListener(_aiChanged);
+    widget.session.addListener(_sessionChanged);
+    _knownMemberCount = widget.session.contextById(widget.contextId)?.memberCount;
     _rememberStatuses();
     _load();
   }
@@ -51,10 +54,16 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
       widget.ai?.addListener(_aiChanged);
       _rememberStatuses();
     }
+    if (old.session != widget.session) {
+      old.session.removeListener(_sessionChanged);
+      widget.session.addListener(_sessionChanged);
+    }
     if (old.contextId != widget.contextId) {
       _entity = null;
       _loading = true;
       _handledApplied.clear();
+      _knownMemberCount =
+          widget.session.contextById(widget.contextId)?.memberCount;
       _load();
     }
   }
@@ -62,10 +71,19 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
   @override
   void dispose() {
     widget.ai?.removeListener(_aiChanged);
+    widget.session.removeListener(_sessionChanged);
     _title.dispose();
     _body.dispose();
     _tags.dispose();
     super.dispose();
+  }
+
+  void _sessionChanged() {
+    final nextCount = widget.session.contextById(widget.contextId)?.memberCount;
+    if (nextCount != null && nextCount != _knownMemberCount) {
+      _knownMemberCount = nextCount;
+      _load();
+    }
   }
 
   void _rememberStatuses() {
@@ -164,12 +182,13 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
     );
     final ids = <String>{
       for (final entry in fresh) ...[
-        ...entry.outputs.where((id) => id.isNotEmpty),
+        ...entry.outputs.where((id) => id.isNotEmpty && id != widget.contextId),
         for (final sample
             in (entry.changes?['entities']?['sample'] as List? ?? const []))
           if (sample is Map &&
               sample['before'] == null &&
-              sample['id'] is String)
+              sample['id'] is String &&
+              sample['id'] != widget.contextId)
             sample['id'] as String,
       ],
     };

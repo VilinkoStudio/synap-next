@@ -110,6 +110,18 @@ impl "synap.workspace/Page@1" {
   set_listed = function(r, a) r.listed = a.listed return r end,
 }
 
+-- 允许对旧库里未带标签的页面随时补打或修改侧栏分组标签。
+impl "std/Tagged@1" {
+  schema = "synap.workspace/page@1",
+  extract = function(r)
+    return { tags = r.tags or {} }
+  end,
+  set_tags = function(r, a)
+    r.tags = a.tags
+    return r
+  end,
+}
+
 projection "synap.workspace/pages" {
   from = "synap.workspace/Page@1",
   filter = function(t) return t.Page.listed end,
