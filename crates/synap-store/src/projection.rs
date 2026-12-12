@@ -315,6 +315,39 @@ pub(crate) fn key_in_window(
     Ok(true)
 }
 
+/// 命名空间当前落盘的全部行。驱动算不出某个实体的旧行时，靠它撤销残留。
+pub(crate) fn rows(
+    nodes: &impl NodeSource,
+    map: Option<NodeHash>,
+    namespace: &ProjNamespace,
+) -> Result<Vec<ProjRow>, StoreError> {
+    let Some(root) = map_root(tree::get(nodes, map, &map_key(namespace)?)?)? else {
+        return Ok(Vec::new());
+    };
+    let (lower, upper) = window_edges(namespace, &KeyWindow::All)?;
+    let lower = Bound::Included(lower);
+    let upper = match upper {
+        Some(bytes) => Bound::Excluded(bytes),
+        None => Bound::Unbounded,
+    };
+    let raw = tree::range(
+        nodes,
+        Some(root),
+        borrowed(&lower),
+        borrowed(&upper),
+        false,
+        usize::MAX,
+    )?;
+    let mut out = Vec::with_capacity(raw.len());
+    for (key, value) in raw {
+        out.push(ProjRow {
+            key: decode_stored(&key, namespace)?,
+            value,
+        });
+    }
+    Ok(out)
+}
+
 fn window_edges(
     namespace: &ProjNamespace,
     window: &KeyWindow,
@@ -597,5 +630,132 @@ mod tests {
         assert!(view.projection_get(&new, &key(a, 2)).unwrap().is_some());
         let left = namespaces(&view.sealed_nodes(), view.record().projections).unwrap();
         assert_eq!(left, BTreeSet::from([new]));
+    }
+
+    #[test]
+    fn the_driver_reads_the_rows_already_indexed() {
+        let dir = TempDir::new("proj-rows");
+        let volume = dir.volume();
+        let namespace = ns("notes");
+        volume
+            .set_driver(Some(Arc::new(OneRow {
+                namespace: namespace.clone(),
+            })))
+            .unwrap();
+        let a = eid(1);
+        volume
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch {
+                    blocks: vec![block(a, vec![], b"x")],
+                    ..CommitBatch::default()
+                },
+            )
+            .unwrap();
+
+        // 第二个驱动先读命名空间里已有的行，再把它们删掉、写一条新行。
+        struct Reconcile {
+            namespace: ProjNamespace,
+        }
+        impl ProjectionDriver for Reconcile {
+            fn namespaces(&self) -> BTreeSet<ProjNamespace> {
+                BTreeSet::from([self.namespace.clone()])
+            }
+
+            fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+                let mut ops: Vec<ProjChange> = world
+                    .rows(&self.namespace)?
+                    .into_iter()
+                    .map(|row| ProjChange::Delete { key: row.key })
+                    .collect();
+                ops.push(ProjChange::Put {
+                    key: key(eid(2), 1),
+                    value: b"2".to_vec(),
+                });
+                Ok(vec![NamespaceWrite {
+                    namespace: self.namespace.clone(),
+                    ops,
+                }])
+            }
+        }
+        volume
+            .set_driver(Some(Arc::new(Reconcile {
+                namespace: namespace.clone(),
+            })))
+            .unwrap();
+        volume
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch::of_blocks(vec![block(eid(2), vec![], b"y")]),
+            )
+            .unwrap();
+
+        let view = volume.view(MAIN_ROOT).unwrap();
+        assert_eq!(view.projection_get(&namespace, &key(a, 1)).unwrap(), None);
+        assert_eq!(
+            view.projection_get(&namespace, &key(eid(2), 1))
+                .unwrap()
+                .as_deref(),
+            Some(&b"2"[..])
+        );
+
+        // 没建过的命名空间读出来是空的，不是错误。
+        assert!(rows(&view.sealed_nodes(), view.record().projections, &ns("other"))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_failing_plan_leaves_the_root_entity_and_index_where_they_were() {
+        let dir = TempDir::new("proj-reject");
+        let volume = dir.volume();
+        let namespace = ns("notes");
+        volume
+            .set_driver(Some(Arc::new(OneRow {
+                namespace: namespace.clone(),
+            })))
+            .unwrap();
+        let a = eid(1);
+        let first = volume
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch::of_blocks(vec![block(a, vec![], b"x")]),
+            )
+            .unwrap();
+
+        // 驱动算不出行就整体回滚：新实体、新块、索引都不前进。
+        struct Failing;
+        impl ProjectionDriver for Failing {
+            fn namespaces(&self) -> BTreeSet<ProjNamespace> {
+                BTreeSet::new()
+            }
+
+            fn plan(&self, _: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+                Err(StoreError::Worker("cannot plan".into()))
+            }
+        }
+        volume.set_driver(Some(Arc::new(Failing))).unwrap();
+        let b = eid(2);
+        assert!(volume
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch::of_blocks(vec![block(b, vec![], b"y")]),
+            )
+            .is_err());
+
+        let view = volume.view(MAIN_ROOT).unwrap();
+        assert_eq!(view.root(), first.root);
+        assert!(view.heads(&b).unwrap().is_empty(), "the new entity must not land");
+        assert_eq!(
+            view.projection_get(&namespace, &key(a, 1))
+                .unwrap()
+                .as_deref(),
+            Some(&b"1"[..])
+        );
+        assert_eq!(view.projection_get(&namespace, &key(b, 1)).unwrap(), None);
     }
 }

@@ -133,9 +133,25 @@ pub struct BridgeQueueStore {
 
 impl BridgeQueueStore {
     fn open(library: Arc<EngineLibrary>) -> Result<Self, String> {
-        let rows = library
-            .rows("synap.terminal/entries", None, i64::MAX as usize)
+        // Read the whole queue in one snapshot. A `span` window has no page
+        // cap; the old `rows(limit = i64::MAX)` is now rejected by the shared
+        // limit table.
+        let snapshot = library
+            .read_group(&serde_json::json!({
+                "entries": {
+                    "projection": "synap.terminal/entries",
+                    "window": { "kind": "span" },
+                }
+            }))
             .map_err(|e| e.message)?;
+        let rows = snapshot["results"]["entries"]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let rows: Vec<serde_json::Value> = rows
+            .into_iter()
+            .map(|row| row.get("value").cloned().unwrap_or(serde_json::Value::Null))
+            .collect();
         let mut entries = Vec::new();
         for row in rows {
             let id = row["id"]["$ref"].as_str().ok_or("missing entry id")?;
@@ -478,6 +494,8 @@ impl QueueStore for BridgeQueueStore {
         self.persist_update(item_id, |entry| {
             entry.status = "awaiting_review".to_owned();
             entry.draft_id = Some(draft_id);
+            // A token belongs to one preview; a fresh review must fetch its own.
+            entry.changes = None;
             entry.summary = Some(summary);
         })
     }
@@ -655,35 +673,79 @@ impl AiRuntime {
                 serde_json::to_string(&child).map_err(|e| e.to_string())
             }
             "preview" => {
-                let draft_id = entry.draft_id.ok_or("missing draft")?;
-                library
-                    .draft(DraftCommand::Changeset {
-                        id: draft_id,
-                        limit: 12,
-                    })
-                    .map(|v| v.to_string())
-                    .map_err(|e| e.message)
-            }
-            "apply" => {
-                let draft_id = entry
-                    .draft_id
-                    .clone()
-                    .ok_or_else(|| "entry has no draft_id".to_owned())?;
+                let draft_id = entry.draft_id.clone().ok_or("missing draft")?;
                 let changes = library
                     .draft(DraftCommand::Changeset {
                         id: draft_id.clone(),
                         limit: 12,
                     })
                     .map_err(|e| e.message)?;
-                let out = library
-                    .draft(DraftCommand::Apply {
-                        id: draft_id,
-                        rebase: true,
-                    })
-                    .map_err(|e| e.message)?;
+                // Keep the draft id and root from this same response; that pair
+                // is the token the later apply must present.
+                let reviewed = changes
+                    .get("draft")
+                    .and_then(|value| value.as_str())
+                    .ok_or("changeset has no draft id")?;
+                if reviewed != draft_id {
+                    return Err("draft changed while preparing the review".into());
+                }
+                if changes.get("root").and_then(|value| value.as_str()).is_none() {
+                    return Err("changeset has no reviewable root".into());
+                }
+                self.store.update_entry(
+                    item_id,
+                    |entry| {
+                        if entry.draft_id.as_deref() == Some(reviewed) {
+                            entry.changes = Some(changes.clone());
+                        }
+                    },
+                    &cfg,
+                )?;
+                Ok(changes.to_string())
+            }
+            "apply" => {
+                let draft_id = entry
+                    .draft_id
+                    .clone()
+                    .ok_or_else(|| "entry has no draft_id".to_owned())?;
+                let review = entry
+                    .changes
+                    .clone()
+                    .ok_or_else(|| "preview the draft before applying it".to_owned())?;
+                let reviewed = review
+                    .get("draft")
+                    .and_then(|value| value.as_str())
+                    .ok_or("preview has no draft id")?;
+                let root = review
+                    .get("root")
+                    .and_then(|value| value.as_str())
+                    .ok_or("preview has no reviewable root")?
+                    .to_owned();
+                if reviewed != draft_id {
+                    return Err("draft changed since the preview; preview it again".into());
+                }
+                // A review that already showed `main_moved` confirmed a replay;
+                // otherwise a later main move stays a conflict.
+                let rebase = review["main_moved"].as_bool().unwrap_or(false);
+                let out = match library.draft(DraftCommand::ApplyIfCurrent {
+                    id: draft_id,
+                    rebase,
+                    root,
+                }) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        // A conflict means this token no longer describes the
+                        // draft or main. Drop it so the next apply must review.
+                        if err.status == 409 {
+                            let _ = self.store.update_entry(item_id, |e| e.changes = None, &cfg);
+                        }
+                        return Err(err.message);
+                    }
+                };
                 if out["applied"] != true {
                     return Err(format!("主库已有改动，请重新查看草稿：{}", out["warning"]));
                 }
+                let changes = review;
                 self.store.update_entry(
                     item_id,
                     |e| {
@@ -735,6 +797,8 @@ impl AiRuntime {
                     |e| {
                         e.revisions.push(note.clone());
                         e.status = "pending".to_owned();
+                        // The old preview no longer describes the next draft.
+                        e.changes = None;
                         e.error = None;
                         e.push_step("revision", "已提交修正", Some(note), None);
                     },
@@ -988,6 +1052,94 @@ projection "synap.terminal/entries" {
         assert_eq!(entry.parent_id.as_deref(), Some(first.id.as_str()));
         assert_eq!(entry.summary.as_deref(), Some("共 35 元。"));
         assert_eq!(entry.status, "answered");
+        session.library.close();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn review_apply_uses_the_preview_root_and_only_rebases_when_reviewed() {
+        let path = std::env::temp_dir().join(format!(
+            "terminal-review-{}",
+            synap_core::EntityId::new()
+        ));
+        let session = synap_engine::open_session(&path, "review").unwrap();
+        let library = session.library.clone();
+        let ai = AiRuntime::open(library.clone()).unwrap();
+        let item = ai
+            .enqueue(
+                "travel".into(),
+                None,
+                "新建页面".into(),
+                IntentHint::Create,
+            )
+            .unwrap();
+        let cfg = ai.config.lock().expect("ai config lock").clone();
+        let stage = |draft: &str, title: &str| {
+            library
+                .create_in(
+                    "synap.workspace/page@1",
+                    json!({"title": title, "projection": "sys/timeline"}),
+                    Some(draft),
+                )
+                .unwrap()
+        };
+        let first_draft = library.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let first = stage(&first_draft, "审阅页");
+        ai.store
+            .update_entry(
+                &item.id,
+                |entry| {
+                    entry.status = "awaiting_review".into();
+                    entry.draft_id = Some(first_draft.clone());
+                },
+                &cfg,
+            )
+            .unwrap();
+
+        let preview: serde_json::Value = serde_json::from_str(
+            &ai.draft_action(&library, &item.id, "preview", None)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(preview["draft"], first_draft);
+        assert!(preview["root"].as_str().is_some());
+
+        // A write after the preview invalidates the token.
+        let later = stage(&first_draft, "后来的页");
+        let err = ai
+            .draft_action(&library, &item.id, "apply", None)
+            .unwrap_err();
+        assert!(err.contains("draft changed after review"), "{err}");
+        assert!(library.get_entity(&later).is_err(), "main stayed unchanged");
+        assert!(
+            library.get_in(&first, Some(&first_draft)).is_ok(),
+            "the reviewed draft is retained"
+        );
+
+        // The queue's own bookkeeping moved main after the draft opened, so the
+        // fresh review reports `main_moved`; that review explicitly confirmed a
+        // replay, and a draft change after it is still a conflict.
+        let preview: serde_json::Value = serde_json::from_str(
+            &ai.draft_action(&library, &item.id, "preview", None)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(preview["main_moved"], true, "{preview}");
+
+        let out: serde_json::Value = serde_json::from_str(
+            &ai.draft_action(&library, &item.id, "apply", None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["applied"], true, "{out}");
+        assert!(library.get_entity(&first).is_ok(), "the reviewed draft landed");
+        assert!(library.get_entity(&later).is_ok(), "all reviewed pages landed");
+        assert!(
+            ai.draft_action(&library, &item.id, "apply", None).is_err(),
+            "an applied review cannot publish twice"
+        );
         session.library.close();
         std::fs::remove_dir_all(path).unwrap();
     }

@@ -126,8 +126,12 @@ schema "synap.demo/todo" {
     }
     final draft = (await plugin.captureDraft('open'))['id'] as String;
     try {
-      await plugin.stagePlugin(draft, _todoPlugin);
-      final result = await plugin.applyReviewedDraft(draft);
+      final review = await plugin.stagePlugin(draft, _todoPlugin);
+      final root = review['root'];
+      if (root is! String || root.isEmpty) {
+        throw StateError('演示待办 schema 缺少可发布的根');
+      }
+      final result = await plugin.applyReviewedDraft(draft, root);
       if (result['applied'] != true) {
         throw StateError('演示待办 schema 未能应用');
       }

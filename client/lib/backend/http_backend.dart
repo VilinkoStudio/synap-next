@@ -31,11 +31,26 @@ class HttpBackend extends SynapBackend with ContextCapture implements PluginMana
   /// 一次性整组快照读：`{"queries": {...}}` → `{"snapshot":…, "results":…}`。
   /// 与 `WS /v1/watch` 的首帧/后续帧是同一形状，翻译层不另搞一套语义。
   @override
-  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async {
+  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) =>
+      _readGroup(queries, null);
+
+  @override
+  Future<Map<String, dynamic>> readIn(
+    Map<String, dynamic> queries,
+    String draft,
+  ) => _readGroup(queries, draft);
+
+  Future<Map<String, dynamic>> _readGroup(
+    Map<String, dynamic> queries,
+    String? draft,
+  ) async {
     final res = await _client.post(
       Uri.parse('$_base/v1/read'),
       headers: {'content-type': 'application/json'},
-      body: jsonEncode({'queries': queries}),
+      body: jsonEncode({
+        'queries': queries,
+        if (draft != null) 'draft': draft,
+      }),
     );
     _check(res);
     return jsonDecode(res.body) as Map<String, dynamic>;
@@ -97,6 +112,37 @@ class HttpBackend extends SynapBackend with ContextCapture implements PluginMana
   }
 
   @override
+  Future<List<dynamic>> search(String query, {int? limit, String? draft}) async {
+    final uri = Uri.parse('$_base/v1/search').replace(queryParameters: {
+      'q': query,
+      if (limit != null) 'limit': '$limit',
+      if (draft != null) 'draft': draft,
+    });
+    final res = await _client.get(uri);
+    _check(res);
+    final body = jsonDecode(res.body);
+    if (body is Map && body['results'] is List) {
+      return body['results'] as List;
+    }
+    throw StateError('server returned no results array: ${res.body}');
+  }
+
+  @override
+  Future<void> deleteEntity(String id, {String? draft}) async {
+    final uri = Uri.parse('$_base/v1/entities/${Uri.encodeComponent(id)}')
+        .replace(queryParameters: draft == null ? null : {'draft': draft});
+    final res = await _client.delete(uri);
+    _check(res);
+  }
+
+  @override
+  Future<Map<String, dynamic>> capabilities() async {
+    final res = await _client.get(Uri.parse('$_base/v1/capabilities'));
+    _check(res);
+    return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  @override
   Future<String> createEntity(String schema, Map<String, dynamic> args, {String? draft}) async {
     final res = await _client.post(
       Uri.parse('$_base/v1/entities').replace(queryParameters: draft == null ? null : {'draft': draft}),
@@ -116,8 +162,12 @@ class HttpBackend extends SynapBackend with ContextCapture implements PluginMana
     final resource = Uri.parse('$uri/${Uri.encodeComponent(id ?? '')}');
     final response = switch (action) {
       'open' => await _client.post(uri),
-      'apply' => await _client.post(Uri.parse('$resource/apply'), headers: {'content-type': 'application/json'}, body: '{}'),
+      'changeset' => await _client.get(
+        Uri.parse('$resource?limit=20'),
+      ),
       'discard' => await _client.delete(resource),
+      // Publishing needs the root from the review, not just the draft id.
+      'apply' => throw ArgumentError.value(action, 'action', 'use applyReviewedDraft'),
       _ => throw ArgumentError.value(action),
     };
     _check(response);
@@ -159,10 +209,13 @@ class HttpBackend extends SynapBackend with ContextCapture implements PluginMana
   }
 
   @override
-  Future<Map<String, dynamic>> applyReviewedDraft(String draft) async {
+  Future<Map<String, dynamic>> applyReviewedDraft(String draft, String root) async {
     final uri = Uri.parse('$_base/v1/drafts/${Uri.encodeComponent(draft)}/apply');
-    final response = await _client.post(uri,
-      headers: {'content-type': 'application/json'}, body: '{"rebase":false}');
+    final response = await _client.post(
+      uri,
+      headers: {'content-type': 'application/json'},
+      body: jsonEncode({'expected_root': root, 'rebase': false}),
+    );
     _check(response);
     return jsonDecode(response.body) as Map<String, dynamic>;
   }

@@ -21,7 +21,7 @@ use crate::tables::{BLOCKS, ROOTS, SYNC_IDS};
 use crate::view::{entity_key, everything, open_block};
 use crate::volume::Volume;
 
-/// 一次提交带进来的东西。投影行不在这里：由登记的驱动在提交里根据新旧根算出来。
+/// 一次提交带进来的东西。投影行不在这里：由这次提交带的驱动根据新旧根算出来。
 #[derive(Debug, Default)]
 pub struct CommitBatch {
     /// 要放进这个根的块。顺序无关，同批的父子关系提交时自己排；已经在根里的跳过。
@@ -65,10 +65,10 @@ impl Volume {
         batch: CommitBatch,
     ) -> Result<CommitReport, StoreError> {
         let driver = self.coord.driver()?;
-        self.commit_impl(root_name, expected, batch, driver.as_deref(), None)
+        self.commit_impl(root_name, expected, batch, driver.as_deref(), None, false)
     }
 
-    /// Commit using this root's candidate registry, without replacing the default driver.
+    /// 用调用方给的定义算投影，不动登记的默认驱动。
     pub fn commit_with_driver(
         &self,
         root_name: &str,
@@ -76,7 +76,25 @@ impl Volume {
         batch: CommitBatch,
         driver: &dyn ProjectionDriver,
     ) -> Result<CommitReport, StoreError> {
-        self.commit_impl(root_name, expected, batch, Some(driver), None)
+        self.commit_impl(root_name, expected, batch, Some(driver), None, false)
+    }
+
+    /// 按当前块重建这个根的全部投影：先摘掉已有命名空间，再让驱动用 `World::all`
+    /// 整棵写一遍。块、定义和历史都不动；用于修复旧版本写坏的索引。
+    pub fn rebuild_projections(
+        &self,
+        root_name: &str,
+        expected: Option<RootHash>,
+        driver: &dyn ProjectionDriver,
+    ) -> Result<CommitReport, StoreError> {
+        self.commit_impl(
+            root_name,
+            expected,
+            CommitBatch::default(),
+            Some(driver),
+            None,
+            true,
+        )
     }
 
     /// 提交到 `draft/<id>`，并在同一个写事务里把这一步追加进日志。
@@ -93,7 +111,7 @@ impl Volume {
         self.commit_draft_step_with_driver(expected, batch, driver.as_deref(), step)
     }
 
-    /// 同 [`Volume::commit_draft_step`]，但用调用方给的定义表算投影，不动登记的驱动。
+    /// 同 [`Volume::commit_draft_step`]，但用调用方给的驱动算投影，不动登记的驱动。
     pub fn commit_draft_step_with_driver(
         &self,
         expected: Option<RootHash>,
@@ -102,7 +120,23 @@ impl Volume {
         step: DraftStepCommit,
     ) -> Result<CommitReport, StoreError> {
         let root_name = crate::draft::draft_root_name(&step.draft);
-        self.commit_impl(&root_name, expected, batch, driver, Some(step))
+        self.commit_draft_step_on_with_driver(&root_name, expected, batch, driver, step)
+    }
+
+    /// 同 [`Volume::commit_draft_step_with_driver`]，但根名由调用方显式给出。
+    /// 和 `step.draft` 推出的根不一致时拒绝：日志和块不能落进两个根。
+    pub fn commit_draft_step_on_with_driver(
+        &self,
+        root_name: &str,
+        expected: Option<RootHash>,
+        batch: CommitBatch,
+        driver: Option<&dyn ProjectionDriver>,
+        step: DraftStepCommit,
+    ) -> Result<CommitReport, StoreError> {
+        if crate::draft::draft_root_name(&step.draft) != root_name {
+            return Err(StoreError::DraftRootMismatch(root_name.to_owned()));
+        }
+        self.commit_impl(root_name, expected, batch, driver, Some(step), false)
     }
 
     fn commit_impl(
@@ -112,6 +146,7 @@ impl Volume {
         batch: CommitBatch,
         driver: Option<&dyn ProjectionDriver>,
         step: Option<DraftStepCommit>,
+        rebuild: bool,
     ) -> Result<CommitReport, StoreError> {
         let _guard = self.coord.begin()?;
         let txn = self.database().begin_write()?;
@@ -242,7 +277,16 @@ impl Volume {
         let mut projections_root = old.projections;
         let mut writes = Vec::new();
         if let Some(driver) = driver {
-            let existing = projection::namespaces(&sealed, old.projections)?;
+            let mut existing = projection::namespaces(&sealed, old.projections)?;
+            // 重建：先把旧命名空间整棵摘掉，`World::has` 全部为假，
+            // 驱动就会用 `all` 把每一行重新算一遍。
+            if rebuild {
+                for namespace in &existing {
+                    projections_root =
+                        projection::detach(&mut sealed, projections_root, namespace)?;
+                }
+                existing.clear();
+            }
             let fetch = |hash: &BlockHash| -> Result<Block, StoreError> {
                 let blocks = txn.open_table(BLOCKS)?;
                 let guard = blocks
@@ -252,11 +296,17 @@ impl Volume {
             };
             let changed = changed_entities(&sealed, old.heads, heads_root, &fetch)?;
             let all = || current_entities(&sealed, heads_root, &fetch);
-            let world = World::new(changed, &existing, &all);
+            let rows = |namespace: &synap_core::ProjNamespace| {
+                projection::rows(&sealed, old.projections, namespace)
+            };
+            let world = World::new(changed, &existing, &all, &rows);
             writes = driver.plan(&world)?;
-            let live = driver.namespaces();
-            for namespace in existing.difference(&live) {
-                projections_root = projection::detach(&mut sealed, projections_root, namespace)?;
+            if !rebuild {
+                let live = driver.namespaces();
+                for namespace in existing.difference(&live) {
+                    projections_root =
+                        projection::detach(&mut sealed, projections_root, namespace)?;
+                }
             }
             let mut seen = BTreeSet::new();
             for write in &writes {
@@ -471,6 +521,46 @@ mod tests {
             .commit(MAIN_ROOT, None, batch(vec![child.clone(), child]))
             .unwrap();
         assert_eq!((again.accepted, again.skipped), (1, 1));
+    }
+
+    #[test]
+    fn a_draft_step_cannot_be_committed_under_another_root() {
+        let dir = TempDir::new("commit-root");
+        let volume = dir.volume();
+        let id = volume.open_draft(1).unwrap();
+        let step = DraftStepCommit {
+            draft: id.clone(),
+            step: crate::draft::DraftStep {
+                tool: "construct".into(),
+                args: serde_json::json!({}),
+                ok: true,
+                error: None,
+                created: Vec::new(),
+                reads: Vec::new(),
+                writes: Vec::new(),
+                queries: Vec::new(),
+                root_after: None,
+                deps: Vec::new(),
+            },
+            now_ms: 2,
+        };
+        let err = volume
+            .commit_draft_step_on_with_driver(
+                "draft/somebody-else",
+                None,
+                batch(vec![block(eid(1), vec![], b"x")]),
+                None,
+                step,
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::DraftRootMismatch(_)), "{err}");
+        assert!(volume.draft_steps(&id).unwrap().is_empty());
+        assert!(volume
+            .view(&Volume::draft_root_name(&id))
+            .unwrap()
+            .entities()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

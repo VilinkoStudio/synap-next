@@ -42,6 +42,7 @@ pub struct World<'a> {
     changed: Vec<EntityUnit>,
     existing: &'a BTreeSet<ProjNamespace>,
     all: &'a dyn Fn() -> Result<Vec<EntityState>, StoreError>,
+    rows: &'a dyn Fn(&ProjNamespace) -> Result<Vec<crate::projection::ProjRow>, StoreError>,
 }
 
 impl<'a> World<'a> {
@@ -49,11 +50,13 @@ impl<'a> World<'a> {
         changed: Vec<EntityUnit>,
         existing: &'a BTreeSet<ProjNamespace>,
         all: &'a dyn Fn() -> Result<Vec<EntityState>, StoreError>,
+        rows: &'a dyn Fn(&ProjNamespace) -> Result<Vec<crate::projection::ProjRow>, StoreError>,
     ) -> Self {
         Self {
             changed,
             existing,
             all,
+            rows,
         }
     }
 
@@ -70,6 +73,17 @@ impl<'a> World<'a> {
     /// 新根上的全部实体和它们的当前块。每次调用都会读一遍整个 heads 树。
     pub fn all(&self) -> Result<Vec<EntityState>, StoreError> {
         (self.all)()
+    }
+
+    /// 这个命名空间在旧根上已有的全部行。驱动算不出某条实体的旧行时，
+    /// 用它把这些行撤销掉，别把空集当成“旧状态已知”。
+    ///
+    /// 读失败说明这棵投影树本身不可读；提交应当整体回滚。
+    pub fn rows(
+        &self,
+        namespace: &ProjNamespace,
+    ) -> Result<Vec<crate::projection::ProjRow>, StoreError> {
+        (self.rows)(namespace)
     }
 }
 

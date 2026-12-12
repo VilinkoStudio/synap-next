@@ -13,6 +13,98 @@ schema "test.portable/note" {
 }
 "#;
 
+const INDEXED: &str = r#"
+plugin "test.indexed" { api = 1 }
+schema "test.indexed/note" {
+  compose = { title = "std/Title@1" },
+}
+projection "test.indexed/titles" {
+  from = "std/Titled@1",
+  map = function(t) return { t.Titled.title }, { title = t.Titled.title } end,
+  index = true,
+}
+"#;
+
+#[test]
+fn a_preview_import_draft_indexes_the_new_plugin_before_it_is_published() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = open_session(&temp.path().join("source"), "source").unwrap();
+    source.library.plugin(INDEXED, true, None).unwrap();
+    source
+        .library
+        .create_entity("test.indexed/note@1", json!({"title": "草稿里的索引"}))
+        .unwrap();
+    let exported = temp.path().join("export");
+    source
+        .library
+        .maintenance(MaintenanceCommand::Export(exported.clone()))
+        .unwrap();
+
+    let target = open_session(&temp.path().join("target"), "target").unwrap();
+    let before = target.library.root().unwrap();
+    let preview = target
+        .library
+        .maintenance(MaintenanceCommand::PreviewImport(exported))
+        .unwrap();
+    assert_eq!(preview["errors"], json!([]));
+    let draft = preview["draft"]
+        .as_str()
+        .expect("a clean preview keeps its draft open")
+        .to_owned();
+    assert_eq!(target.library.root().unwrap(), before, "main must not move");
+    // 草稿按它自己的定义算出新插件的行，不用等发布。
+    let titled = |rows: &[serde_json::Value]| -> Vec<String> {
+        rows.iter()
+            .map(|row| row["title"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let rows = target
+        .library
+        .rows_in("test.indexed/titles", None, 100, Some(&draft))
+        .unwrap();
+    let titles = titled(&rows);
+    assert!(
+        titles.iter().any(|title| title == "草稿里的索引"),
+        "the draft must index its own entities: {titles:?}"
+    );
+    assert!(
+        target.library.rows("test.indexed/titles", None, 100).is_err(),
+        "main does not know this plugin yet"
+    );
+
+    let review = target
+        .library
+        .draft(DraftCommand::Changeset {
+            id: draft.clone(),
+            limit: 10,
+        })
+        .unwrap();
+    let root = review["root"].as_str().expect("reviewed root").to_owned();
+    let applied = target
+        .library
+        .draft(DraftCommand::ApplyIfCurrent {
+            id: draft,
+            rebase: false,
+            root,
+        })
+        .unwrap();
+    assert_eq!(applied["applied"], true);
+    let titles = titled(&target
+        .library
+        .rows("test.indexed/titles", None, 100)
+        .unwrap());
+    assert!(titles.iter().any(|title| title == "草稿里的索引"), "{titles:?}");
+
+    drop(target);
+    drop(source);
+    let reopened = open_session(&temp.path().join("target"), "target").unwrap();
+    let titles = titled(&reopened
+        .library
+        .rows("test.indexed/titles", None, 100)
+        .unwrap());
+    assert!(titles.iter().any(|title| title == "草稿里的索引"), "{titles:?}");
+}
+
 #[test]
 fn export_preview_apply_and_snapshot_restore_round_trip() {
     let temp = tempfile::tempdir().unwrap();
@@ -84,11 +176,16 @@ projection "aaa.consumer/titles" {
     assert!(preview["created"].as_u64().unwrap() >= 1);
     assert_eq!(preview["errors"], json!([]));
     let draft = preview["draft"].as_str().unwrap().to_owned();
+    let root = preview["changeset"]["root"]
+        .as_str()
+        .expect("preview carries the reviewed root")
+        .to_owned();
     let result = target
         .library
-        .draft(DraftCommand::Apply {
+        .draft(DraftCommand::ApplyIfCurrent {
             id: draft,
             rebase: false,
+            root,
         })
         .unwrap();
     assert_eq!(result["applied"], true);
@@ -152,4 +249,31 @@ fn invalid_import_discards_partial_draft_and_preserves_main() {
             temp.path().join("missing")
         ))
         .is_err());
+}
+
+#[test]
+fn invalid_import_keeps_user_drafts_and_preserves_main() {
+    let temp = tempfile::tempdir().unwrap();
+    let library = open_session(&temp.path().join("vault"), "test")
+        .unwrap()
+        .library;
+    let user = library.draft(DraftCommand::Open).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let source = temp.path().join("import");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("bad.md"), "invalid record").unwrap();
+    let before = library.root().unwrap();
+    let preview = library
+        .maintenance(MaintenanceCommand::PreviewImport(source))
+        .unwrap();
+    assert!(preview["draft"].is_null());
+    assert_eq!(preview["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(library.root().unwrap(), before);
+    // 只丢预演草稿；用户自己开的那份还在。
+    assert_eq!(
+        library.draft(DraftCommand::List).unwrap()["drafts"],
+        json!([user])
+    );
 }

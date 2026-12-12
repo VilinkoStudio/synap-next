@@ -108,7 +108,9 @@ class _DraftBackend extends SynapBackend {
   Future<Map<String, dynamic>> status() => _map(bridge.bridgeStatus());
   @override
   Future<Map<String, dynamic>> read(Map<String, dynamic> queries) =>
-      _map(bridge.bridgeRead(queriesJson: jsonEncode([id, queries])));
+      _map(bridge.bridgeRead(
+        bodyJson: jsonEncode({'queries': queries, 'draft': id}),
+      ));
 
   @override
   Stream<WatchFrame> watch(Map<String, dynamic> queries) => Stream<void>.multi((

@@ -166,14 +166,19 @@ fn preview_import(engine: &mut Engine, source: &Path) -> Result<Value, String> {
                 pending = failed;
             }
         }
-        let report = engine
-            .import_text(
+        // 扫描、校验一次，提交同一份计划：预览看到的就是发布时写下的。
+        let plan = engine
+            .plan_import(
                 source,
-                ImportOptions {
+                &ImportOptions {
                     root: Some(Volume::draft_root_name(&id)),
                     delete_missing: false,
+                    allow_empty: false,
                 },
             )
+            .map_err(|e| e.to_string())?;
+        let report = engine
+            .apply_import_plan(plan)
             .map_err(|e| e.to_string())?;
         let errors: Vec<_> = report.errors.iter().map(|(path, reason)| json!({"file": path.strip_prefix(source).unwrap_or(path), "reason": reason})).collect();
         let changeset = engine.changeset(&id, 100).map_err(|e| e.to_string())?;
@@ -182,11 +187,18 @@ fn preview_import(engine: &mut Engine, source: &Path) -> Result<Value, String> {
             "unchanged": report.unchanged, "errors": errors, "changeset": changeset}),
         )
     })();
-    if match &result {
+    let failed = match &result {
         Err(_) => true,
         Ok(value) => !value["errors"].as_array().is_some_and(Vec::is_empty),
-    } {
-        engine.discard_draft(&id).map_err(|e| e.to_string())?;
+    };
+    if failed {
+        // 只丢这次预演新建的草稿；用户已有的草稿留在库里。
+        if let Err(discard) = engine.discard_draft(&id) {
+            return Err(match &result {
+                Err(error) => format!("{error}; 预演草稿 {id} 也没能丢弃: {discard}"),
+                Ok(_) => format!("预演草稿 {id} 没能丢弃: {discard}"),
+            });
+        }
     }
     result.map(|mut value| {
         if !value["errors"].as_array().is_some_and(Vec::is_empty) {

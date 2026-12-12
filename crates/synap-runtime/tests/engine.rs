@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use synap_core::{CanonicalValue, Hlc, TraitId};
+use synap_core::{CanonicalValue, EntityId, Hlc, TraitId};
 use synap_runtime::{Engine, VersionedName, STDLIB};
-use synap_store::{KeyWindow, MasterCustody, ProjChange, ScanDir, Volume, MAIN_ROOT};
+use synap_store::{DraftStep, KeyWindow, MasterCustody, ProjChange, ScanDir, Volume, MAIN_ROOT};
 
 const TODO: &str = r#"
 plugin "vilinko.todo" { api = 1 }
@@ -912,6 +912,309 @@ fn a_queried_projection_that_main_changes_is_a_warning() {
 }
 
 #[test]
+fn a_rows_read_refuses_replay_when_main_changes_its_window() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let first = engine
+        .create(&name("vilinko.todo/item@1"), &args("先来的", 10, "open"))
+        .expect("first");
+    let draft = engine.open_draft().expect("draft");
+    let draft_root = Volume::draft_root_name(&draft);
+    let rows = engine
+        .rows_at(&draft_root, "vilinko.todo/open_by_due", None, 50)
+        .expect("draft rows");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    engine
+        .note_rows(&draft, "vilinko.todo/open_by_due", None, 50, &rows)
+        .expect("record the read");
+
+    // main 在同一个窗口里新增一条：草稿看过的那一页变了，重放必须拒绝。
+    let second = engine
+        .create(&name("vilinko.todo/item@1"), &args("后来的", 20, "open"))
+        .expect("second");
+    match engine.apply_draft(&draft, true).expect("apply") {
+        synap_runtime::DraftApply::Warning { entities } => {
+            assert_eq!(
+                entities,
+                vec!["projection:vilinko.todo/open_by_due".to_owned()]
+            );
+        }
+        synap_runtime::DraftApply::Applied => {
+            panic!("a new row in the read window must refuse the replay")
+        }
+    }
+    // main 没动，草稿还在，重读草稿仍是它看过的那一页。
+    assert_eq!(engine.list_drafts().expect("drafts"), vec![draft.clone()]);
+    let main = engine.volume().view(MAIN_ROOT).expect("main view");
+    assert_eq!(main.heads(&first).expect("heads").len(), 1);
+    assert_eq!(main.heads(&second).expect("heads").len(), 1);
+    let draft_rows = engine
+        .rows_at(&draft_root, "vilinko.todo/open_by_due", None, 50)
+        .expect("draft rows again");
+    assert_eq!(draft_rows, rows);
+}
+
+#[test]
+fn a_rows_read_refuses_replay_after_its_window_is_updated_or_emptied() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    let first = engine
+        .create(&name("vilinko.todo/item@1"), &args("先来的", 10, "open"))
+        .expect("first");
+    let draft = engine.open_draft().expect("draft");
+    let draft_root = Volume::draft_root_name(&draft);
+    let rows = engine
+        .rows_at(&draft_root, "vilinko.todo/open_by_due", None, 50)
+        .expect("draft rows");
+    assert_eq!(rows.len(), 1);
+    engine
+        .note_rows(&draft, "vilinko.todo/open_by_due", None, 50, &rows)
+        .expect("record the read");
+
+    // 更新：这条记录不再落在窗口里。
+    engine
+        .write(
+            first,
+            &trait_id("std/Checkable@1"),
+            "set_done",
+            &map(&[("done", CanonicalValue::Bool(true))]),
+        )
+        .expect("main update");
+    match engine.apply_draft(&draft, true).expect("apply") {
+        synap_runtime::DraftApply::Warning { entities } => {
+            assert_eq!(
+                entities,
+                vec!["projection:vilinko.todo/open_by_due".to_owned()]
+            );
+        }
+        synap_runtime::DraftApply::Applied => {
+            panic!("an updated row in the read window must refuse the replay")
+        }
+    }
+
+    // 删除：窗口空了，同样不能当成干净的重放。
+    engine.delete(first).expect("main delete");
+    match engine.apply_draft(&draft, true).expect("apply") {
+        synap_runtime::DraftApply::Warning { entities } => {
+            assert_eq!(
+                entities,
+                vec!["projection:vilinko.todo/open_by_due".to_owned()]
+            );
+        }
+        synap_runtime::DraftApply::Applied => {
+            panic!("a deleted row in the read window must refuse the replay")
+        }
+    }
+    assert_eq!(engine.list_drafts().expect("drafts"), vec![draft]);
+}
+
+#[test]
+fn a_rows_read_lets_an_unrelated_main_change_replay() {
+    let file = TempFile::new();
+    let mut engine = open_engine(&file.path);
+    engine
+        .create(&name("vilinko.todo/item@1"), &args("先来的", 10, "open"))
+        .expect("first");
+    let draft = engine.open_draft().expect("draft");
+    let draft_root = Volume::draft_root_name(&draft);
+    let rows = engine
+        .rows_at(&draft_root, "vilinko.todo/open_by_due", None, 50)
+        .expect("draft rows");
+    engine
+        .note_rows(&draft, "vilinko.todo/open_by_due", None, 50, &rows)
+        .expect("record the read");
+
+    // 窗口外的另一个 Schema 改变不影响这一页：重放照常干净。
+    let aside = engine
+        .create(&name("std/context@1"), &map(&[("title", text("旁边"))]))
+        .expect("unrelated main write");
+    assert!(matches!(
+        engine.apply_draft(&draft, true).expect("apply"),
+        synap_runtime::DraftApply::Applied
+    ));
+    assert_eq!(
+        engine
+            .volume()
+            .view(MAIN_ROOT)
+            .expect("main view")
+            .heads(&aside)
+            .expect("heads")
+            .len(),
+        1,
+        "the unrelated main write survives the replay"
+    );
+}
+
+#[test]
+fn a_replaced_definition_refuses_a_draft_recorded_under_the_old_one() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), BOARD_V1.as_bytes()],
+        7,
+    )
+    .expect("open v1");
+    let card = v1
+        .create(
+            &name("test.board/card@1"),
+            &map(&[("title", text("卡片")), ("lane", text("a"))]),
+        )
+        .expect("card");
+    let draft = v1.open_draft().expect("draft");
+    v1.write_in_draft(
+        &draft,
+        card,
+        &trait_id("std/Titled@1"),
+        "set_title",
+        &map(&[("title", text("改过"))]),
+    )
+    .expect("draft write under v1");
+    drop(v1);
+
+    // 重开时换了投影定义：main 的 `defs` 变了，草稿依赖的是旧定义。
+    let volume = Volume::open(&file.path, None).expect("reopen");
+    let mut v2 = Engine::open(
+        volume,
+        &[STDLIB.as_bytes(), BOARD_V2.as_bytes()],
+        7,
+    )
+    .expect("open v2");
+    match v2.apply_draft(&draft, true).expect("apply") {
+        synap_runtime::DraftApply::Warning { entities } => {
+            assert!(
+                entities.contains(&"definitions".to_owned()),
+                "a replaced definition must be reported: {entities:?}"
+            );
+        }
+        synap_runtime::DraftApply::Applied => {
+            panic!("a draft recorded under the old definitions must not replay")
+        }
+    }
+    assert_eq!(v2.list_drafts().expect("drafts"), vec![draft.clone()]);
+    assert_eq!(
+        v2.get_entity(card).expect("card")["fields"]["title"],
+        "卡片",
+        "a refused replay does not touch main"
+    );
+    let draft_root = Volume::draft_root_name(&draft);
+    assert_eq!(
+        v2.get_entity_at(&draft_root, card).expect("draft card")["fields"]["title"],
+        "改过"
+    );
+}
+
+#[test]
+fn a_search_read_is_a_replay_dependency() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut engine = Engine::open(
+        created.volume,
+        &[
+            STDLIB.as_bytes(),
+            TODO.as_bytes(),
+            synap_runtime::SEARCH_PLUGIN.as_bytes(),
+        ],
+        7,
+    )
+    .expect("open");
+    engine
+        .create(&name("vilinko.todo/item@1"), &args("咖啡", 10, "open"))
+        .expect("first");
+    let draft = engine.open_draft().expect("draft");
+    let draft_root = Volume::draft_root_name(&draft);
+    let hits = engine
+        .search_at(&draft_root, "咖啡", 20)
+        .expect("draft search");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    engine
+        .note_search(&draft, "咖啡", 20, &hits)
+        .expect("record the search");
+
+    // main 新增一条同样命中的实体：草稿看到的搜索结果变了。
+    engine
+        .create(&name("vilinko.todo/item@1"), &args("咖啡豆", 20, "open"))
+        .expect("second");
+    match engine.apply_draft(&draft, true).expect("apply") {
+        synap_runtime::DraftApply::Warning { entities } => {
+            assert_eq!(entities, vec!["search:咖啡".to_owned()]);
+        }
+        synap_runtime::DraftApply::Applied => {
+            panic!("a new search hit must refuse the replay")
+        }
+    }
+    assert_eq!(engine.list_drafts().expect("drafts"), vec![draft]);
+}
+
+#[test]
+fn a_legacy_step_without_recorded_dependencies_needs_unchanged_definitions() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), BOARD_V1.as_bytes()],
+        7,
+    )
+    .expect("open v1");
+    let card = v1
+        .create(
+            &name("test.board/card@1"),
+            &map(&[("title", text("卡片")), ("lane", text("a"))]),
+        )
+        .expect("card");
+    let draft = v1.open_draft().expect("draft");
+    // 旧引擎写下的日志：没有 `deps`。缺字段不能解释成“没有依赖”。
+    v1.volume()
+        .push_draft_step(
+            &draft,
+            DraftStep {
+                tool: "get".to_owned(),
+                args: serde_json::json!({ "entity": card.to_string() }),
+                ok: true,
+                error: None,
+                created: Vec::new(),
+                reads: vec![card.to_string()],
+                writes: Vec::new(),
+                queries: Vec::new(),
+                root_after: None,
+                deps: Vec::new(),
+            },
+            wall_ms(),
+        )
+        .expect("legacy step");
+    drop(v1);
+
+    let volume = Volume::open(&file.path, None).expect("reopen");
+    let mut v2 = Engine::open(
+        volume,
+        &[STDLIB.as_bytes(), BOARD_V2.as_bytes()],
+        7,
+    )
+    .expect("open v2");
+    match v2.apply_draft(&draft, true).expect("apply") {
+        synap_runtime::DraftApply::Warning { entities } => {
+            assert_eq!(entities, vec!["definitions".to_owned()]);
+        }
+        synap_runtime::DraftApply::Applied => {
+            panic!("a legacy draft must not replay over changed definitions")
+        }
+    }
+    assert_eq!(v2.list_drafts().expect("drafts"), vec![draft]);
+}
+
+#[test]
+fn a_missing_draft_is_never_an_empty_root() {
+    let file = TempFile::new();
+    let engine = open_engine(&file.path);
+    let bogus = "draft/00000000000000000000000000000000";
+    assert!(engine
+        .rows_at(bogus, "vilinko.todo/open_by_due", None, 10)
+        .is_err());
+    assert!(engine.search_at(bogus, "咖啡", 10).is_err());
+    assert!(engine.get_entity_at(bogus, EntityId::new()).is_err());
+}
+
+#[test]
 fn every_ok_step_logs_the_root_committed_with_it() {
     let file = TempFile::new();
     let mut engine = open_engine(&file.path);
@@ -1138,4 +1441,425 @@ fn tombstone(engine: &Engine, entity: synap_core::EntityId) {
         .volume()
         .commit(MAIN_ROOT, None, synap_store::CommitBatch::of_blocks(vec![dead]))
         .unwrap();
+}
+
+// ---- 旧版本实体的可写检查（T12） ------------------------------------------
+//
+// 字段仍兼容、但插件 `upgrade` 会拒绝的旧记录，不能被一次写悄悄写成新版；
+// 只落后组件分区的记录同样受保护。写被拒绝时旧 head 原样保留。
+
+const LEGACY_V1: &str = r#"
+plugin "test.legacy" { api = 1 }
+trait "test.legacy/Mark@1" {
+  read = { note = "text" },
+  write = { set_note = { args = { note = "text" } } },
+}
+schema "test.legacy/note" {
+  fields = { note = "text" },
+  args = { note = "text" },
+  construct = function(args) return { note = args.note } end,
+}
+impl "test.legacy/Mark@1" {
+  schema = "test.legacy/note@1",
+  extract = function(r) return { note = r.note } end,
+  set_note = function(r, a) r.note = a.note; return r end,
+}
+"#;
+
+/// v2 与 v1 字段兼容（`note` 还在、`extra` 可选），但 `upgrade` 会拒绝 `skip`。
+const LEGACY_V2: &str = r#"
+plugin "test.legacy" { api = 1 }
+trait "test.legacy/Mark@1" {
+  read = { note = "text" },
+  write = { set_note = { args = { note = "text" } } },
+}
+schema "test.legacy/note@2" {
+  fields = { note = "text", extra = "text?" },
+  upgrade = function(r)
+    if r.note == "skip" then return nil end
+    return { note = r.note, extra = "upgraded" }
+  end,
+}
+impl "test.legacy/Mark@1" {
+  schema = "test.legacy/note@2",
+  extract = function(r) return { note = r.note } end,
+  set_note = function(r, a) r.note = a.note; return r end,
+}
+"#;
+
+const LEGACY_COMP_V1: &str = r#"
+plugin "test.comp" { api = 1 }
+trait "test.comp/Named@1" {
+  read = { name = "text" },
+  write = { rename = { args = { name = "text" } } },
+}
+component "test.comp/Box@1" {
+  fields = { name = "text" },
+  impl = { "test.comp/Named@1" },
+  construct = function(args) return { name = args.name } end,
+}
+schema "test.comp/item" {
+  compose = { box = "test.comp/Box@1" },
+  args = { name = "text" },
+  construct = function(args) return { name = args.name } end,
+}
+impl "test.comp/Named@1" {
+  schema = "test.comp/item@1",
+  extract = function(r) return { name = r.name } end,
+  rename = function(r, a) r.name = a.name; return r end,
+}
+"#;
+
+/// 只改组件：Schema 定义不变，旧记录只落后组件分区。`upgrade` 拒绝 `skip`。
+const LEGACY_COMP_V2: &str = r#"
+plugin "test.comp" { api = 1 }
+trait "test.comp/Named@1" {
+  read = { name = "text" },
+  write = { rename = { args = { name = "text" } } },
+}
+component "test.comp/Box@1" {
+  fields = { name = "text", extra = "text?" },
+  impl = { "test.comp/Named@1" },
+  upgrade = function(r)
+    if r.name == "skip" then return nil end
+    return { name = r.name, extra = "upgraded" }
+  end,
+  construct = function(args) return { name = args.name } end,
+}
+schema "test.comp/item" {
+  compose = { box = "test.comp/Box@1" },
+  args = { name = "text" },
+  construct = function(args) return { name = args.name } end,
+}
+impl "test.comp/Named@1" {
+  schema = "test.comp/item@1",
+  extract = function(r) return { name = r.name } end,
+  rename = function(r, a) r.name = a.name; return r end,
+}
+"#;
+
+/// 修好组件 `upgrade` 之后的源码：同一份旧记录这次能升上去。
+const LEGACY_COMP_V3: &str = r#"
+plugin "test.comp" { api = 1 }
+trait "test.comp/Named@1" {
+  read = { name = "text" },
+  write = { rename = { args = { name = "text" } } },
+}
+component "test.comp/Box@1" {
+  fields = { name = "text", extra = "text?" },
+  impl = { "test.comp/Named@1" },
+  upgrade = function(r)
+    return { name = r.name, extra = "upgraded" }
+  end,
+  construct = function(args) return { name = args.name } end,
+}
+schema "test.comp/item" {
+  compose = { box = "test.comp/Box@1" },
+  args = { name = "text" },
+  construct = function(args) return { name = args.name } end,
+}
+impl "test.comp/Named@1" {
+  schema = "test.comp/item@1",
+  extract = function(r) return { name = r.name } end,
+  rename = function(r, a) r.name = a.name; return r end,
+}
+"#;
+
+/// 从 head 沿父块走到创世块的块数。
+fn head_chain(engine: &Engine, entity: synap_core::EntityId) -> Vec<synap_core::Block> {
+    let view = engine.volume().view(MAIN_ROOT).expect("view");
+    let mut out = Vec::new();
+    let mut next = view.heads(&entity).expect("heads").into_iter().next();
+    while let Some(hash) = next {
+        let block = view.block(&hash).expect("read").expect("present");
+        next = block.header.parents.first().copied();
+        out.push(block);
+    }
+    out
+}
+
+#[test]
+fn a_refused_upgrade_blocks_writes_on_main_and_in_a_draft() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()], 7).expect("open v1");
+    let note = name("test.legacy/note@1");
+    let good = v1
+        .create(&note, &map(&[("note", text("keep"))]))
+        .expect("good");
+    let bad = v1
+        .create(&note, &map(&[("note", text("skip"))]))
+        .expect("bad");
+    let bad_head = head_block(&v1, bad);
+    drop(v1);
+
+    let volume = Volume::open(&file.path, None).expect("reopen");
+    let mut v2 =
+        Engine::open(volume, &[STDLIB.as_bytes(), LEGACY_V2.as_bytes()], 7).expect("open v2");
+    // 开库迁移：字段兼容的记录能升；被 `upgrade` 拒绝的留在旧修订上。
+    assert_eq!(
+        v2.get_entity(good).expect("good reads")["fields"]["extra"],
+        "upgraded"
+    );
+
+    let mark = trait_id("test.legacy/Mark@1");
+    let write = || map(&[("note", text("changed"))]);
+    let error = v2
+        .write(bad, &mark, "set_note", &write())
+        .expect_err("a stale record must not be written as the new version");
+    assert!(
+        matches!(error, synap_runtime::EngineError::MigrationRequired { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("migration"), "{error}");
+    assert_eq!(
+        head_block(&v2, bad).hash().unwrap(),
+        bad_head.hash().unwrap(),
+        "拒绝写时旧 head 不能动"
+    );
+    assert_eq!(
+        v2.get_entity(bad).expect("still readable")["fields"]["note"],
+        "skip"
+    );
+
+    // 草稿：同一条闸门，草稿根上的 head 也不动。
+    let draft = v2.open_draft().expect("draft");
+    let error = v2
+        .write_in_draft(&draft, bad, &mark, "set_note", &write())
+        .expect_err("a draft write must be refused too");
+    assert!(
+        matches!(error, synap_runtime::EngineError::MigrationRequired { .. }),
+        "{error:?}"
+    );
+    let root = Volume::draft_root_name(&draft);
+    let view = v2.volume().view(&root).expect("draft view");
+    assert_eq!(
+        view.heads(&bad).expect("heads"),
+        vec![bad_head.hash().unwrap()]
+    );
+}
+
+#[test]
+fn a_replayed_write_cannot_upgrade_a_refused_record() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()], 7).expect("open v1");
+    let note = name("test.legacy/note@1");
+    let bad = v1
+        .create(&note, &map(&[("note", text("skip"))]))
+        .expect("bad");
+    let bad_head = head_block(&v1, bad);
+    let mark = trait_id("test.legacy/Mark@1");
+    let draft = v1.open_draft().expect("draft");
+    // 旧定义下这次写是合法的；main 升到 v2 之后重放它才暴露问题。
+    v1.write_in_draft(
+        &draft,
+        bad,
+        &mark,
+        "set_note",
+        &map(&[("note", text("skip"))]),
+    )
+    .expect("write under v1");
+    drop(v1);
+
+    let volume = Volume::open(&file.path, None).expect("reopen");
+    let mut v2 =
+        Engine::open(volume, &[STDLIB.as_bytes(), LEGACY_V2.as_bytes()], 7).expect("open v2");
+    let error = v2
+        .apply_draft(&draft, true)
+        .expect_err("replay must not write the record as the new version");
+    assert!(
+        matches!(error, synap_runtime::EngineError::MigrationRequired { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        head_block(&v2, bad).hash().unwrap(),
+        bad_head.hash().unwrap(),
+        "重放失败不碰 main"
+    );
+    assert_eq!(v2.list_drafts().expect("drafts"), vec![draft]);
+}
+
+#[test]
+fn a_record_that_lags_only_on_its_component_partition_is_protected() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), LEGACY_COMP_V1.as_bytes()],
+        7,
+    )
+    .expect("open v1");
+    let item = name("test.comp/item@1");
+    let bad = v1
+        .create(&item, &map(&[("name", text("skip"))]))
+        .expect("bad");
+    let good = v1
+        .create(&item, &map(&[("name", text("keep"))]))
+        .expect("good");
+    let bad_head = head_block(&v1, bad);
+    drop(v1);
+
+    let volume = Volume::open(&file.path, None).expect("reopen");
+    let mut v2 = Engine::open(
+        volume,
+        &[STDLIB.as_bytes(), LEGACY_COMP_V2.as_bytes()],
+        7,
+    )
+    .expect("open v2");
+    // 组件变了、Schema 没变：两条记录的 schema 修订相同，只有组件分区不同。
+    assert_eq!(
+        head_block(&v2, bad).header.schema_version,
+        head_block(&v2, good).header.schema_version
+    );
+    assert_eq!(
+        v2.get_entity(good).expect("good reads")["fields"]["extra"],
+        "upgraded"
+    );
+    assert!(
+        v2.get_entity(bad).expect("bad reads")["fields"]
+            .get("extra")
+            .is_none(),
+        "被拒绝的记录仍停在旧分区"
+    );
+
+    let rename = || map(&[("name", text("changed"))]);
+    let error = v2
+        .write(bad, &trait_id("test.comp/Named@1"), "rename", &rename())
+        .expect_err("a stale component partition must not be written as current");
+    assert!(
+        matches!(error, synap_runtime::EngineError::MigrationRequired { .. }),
+        "{error:?}"
+    );
+    assert_eq!(head_block(&v2, bad).hash().unwrap(), bad_head.hash().unwrap());
+    // 重试入口同样只给原因，不写块。
+    assert!(v2.migrate_entity(bad).is_err());
+    assert_eq!(head_block(&v2, bad).hash().unwrap(), bad_head.hash().unwrap());
+    drop(v2);
+
+    // 修好 `upgrade` 再开库：只迁移一次，之后的重试是空操作。
+    let volume = Volume::open(&file.path, None).expect("reopen");
+    let mut v3 = Engine::open(
+        volume,
+        &[STDLIB.as_bytes(), LEGACY_COMP_V3.as_bytes()],
+        7,
+    )
+    .expect("open v3");
+    assert_eq!(
+        v3.get_entity(bad).expect("migrated")["fields"]["extra"],
+        "upgraded"
+    );
+    let chain = head_chain(&v3, bad);
+    assert_eq!(chain.len(), 2, "创世块 + 一条迁移块");
+    // `head_chain` 从新到旧：第一条是迁移块，它的父块就是旧 head。
+    assert_eq!(chain[0].header.parents, vec![bad_head.hash().unwrap()]);
+    assert_eq!(v3.migrate_entity(bad).expect("already current"), None);
+    assert_eq!(v3.migrate_entity(bad).expect("already current"), None);
+    assert_eq!(head_chain(&v3, bad).len(), 2, "重试不能再迁移一次");
+}
+
+#[test]
+fn a_call_on_a_stale_head_writes_the_same_migration_block_under_any_clock() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()], 7).expect("open v1");
+    let note = name("test.legacy/note@1");
+    let entity = v1
+        .create(&note, &map(&[("note", text("keep"))]))
+        .expect("keep");
+    let parent = head_block(&v1, entity);
+    drop(v1);
+
+    assert_eq!(
+        call_on_copied_head(&parent, "left", 1),
+        call_on_copied_head(&parent, "right", 99),
+        "迁移块只由父块和目标定义决定，与本地时钟或节点无关"
+    );
+}
+
+/// 在只装了 v2 的新库里直接放进旧 head，再调写方法：先补迁移块，再写。
+/// 返回迁移块的哈希。
+fn call_on_copied_head(
+    parent: &synap_core::Block,
+    note: &str,
+    node: u32,
+) -> synap_core::BlockHash {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut engine =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), LEGACY_V2.as_bytes()], node)
+            .expect("open v2");
+    engine
+        .volume()
+        .commit(
+            MAIN_ROOT,
+            None,
+            synap_store::CommitBatch::of_blocks(vec![parent.clone()]),
+        )
+        .expect("seed the old head");
+    engine
+        .write(
+            parent.header.entity_id,
+            &trait_id("test.legacy/Mark@1"),
+            "set_note",
+            &map(&[("note", text(note))]),
+        )
+        .expect("a compatible upgrade is applied before the call");
+    let view = engine.volume().view(MAIN_ROOT).expect("view");
+    let heads = view.heads(&parent.header.entity_id).expect("heads");
+    assert_eq!(heads.len(), 1);
+    let head = view.block(&heads[0]).expect("block").expect("present");
+    assert_eq!(head.header.parents.len(), 1);
+    let migration = view
+        .block(&head.header.parents[0])
+        .expect("block")
+        .expect("present");
+    assert_eq!(migration.header.parents, vec![parent.hash().unwrap()]);
+    head.header.parents[0]
+}
+
+#[test]
+fn migrate_entity_retries_a_stale_head_and_only_migrates_once() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()], 7).expect("open v1");
+    let note = name("test.legacy/note@1");
+    let entity = v1
+        .create(&note, &map(&[("note", text("keep"))]))
+        .expect("keep");
+    let parent = head_block(&v1, entity);
+    drop(v1);
+
+    // 只装了 v2 的新库里直接放进旧 head：重试入口把它显式迁移一次。
+    let file2 = TempFile::new();
+    let created = Volume::create(&file2.path, MasterCustody::Embedded).expect("create");
+    let mut v2 =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), LEGACY_V2.as_bytes()], 7).expect("open v2");
+    v2.volume()
+        .commit(
+            MAIN_ROOT,
+            None,
+            synap_store::CommitBatch::of_blocks(vec![parent.clone()]),
+        )
+        .expect("seed the old head");
+    let migrated = v2
+        .migrate_entity(entity)
+        .expect("the retry succeeds")
+        .expect("the head was stale");
+    assert_eq!(
+        migrated,
+        call_on_copied_head(&parent, "left", 1),
+        "重试入口写出的迁移块与写路径补的迁移块一致"
+    );
+    assert_eq!(
+        v2.get_entity(entity).expect("migrated")["fields"]["extra"],
+        "upgraded"
+    );
+    assert_eq!(head_chain(&v2, entity).len(), 2);
+    assert_eq!(v2.migrate_entity(entity).expect("already current"), None);
+    assert_eq!(head_chain(&v2, entity).len(), 2, "重复重试不能再迁移一次");
 }

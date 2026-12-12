@@ -74,9 +74,27 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   }
 
   @override
-  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async {
+  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) =>
+      _readGroup(queries, null);
+
+  @override
+  Future<Map<String, dynamic>> readIn(
+    Map<String, dynamic> queries,
+    String draft,
+  ) => _readGroup(queries, draft);
+
+  Future<Map<String, dynamic>> _readGroup(
+    Map<String, dynamic> queries,
+    String? draft,
+  ) async {
     await _ensureOpen();
-    final raw = await bridge.bridgeRead(queriesJson: jsonEncode(queries));
+    // Same request body as `POST /v1/read`: draft lives next to the queries.
+    final raw = await bridge.bridgeRead(
+      bodyJson: jsonEncode({
+        'queries': queries,
+        if (draft != null) 'draft': draft,
+      }),
+    );
     return _decodeMap(raw);
   }
 
@@ -147,6 +165,31 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   }
 
   @override
+  Future<List<dynamic>> search(String query, {int? limit, String? draft}) async {
+    await _ensureOpen();
+    final raw = await bridge.bridgeSearch(
+      query: query,
+      limit: limit == null ? null : BigInt.from(limit),
+      draft: draft,
+    );
+    final results = _decodeMap(raw)['results'];
+    if (results is List) return results;
+    throw StateError('synap-bridge search returned no results array: $raw');
+  }
+
+  @override
+  Future<void> deleteEntity(String id, {String? draft}) async {
+    await _ensureOpen();
+    await bridge.bridgeDeleteEntity(id: id, draft: draft);
+  }
+
+  @override
+  Future<Map<String, dynamic>> capabilities() async {
+    await _ensureOpen();
+    return _decodeMap(await bridge.bridgeCapabilities());
+  }
+
+  @override
   Future<String> createEntity(String schema, Map<String, dynamic> args, {String? draft}) async {
     await _ensureOpen();
     final raw = await bridge.bridgeCreateEntity(
@@ -162,8 +205,17 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
 
   @override
   Future<Map<String, dynamic>> captureDraft(String action, [String? id]) async {
+    if (action == 'apply') {
+      // Publishing needs the root from the review, not just the draft id.
+      throw ArgumentError.value(action, 'action', 'use applyReviewedDraft');
+    }
     await _ensureOpen();
-    return _decodeMap(await bridge.bridgeDraft(action: action, id: id, rebase: false, limit: BigInt.from(20)));
+    return _decodeMap(await bridge.bridgeDraft(
+      action: action,
+      id: id,
+      rebase: false,
+      limit: BigInt.from(20),
+    ));
   }
 
   @override
@@ -191,7 +243,16 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   }
 
   @override
-  Future<Map<String, dynamic>> applyReviewedDraft(String draft) => captureDraft('apply', draft);
+  Future<Map<String, dynamic>> applyReviewedDraft(String draft, String root) async {
+    await _ensureOpen();
+    return _decodeMap(await bridge.bridgeDraft(
+      action: 'apply',
+      id: draft,
+      rebase: false,
+      limit: BigInt.from(20),
+      expectedRoot: root,
+    ));
+  }
 
   @override
   Future<Map<String, dynamic>> schemaInfo(String id) async {

@@ -395,6 +395,138 @@ view "test.draftui/card@1" {
     }
 
     #[tokio::test]
+    async fn apply_requires_the_reviewed_root_and_publishes_once() {
+        let dir = temp_dir();
+        let session = synap_engine::open_session(&dir, "review-root").unwrap();
+        let lib = &session.library;
+        lib.plugin(VIEW_PLUGIN, true, None).unwrap();
+        let entity = lib
+            .create_entity("test.coffee/brew@1", serde_json::json!({"ratio": 16.0}))
+            .unwrap();
+        let draft = lib.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let reviewed = lib
+            .draft(DraftCommand::Changeset {
+                id: draft.clone(),
+                limit: 5,
+            })
+            .unwrap();
+        let router = build_app_router(Arc::new(
+            NodeState::new("test".into(), dir.display().to_string()).with_library(lib.clone()),
+        ));
+        let apply = |body: serde_json::Value| {
+            Request::post(format!("/v1/drafts/{draft}/apply"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        // An old caller without the reviewed root is rejected, not published.
+        assert_eq!(
+            router.clone().oneshot(apply(serde_json::json!({}))).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(lib.get_entity(&entity).unwrap()["deleted"], false);
+        assert!(lib
+            .draft(DraftCommand::Changeset {
+                id: draft.clone(),
+                limit: 5,
+            })
+            .is_ok());
+
+        // A write after the review invalidates the reviewed root.
+        let later = lib
+            .create_in(
+                "test.coffee/brew@1",
+                serde_json::json!({"ratio": 12.0}),
+                Some(&draft),
+            )
+            .unwrap();
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(apply(serde_json::json!({"expected_root": reviewed["root"]})))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert!(lib.get_entity(&later).is_err(), "the draft must not publish");
+        assert!(lib.get_in(&later, Some(&draft)).is_ok(), "the draft is retained");
+
+        // The fresh review publishes once; the same token cannot replay.
+        let fresh = lib
+            .draft(DraftCommand::Changeset {
+                id: draft.clone(),
+                limit: 5,
+            })
+            .unwrap();
+        let response = router
+            .clone()
+            .oneshot(apply(serde_json::json!({"expected_root": fresh["root"]})))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(lib.get_entity(&later).is_ok(), "the reviewed draft landed on main");
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(apply(serde_json::json!({"expected_root": fresh["root"]})))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+            "a published token cannot publish a second time"
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_apply_refuses_a_moved_main_without_rebasing() {
+        let dir = temp_dir();
+        let session = synap_engine::open_session(&dir, "review-main").unwrap();
+        let lib = &session.library;
+        lib.plugin(VIEW_PLUGIN, true, None).unwrap();
+        let draft = lib.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let staged = lib
+            .create_in(
+                "test.coffee/brew@1",
+                serde_json::json!({"ratio": 18.0}),
+                Some(&draft),
+            )
+            .unwrap();
+        let reviewed = lib
+            .draft(DraftCommand::Changeset {
+                id: draft.clone(),
+                limit: 5,
+            })
+            .unwrap();
+        let main = lib
+            .create_entity("test.coffee/brew@1", serde_json::json!({"ratio": 9.0}))
+            .unwrap();
+        let router = build_app_router(Arc::new(
+            NodeState::new("test".into(), dir.display().to_string()).with_library(lib.clone()),
+        ));
+        let apply = Request::post(format!("/v1/drafts/{draft}/apply"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"expected_root": reviewed["root"]}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            router.oneshot(apply).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert!(lib.get_entity(&main).is_ok(), "main keeps its own entity");
+        assert!(lib.get_entity(&staged).is_err(), "main did not adopt the draft");
+        assert!(lib.get_in(&staged, Some(&draft)).is_ok(), "the draft is retained");
+    }
+
+    #[tokio::test]
     async fn export_and_remove_view_use_the_selected_root() {
         let dir = temp_dir();
         let session = synap_engine::open_session(&dir, "plugin-manager").unwrap();
@@ -438,8 +570,18 @@ view "test.draftui/card@1" {
             .contains("test.coffee/brew_card"));
         assert_eq!(json(&get(router.clone(), path).await.1)["source"], original);
 
+        let review = library
+            .draft(DraftCommand::Changeset {
+                id: id.clone(),
+                limit: 20,
+            })
+            .unwrap();
         library
-            .draft(DraftCommand::Apply { id, rebase: false })
+            .draft(DraftCommand::ApplyIfCurrent {
+                id,
+                rebase: false,
+                root: review["root"].as_str().unwrap().to_owned(),
+            })
             .unwrap();
         assert_eq!(
             get(router.clone(), "/v1/views?id=test.coffee/brew_card@1")
@@ -497,5 +639,599 @@ view "test.draftui/card@1" {
             .unwrap()
             .iter()
             .any(|view| view["id"] == "test.draftui/card@1"));
+    }
+
+    const TARGET_PLUGIN: &str = r#"
+plugin "test.targets" { api = 1 }
+trait "test.targets/Note@1" {
+  read = { text = "text" },
+  write = { retitle = { args = { text = "text" } } },
+}
+schema "test.targets/note" { fields = { text = "text" } }
+impl "test.targets/Note@1" {
+  schema = "test.targets/note@1",
+  extract = function(r) return { text = r.text } end,
+  retitle = function(r, a) r.text = a.text; return r end,
+}
+projection "test.targets/notes" {
+  from = "test.targets/Note@1",
+  map = function(t) return { t.Note.text }, { id = t.id, text = t.Note.text } end,
+  index = true,
+}
+"#;
+
+    const STAGED_PLUGIN: &str = r#"
+plugin "test.staged" { api = 1 }
+schema "test.staged/thing" { fields = { text = "text" } }
+"#;
+
+    async fn send_json(
+        router: Router,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let builder = Request::builder().method(method).uri(path);
+        let request = match body {
+            Some(body) => builder
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = router.oneshot(request).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn assert_blank_target(status: StatusCode, body: &str, what: &str) {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {body}");
+        let wire = json(body);
+        assert_eq!(wire["error"]["code"], "invalid_query", "{what}: {body}");
+        assert_eq!(
+            wire["error"]["message"], "draft id must not be empty",
+            "{what}: {body}"
+        );
+        assert_eq!(wire["error"]["committed"], false, "{what}: {body}");
+    }
+
+    /// P0-03：只有真正缺省的 `draft` 参数才是 main。空串、纯空白和未知 id
+    /// 在每一条目标路由上都明确失败，且 main 与已有草稿都不变。
+    #[tokio::test]
+    async fn every_target_route_rejects_blank_and_unknown_drafts() {
+        let dir = temp_dir();
+        let session = synap_engine::open_session(&dir, "targets").unwrap();
+        let lib = &session.library;
+        lib.plugin(TARGET_PLUGIN, true, None).unwrap();
+        let main_id = lib
+            .create_entity("test.targets/note@1", serde_json::json!({"text": "main"}))
+            .unwrap();
+        let opened = lib.draft(DraftCommand::Open).unwrap();
+        let draft = opened["id"].as_str().unwrap().to_owned();
+        let draft_id = lib
+            .create_in(
+                "test.targets/note@1",
+                serde_json::json!({"text": "draft"}),
+                Some(&draft),
+            )
+            .unwrap();
+        let router = build_app_router(Arc::new(
+            NodeState::new("targets".into(), dir.display().to_string()).with_library(lib.clone()),
+        ));
+
+        let main_rows = || lib.rows("test.targets/notes", None, 100).unwrap();
+        let draft_rows = || lib.rows_in("test.targets/notes", None, 100, Some(&draft)).unwrap();
+        let before = main_rows();
+
+        // `POST /v1/entities`: default writes main; blank targets must not.
+        let (status, body) = send_json(
+            router.clone(),
+            "POST",
+            "/v1/entities",
+            Some(serde_json::json!({"schema": "test.targets/note@1", "args": {"text": "created"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let created: String = json(&body)["id"].as_str().unwrap().to_owned();
+        assert_eq!(lib.get_entity(&created).unwrap()["fields"]["text"], "created");
+        assert_eq!(main_rows().len(), before.len() + 1);
+        for target in ["", "%20%20"] {
+            let (status, body) = send_json(
+                router.clone(),
+                "POST",
+                &format!("/v1/entities?draft={target}"),
+                Some(serde_json::json!({"schema": "test.targets/note@1", "args": {"text": "bad"}})),
+            )
+            .await;
+            assert_blank_target(status, &body, &format!("create draft={target:?}"));
+        }
+        let (status, _) = send_json(
+            router.clone(),
+            "POST",
+            "/v1/entities?draft=missing",
+            Some(serde_json::json!({"schema": "test.targets/note@1", "args": {"text": "bad"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(main_rows().len(), before.len() + 1);
+        let (status, body) = send_json(
+            router.clone(),
+            "POST",
+            &format!("/v1/entities?draft={draft}"),
+            Some(serde_json::json!({"schema": "test.targets/note@1", "args": {"text": "in-draft"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let in_draft: String = json(&body)["id"].as_str().unwrap().to_owned();
+        assert_eq!(main_rows().len(), before.len() + 1, "valid draft create stays out of main");
+        assert_eq!(draft_rows().len(), 3);
+        assert!(lib.get_entity(&in_draft).is_err(), "the draft entity is not on main");
+
+        // `GET /v1/entities/{id}`.
+        for target in ["", "%20"] {
+            let (status, body) =
+                get(router.clone(), &format!("/v1/entities/{draft_id}?draft={target}")).await;
+            assert_blank_target(status, &body, &format!("get draft={target:?}"));
+        }
+        assert_eq!(
+            get(router.clone(), &format!("/v1/entities/{draft_id}?draft=missing"))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get(router.clone(), &format!("/v1/entities/{draft_id}?draft={draft}"))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            get(router.clone(), &format!("/v1/entities/{main_id}")).await.0,
+            StatusCode::OK
+        );
+
+        // `POST /v1/entities/{id}/calls`.
+        let call = serde_json::json!({
+            "trait": "test.targets/Note@1",
+            "method": "retitle",
+            "args": {"text": "called"},
+        });
+        for target in ["", "%20%20"] {
+            let (status, body) = send_json(
+                router.clone(),
+                "POST",
+                &format!("/v1/entities/{draft_id}/calls?draft={target}"),
+                Some(call.clone()),
+            )
+            .await;
+            assert_blank_target(status, &body, &format!("call draft={target:?}"));
+        }
+        let (status, _) = send_json(
+            router.clone(),
+            "POST",
+            &format!("/v1/entities/{draft_id}/calls?draft=missing"),
+            Some(call.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = send_json(
+            router.clone(),
+            "POST",
+            &format!("/v1/entities/{draft_id}/calls?draft={draft}"),
+            Some(call.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            lib.get_in(&draft_id, Some(&draft)).unwrap()["fields"]["text"],
+            "called"
+        );
+        assert!(lib.get_entity(&draft_id).is_err());
+        let (status, body) = send_json(
+            router.clone(),
+            "POST",
+            &format!("/v1/entities/{main_id}/calls"),
+            Some(call),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(lib.get_entity(&main_id).unwrap()["fields"]["text"], "called");
+        assert_eq!(lib.get_in(&main_id, Some(&draft)).unwrap()["fields"]["text"], "main");
+
+        // `GET /v1/rows`: blank target is not main and not an empty page.
+        for target in ["", "%20"] {
+            let (status, body) = get(
+                router.clone(),
+                &format!("/v1/rows?projection=test.targets/notes&draft={target}"),
+            )
+            .await;
+            assert_blank_target(status, &body, &format!("rows draft={target:?}"));
+            let (status, body) = get(
+                router.clone(),
+                &format!("/v1/rows?projection=test.targets/notes&limit=0&draft={target}"),
+            )
+            .await;
+            assert_blank_target(status, &body, &format!("rows limit=0 draft={target:?}"));
+        }
+        assert_eq!(
+            get(
+                router.clone(),
+                "/v1/rows?projection=test.targets/notes&draft=missing"
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, body) = get(
+            router.clone(),
+            &format!("/v1/rows?projection=test.targets/notes&draft={draft}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows = json(&body);
+        assert_eq!(rows["rows"].as_array().unwrap().len(), 3, "{rows}");
+        let (status, body) = get(router.clone(), "/v1/rows?projection=test.targets/notes&limit=0").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json(&body), serde_json::json!({"rows": []}));
+        assert_eq!(
+            get(router.clone(), "/v1/rows?projection=test.targets/notes")
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        // `DELETE /v1/entities/{id}`.
+        let main_count = main_rows().len();
+        for target in ["", "%20%20"] {
+            let (status, body) = request(
+                router.clone(),
+                "DELETE",
+                &format!("/v1/entities/{draft_id}?draft={target}"),
+            )
+            .await;
+            assert_blank_target(status, &body, &format!("delete draft={target:?}"));
+        }
+        let (status, _) = request(
+            router.clone(),
+            "DELETE",
+            &format!("/v1/entities/{draft_id}?draft=missing"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            lib.get_in(&draft_id, Some(&draft)).unwrap()["deleted"],
+            false,
+            "a rejected delete must not touch the draft"
+        );
+        let (status, body) = request(
+            router.clone(),
+            "DELETE",
+            &format!("/v1/entities/{draft_id}?draft={draft}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(lib.get_in(&draft_id, Some(&draft)).unwrap()["deleted"], true);
+        assert_eq!(main_rows().len(), main_count, "draft delete leaves main alone");
+        assert_eq!(draft_rows().len(), 2);
+        let (status, body) = request(
+            router.clone(),
+            "DELETE",
+            &format!("/v1/entities/{created}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(lib.get_entity(&created).unwrap()["deleted"], true);
+        assert_eq!(main_rows().len(), main_count - 1);
+
+        // `GET /v1/catalog` (metadata target).
+        for target in ["", "%20%20"] {
+            let (status, body) = get(router.clone(), &format!("/v1/catalog?draft={target}")).await;
+            assert_blank_target(status, &body, &format!("catalog draft={target:?}"));
+        }
+        assert_eq!(
+            get(router.clone(), "/v1/catalog?draft=missing").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get(router.clone(), &format!("/v1/catalog?draft={draft}")).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(get(router.clone(), "/v1/catalog").await.0, StatusCode::OK);
+
+        // `POST /v1/plugins`: a bad target must never authorize an install.
+        let plugin_body = serde_json::json!({"source": STAGED_PLUGIN, "install": true});
+        for target in ["", "%20%20"] {
+            let (status, body) = send_json(
+                router.clone(),
+                "POST",
+                &format!("/v1/plugins?draft={target}"),
+                Some(plugin_body.clone()),
+            )
+            .await;
+            assert_blank_target(status, &body, &format!("plugin draft={target:?}"));
+        }
+        let (status, _) = send_json(
+            router.clone(),
+            "POST",
+            "/v1/plugins?draft=missing",
+            Some(plugin_body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let catalog = json(&get(router.clone(), "/v1/catalog").await.1);
+        assert!(
+            !catalog["schemas"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|schema| schema["id"] == "test.staged/thing@1"),
+            "a rejected target must not install on main: {catalog}"
+        );
+        // The same body with a genuinely missing target still installs on main.
+        let (status, body) =
+            send_json(router.clone(), "POST", "/v1/plugins", Some(plugin_body)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let catalog = json(&get(router.clone(), "/v1/catalog").await.1);
+        assert!(catalog["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|schema| schema["id"] == "test.staged/thing@1"));
+
+        // A valid draft target stages only into that draft.
+        let staged = serde_json::json!({"source": r#"
+plugin "test.staged2" { api = 1 }
+schema "test.staged2/thing" { fields = { text = "text" } }
+"#, "install": true});
+        let (status, body) = send_json(
+            router.clone(),
+            "POST",
+            &format!("/v1/plugins?draft={draft}"),
+            Some(staged),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json(&body)["draft"], serde_json::json!(draft));
+        let main_catalog = json(&get(router.clone(), "/v1/catalog").await.1);
+        assert!(!main_catalog["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|schema| schema["id"] == "test.staged2/thing@1"));
+        let draft_catalog = json(&get(router.clone(), &format!("/v1/catalog?draft={draft}")).await.1);
+        assert!(draft_catalog["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|schema| schema["id"] == "test.staged2/thing@1"));
+
+        // Draft path ids share the same rule.
+        for target in ["%20", "%20%20"] {
+            assert_blank_target(
+                get(router.clone(), &format!("/v1/drafts/{target}")).await.0,
+                &get(router.clone(), &format!("/v1/drafts/{target}")).await.1,
+                &format!("draft path {target:?}"),
+            );
+        }
+        let (status, _) = request(router, "DELETE", &format!("/v1/drafts/%20")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A redefinition of the same projection changes its revision and therefore
+    /// invalidates the old page cursor.
+    const TARGET_PLUGIN_V2: &str = r#"
+plugin "test.targets" { api = 1 }
+trait "test.targets/Note@1" {
+  read = { text = "text" },
+  write = { retitle = { args = { text = "text" } } },
+}
+schema "test.targets/note" { fields = { text = "text" } }
+impl "test.targets/Note@1" {
+  schema = "test.targets/note@1",
+  extract = function(r) return { text = r.text } end,
+  retitle = function(r, a) r.text = a.text; return r end,
+}
+projection "test.targets/notes" {
+  from = "test.targets/Note@1",
+  map = function(t) return { t.Note.text }, { id = t.id, text = t.Note.text, revised = true } end,
+  index = true,
+}
+"#;
+
+    fn encoded(text: &str) -> String {
+        let mut out = String::new();
+        for byte in text.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(byte as char)
+                }
+                _ => out.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        out
+    }
+
+    /// T13 acceptance: one target rule, one limit table and typed error codes on
+    /// the HTTP surface. The same fixture is used by the FFI and node tests.
+    #[tokio::test]
+    async fn targets_limits_and_errors_share_one_contract() {
+        let dir = temp_dir();
+        let session = synap_engine::open_session(&dir, "contract").unwrap();
+        let lib = &session.library;
+        lib.plugin(TARGET_PLUGIN, true, None).unwrap();
+        let main_id = lib
+            .create_entity("test.targets/note@1", serde_json::json!({"text": "main"}))
+            .unwrap();
+        let draft = lib.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        lib.create_in(
+            "test.targets/note@1",
+            serde_json::json!({"text": "draft"}),
+            Some(&draft),
+        )
+        .unwrap();
+        let router = build_app_router(Arc::new(
+            NodeState::new("contract".into(), dir.display().to_string()).with_library(lib.clone()),
+        ));
+
+        // The declared hosts match the calls below.
+        let (status, body) = get(router.clone(), "/v1/capabilities").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let capabilities = json(&body);
+        let find = |operation: &str| {
+            capabilities["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["operation"] == operation)
+                .unwrap_or_else(|| panic!("missing capability {operation}: {capabilities}"))
+                .clone()
+        };
+        assert_eq!(
+            find("rows")["hosts"],
+            serde_json::json!(["http", "ffi", "node", "ai"])
+        );
+        assert_eq!(
+            find("delete")["hosts"],
+            serde_json::json!(["http", "ffi", "node"]),
+            "the AI tools never delete outside a reviewed draft batch"
+        );
+        assert_eq!(find("draft.apply")["targets"], serde_json::json!(["draft"]));
+
+        // A group read can land on one draft root; the same body shape is the
+        // FFI `bridge_read` input.
+        let group = serde_json::json!({
+            "notes": {
+                "projection": "test.targets/notes",
+                "window": { "kind": "page", "limit": 10 },
+            }
+        });
+        let (status, body) = send_json(
+            router.clone(),
+            "POST",
+            "/v1/read",
+            Some(serde_json::json!({"queries": group, "draft": draft})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // The draft root is based on main, so it sees main's row plus its own.
+        let rows = json(&body)["results"]["notes"]["rows"].clone();
+        assert_eq!(rows.as_array().unwrap().len(), 2, "{body}");
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["value"]["text"] == "draft"),
+            "{body}"
+        );
+
+        let (status, body) = send_json(
+            router.clone(),
+            "POST",
+            "/v1/read",
+            Some(serde_json::json!({"queries": group, "draft": ""})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(json(&body)["error"]["code"], "invalid_query");
+
+        // Limit: defaulted, capped at 1000, zero is the one legacy empty page.
+        let (status, body) = get(router.clone(), "/v1/rows?projection=test.targets%2Fnotes&limit=0").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json(&body)["rows"], serde_json::json!([]));
+        let (status, body) =
+            get(router.clone(), "/v1/rows?projection=test.targets%2Fnotes&limit=1000").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) =
+            get(router.clone(), "/v1/rows?projection=test.targets%2Fnotes&limit=1001").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(json(&body)["error"]["message"], "limit must be at most 1000");
+        let (status, body) = get(
+            router.clone(),
+            &format!("/v1/rows?projection=test.targets%2Fnotes&draft={draft}&limit=0"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json(&body)["rows"], serde_json::json!([]));
+        let (status, body) = get(
+            router.clone(),
+            "/v1/rows?projection=test.targets%2Fnotes&draft=missing",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(json(&body)["error"]["code"], "draft_missing");
+
+        // `$ref` key prefixes: a good ref is a prefix; a mixed/illegal object
+        // is a caller error, never an empty page.
+        let good = encoded(&serde_json::json!([{ "$ref": main_id }]).to_string());
+        let (status, body) = get(
+            router.clone(),
+            &format!("/v1/rows?projection=test.targets%2Fnotes&key={good}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(json(&body)["rows"].is_array(), "{body}");
+        for bad in [
+            serde_json::json!([{ "$ref": "not-a-uuid" }]),
+            serde_json::json!([{ "$ref": 7 }]),
+            serde_json::json!([{ "other": "x" }]),
+        ] {
+            let key = encoded(&bad.to_string());
+            let (status, body) = get(
+                router.clone(),
+                &format!("/v1/rows?projection=test.targets%2Fnotes&key={key}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+            assert_eq!(json(&body)["error"]["code"], "invalid_query", "{bad}: {body}");
+        }
+
+        // Unknown projection keeps its own code.
+        let (status, body) = get(router.clone(), "/v1/rows?projection=test.targets%2Fabsent").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(json(&body)["error"]["code"], "unknown_projection");
+        // It is an error, never an empty page.
+        assert!(json(&body).get("rows").is_none(), "{body}");
+
+        // A cursor from an older projection revision is `stale_cursor`.
+        let (status, body) = send_json(
+            router.clone(),
+            "POST",
+            "/v1/read",
+            Some(serde_json::json!({
+                "queries": {
+                    "notes": {
+                        "projection": "test.targets/notes",
+                        "window": { "kind": "page", "limit": 1 },
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let cursor = json(&body)["results"]["notes"]["rows"][0]["key"].clone();
+        lib.plugin(TARGET_PLUGIN_V2, true, None).unwrap();
+        let (status, body) = send_json(
+            router,
+            "POST",
+            "/v1/read",
+            Some(serde_json::json!({
+                "queries": {
+                    "notes": {
+                        "projection": "test.targets/notes",
+                        "window": { "kind": "page", "limit": 1, "after": cursor },
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(json(&body)["error"]["code"], "stale_cursor");
+        assert_eq!(json(&body)["error"]["committed"], false);
     }
 }

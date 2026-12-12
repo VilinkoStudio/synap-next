@@ -38,7 +38,10 @@ pub use crypto::{
     Created, CryptoError, CryptoHeader, DeviceId, FrameCodec, FrameKind, MasterCustody, MasterKey,
     OpenedFrame, PageCodec, Session, WrappedSecret, CRYPTO_HEADER_VERSION,
 };
-pub use draft::{DraftStep, DraftStepCommit, ProjectionDelta, DRAFT_LIMIT, DRAFT_TTL_MS};
+pub use draft::{
+    DraftDep, DraftStep, DraftStepCommit, ProjectionDelta, DRAFT_LIMIT, DRAFT_TTL_MS,
+    REPLAY_ROOT_PREFIX,
+};
 pub use error::StoreError;
 pub use export::{export_blocks, import_blocks, ExportStats, ImportStats};
 pub use gc::{GcReport, MAIN_HISTORY};

@@ -26,7 +26,11 @@ class _ReviewState extends State<_Review> {
   String lens = 'row';
   Map<String, dynamic>? changes, catalog;
   int generation = 0;
-  bool busy = false, loading = true, showChanges = false, showSteps = false;
+  bool busy = false,
+      loading = true,
+      showChanges = false,
+      showSteps = false,
+      stale = false;
 
   bool get active =>
       widget.owner != null && identical(widget.owner, widget.session.backend);
@@ -34,6 +38,7 @@ class _ReviewState extends State<_Review> {
       active &&
       !loading &&
       !busy &&
+      !stale &&
       draft != null &&
       changes != null &&
       entry.status == 'awaiting_review';
@@ -74,6 +79,7 @@ class _ReviewState extends State<_Review> {
       loading = true;
       error = null;
       changes = null;
+      stale = false;
     });
     bool current() =>
         mounted &&
@@ -128,6 +134,7 @@ class _ReviewState extends State<_Review> {
         changes = data;
         catalog = cat;
         draft = backend;
+        stale = data['main_moved'] == true;
         pages = affected;
         selectPage(
           pages.where((p) => p.id == page?.id).firstOrNull ?? pages.firstOrNull,
@@ -170,6 +177,12 @@ class _ReviewState extends State<_Review> {
       }
     } catch (e) {
       if (mounted) setState(() => error = '$e');
+      // A refused publish means the shown review is stale. Fetch it again
+      // instead of retrying against the current contents.
+      if (action == 'apply' && mounted) {
+        await load();
+        if (mounted) setState(() => error = '$e');
+      }
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -294,6 +307,16 @@ class _ReviewState extends State<_Review> {
               ],
             ),
           ),
+          if (stale)
+            Padding(
+              padding: EdgeInsets.only(top: sm),
+              child: SelectableText(
+                '当前库在这份草稿打开后已变化。请提交修正或丢弃草稿后重新整理。',
+                style: t
+                    .textStyle(SynapTextRole.caption)
+                    .copyWith(color: t.danger),
+              ),
+            ),
           if (error ?? entry.error case final String message)
             Row(
               children: [

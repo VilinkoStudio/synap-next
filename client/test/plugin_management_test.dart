@@ -59,7 +59,7 @@ void main() {
         backend.pluginSource('test.manager'),
         throwsA(anything),
       );
-      await backend.applyReviewedDraft(draft);
+      await backend.applyReviewedDraft(draft, report['root'] as String);
       final source = await backend.pluginSource('test.manager');
       expect(source, contains('test.manager/card@1'));
       final remove = await open();
@@ -71,12 +71,19 @@ void main() {
       await backend.createEntity('test.manager/item@1', {
         'title': 'concurrent edit',
       });
-      await expectLater(backend.applyReviewedDraft(remove), throwsA(anything));
+      // Main moved after the review: the reviewed root must not publish.
+      await expectLater(
+        backend.applyReviewedDraft(remove, change['root'] as String),
+        throwsA(anything),
+      );
       await backend.captureDraft('discard', remove);
       expect(await backend.pluginSource('test.manager'), source);
       final reviewed = await open();
-      await backend.stageRemoveView(reviewed, 'test.manager/card@1');
-      await backend.applyReviewedDraft(reviewed);
+      final second = await backend.stageRemoveView(
+        reviewed,
+        'test.manager/card@1',
+      );
+      await backend.applyReviewedDraft(reviewed, second['root'] as String);
       expect(
         await backend.pluginSource('test.manager'),
         isNot(contains('test.manager/card@1')),
@@ -106,13 +113,16 @@ void main() {
                 when request.url.queryParameters['id'] == view['id'] =>
               {
                 'draft': 'preview',
+                'root': 'reviewed-root',
                 'definitions': [
                   {'key': 'view coffee/card@1', 'kind': 'removed'},
                 ],
                 'migration': {'migrated': 0, 'failed': []},
               },
             ('POST', '/v1/drafts/preview/apply')
-                when jsonDecode(request.body)['rebase'] == false =>
+                when jsonDecode(request.body)['rebase'] == false &&
+                    jsonDecode(request.body)['expected_root'] ==
+                        'reviewed-root' =>
               {'applied': removed = true},
             _ => throw StateError(
               'Unexpected request: ${request.method} ${request.url}',
@@ -200,11 +210,11 @@ void main() {
       expect(backend.log, [
         'open 1',
         'stage 1',
-        'apply 1',
+        'apply 1 root 1',
         'discard 1',
         'open 2',
         'stage 2',
-        'apply 2',
+        'apply 2 root 2',
       ]);
     },
   );
@@ -218,6 +228,7 @@ class _ReviewBackend implements PluginManagement {
     log.add('stage $id');
     return {
       'draft': id,
+      'root': 'root $id',
       'definitions': [
         {'key': 'view example/card@1', 'kind': 'removed'},
       ],
@@ -233,8 +244,11 @@ class _ReviewBackend implements PluginManagement {
   }
 
   @override
-  Future<Map<String, dynamic>> applyReviewedDraft(String draft) async {
-    log.add('apply $draft');
+  Future<Map<String, dynamic>> applyReviewedDraft(
+    String draft,
+    String root,
+  ) async {
+    log.add('apply $draft $root');
     if (draft == '1') {
       throw StateError('main moved since this draft was opened');
     }

@@ -65,6 +65,9 @@ pub enum StoreError {
     /// 投影 worker 失败：提交回滚，下次提交重试。
     #[error("projection worker: {0}")]
     Worker(String),
+    /// 名字不在重放临时根的前缀下：不能拿它当临时根删。
+    #[error("`{0}` is not a replay root")]
+    NotReplayRoot(String),
     /// 提交时期望的根已经不是当前根：先读到新根再试。
     #[error("expected root {expected:?} is not the current root {actual:?}")]
     ExpectedRootMismatch {
@@ -88,6 +91,9 @@ pub enum StoreError {
     /// 日志里有失败的一步，应用前要先退掉。
     #[error("draft has a failed step")]
     DraftFailedStep,
+    /// 提交给的根名和这一步草稿自己的根不是同一个。
+    #[error("the step does not belong to root `{0}`")]
+    DraftRootMismatch(String),
 }
 
 impl From<redb::DatabaseError> for StoreError {

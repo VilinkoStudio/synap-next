@@ -14,6 +14,7 @@ Future<Map<String, dynamic>> maintainVault(
   String action, {
   String? argument,
   String? destination,
+  String? expectedRoot,
 }) async {
   final paths = [
     directory,
@@ -29,6 +30,7 @@ Future<Map<String, dynamic>> maintainVault(
           action: action,
           argument: argument,
           destination: destination,
+          expectedRoot: expectedRoot,
         ),
       )
       as Map<String, dynamic>;

@@ -5,8 +5,9 @@
 //!
 //! 错误按范围隔离：坏插件只停用它自己，坏实体只让它在投影里缺席，
 //! 都记成 [`Issue`]；库本身永远能打开。
-//! store 的 `ProjectionDriver` 仍然不登记——Engine 在每次写入后自己算一轮，
-//! 这样 Lua 状态不需要跨线程，也不会有 `ingest -> driver -> Lua` 的回环。
+//! 每次提交都显式带上目标根、这个根上的定义和按这套定义算投影的驱动
+//! （[`CommitTarget`]），不再临时替换卷上登记的全局驱动：那样在切换的间隙
+//! 别的提交会拿错定义算投影。Lua 状态不需要跨线程，也没有 `ingest -> driver -> Lua` 的回环。
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,11 +20,12 @@ use synap_core::{
     KeyScalar, ProjNamespace, SchemaId, TraitId,
 };
 use synap_store::{
-    CommitBatch, DraftStep, DraftStepCommit, NamespaceWrite, ProjChange, ProjectionDriver,
-    StoreError, Volume, World, MAIN_ROOT,
+    CommitBatch, CommitReport, DraftDep, DraftStep, DraftStepCommit, KeyWindow, NamespaceWrite,
+    ProjChange, ProjectionDriver, RootHash, ScanDir, StoreError, Volume, World, MAIN_ROOT,
 };
 
 use crate::error::PluginError;
+use crate::SEARCH_PROJECTION;
 use crate::plugin::{Plugin, HOST_API};
 use crate::pool::{Pool, PoolError};
 use crate::registry::{Definitions, ProjectionMeta, Registry};
@@ -130,9 +132,22 @@ pub enum EngineError {
     /// 读写明文导出目录失败。
     #[error("io: {0}")]
     Io(String),
+    /// 破坏性导入被拒绝：输入不完整，或者空集清库没有确认。
+    #[error("import refused: {0}")]
+    ImportRefused(String),
     /// 草稿重放遇到日志里没有的工具，或参数对不上。
     #[error("draft: {0}")]
     Draft(String),
+    /// 旧版本的记录不能直接按新版 Trait 写：先显式迁移，或修好插件的 `upgrade` 再重试。
+    ///
+    /// 旧 head 保留，原因随错误返回；迁移块只由父块和目标定义决定。
+    #[error("schema `{schema}` needs migration before it can be written: {reason}")]
+    MigrationRequired {
+        /// 记录所属的 Schema。
+        schema: String,
+        /// 升级失败或升级结果仍不可用的原因。
+        reason: String,
+    },
     /// 草稿已经换到 main 上，但重新加载失败：不能当作没应用。
     #[error("draft applied to main, but reloading it failed: {message}")]
     AppliedReload {
@@ -297,6 +312,58 @@ fn hex_val(byte: u8) -> Result<u8, EngineError> {
         b'a'..=b'f' => Ok(byte - b'a' + 10),
         _ => Err(EngineError::Draft("bad hex".into())),
     }
+}
+
+/// 读结果的摘要：同一批行、同一个游标序列得到同一个十六进制串。
+///
+/// `serde_json::to_vec` 对 `Value` 不会失败（数值已经过 JSON 校验，键都是字符串），
+/// 这条不变量只在这里成立一次。
+fn digest_json(value: &serde_json::Value) -> String {
+    let bytes = serde_json::to_vec(value).expect("JSON values always serialize");
+    hex_bytes(blake3::hash(&bytes).as_bytes())
+}
+
+fn rows_digest(rows: &[serde_json::Value]) -> String {
+    digest_json(&json!({ "rows": rows }))
+}
+
+/// `rows` 接口的排序键分量进日志的形状：和 `VaultFacts::rows` 的输入一致。
+fn key_scalar_json(scalar: &KeyScalar) -> serde_json::Value {
+    match scalar {
+        KeyScalar::Null => serde_json::Value::Null,
+        KeyScalar::Bool(value) => json!(value),
+        KeyScalar::Int(value) => json!(value),
+        KeyScalar::Text(text) => json!(text),
+        KeyScalar::Bytes(bytes) => json!({ "$bytes": hex_bytes(bytes) }),
+        KeyScalar::Ref(id) => json!({ "$ref": id.to_string() }),
+    }
+}
+
+/// 从日志里的形状还原排序键分量；认不出就是证明不了，不能当成空窗口。
+fn key_scalars(value: &serde_json::Value) -> Result<Vec<KeyScalar>, ()> {
+    let serde_json::Value::Array(items) = value else {
+        return Err(());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(match item {
+            serde_json::Value::Null => KeyScalar::Null,
+            serde_json::Value::Bool(value) => KeyScalar::Bool(*value),
+            serde_json::Value::Number(value) => KeyScalar::Int(value.as_i64().ok_or(())?),
+            serde_json::Value::String(text) => KeyScalar::Text(text.clone()),
+            serde_json::Value::Object(map) if map.len() == 1 => {
+                if let Some(serde_json::Value::String(text)) = map.get("$ref") {
+                    KeyScalar::Ref(text.parse().map_err(|_| ())?)
+                } else if let Some(serde_json::Value::String(text)) = map.get("$bytes") {
+                    KeyScalar::Bytes(unhex(text).map_err(|_| ())?)
+                } else {
+                    return Err(());
+                }
+            }
+            _ => return Err(()),
+        });
+    }
+    Ok(out)
 }
 
 struct SchemaBump {
@@ -527,9 +594,76 @@ fn build_construct_block(
     })
 }
 
-/// 按当前头块算出一次 Trait 调用的新块。不落盘。
+/// 旧版本记录的显式升级：头块修订或任一组件分区不是当前这一条时，
+/// 先按当前定义跑一次确定性的 `upgrade`。这是写路径唯一允许跨版本的地方。
+///
+/// `Ok(None)` 表示头块已经是最新定义，调用方直接用原 payload。
+/// `Ok(Some(payload))` 是升级后的记录，调用方要先提交迁移块再用它写。
+/// 升级失败、升级结果仍不可解码或分区仍落后时返回 [`EngineError::MigrationRequired`]：
+/// 调用方不得写任何块，旧 head 与原因原样保留。
+fn migrated_payload(
+    registry: &Registry,
+    schema: &VersionedName,
+    head_version: BlockHash,
+    payload: &CanonicalValue,
+) -> Result<Option<CanonicalValue>, EngineError> {
+    let target = registry
+        .schema_revision(schema)
+        .ok_or_else(|| EngineError::UnknownSchema(schema.to_string()))?;
+    if head_version == target && registry.partitions_current(schema, payload) {
+        return Ok(None);
+    }
+    let upgraded = registry
+        .upgrade(schema, payload)
+        .map_err(|error| EngineError::MigrationRequired {
+            schema: schema.to_string(),
+            reason: error.to_string(),
+        })?;
+    if !registry.partitions_current(schema, &upgraded) {
+        return Err(EngineError::MigrationRequired {
+            schema: schema.to_string(),
+            reason: "upgrade left a component partition on an older revision".to_owned(),
+        });
+    }
+    if let Some(error) = Engine::unreadable(registry, schema, &upgraded) {
+        return Err(EngineError::MigrationRequired {
+            schema: schema.to_string(),
+            reason: error,
+        });
+    }
+    Ok(Some(upgraded))
+}
+
+/// 一条实体记录的迁移块。时间戳沿用父块（旧 head），不用本地时钟：
+/// 相同父块和目标定义在任何本地时钟下都得到同一个块。
+fn migration_block(
+    registry: &Registry,
+    head_hash: BlockHash,
+    head: &Block,
+    schema: &VersionedName,
+    payload: &CanonicalValue,
+) -> Result<Block, EngineError> {
+    let version = registry
+        .schema_revision(schema)
+        .ok_or_else(|| EngineError::UnknownSchema(schema.to_string()))?;
+    Ok(Block {
+        header: BlockHeader {
+            entity_id: head.header.entity_id,
+            parents: vec![head_hash],
+            schema_id: head.header.schema_id.clone(),
+            schema_version: version,
+            hlc: head.header.hlc,
+            author: None,
+            is_tombstone: false,
+        },
+        payload: payload.encode(),
+    })
+}
+
+/// 按当前头块算出一次 Trait 调用的块：版本不符时先补一条确定性迁移块，再写。
+/// 不落盘。
 #[allow(clippy::too_many_arguments)]
-fn build_call_block(
+fn build_call_blocks(
     registry: &Registry,
     entity: EntityId,
     head_hash: BlockHash,
@@ -538,7 +672,7 @@ fn build_call_block(
     method: &str,
     args: &CanonicalValue,
     now: Hlc,
-) -> Result<Block, EngineError> {
+) -> Result<Vec<Block>, EngineError> {
     if head.header.is_tombstone {
         return Err(EngineError::Deleted(entity));
     }
@@ -546,14 +680,25 @@ fn build_call_block(
         .sole_schema(&head.header.schema_id)
         .ok_or_else(|| EngineError::UnknownSchema(head.header.schema_id.to_string()))?;
     let old = CanonicalValue::decode(&head.payload)?;
-    let new = registry.call_at(&schema, trait_id, method, &old, args, now)?;
+    let (parent, payload, migration) =
+        match migrated_payload(registry, &schema, head.header.schema_version, &old)? {
+            Some(upgraded) => {
+                let block = migration_block(registry, head_hash, head, &schema, &upgraded)?;
+                let hash = block.hash().map_err(EngineError::Codec)?;
+                (hash, upgraded, Some(block))
+            }
+            None => (head_hash, old, None),
+        };
+    let new = registry.call_at(&schema, trait_id, method, &payload, args, now)?;
     let version = registry
         .schema_revision(&schema)
-        .unwrap_or(head.header.schema_version);
-    Ok(Block {
+        .ok_or_else(|| EngineError::UnknownSchema(schema.to_string()))?;
+    let mut blocks = Vec::with_capacity(2);
+    blocks.extend(migration);
+    blocks.push(Block {
         header: BlockHeader {
             entity_id: entity,
-            parents: vec![head_hash],
+            parents: vec![parent],
             schema_id: head.header.schema_id.clone(),
             schema_version: version,
             hlc: now,
@@ -561,8 +706,53 @@ fn build_call_block(
             is_tombstone: false,
         },
         payload: new.encode(),
-    })
+    });
+    Ok(blocks)
 }
+/// 一次提交绑定的目标：根名、这个根上的定义、按这套定义算投影的驱动。
+///
+/// 写路径都从这里提交，不再临时替换卷上登记的驱动。插件变更时先用候选定义
+/// 建好 [`Registry`]，再用它建目标：提交成功时投影按候选定义算，失败时整个
+/// 事务回滚，另一个根和它的索引都不受影响。
+pub(crate) struct CommitTarget<'a> {
+    root: &'a str,
+    driver: EngineDriver,
+}
+
+impl CommitTarget<'_> {
+    /// 这次提交算投影用的驱动。
+    pub(crate) fn driver(&self) -> &EngineDriver {
+        &self.driver
+    }
+
+    /// 把一批块提交到这个根。
+    pub(crate) fn commit(
+        &self,
+        volume: &Volume,
+        expected: Option<RootHash>,
+        batch: CommitBatch,
+    ) -> Result<CommitReport, StoreError> {
+        volume.commit_with_driver(self.root, expected, batch, &self.driver)
+    }
+
+    /// 提交到草稿根，并把这一步写进同一个事务的日志。
+    pub(crate) fn commit_step(
+        &self,
+        volume: &Volume,
+        expected: Option<RootHash>,
+        batch: CommitBatch,
+        step: DraftStepCommit,
+    ) -> Result<CommitReport, StoreError> {
+        volume.commit_draft_step_on_with_driver(
+            self.root,
+            expected,
+            batch,
+            Some(&self.driver),
+            step,
+        )
+    }
+}
+
 impl Engine {
     /// 打开一个库。`sources` 里是随包发行/用户安装的插件源码，它们是各插件的当前版本：
     /// 与库里一致就复用，不一致就写入新版本块。`node_id` 传 0 表示从设备身份派生。
@@ -587,6 +777,14 @@ impl Engine {
         };
         let mut clock = Clock::new(node_id);
         let mut issues = Vec::new();
+        // 卷是独占打开的：上一个进程在做重放时崩掉，`replay/` 下的临时根留在这里，
+        // root 表会一直留着它们引用的块。打开卷就是重启点，归我们回收。
+        for name in volume.reclaim_replay_roots().map_err(EngineError::from)? {
+            issues.push(Issue {
+                subject: format!("replay root `{name}`"),
+                message: "left over by an interrupted replay; reclaimed".to_owned(),
+            });
+        }
         let mut versions: BTreeMap<BlockHash, String> = BTreeMap::new();
         // 每个定义身份的当前记录。磁盘上的源码再盖过来。
         let mut stored: BTreeMap<DefKey, DefinitionRecord> = BTreeMap::new();
@@ -738,15 +936,14 @@ impl Engine {
             pool: Arc::clone(&pool),
             issues: Arc::clone(&issues),
         };
-        // 登记驱动：之后每次提交都在同一个事务里算好投影。
+        // 登记 main 的默认驱动：只给不经过 Engine 的直连提交（同步收帧等）兜底。
         engine
             .volume
             .set_driver(Some(Arc::new(EngineDriver::new(&engine))))?;
         // 回填：库里已有的数据（驱动注册之前落盘的）在这里一次性追上投影；
         // 已经追上的话就是一次空转，不写新根。
-        engine
-            .volume
-            .commit(MAIN_ROOT, None, CommitBatch::default())?;
+        let target = engine.main_target();
+        target.commit(&engine.volume, None, CommitBatch::default())?;
         // 收件箱：每个源码开草稿、装、应用。失败记 issue，main 的 defs 不动。
         engine.accept_sources(sources);
         Ok(engine)
@@ -828,7 +1025,7 @@ impl Engine {
     ) -> Result<EntityId, EngineError> {
         let entity = EntityId::new();
         let now = self.clock.next();
-        self.insert_new(MAIN_ROOT, entity, schema, args, now)?;
+        self.insert_new(entity, schema, args, now)?;
         Ok(entity)
     }
 
@@ -844,7 +1041,6 @@ impl Engine {
         let _ = self.volume.draft_steps(draft)?;
         let entity = EntityId::new();
         let root = Volume::draft_root_name(draft);
-        self.install_driver_for(&root)?;
         let registry = self.registry_at(&root)?;
         let step_args = json!({
             "schema": schema.to_string(),
@@ -863,11 +1059,11 @@ impl Engine {
                 writes: vec![entity.to_string()],
                 queries: Vec::new(),
                 root_after: None,
+                deps: self.draft_definition_dep(draft)?,
             },
             now_ms: now_ms(),
         };
         let result = self.insert_with(&registry, &root, entity, schema, args, Some(step));
-        self.install_driver_for(MAIN_ROOT)?;
         if result.is_err() {
             self.record_step(
                 draft,
@@ -877,6 +1073,7 @@ impl Engine {
                 vec![entity.to_string()],
                 Vec::new(),
                 vec![entity.to_string()],
+                Vec::new(),
                 Vec::new(),
             )?;
         }
@@ -906,7 +1103,6 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let _ = self.volume.draft_steps(draft)?;
         let root = Volume::draft_root_name(draft);
-        self.install_driver_for(&root)?;
         let registry = self.registry_at(&root)?;
         let id = entity.to_string();
         let step_args = json!({
@@ -927,11 +1123,11 @@ impl Engine {
                 writes: vec![id.clone()],
                 queries: Vec::new(),
                 root_after: None,
+                deps: self.draft_definition_dep(draft)?,
             },
             now_ms: now_ms(),
         };
         let result = self.write_with(&registry, &root, entity, trait_id, method, args, Some(step));
-        self.install_driver_for(MAIN_ROOT)?;
         if result.is_err() {
             self.record_step(
                 draft,
@@ -942,9 +1138,56 @@ impl Engine {
                 vec![id.clone()],
                 vec![id],
                 Vec::new(),
+                Vec::new(),
             )?;
         }
         result
+    }
+
+    /// 显式重试一条落后实体的迁移：写被 [`EngineError::MigrationRequired`] 拒绝后，
+    /// 修好插件的 `upgrade` 再调这里。
+    ///
+    /// 成功返回迁移后的头块哈希；已经是最新定义时返回 `None`，重复调用不会再写块。
+    /// 失败不写任何块：旧 head 与原因原样保留。
+    pub fn migrate_entity(&mut self, entity: EntityId) -> Result<Option<BlockHash>, EngineError> {
+        let view = self.volume.view(MAIN_ROOT)?;
+        let heads = view.heads(&entity)?;
+        let (head_hash, head) = match heads.as_slice() {
+            [] => return Ok(None),
+            [hash] => (
+                *hash,
+                view.block(hash)?
+                    .ok_or(EngineError::EntityNotFound(entity))?,
+            ),
+            _ => {
+                return Err(EngineError::MultipleHeads {
+                    entity,
+                    heads: heads.len(),
+                })
+            }
+        };
+        drop(view);
+        if head.header.is_tombstone
+            || head.header.schema_version.is_zero()
+            || is_runtime_block(&head.header.schema_id)
+        {
+            return Ok(None);
+        }
+        let schema = self
+            .registry
+            .sole_schema(&head.header.schema_id)
+            .ok_or_else(|| EngineError::UnknownSchema(head.header.schema_id.to_string()))?;
+        let old = CanonicalValue::decode(&head.payload)?;
+        let Some(upgraded) =
+            migrated_payload(&self.registry, &schema, head.header.schema_version, &old)?
+        else {
+            return Ok(None);
+        };
+        let block = migration_block(&self.registry, head_hash, &head, &schema, &upgraded)?;
+        let hash = block.hash().map_err(EngineError::Codec)?;
+        self.main_target()
+            .commit(self.volume(), None, CommitBatch::of_blocks(vec![block]))?;
+        Ok(Some(hash))
     }
 
     /// Append a tombstone to a live entity on main.
@@ -967,6 +1210,7 @@ impl Engine {
             writes: vec![id],
             queries: vec![],
             root_after: None,
+            deps: self.draft_definition_dep(draft)?,
         };
         let commit = DraftStepCommit {
             draft: draft.into(),
@@ -998,19 +1242,18 @@ impl Engine {
         let (hash, head) = head_block(&self.volume, root, entity)?;
         let tombstone = self.tombstone(hash, &head)?;
         let batch = CommitBatch::of_blocks(vec![tombstone]);
-        let driver = if root == MAIN_ROOT {
-            EngineDriver::new(self)
+        let draft_registry = if root == MAIN_ROOT {
+            None
         } else {
-            self.driver_for_registry(root, &self.registry_at(root)?)?
+            Some(self.registry_at(root)?)
+        };
+        let target = match &draft_registry {
+            Some(registry) => self.commit_target(root, registry)?,
+            None => self.main_target(),
         };
         match step {
-            Some(step) => {
-                self.volume
-                    .commit_draft_step_with_driver(expected, batch, Some(&driver), step)?
-            }
-            None => self
-                .volume
-                .commit_with_driver(root, expected, batch, &driver)?,
+            Some(step) => target.commit_step(self.volume(), expected, batch, step)?,
+            None => target.commit(self.volume(), expected, batch)?,
         };
         Ok(())
     }
@@ -1060,10 +1303,8 @@ impl Engine {
         }
         let _ = self.volume.draft_steps(draft)?;
         let root = Volume::draft_root_name(draft);
-        self.install_driver_for(&root)?;
         let registry = self.registry_at(&root)?;
         let outcome = self.execute_batch(draft, &root, &registry, &ops);
-        self.install_driver_for(MAIN_ROOT)?;
         match outcome {
             Ok(report) => Ok(report),
             Err((index, err)) if index < ops.len() => {
@@ -1074,6 +1315,7 @@ impl Engine {
                     "batch",
                     json!({ "ops": ops.len(), "failed_op": index }),
                     &logged,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -1122,7 +1364,7 @@ impl Engine {
                     head_block(&self.volume, root, entity).map_err(|err| (index, err))
                 }
             };
-            let (entity, block, action) = match op {
+            let (entity, op_blocks, action) = match op {
                 BatchOp::Construct { schema, args, bind } => {
                     if let Some(name) = bind {
                         if name.is_empty() {
@@ -1146,7 +1388,7 @@ impl Engine {
                     created.push(entity.to_string());
                     (
                         entity,
-                        block,
+                        vec![block],
                         ResolvedBatchOp::Construct {
                             schema: schema.to_string(),
                             entity: entity.to_string(),
@@ -1167,7 +1409,7 @@ impl Engine {
                         crate::text::from_json(&resolve_batch_refs(args, &bound).map_err(at)?)
                             .map_err(at)?;
                     let (hash, head) = current_head(entity)?;
-                    let block = build_call_block(
+                    let blocks = build_call_blocks(
                         registry,
                         entity,
                         hash,
@@ -1181,7 +1423,7 @@ impl Engine {
                     reads.push(entity.to_string());
                     (
                         entity,
-                        block,
+                        blocks,
                         ResolvedBatchOp::Call {
                             entity: entity.to_string(),
                             trait_id: trait_id.to_string(),
@@ -1200,7 +1442,7 @@ impl Engine {
                     reads.push(entity.to_string());
                     (
                         entity,
-                        self.tombstone(hash, &head).map_err(|err| (index, err))?,
+                        vec![self.tombstone(hash, &head).map_err(|err| (index, err))?],
                         ResolvedBatchOp::Delete {
                             entity: entity.to_string(),
                         },
@@ -1208,12 +1450,15 @@ impl Engine {
                 }
                 BatchOp::Invalid(message) => return Err(at(message.clone())),
             };
-            let hash = block
-                .hash()
-                .map_err(|err| (index, EngineError::Codec(err)))?;
+            // 一次调用可能带一条迁移块；批内后续操作要接在最后一块上。
+            for block in op_blocks {
+                let hash = block
+                    .hash()
+                    .map_err(|err| (index, EngineError::Codec(err)))?;
+                pending.insert(entity, (hash, block.clone()));
+                blocks.push(block);
+            }
             resolved.push(action);
-            pending.insert(entity, (hash, block.clone()));
-            blocks.push(block);
             writes.push(entity.to_string());
             results.push(json!({ "index": index, "entity": entity.to_string() }));
         }
@@ -1229,11 +1474,17 @@ impl Engine {
                 writes,
                 queries: Vec::new(),
                 root_after: None,
+                deps: self
+                    .draft_definition_dep(draft)
+                    .map_err(|err| (ops.len(), err))?,
             },
             now_ms: now_ms(),
         };
-        self.volume
-            .commit_draft_step(None, CommitBatch::of_blocks(blocks), step)
+        let target = self
+            .commit_target(root, registry)
+            .map_err(|err| (ops.len(), err))?;
+        target
+            .commit_step(self.volume(), None, CommitBatch::of_blocks(blocks), step)
             .map_err(|err| (ops.len(), EngineError::from(err)))?;
         Ok(json!({ "results": results }))
     }
@@ -1310,6 +1561,7 @@ impl Engine {
     /// `get` 记进日志：重放时如果这个实体在 main 上变了，要提醒。
     pub fn note_read(&self, draft: &str, entity: &str) -> Result<(), EngineError> {
         let ok: Result<(), EngineError> = Ok(());
+        let deps = self.draft_definition_dep(draft)?;
         self.record_step(
             draft,
             "get",
@@ -1319,12 +1571,16 @@ impl Engine {
             vec![entity.to_owned()],
             Vec::new(),
             Vec::new(),
+            deps,
         )
     }
 
     /// `query` 记进日志：重放时如果这个投影的行变了，要提醒。
+    ///
+    /// 只记了投影名，没有窗口和结果：重放按整棵投影树比对，比记录窗口更保守。
     pub fn note_query(&self, draft: &str, projection: &str) -> Result<(), EngineError> {
         let ok: Result<(), EngineError> = Ok(());
+        let deps = self.draft_definition_dep(draft)?;
         self.record_step(
             draft,
             "query",
@@ -1334,7 +1590,175 @@ impl Engine {
             Vec::new(),
             Vec::new(),
             vec![projection.to_owned()],
+            deps,
         )
+    }
+
+    /// `rows` 记进日志：投影、定义修订、前缀/上限和这一页的摘要。
+    /// 重放复跑同一个窗口；窗口外的修改不算相关。
+    pub fn note_rows(
+        &self,
+        draft: &str,
+        projection: &str,
+        key: Option<&[KeyScalar]>,
+        limit: usize,
+        rows: &[serde_json::Value],
+    ) -> Result<(), EngineError> {
+        let root = Volume::draft_root_name(draft);
+        let namespace = self
+            .projection_namespace_at(&root, projection)
+            .ok_or_else(|| EngineError::UnknownProjection(projection.to_owned()))?;
+        let key = key.map(|key| {
+            serde_json::Value::Array(key.iter().map(key_scalar_json).collect::<Vec<_>>())
+        });
+        let spec = json!({ "projection": projection, "key": key, "limit": limit });
+        let dep = DraftDep::Query {
+            surface: "rows".to_owned(),
+            projection: projection.to_owned(),
+            definition: hex_bytes(&namespace.def_hash),
+            spec: spec.clone(),
+            digest: rows_digest(rows),
+        };
+        self.note_dependency(draft, spec, vec![dep])
+    }
+
+    /// 组查询记进日志：每个命名查询一条依赖，各自带定义修订、窗口和行摘要。
+    pub fn note_group(
+        &self,
+        draft: &str,
+        queries: &serde_json::Value,
+        result: &serde_json::Value,
+    ) -> Result<(), EngineError> {
+        let root = Volume::draft_root_name(draft);
+        let mut deps = self.draft_definition_dep(draft)?;
+        if let Some(results) = result.get("results").and_then(|v| v.as_object()) {
+            for (name, spec) in queries.as_object().into_iter().flatten() {
+                // 少一条结果就是少一条依赖：宁可让这次读失败，也不能事后当成没依赖。
+                let Some(single) = results.get(name) else {
+                    return Err(EngineError::Draft(format!(
+                        "group read `{name}` has no result to record"
+                    )));
+                };
+                let projection = spec
+                    .get("projection")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                // 这条查询当时用的定义由运行时随结果返回；没有就现查这份根。
+                let definition = single
+                    .get("definition")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.projection_namespace_at(&root, &projection)
+                            .map(|ns| hex_bytes(&ns.def_hash))
+                    })
+                    .unwrap_or_default();
+                deps.push(DraftDep::Query {
+                    surface: "group".to_owned(),
+                    projection,
+                    definition,
+                    spec: spec.clone(),
+                    digest: digest_json(&json!({
+                        "rows": single.get("rows").cloned().unwrap_or(serde_json::Value::Null),
+                        "next": single.get("next").cloned().unwrap_or(serde_json::Value::Null),
+                    })),
+                });
+            }
+        }
+        self.note_dependency(
+            draft,
+            json!({ "queries": queries }),
+            deps,
+        )
+    }
+
+    /// 搜索记进日志：查询词、上限和结果摘要。搜索索引也是投影，重放前必核定义。
+    pub fn note_search(
+        &self,
+        draft: &str,
+        query: &str,
+        limit: usize,
+        rows: &[serde_json::Value],
+    ) -> Result<(), EngineError> {
+        let root = Volume::draft_root_name(draft);
+        let definition = self
+            .projection_namespace_at(&root, SEARCH_PROJECTION)
+            .map(|ns| hex_bytes(&ns.def_hash))
+            .unwrap_or_default();
+        let spec = json!({ "query": query, "limit": limit });
+        let mut deps = self.draft_definition_dep(draft)?;
+        deps.push(DraftDep::Query {
+            surface: "search".to_owned(),
+            projection: SEARCH_PROJECTION.to_owned(),
+            definition,
+            spec: spec.clone(),
+            digest: rows_digest(rows),
+        });
+        self.note_dependency(draft, spec, deps)
+    }
+
+    /// 把一次只读依赖记成一步：`root_after` 是记录时的草稿根，重放不重跑它。
+    fn note_dependency(
+        &self,
+        draft: &str,
+        args: serde_json::Value,
+        deps: Vec<DraftDep>,
+    ) -> Result<(), EngineError> {
+        let ok: Result<(), EngineError> = Ok(());
+        self.record_step(
+            draft,
+            "query",
+            args,
+            &ok,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            deps,
+        )
+    }
+
+    /// 这一步开始时草稿根上的定义集合。
+    pub(crate) fn draft_definition_dep(&self, draft: &str) -> Result<Vec<DraftDep>, EngineError> {
+        let root = Volume::draft_root_name(draft);
+        let view = self.volume.view(&root)?;
+        Ok(vec![DraftDep::Definitions {
+            defs: view.record().defs.map(|hash| hex_bytes(hash.as_bytes())),
+        }])
+    }
+
+    /// 读一页投影行：`rows` 接口在某个根上的实现，也是依赖核对复跑的同一条路径。
+    ///
+    /// `key` 是排序键前缀；没有就顺着整条索引走。
+    pub fn rows_at(
+        &self,
+        root: &str,
+        projection: &str,
+        key: Option<&[KeyScalar]>,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, EngineError> {
+        self.check_known_root(root)?;
+        let namespace = self
+            .projection_namespace_at(root, projection)
+            .ok_or_else(|| EngineError::UnknownProjection(projection.to_owned()))?;
+        let window = match key {
+            Some(key) => KeyWindow::Prefix(key.iter().cloned().map(KeyComponent::asc).collect()),
+            None => KeyWindow::All,
+        };
+        let page = self.volume.view(root)?.projection_range(
+            &namespace,
+            &window,
+            ScanDir::Forward,
+            None,
+            limit,
+        )?;
+        let mut rows = Vec::with_capacity(page.rows.len());
+        for row in page.rows {
+            let value = CanonicalValue::decode(&row.value)?;
+            rows.push(crate::text::to_json(&value));
+        }
+        Ok(rows)
     }
 
     /// 应用。main 没动就快进；动了且 `rebase` 为真就重放，干净才换根。
@@ -1342,6 +1766,10 @@ impl Engine {
     ///
     /// 换根那一步核对 main：快进对 `base`，重放对开始重放时看到的根。核对在写事务里，
     /// 期间 main 被别人挪了就 `DraftStale`，草稿原样留着。
+    ///
+    /// 重放前/中逐项核对草稿记下的依赖（定义集合与每一次 rows/group/search 读）：
+    /// 任何一项在 main 上已经变了，就停在这里返回 `Warning`——main 不动，草稿留着，
+    /// 调用方看到底哪一项变了。无关的修改不挡重放。
     pub fn apply_draft(&mut self, id: &str, rebase: bool) -> Result<DraftApply, EngineError> {
         if self.volume.draft_base_is_main(id)? {
             self.volume.fast_forward_draft(id)?;
@@ -1352,25 +1780,220 @@ impl Engine {
         }
         // 重放开始时的 main；换根时再核对，重放期间 main 动了就拒绝。
         let expected = self.volume.root(MAIN_ROOT)?;
-        let temp = format!("replay/{id}");
-        self.volume.fork_root(&temp)?;
-        for step in self.volume.draft_steps(id)? {
-            if let Err(err) = self.replay_step(&temp, &step) {
-                let _ = self.volume.drop_root_name(&temp);
+        let steps = self.volume.draft_steps(id)?;
+        // 旧日志没有记录定义依赖：只有 main 的定义还停在打开草稿时那一份，
+        // 才能证明重放用的是同一套定义。这里只看定义，数据变更不影响这条判断。
+        let legacy = steps
+            .iter()
+            .any(|step| step.ok && step.deps.is_empty());
+        if legacy {
+            let snapshot = self.volume.draft_snapshot(id)?;
+            let main = self.volume.view(MAIN_ROOT)?;
+            if snapshot.defs != main.record().defs {
+                return Ok(DraftApply::Warning {
+                    entities: vec!["definitions".to_owned()],
+                });
+            }
+        }
+        let temp = self.volume.fork_replay_root(id)?;
+        let mut conflicts = Vec::new();
+        for step in &steps {
+            // 先记下这一步开始前的定义，再重放：重放本身的错误（比如迁移闸门）
+            // 优先于“依赖变了”的警告，两者的先后不能被核对顺序改掉。
+            let before_defs = self
+                .volume
+                .view(&temp)
+                .map(|view| view.record().defs)
+                .map_err(|_| ());
+            if let Err(err) = self.replay_step(&temp, step) {
+                let _ = self.volume.drop_replay_root(&temp);
                 return Err(err);
             }
+            if step.ok {
+                if let Err(mut mismatch) = self.verify_step_deps(&temp, step, before_defs) {
+                    conflicts.append(&mut mismatch);
+                    break;
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            let _ = self.volume.drop_replay_root(&temp);
+            conflicts.sort();
+            conflicts.dedup();
+            return Ok(DraftApply::Warning {
+                entities: conflicts,
+            });
         }
         let touched = self.touched_by_main(id)?;
         if !touched.is_empty() {
-            self.volume.drop_root_name(&temp)?;
+            self.volume.drop_replay_root(&temp)?;
             return Ok(DraftApply::Warning { entities: touched });
         }
         // 换根失败（比如重放期间 main 动了）时 main 没动，临时根可以丢。
         if let Err(err) = self.volume.adopt_draft_root(id, &temp, expected) {
-            let _ = self.volume.drop_root_name(&temp);
+            let _ = self.volume.drop_replay_root(&temp);
             return Err(err.into());
         }
         self.reload_applied()
+    }
+
+    /// 重放到这一步之前，核对此步记下的依赖是否还成立。
+    ///
+    /// 比较的是“这一步当时看到的”和“重放到这里时的根”：重放根从当前 main 分出来，
+    /// 再按草稿日志重演，所以 main 上任何相关变化都会在这里显形。返回变了的对象名；
+    /// 读不出来（投影没了、根坏了）也算证明不了，不能当成没变。
+    fn verify_step_deps(
+        &self,
+        root: &str,
+        step: &DraftStep,
+        before_defs: Result<Option<synap_core::NodeHash>, ()>,
+    ) -> Result<(), Vec<String>> {
+        let mut changed = Vec::new();
+        for dep in &step.deps {
+            let subject = match dep {
+                DraftDep::Definitions { defs } => {
+                    let current = before_defs
+                        .as_ref()
+                        .map(|defs| defs.map(|hash| hex_bytes(hash.as_bytes())));
+                    match current {
+                        Ok(current) if current == *defs => None,
+                        _ => Some("definitions".to_owned()),
+                    }
+                }
+                DraftDep::Query { .. } => self.verify_query_dep(root, dep),
+            };
+            if let Some(subject) = subject {
+                changed.push(subject);
+            }
+        }
+        if changed.is_empty() {
+            Ok(())
+        } else {
+            Err(changed)
+        }
+    }
+
+    fn verify_query_dep(&self, root: &str, dep: &DraftDep) -> Option<String> {
+        let DraftDep::Query {
+            surface,
+            projection,
+            definition,
+            spec,
+            digest,
+        } = dep
+        else {
+            return None;
+        };
+        let label = if surface == "search" {
+            let query = spec
+                .get("query")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            format!("search:{query}")
+        } else {
+            format!("projection:{projection}")
+        };
+        match surface.as_str() {
+            "rows" => self.verify_rows_dep(root, projection, definition, spec, digest),
+            "group" => self.verify_group_dep(root, definition, spec, digest),
+            "search" => self.verify_search_dep(root, definition, spec, digest),
+            _ => Some(label),
+        }
+    }
+
+    fn verify_rows_dep(
+        &self,
+        root: &str,
+        projection: &str,
+        definition: &str,
+        spec: &serde_json::Value,
+        digest: &str,
+    ) -> Option<String> {
+        let label = format!("projection:{projection}");
+        let namespace = self.projection_namespace_at(root, projection)?;
+        if hex_bytes(&namespace.def_hash) != definition {
+            return Some(label);
+        }
+        let key = match spec.get("key") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => match key_scalars(value) {
+                Ok(key) => Some(key),
+                Err(()) => return Some(label),
+            },
+        };
+        let Some(limit) = spec
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .map(|value| value as usize)
+        else {
+            return Some(label);
+        };
+        match self.rows_at(root, projection, key.as_deref(), limit) {
+            Ok(rows) if rows_digest(&rows) == digest => None,
+            _ => Some(label),
+        }
+    }
+
+    fn verify_group_dep(
+        &self,
+        root: &str,
+        definition: &str,
+        spec: &serde_json::Value,
+        digest: &str,
+    ) -> Option<String> {
+        let projection = spec
+            .get("projection")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let label = format!("projection:{projection}");
+        let body = json!({ "queries": { "dep": spec } });
+        let Ok(result) = crate::read::read_group_at(self, &body, root) else {
+            return Some(label);
+        };
+        let single = &result["results"]["dep"];
+        if single["definition"].as_str() != Some(definition) {
+            return Some(label);
+        }
+        let digest_again = digest_json(&json!({
+            "rows": single["rows"].clone(),
+            "next": single["next"].clone(),
+        }));
+        if digest_again == digest {
+            None
+        } else {
+            Some(label)
+        }
+    }
+
+    fn verify_search_dep(
+        &self,
+        root: &str,
+        definition: &str,
+        spec: &serde_json::Value,
+        digest: &str,
+    ) -> Option<String> {
+        let query = spec.get("query").and_then(serde_json::Value::as_str)?;
+        let label = format!("search:{query}");
+        let Some(limit) = spec
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .map(|value| value as usize)
+        else {
+            return Some(label);
+        };
+        let namespace = self.projection_namespace_at(root, SEARCH_PROJECTION);
+        let current = namespace
+            .as_ref()
+            .map(|ns| hex_bytes(&ns.def_hash))
+            .unwrap_or_default();
+        if current != definition {
+            return Some(label);
+        }
+        match self.search_at(root, query, limit) {
+            Ok(rows) if rows_digest(&rows) == digest => None,
+            _ => Some(label),
+        }
     }
 
     /// 换根已经落盘之后刷新内存里的 main。加载失败不能当没应用：
@@ -1399,14 +2022,13 @@ impl Engine {
                 logical: 0,
                 node_id: 0,
             };
-            self.insert_new(MAIN_ROOT, entity, schema, args, genesis)?;
+            self.insert_new(entity, schema, args, genesis)?;
         }
         Ok(())
     }
 
     fn insert_new(
         &mut self,
-        root: &str,
         entity: EntityId,
         schema: &VersionedName,
         args: &CanonicalValue,
@@ -1429,8 +2051,8 @@ impl Engine {
             },
             payload: payload.encode(),
         };
-        self.volume
-            .commit(root, None, CommitBatch::of_blocks(vec![block]))?;
+        self.main_target()
+            .commit(self.volume(), None, CommitBatch::of_blocks(vec![block]))?;
         Ok(())
     }
 
@@ -1443,32 +2065,19 @@ impl Engine {
         args: &CanonicalValue,
     ) -> Result<(), EngineError> {
         let (head_hash, head) = head_block(&self.volume, root, entity)?;
-        let schema = self
-            .schema_for_block(&head.header.schema_id, head.header.schema_version)?
-            .ok_or_else(|| EngineError::UnknownSchema(head.header.schema_id.to_string()))?;
-        let old = CanonicalValue::decode(&head.payload)?;
         let now = self.clock.after(&[head.header.hlc]);
-        let new = self
-            .registry
-            .call_at(&schema, trait_id, method, &old, args, now)?;
-        let version = self
-            .registry
-            .schema_revision(&schema)
-            .unwrap_or(head.header.schema_version);
-        let block = Block {
-            header: BlockHeader {
-                entity_id: entity,
-                parents: vec![head_hash],
-                schema_id: head.header.schema_id,
-                schema_version: version,
-                hlc: now,
-                author: None,
-                is_tombstone: false,
-            },
-            payload: new.encode(),
-        };
-        self.volume
-            .commit(root, None, CommitBatch::of_blocks(vec![block]))?;
+        let blocks = build_call_blocks(
+            &self.registry,
+            entity,
+            head_hash,
+            &head,
+            trait_id,
+            method,
+            args,
+            now,
+        )?;
+        self.main_target()
+            .commit(self.volume(), None, CommitBatch::of_blocks(blocks))?;
         Ok(())
     }
 
@@ -1488,6 +2097,7 @@ impl Engine {
         reads: Vec<String>,
         writes: Vec<String>,
         queries: Vec<String>,
+        deps: Vec<DraftDep>,
     ) -> Result<(), EngineError> {
         let root_after = if result.is_ok() {
             Some(self.volume.draft_root_hex(draft)?)
@@ -1506,6 +2116,7 @@ impl Engine {
                 writes,
                 queries,
                 root_after,
+                deps,
             },
             now_ms(),
         )?;
@@ -1516,10 +2127,7 @@ impl Engine {
         if !step.ok || step.tool == "get" || step.tool == "query" {
             return Ok(());
         }
-        self.install_driver_for(root)?;
-        let result = self.replay_action(root, step);
-        self.install_driver_for(MAIN_ROOT)?;
-        result
+        self.replay_action(root, step)
     }
 
     fn replay_action(&mut self, root: &str, step: &DraftStep) -> Result<(), EngineError> {
@@ -1573,8 +2181,9 @@ impl Engine {
                     let bytes = unhex(item.as_str().unwrap_or(""))?;
                     blocks.push(Block::from_canonical_bytes(&bytes)?);
                 }
-                self.volume
-                    .commit(root, None, CommitBatch::of_blocks(blocks))?;
+                let registry = self.registry_at(root)?;
+                self.commit_target(root, &registry)?
+                    .commit(self.volume(), None, CommitBatch::of_blocks(blocks))?;
                 Ok(())
             }
             "batch" => {
@@ -1654,7 +2263,7 @@ impl Engine {
                             format!("not applied: {report}"),
                         );
                     } else if let Err(error) =
-                        self.volume.commit(MAIN_ROOT, None, CommitBatch::default())
+                        self.main_target().commit(self.volume(), None, CommitBatch::default())
                     {
                         self.note(
                             format!("plugin {}", plugin.id()),
@@ -1726,6 +2335,17 @@ impl Engine {
         self.volume.draft_record(id).map(|_| ()).map_err(Into::into)
     }
 
+    /// 引擎内部用的根校验：main、草稿，以及重放时的临时根。
+    ///
+    /// 临时根不属于调用方，只在 `apply_draft` 的核对里出现；外部 surfaced 的读接口
+    /// 仍然走 [`check_draft_root`](Self::check_draft_root)，不接受临时根。
+    pub(crate) fn check_known_root(&self, root: &str) -> Result<(), EngineError> {
+        if root == MAIN_ROOT || root.starts_with(synap_store::REPLAY_ROOT_PREFIX) {
+            return Ok(());
+        }
+        self.check_draft_root(root)
+    }
+
     fn insert_with(
         &mut self,
         registry: &Registry,
@@ -1738,12 +2358,13 @@ impl Engine {
         let now = self.clock.next();
         let block = build_construct_block(registry, entity, schema, args, now)?;
         let batch = CommitBatch::of_blocks(vec![block]);
+        let target = self.commit_target(root, registry)?;
         match step {
             Some(step) => {
-                self.volume.commit_draft_step(None, batch, step)?;
+                target.commit_step(self.volume(), None, batch, step)?;
             }
             None => {
-                self.volume.commit(root, None, batch)?;
+                target.commit(self.volume(), None, batch)?;
             }
         }
         Ok(())
@@ -1751,7 +2372,7 @@ impl Engine {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "写入一次调用的参数就是这些，与 build_call_block 同形"
+        reason = "写入一次调用的参数就是这些，与 build_call_blocks 同形"
     )]
     fn write_with(
         &mut self,
@@ -1765,16 +2386,17 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let (head_hash, head) = head_block(&self.volume, root, entity)?;
         let now = self.clock.after(&[head.header.hlc]);
-        let block = build_call_block(
+        let blocks = build_call_blocks(
             registry, entity, head_hash, &head, trait_id, method, args, now,
         )?;
-        let batch = CommitBatch::of_blocks(vec![block]);
+        let batch = CommitBatch::of_blocks(blocks);
+        let target = self.commit_target(root, registry)?;
         match step {
             Some(step) => {
-                self.volume.commit_draft_step(None, batch, step)?;
+                target.commit_step(self.volume(), None, batch, step)?;
             }
             None => {
-                self.volume.commit(root, None, batch)?;
+                target.commit(self.volume(), None, batch)?;
             }
         }
         Ok(())
@@ -1824,8 +2446,9 @@ impl Engine {
             blocks: Vec::new(),
             defs: vec![(key.encode(), None)],
         };
-        let driver = self.driver_for_registry(root, &registry)?;
+        let target = self.commit_target(root, &registry)?;
         if let Some(draft) = draft {
+            let deps = self.draft_definition_dep(draft)?;
             let step = DraftStepCommit {
                 draft: draft.to_owned(),
                 now_ms: now_ms(),
@@ -1839,12 +2462,12 @@ impl Engine {
                     writes: vec![],
                     queries: vec![],
                     root_after: None,
+                    deps,
                 },
             };
-            self.volume
-                .commit_draft_step_with_driver(None, batch, Some(&driver), step)?;
+            target.commit_step(self.volume(), None, batch, step)?;
         } else {
-            self.volume.commit_with_driver(root, None, batch, &driver)?;
+            target.commit(self.volume(), None, batch)?;
         }
         if root == MAIN_ROOT {
             self.reload_main()?;
@@ -1892,17 +2515,18 @@ impl Engine {
             defs.push((record.key().encode(), Some(block.hash()?)));
         }
         if defs.is_empty() {
-            return Ok(self.volume.ingest_blocks(blocks, defs)?);
+            let report = self
+                .main_target()
+                .commit(self.volume(), None, CommitBatch { blocks, defs })?;
+            return Ok(report.accepted + report.skipped);
         }
         // 候选注册表和迁移块先算出来：任何一步失败都不落盘，main 上不会留下半套定义。
         let registry = registry_from_records(candidate.into_values())?;
         let (_, migration) = self.migration_blocks(MAIN_ROOT, &registry)?;
-        let driver = self.driver_for_registry(MAIN_ROOT, &registry)?;
+        let target = self.commit_target(MAIN_ROOT, &registry)?;
         let mut batch = CommitBatch { blocks, defs };
         batch.blocks.extend(migration);
-        let report = self
-            .volume
-            .commit_with_driver(MAIN_ROOT, None, batch, &driver)?;
+        let report = target.commit(self.volume(), None, batch)?;
         // 帧里的定义已经生效：重载 main 的注册表，后续读写用新定义。
         if let Err(err) = self.reload_main() {
             return Err(EngineError::AppliedReload {
@@ -2002,6 +2626,10 @@ impl Engine {
         let registry = registry_from_records(candidate.into_values())?;
         let (migration, blocks) = self.migration_blocks(root, &registry)?;
         batch.blocks.extend(blocks);
+        let deps = match draft {
+            Some(draft) => self.draft_definition_dep(draft)?,
+            None => Vec::new(),
+        };
         let step = draft.map(|draft| DraftStepCommit {
             draft: draft.to_owned(),
             step: DraftStep {
@@ -2014,18 +2642,18 @@ impl Engine {
                 writes: Vec::new(),
                 queries: Vec::new(),
                 root_after: None,
+                deps: deps.clone(),
             },
             now_ms: now_ms(),
         });
         if !batch.blocks.is_empty() || !batch.defs.is_empty() || step.is_some() {
-            let driver = self.driver_for_registry(root, &registry)?;
+            let target = self.commit_target(root, &registry)?;
             match step {
                 Some(step) => {
-                    self.volume
-                        .commit_draft_step_with_driver(None, batch, Some(&driver), step)?;
+                    target.commit_step(self.volume(), None, batch, step)?;
                 }
                 None => {
-                    self.volume.commit_with_driver(root, None, batch, &driver)?;
+                    target.commit(self.volume(), None, batch)?;
                 }
             }
         }
@@ -2051,6 +2679,7 @@ impl Engine {
                     .as_ref()
                     .map(|_| ())
                     .map_err(|err| EngineError::Draft(err.to_string())),
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -2347,9 +2976,6 @@ impl Engine {
             let Some(schema) = registry.sole_schema(&head.header.schema_id) else {
                 continue;
             };
-            let Some(target) = registry.schema_revision(&schema) else {
-                continue;
-            };
             let old = match CanonicalValue::decode(&head.payload) {
                 Ok(old) => old,
                 Err(error) => {
@@ -2360,38 +2986,19 @@ impl Engine {
                     continue;
                 }
             };
-            if head.header.schema_version == target && registry.partitions_current(&schema, &old) {
-                if let Some(error) = Self::unreadable(registry, &schema, &old) {
-                    failed.push(json!({
-                        "entity": entity.to_string(),
-                        "error": error,
-                        "record": crate::text::to_json(&old),
-                    }));
-                }
-                continue;
-            }
-            match registry.upgrade(&schema, &old) {
-                Ok(payload) => {
-                    if let Some(error) = Self::unreadable(registry, &schema, &payload) {
+            // 与写路径同一道版本闸门：安装时的迁移和写前的补迁移得到同一个块。
+            match migrated_payload(registry, &schema, head.header.schema_version, &old) {
+                Ok(None) => {
+                    if let Some(error) = Self::unreadable(registry, &schema, &old) {
                         failed.push(json!({
                             "entity": entity.to_string(),
                             "error": error,
                             "record": crate::text::to_json(&old),
                         }));
-                        continue;
                     }
-                    blocks.push(Block {
-                        header: BlockHeader {
-                            entity_id: entity,
-                            parents: heads,
-                            schema_id: head.header.schema_id.clone(),
-                            schema_version: target,
-                            hlc: head.header.hlc,
-                            author: None,
-                            is_tombstone: false,
-                        },
-                        payload: payload.encode(),
-                    });
+                }
+                Ok(Some(payload)) => {
+                    blocks.push(migration_block(registry, heads[0], &head, &schema, &payload)?);
                     migrated += 1;
                 }
                 Err(error) => failed.push(json!({
@@ -2425,16 +3032,43 @@ impl Engine {
         registry_from_records(records)
     }
 
-    /// 提交到 `root` 时，投影驱动用这个根上的定义。main 用引擎自己的注册表。
-    fn install_driver_for(&self, root: &str) -> Result<(), EngineError> {
-        if root == MAIN_ROOT {
-            self.volume
-                .set_driver(Some(Arc::new(EngineDriver::new(self))))?;
-            return Ok(());
+    /// main 上的提交目标：用引擎当前的注册表和池。
+    pub(crate) fn main_target(&self) -> CommitTarget<'_> {
+        CommitTarget {
+            root: MAIN_ROOT,
+            driver: EngineDriver::new(self),
         }
-        let registry = self.registry_at(root)?;
-        let driver = self.driver_for_registry(root, &registry)?;
-        self.volume.set_driver(Some(Arc::new(driver)))?;
+    }
+
+    /// 用 `registry`（这个根的当前定义，或插件变更后的候选定义）建提交目标。
+    /// 驱动只跟着这次提交走，不登记到卷上：另一个根同时提交也不会拿错定义。
+    pub(crate) fn commit_target<'a>(
+        &self,
+        root: &'a str,
+        registry: &'a Registry,
+    ) -> Result<CommitTarget<'a>, EngineError> {
+        Ok(CommitTarget {
+            root,
+            driver: self.driver_for_registry(root, registry)?,
+        })
+    }
+
+    /// 重算这个根上的全部投影行：块、定义和历史都不动，只按当前定义把索引整棵重建。
+    ///
+    /// 旧版本可能用错定义写过草稿索引（例如草稿导入用了 main 的驱动，少了新插件的行）。
+    /// 这些索引用这里恢复；正常提交不需要重建。
+    pub fn rebuild_projections(&self, root: &str) -> Result<(), EngineError> {
+        let draft_registry = if root == MAIN_ROOT {
+            None
+        } else {
+            Some(self.registry_at(root)?)
+        };
+        let target = match &draft_registry {
+            Some(registry) => self.commit_target(root, registry)?,
+            None => self.main_target(),
+        };
+        self.volume
+            .rebuild_projections(root, None, target.driver())?;
         Ok(())
     }
 
@@ -2655,9 +3289,11 @@ fn incompatible(stored: &BTreeMap<DefKey, DefinitionRecord>, candidate: &Plugin)
 
 /// 投影驱动：把 `World` 里变化的实体算成各命名空间的行变更。
 ///
-/// 输入全是提交时定稿的数据（`changed`/`all`），不碰存储；
-/// Lua 只在 worker 池里跑，和原来 `catch_up` 同一套闭包。
-/// 缺命名空间（新装插件、`drop_namespace` 之后）时按 `all` 做全量重建。
+/// 输入来自提交时定稿的数据：`changed`/`all` 给实体头块，`rows` 只在某个实体
+/// 算不出旧行时才读，用来撤销它在索引里的残留。Lua 只在 worker 池里跑，
+/// 和原来 `catch_up` 同一套闭包。
+/// 缺命名空间（新装插件、`drop_namespace` 之后）时按 `all` 做全量重建；
+/// 空结果也要落一个空命名空间，免得下一轮一直重算。
 pub(crate) struct EngineDriver {
     pool: Arc<Pool>,
     defs: Arc<Definitions>,
@@ -2680,7 +3316,9 @@ impl EngineDriver {
 
 /// 一条实体在某条投影里的全部行，按索引键有序。
 type EntityRows = BTreeMap<IndexKey, Vec<u8>>;
-type JobOut = Result<(EntityRows, EntityRows), String>;
+/// 一侧的行：`Ok(None)` 表示这一侧的旧状态读不出来，不能当作空集。
+type SideRows = Result<Option<EntityRows>, String>;
+type JobOut = (SideRows, SideRows);
 
 impl EngineDriver {
     /// 已加载插件的投影和各自的命名空间。
@@ -2750,89 +3388,164 @@ impl ProjectionDriver for EngineDriver {
 
         // 2. 插件声明的 Lua 投影。
         for (meta, namespace) in &self.live() {
-            let (meta, namespace) = (meta, namespace.clone());
-            // 缺命名空间就按全部实体重建，否则只算变化的实体。
-            struct Target {
-                entity: EntityId,
-                before: Option<(VersionedName, CanonicalValue)>,
-                after: Option<(VersionedName, CanonicalValue)>,
-            }
-            let mut targets = Vec::new();
+            let (meta, namespace) = (meta.clone(), namespace.clone());
+
+            // 缺命名空间：按新根上的全部实体整棵建一次。算不出行的实体只是缺席，
+            // 空结果也要写下去——否则下一轮会一直当成“没建过”重算。
             if !world.has(&namespace) {
                 let all: &Vec<_> = match &mut all {
                     Some(all) => all,
                     slot => slot.insert(world.all()?),
                 };
+                let mut entities = Vec::with_capacity(all.len());
+                let mut jobs = Vec::with_capacity(all.len());
                 for state in all {
-                    let Some(after) = state_or_note(
+                    let head = head_state(
                         &self.versions,
                         &self.defs,
                         &self.notes,
                         state.entity,
                         &state.blocks,
-                    ) else {
+                    );
+                    let HeadState::Known(schema, payload) = head else {
                         continue;
                     };
-                    targets.push(Target {
-                        entity: state.entity,
-                        before: None,
-                        after: Some(after),
+                    let entity = state.entity;
+                    entities.push(entity);
+                    let meta = meta.clone();
+                    jobs.push(move |registry: &Registry| -> Result<EntityRows, String> {
+                        registry
+                            .projection_rows(&meta, entity, &schema, &payload)
+                            .map_err(|error| error.to_string())
                     });
                 }
-            } else {
-                for unit in world.changed() {
-                    let before = state_or_note(
-                        &self.versions,
-                        &self.defs,
-                        &self.notes,
-                        unit.entity,
-                        &unit.before,
-                    );
-                    let after = state_or_note(
-                        &self.versions,
-                        &self.defs,
-                        &self.notes,
-                        unit.entity,
-                        &unit.after,
-                    );
-                    if before.is_none() && after.is_none() {
-                        continue;
-                    }
-                    targets.push(Target {
-                        entity: unit.entity,
-                        before,
-                        after,
-                    });
-                }
-            }
-            let mut entities = Vec::with_capacity(targets.len());
-            let mut jobs = Vec::with_capacity(targets.len());
-            for target in targets {
-                entities.push(target.entity);
-                let meta = meta.clone();
-                jobs.push(move |registry: &Registry| -> JobOut {
-                    let rows = |state: &Option<(VersionedName, CanonicalValue)>| match state {
-                        Some((schema, payload)) => registry
-                            .projection_rows(&meta, target.entity, schema, payload)
-                            .map_err(|error| error.to_string()),
-                        None => Ok(EntityRows::new()),
-                    };
-                    // before 出错时它当初也没写进索引（同一份代码、同一份数据），
-                    // 按缺席处理；after 出错要报出来，记成这个实体的问题。
-                    let before = rows(&target.before).unwrap_or_default();
-                    let after = rows(&target.after)?;
-                    Ok((before, after))
-                });
-            }
-            let mut ops = Vec::new();
-            for (result, entity) in self.pool.run_many(jobs).into_iter().zip(entities) {
-                match result.map_err(|error| StoreError::Worker(error.to_string()))? {
-                    Ok((before, after)) => diff_many(before, after, &mut ops),
-                    Err(message) => {
-                        note(
+                let mut ops = Vec::new();
+                for (result, entity) in self.pool.run_many(jobs).into_iter().zip(entities) {
+                    match result.map_err(|error| StoreError::Worker(error.to_string()))? {
+                        Ok(rows) => ops.extend(
+                            rows.into_iter()
+                                .map(|(key, value)| ProjChange::Put { key, value }),
+                        ),
+                        Err(message) => note(
                             &self.notes,
                             format!("entity {entity}"),
                             format!("left out of projection `{}`: {message}", meta.name),
+                        ),
+                    }
+                }
+                writes.push(NamespaceWrite { namespace, ops });
+                continue;
+            }
+
+            // 增量：只算变化的实体。两侧都读不出状态、也进不了这条投影的直接跳过。
+            let mut targets = Vec::with_capacity(world.changed().len());
+            for unit in world.changed() {
+                let before = head_state(
+                    &self.versions,
+                    &self.defs,
+                    &self.notes,
+                    unit.entity,
+                    &unit.before,
+                );
+                let after = head_state(
+                    &self.versions,
+                    &self.defs,
+                    &self.notes,
+                    unit.entity,
+                    &unit.after,
+                );
+                if matches!(
+                    (&before, &after),
+                    (HeadState::Absent, HeadState::Absent)
+                ) {
+                    continue;
+                }
+                targets.push((unit.entity, before, after));
+            }
+            let mut entities = Vec::with_capacity(targets.len());
+            let mut jobs = Vec::with_capacity(targets.len());
+            for (entity, before, after) in targets {
+                entities.push((entity, before.reason(), after.reason()));
+                let meta = meta.clone();
+                jobs.push(move |registry: &Registry| -> JobOut {
+                    let rows = |head: &HeadState| -> SideRows {
+                        match head {
+                            HeadState::Absent => Ok(Some(EntityRows::new())),
+                            HeadState::Known(schema, payload) => registry
+                                .projection_rows(&meta, entity, schema, payload)
+                                .map(Some)
+                                .map_err(|error| error.to_string()),
+                            HeadState::Unknown(_) => Ok(None),
+                        }
+                    };
+                    (rows(&before), rows(&after))
+                });
+            }
+            let mut ops = Vec::new();
+            // 这个命名空间已有的行，第一次需要撤销时才整棵读一遍。
+            let mut indexed: Option<BTreeMap<EntityId, Vec<IndexKey>>> = None;
+            for ((entity, before_reason, after_reason), result) in
+                entities.into_iter().zip(self.pool.run_many(jobs))
+            {
+                let (before, after) =
+                    result.map_err(|error| StoreError::Worker(error.to_string()))?;
+                match (before, after) {
+                    (Ok(Some(before)), Ok(Some(after))) => diff_many(before, after, &mut ops),
+                    (before, after) => {
+                        let mut why = Vec::new();
+                        let mut fresh = None;
+                        match &before {
+                            Err(message) => why.push(format!("old value: {message}")),
+                            Ok(None) => why.push(format!(
+                                "old value: {}",
+                                before_reason.as_deref().unwrap_or("unreadable")
+                            )),
+                            Ok(Some(_)) => {}
+                        }
+                        match after {
+                            Err(message) => why.push(format!("new value: {message}")),
+                            Ok(None) => why.push(format!(
+                                "new value: {}",
+                                after_reason.as_deref().unwrap_or("unreadable")
+                            )),
+                            Ok(Some(rows)) => fresh = Some(rows),
+                        }
+                        // 至少一侧算不出行：这一侧不能当成空集。撤销这个实体在索引里
+                        // 的全部行（含旧版本留下的残影），再把算得出来的新行放回去。
+                        let existing = match &mut indexed {
+                            Some(existing) => existing,
+                            slot => {
+                                let mut grouped: BTreeMap<EntityId, Vec<IndexKey>> =
+                                    BTreeMap::new();
+                                for row in world.rows(&namespace)? {
+                                    grouped.entry(row.key.entity).or_default().push(row.key);
+                                }
+                                slot.insert(grouped)
+                            }
+                        };
+                        let (removed, keys) = match existing.remove(&entity) {
+                            Some(keys) => (keys.len(), keys),
+                            None => (0, Vec::new()),
+                        };
+                        ops.extend(keys.into_iter().map(|key| ProjChange::Delete { key }));
+                        if let Some(rows) = fresh {
+                            ops.extend(
+                                rows.into_iter()
+                                    .map(|(key, value)| ProjChange::Put { key, value }),
+                            );
+                        }
+                        let dropped = match removed {
+                            0 => String::new(),
+                            n => format!(" (dropped {n} index rows)"),
+                        };
+                        note(
+                            &self.notes,
+                            format!("entity {entity}"),
+                            format!(
+                                "left out of projection `{}`: {}{dropped}",
+                                meta.name,
+                                why.join("; ")
+                            ),
                         );
                     }
                 }
@@ -3126,23 +3839,52 @@ fn state_for(
     Ok(Some((schema, CanonicalValue::decode(&block.payload)?)))
 }
 
-/// 解不出来的状态当作缺席，记下来但不阻断提交。
-fn state_or_note(
+/// 一个实体在某个头上的投影输入。
+///
+/// [`HeadState::Absent`] 是“这条投影里没有它”（墓碑、运行时块、根本没有头）；
+/// [`HeadState::Unknown`] 是“读不出来”，两者绝不能混成同一个空集。
+enum HeadState {
+    Absent,
+    Known(VersionedName, CanonicalValue),
+    Unknown(String),
+}
+
+impl HeadState {
+    /// 读不出来的原因，给 Issue 用。
+    fn reason(&self) -> Option<String> {
+        match self {
+            Self::Unknown(reason) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// 头块解成投影输入。墓碑和不带 Schema 修订的运行时块按缺席算；其余实体读不出
+/// Schema 或 payload 就是 [`HeadState::Unknown`]——不能当成“旧行是空集”。
+fn head_state(
     versions: &BTreeMap<BlockHash, String>,
     defs: &Definitions,
     notes: &Mutex<Vec<Issue>>,
     entity: EntityId,
     blocks: &[Block],
-) -> Option<(VersionedName, CanonicalValue)> {
+) -> HeadState {
+    let Some(block) = blocks.iter().max_by_key(|block| block.header.hlc) else {
+        return HeadState::Absent;
+    };
+    // 墓碑删掉了实体；`sys/plugin`/`sys/definition` 这类运行时块没有 Schema 修订。
+    // 其余块（包括 `synap.workspace/*`、`synap.settings/*`）都是可投影的数据。
+    if block.header.is_tombstone
+        || is_runtime_block(&block.header.schema_id)
+        || block.header.schema_version.is_zero()
+    {
+        return HeadState::Absent;
+    }
     match state_for(versions, defs, notes, entity, blocks) {
-        Ok(state) => state,
-        Err(error) => {
-            note(
-                notes,
-                format!("entity {entity}"),
-                format!("cannot be read: {error}"),
-            );
-            None
-        }
+        Ok(Some((schema, payload))) => HeadState::Known(schema, payload),
+        Ok(None) => HeadState::Unknown(format!(
+            "schema `{}` revision is unknown",
+            block.header.schema_id
+        )),
+        Err(error) => HeadState::Unknown(error.to_string()),
     }
 }

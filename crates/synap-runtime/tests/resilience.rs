@@ -1,10 +1,12 @@
 //! 审查里复现过的问题：坏插件、坏实体不能让库打不开或卡住。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use synap_core::CanonicalValue;
-use synap_runtime::{Engine, PluginError, Registry, VersionedName, STDLIB};
+use synap_core::{BlockHash, CanonicalValue, EntityId, TraitId};
+use synap_runtime::{
+    read_group_at, Engine, EngineError, PluginError, Registry, VersionedName, STDLIB,
+};
 use synap_store::{KeyWindow, MasterCustody, ScanDir, Volume, MAIN_ROOT};
 
 struct TempFile(PathBuf);
@@ -391,6 +393,7 @@ fn export_then_import_writes_nothing_and_edits_become_new_blocks() {
             ImportOptions {
                 delete_missing: true,
                 root: Some(synap_store::Volume::draft_root_name(&draft)),
+                allow_empty: false,
             },
         )
         .expect("import into a draft");
@@ -412,6 +415,7 @@ fn export_then_import_writes_nothing_and_edits_become_new_blocks() {
             ImportOptions {
                 delete_missing: true,
                 root: None,
+                allow_empty: false,
             },
         )
         .expect("import");
@@ -705,6 +709,7 @@ fn a_draft_import_replays_together_with_a_later_main_write() {
             ImportOptions {
                 delete_missing: false,
                 root: Some(synap_store::Volume::draft_root_name(&draft)),
+                allow_empty: false,
             },
         )
         .expect("import into the draft");
@@ -798,6 +803,245 @@ schema "test.memo/note" { fields = { title = "text" } }
     assert_eq!(entity["fields"]["note"], "hello");
 }
 
+// ---- 破坏性导入要求输入完整 ------------------------------------------------
+
+fn diary_engine() -> (TempFile, Engine) {
+    let file = TempFile::new();
+    let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
+    let engine = Engine::open(created.volume, &[STDLIB.as_bytes(), DIARY.as_bytes()], 1)
+        .expect("open");
+    (file, engine)
+}
+
+fn create_entry(engine: &mut Engine, title: &str, body: &str) -> EntityId {
+    engine
+        .create(
+            &name("test.diary/entry@1"),
+            &map(&[("title", text(title)), ("text", text(body))]),
+        )
+        .expect("create")
+}
+
+/// 导出两份日记，返回目录；目录里的文件就是完整输入。
+fn seeded() -> (TempFile, Engine, Vec<EntityId>, PathBuf) {
+    let (file, mut engine) = diary_engine();
+    let ids = vec![
+        create_entry(&mut engine, "浅草", "早晨"),
+        create_entry(&mut engine, "第二天", "傍晚"),
+    ];
+    let dir = temp_dir();
+    engine.export_text(&dir).expect("export");
+    (file, engine, ids, dir)
+}
+
+fn entry_path(dir: &Path, id: EntityId) -> PathBuf {
+    dir.join("test.diary").join("entry").join(format!("{id}.md"))
+}
+
+struct Snapshot {
+    root: String,
+    heads: Vec<BlockHash>,
+    drafts: Vec<String>,
+}
+
+fn snapshot(engine: &Engine) -> Snapshot {
+    let view = engine.volume().view(MAIN_ROOT).expect("view");
+    let root = view.root().hex();
+    let mut heads = Vec::new();
+    for entity in view.entities().expect("entities") {
+        heads.extend(view.heads(&entity).expect("heads"));
+    }
+    heads.sort();
+    drop(view);
+    Snapshot {
+        root,
+        heads,
+        drafts: engine.list_drafts().expect("drafts"),
+    }
+}
+
+fn assert_untouched(engine: &Engine, before: &Snapshot) {
+    let after = snapshot(engine);
+    assert_eq!(after.root, before.root, "main root changed");
+    assert_eq!(after.heads, before.heads, "entity heads changed");
+    assert_eq!(after.drafts, before.drafts, "drafts changed");
+}
+
+#[test]
+fn destructive_import_refuses_missing_empty_unreadable_broken_and_duplicate_input() {
+    use synap_runtime::ImportOptions;
+    let (_file, mut engine, ids, exported) = seeded();
+    // 用户已经开着一份草稿：这些被拒绝的导入不能把草稿列表也算乱。
+    engine.open_draft().expect("existing draft");
+    let before = snapshot(&engine);
+
+    let empty = temp_dir();
+    std::fs::create_dir_all(&empty).unwrap();
+
+    let unreadable = temp_dir();
+    engine.export_text(&unreadable).unwrap();
+    std::fs::write(unreadable.join("x.md"), [0xff, 0xfe, 0x00]).unwrap();
+
+    let broken = temp_dir();
+    engine.export_text(&broken).unwrap();
+    std::fs::write(broken.join("broken.md"), "no frontmatter").unwrap();
+
+    let duplicate = temp_dir();
+    engine.export_text(&duplicate).unwrap();
+    let first = entry_path(&duplicate, ids[0]);
+    std::fs::copy(&first, duplicate.join("copy.md")).unwrap();
+
+    let missing = exported.join("does-not-exist");
+    let error = engine
+        .import_text(
+            &missing,
+            ImportOptions {
+                delete_missing: true,
+                ..ImportOptions::default()
+            },
+        )
+        .expect_err("a missing directory must be refused");
+    assert!(matches!(error, EngineError::Io(_)), "{error}");
+
+    for dir in [&empty, &unreadable, &broken, &duplicate] {
+        let error = engine
+            .import_text(
+                &dir,
+                ImportOptions {
+                    delete_missing: true,
+                    ..ImportOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, EngineError::ImportRefused(_)),
+            "{}: {error}",
+            dir.display()
+        );
+        assert_untouched(&engine, &before);
+        assert_eq!(engine.get_entity(ids[0]).unwrap()["deleted"], false);
+    }
+    let _ = std::fs::remove_dir_all(&empty);
+    let _ = std::fs::remove_dir_all(&unreadable);
+    let _ = std::fs::remove_dir_all(&broken);
+    let _ = std::fs::remove_dir_all(&duplicate);
+    let _ = std::fs::remove_dir_all(&exported);
+}
+
+#[test]
+fn destructive_import_tombstones_only_missing_objects_and_only_once() {
+    use synap_runtime::ImportOptions;
+    let (_file, mut engine, ids, dir) = seeded();
+    let before = block_count(&engine);
+
+    // 完整输入原样导入：一个块都不写。
+    let report = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: true,
+                ..ImportOptions::default()
+            },
+        )
+        .expect("complete input");
+    assert_eq!(report.writes(), 0, "{report:?}");
+    assert_eq!(block_count(&engine), before);
+
+    // 删掉一个文件：只有确实缺席的对象拿到 Tombstone。
+    std::fs::remove_file(entry_path(&dir, ids[1])).unwrap();
+    let report = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: true,
+                ..ImportOptions::default()
+            },
+        )
+        .expect("one missing entity");
+    assert_eq!(
+        (report.unchanged, report.updated, report.created, report.deleted),
+        (1, 0, 0, 1),
+        "{report:?}"
+    );
+    assert_eq!(block_count(&engine), before + 1);
+    assert_eq!(engine.get_entity(ids[1]).unwrap()["deleted"], true);
+
+    // 再导入一次：已经 Tombstone 的对象不再写块。
+    let report = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: true,
+                ..ImportOptions::default()
+            },
+        )
+        .expect("repeated import");
+    assert_eq!(report.writes(), 0, "{report:?}");
+    assert_eq!(block_count(&engine), before + 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clearing_an_empty_directory_needs_explicit_confirmation() {
+    use synap_runtime::ImportOptions;
+    let (_file, mut engine, ids, dir) = seeded();
+    for id in &ids {
+        std::fs::remove_file(entry_path(&dir, *id)).unwrap();
+    }
+    let before = snapshot(&engine);
+
+    let error = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: true,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(error, EngineError::ImportRefused(_)), "{error}");
+    assert_untouched(&engine, &before);
+
+    // 明确确认后才清空。
+    let report = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: true,
+                allow_empty: true,
+                ..ImportOptions::default()
+            },
+        )
+        .expect("confirmed empty import");
+    assert_eq!(report.deleted, 2, "{report:?}");
+    for id in &ids {
+        assert_eq!(engine.get_entity(*id).unwrap()["deleted"], true);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn applying_a_plan_does_not_rescan_the_directory() {
+    use synap_runtime::ImportOptions;
+    let (_file, mut engine, ids, dir) = seeded();
+    let path = entry_path(&dir, ids[0]);
+    let original = std::fs::read_to_string(&path).expect("file");
+    std::fs::write(&path, original.replace("早晨", "计划时")).unwrap();
+
+    let plan = engine
+        .plan_import(&dir, &ImportOptions::default())
+        .expect("plan");
+    assert_eq!(plan.writes(), 1, "{:?}", plan.report());
+
+    // 计划之后目录又变了：提交必须还是计划里那一份，不能第二次扫描。
+    std::fs::write(&path, original.replace("早晨", "计划后")).unwrap();
+    let report = engine.apply_import_plan(plan).expect("apply");
+    assert_eq!(report.updated, 1, "{report:?}");
+    let fields = engine.get_entity(ids[0]).unwrap()["fields"].clone();
+    assert_eq!(fields["body"], "计划时", "{fields}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn extension_impls_are_read_only() {
     let extension = r#"
@@ -812,4 +1056,542 @@ impl "std/Titled@1" {
         .expect_err("extension impls are read-only");
     let message = error.to_string();
     assert!(message.contains("read-only"), "{message}");
+}
+
+const BOUND_V1: &str = r#"
+plugin "test.bound" { api = 1 }
+schema "test.bound/item" {
+  compose = { title = "std/Title@1" },
+}
+projection "test.bound/titles" {
+  from = "std/Titled@1",
+  map = function(t) return { t.Titled.title }, { title = t.Titled.title } end,
+  index = true,
+}
+"#;
+
+// 同一个插件的新版本：Schema 不变，投影多算一列。两份草稿各用一份候选定义。
+const BOUND_V2: &str = r#"
+plugin "test.bound" { api = 1 }
+schema "test.bound/item" {
+  compose = { title = "std/Title@1" },
+}
+projection "test.bound/titles" {
+  from = "std/Titled@1",
+  map = function(t) return { t.Titled.title }, { title = t.Titled.title, upper = string.upper(t.Titled.title) } end,
+  index = true,
+}
+"#;
+
+// 和 `test.bound` 抢同一个 Schema 名：候选注册表建不起来，提交必须整个拒绝。
+const BOUND_CLASH: &str = r#"
+plugin "test.bound.clash" { api = 1 }
+schema "test.bound/item" {
+  compose = { title = "std/Title@1" },
+}
+"#;
+
+fn rows_at(engine: &Engine, root: &str, projection: &str) -> Vec<serde_json::Value> {
+    let body = serde_json::json!({ "queries": { "q": { "projection": projection } } });
+    read_group_at(engine, &body, root).expect("read group")["results"]["q"]["rows"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| row["value"].clone())
+        .collect()
+}
+
+fn write_bound_item(dir: &Path, id: EntityId, title: &str) -> PathBuf {
+    let dir = dir.join("test.bound").join("item");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join(format!("{id}.md"));
+    std::fs::write(
+        &path,
+        format!(
+            "---\n{{\"id\": \"{id}\", \"schema\": \"test.bound/item@1\", \"payload\": {{\"title\": {{\"title\": \"{title}\"}}}}}}\n---\n"
+        ),
+    )
+    .expect("file");
+    path
+}
+
+#[test]
+fn two_drafts_index_with_their_own_definitions_and_a_failure_does_not_leak() {
+    use synap_runtime::ImportOptions;
+    let file = TempFile::new();
+    let dir = temp_dir();
+    let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
+    let mut engine = Engine::open(created.volume, &[STDLIB.as_bytes()], 1).expect("open");
+    let id = EntityId::new();
+    write_bound_item(&dir, id, "draft title");
+
+    let first = engine.open_draft().expect("first draft");
+    let first_root = Volume::draft_root_name(&first);
+    engine
+        .stage_plugin(&first, BOUND_V1.as_bytes())
+        .expect("stage v1");
+    let second = engine.open_draft().expect("second draft");
+    let second_root = Volume::draft_root_name(&second);
+    engine
+        .stage_plugin(&second, BOUND_V2.as_bytes())
+        .expect("stage v2");
+
+    let import = |engine: &mut Engine, draft: &str| {
+        engine
+            .import_text(
+                &dir,
+                ImportOptions {
+                    delete_missing: false,
+                    root: Some(Volume::draft_root_name(draft)),
+                    allow_empty: false,
+                },
+            )
+            .expect("import into the draft")
+    };
+    // 交错：一份草稿写完，另一份再写，然后又回到第一份。
+    assert_eq!(import(&mut engine, &first).created, 1);
+    assert_eq!(import(&mut engine, &second).created, 1);
+    let main_before = engine.volume().root(MAIN_ROOT).expect("main root");
+
+    let first_rows = rows_at(&engine, &first_root, "test.bound/titles");
+    assert_eq!(first_rows.len(), 1, "{first_rows:?}");
+    assert_eq!(first_rows[0]["title"], "draft title");
+    assert!(
+        first_rows[0].get("upper").is_none(),
+        "the first draft must use v1: {first_rows:?}"
+    );
+    let second_rows = rows_at(&engine, &second_root, "test.bound/titles");
+    assert_eq!(second_rows.len(), 1, "{second_rows:?}");
+    assert_eq!(second_rows[0]["upper"], "DRAFT TITLE");
+
+    // 第一份草稿里的候选定义建不起来：整个提交拒绝，不影响第二份和 main。
+    let first_root_before = engine.volume().root(&first_root).expect("first root");
+    assert!(
+        engine
+            .stage_plugin(&first, BOUND_CLASH.as_bytes())
+            .is_err(),
+        "a clashing candidate must be rejected"
+    );
+    assert_eq!(
+        engine.volume().root(&first_root).expect("first root"),
+        first_root_before
+    );
+    assert_eq!(rows_at(&engine, &first_root, "test.bound/titles"), first_rows);
+    assert_eq!(
+        rows_at(&engine, &second_root, "test.bound/titles"),
+        second_rows
+    );
+    assert_eq!(engine.volume().root(MAIN_ROOT).expect("main root"), main_before);
+
+    // 丢掉第一份草稿：第二份的索引和 main 都不变。
+    engine.discard_draft(&first).expect("discard the first draft");
+    assert!(!engine.list_drafts().expect("drafts").contains(&first));
+    assert_eq!(
+        rows_at(&engine, &second_root, "test.bound/titles"),
+        second_rows
+    );
+    assert_eq!(engine.volume().root(MAIN_ROOT).expect("main root"), main_before);
+
+    // 退回一步：草稿索引回到上一步的树，main 仍不动。
+    let titled = TraitId::parse("std/Titled", 1).expect("trait");
+    engine
+        .write_in_draft(
+            &second,
+            id,
+            &titled,
+            "set_title",
+            &map(&[("title", text("changed title"))]),
+        )
+        .expect("write in the second draft");
+    let changed = rows_at(&engine, &second_root, "test.bound/titles");
+    assert_eq!(changed[0]["title"], "changed title");
+    assert_eq!(changed[0]["upper"], "CHANGED TITLE");
+    engine.undo_draft(&second, 1).expect("undo");
+    assert_eq!(
+        rows_at(&engine, &second_root, "test.bound/titles"),
+        second_rows
+    );
+    assert_eq!(engine.volume().root(MAIN_ROOT).expect("main root"), main_before);
+
+    // 发布第二份草稿：main 用它的定义算索引；重开后仍是这个结果。
+    match engine.apply_draft(&second, false).expect("apply") {
+        synap_runtime::DraftApply::Applied => {}
+        other => panic!("fast-forward must apply: {other:?}"),
+    }
+    let main_rows = rows_at(&engine, MAIN_ROOT, "test.bound/titles");
+    assert_eq!(main_rows.len(), 1, "{main_rows:?}");
+    assert_eq!(main_rows[0]["upper"], "DRAFT TITLE");
+
+    drop(engine);
+    let reopened = Engine::open(
+        Volume::open(&file.0, None).expect("reopen volume"),
+        &[STDLIB.as_bytes()],
+        1,
+    )
+    .expect("reopen engine");
+    let main_rows = rows_at(&reopened, MAIN_ROOT, "test.bound/titles");
+    assert_eq!(main_rows.len(), 1, "{main_rows:?}");
+    assert_eq!(main_rows[0]["upper"], "DRAFT TITLE");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_interrupted_import_leaves_the_draft_and_main_indexes_untouched() {
+    use synap_runtime::ImportOptions;
+    let file = TempFile::new();
+    let dir = temp_dir();
+    let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
+    let mut engine =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
+            .expect("open");
+    let id = EntityId::new();
+    let path = write_bound_item(&dir, id, "draft title");
+    engine
+        .import_text(&dir, ImportOptions::default())
+        .expect("seed main");
+    let main_rows = rows_at(&engine, MAIN_ROOT, "test.bound/titles");
+    assert_eq!(main_rows.len(), 1, "{main_rows:?}");
+
+    let draft = engine.open_draft().expect("draft");
+    let root = Volume::draft_root_name(&draft);
+    let written = std::fs::read_to_string(&path).expect("file");
+    std::fs::write(&path, written.replace("draft title", "draft edit")).expect("edit");
+    engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: false,
+                root: Some(root.clone()),
+                allow_empty: false,
+            },
+        )
+        .expect("import into the draft");
+    let draft_rows = rows_at(&engine, &root, "test.bound/titles");
+    assert_eq!(draft_rows[0]["title"], "draft edit");
+    let draft_root = engine.volume().root(&root).expect("draft root");
+
+    // 同一个草稿里再来一次破坏性导入，但目录里有个坏文件：整份拒绝，根不动。
+    std::fs::write(dir.join("broken.md"), "not a record").expect("broken file");
+    let error = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: true,
+                root: Some(root.clone()),
+                allow_empty: false,
+            },
+        )
+        .expect_err("incomplete input must be refused");
+    assert!(matches!(error, EngineError::ImportRefused(_)), "{error}");
+    assert_eq!(engine.volume().root(&root).expect("draft root"), draft_root);
+    assert_eq!(rows_at(&engine, &root, "test.bound/titles"), draft_rows);
+    assert_eq!(
+        rows_at(&engine, MAIN_ROOT, "test.bound/titles"),
+        main_rows
+    );
+
+    // 被拒绝之后，这份草稿还能继续提交；main 的索引始终没动。
+    engine
+        .delete_in_draft(&draft, id)
+        .expect("delete in the draft");
+    assert!(
+        rows_at(&engine, &root, "test.bound/titles").is_empty(),
+        "the tombstone removes the draft row"
+    );
+    assert_eq!(
+        rows_at(&engine, MAIN_ROOT, "test.bound/titles"),
+        main_rows
+    );
+
+    // 计划之后草稿被丢掉：提交必须拒绝，不能在旧路径上新建一个没人管的根。
+    let planned = engine.open_draft().expect("draft for the plan");
+    let plan = engine
+        .plan_import(
+            &dir,
+            &ImportOptions {
+                delete_missing: false,
+                root: Some(Volume::draft_root_name(&planned)),
+                allow_empty: false,
+            },
+        )
+        .expect("plan");
+    engine.discard_draft(&planned).expect("discard");
+    assert!(
+        engine.apply_import_plan(plan).is_err(),
+        "a discarded draft cannot take the import"
+    );
+    assert!(!engine.list_drafts().expect("drafts").contains(&planned));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_replayed_import_indexes_with_the_candidate_definitions() {
+    use synap_runtime::ImportOptions;
+    let file = TempFile::new();
+    let dir = temp_dir();
+    let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
+    let mut engine =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
+            .expect("open");
+    let id = EntityId::new();
+    let path = write_bound_item(&dir, id, "draft title");
+    engine
+        .import_text(&dir, ImportOptions::default())
+        .expect("seed main");
+    assert!(rows_at(&engine, MAIN_ROOT, "test.bound/titles")[0]
+        .get("upper")
+        .is_none());
+
+    let draft = engine.open_draft().expect("draft");
+    let root = Volume::draft_root_name(&draft);
+    engine
+        .stage_plugin(&draft, BOUND_V2.as_bytes())
+        .expect("stage v2");
+    let written = std::fs::read_to_string(&path).expect("file");
+    std::fs::write(&path, written.replace("draft title", "updated title")).expect("edit");
+    let report = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: false,
+                root: Some(root.clone()),
+                allow_empty: false,
+            },
+        )
+        .expect("import into the draft");
+    assert_eq!(report.updated, 1, "{report:?}");
+
+    // main 在草稿打开后写了另一条：应用走重放，不是快进。
+    let other = engine
+        .create(
+            &name("test.bound/item@1"),
+            &map(&[("title", text("旁边"))]),
+        )
+        .expect("unrelated main write");
+    match engine.apply_draft(&draft, true).expect("apply") {
+        synap_runtime::DraftApply::Applied => {}
+        other => panic!("the import must replay cleanly: {other:?}"),
+    }
+
+    let rows = rows_at(&engine, MAIN_ROOT, "test.bound/titles");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|row| row.get("upper").is_some()),
+        "the replay must index with v2: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row["title"] == "updated title"),
+        "{rows:?}"
+    );
+    let view = engine.volume().view(MAIN_ROOT).expect("view");
+    assert_eq!(
+        view.heads(&other).expect("heads").len(),
+        1,
+        "the unrelated main write survives"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rebuild_projections_repairs_an_index_left_behind_by_a_wrong_driver() {
+    use synap_store::{NamespaceWrite, ProjectionDriver, StoreError, World};
+
+    // 一个不维护任何命名空间的驱动：提交时卷会把已有投影树整个摘掉，
+    // 模拟旧版本用错定义提交之后那种“块还在、索引空了”的状态。
+    struct NoRows;
+    impl ProjectionDriver for NoRows {
+        fn namespaces(&self) -> std::collections::BTreeSet<synap_core::ProjNamespace> {
+            std::collections::BTreeSet::new()
+        }
+
+        fn plan(&self, _: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let file = TempFile::new();
+    let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
+    let mut engine =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
+            .expect("open");
+    engine
+        .create(
+            &name("test.bound/item@1"),
+            &map(&[("title", text("draft title"))]),
+        )
+        .expect("create");
+    let before = rows_at(&engine, MAIN_ROOT, "test.bound/titles");
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    engine
+        .volume()
+        .set_driver(Some(std::sync::Arc::new(NoRows)))
+        .expect("install the broken driver");
+    engine
+        .volume()
+        .commit(MAIN_ROOT, None, synap_store::CommitBatch::default())
+        .expect("drop every namespace");
+    assert!(
+        rows_at(&engine, MAIN_ROOT, "test.bound/titles").is_empty(),
+        "the broken index has no rows"
+    );
+
+    // 恢复方式：按当前定义整棵重建；块和实体不动。
+    engine
+        .rebuild_projections(MAIN_ROOT)
+        .expect("rebuild the index");
+    let repaired = rows_at(&engine, MAIN_ROOT, "test.bound/titles");
+    assert_eq!(repaired.len(), 1, "{repaired:?}");
+    assert_eq!(repaired[0]["title"], "draft title");
+    let root = engine.volume().root(MAIN_ROOT).expect("root");
+    engine
+        .rebuild_projections(MAIN_ROOT)
+        .expect("a second rebuild is an empty commit");
+    assert_eq!(
+        engine.volume().root(MAIN_ROOT).expect("root"),
+        root,
+        "rebuilding a correct index writes no new root"
+    );
+}
+
+fn replay_root_name(draft: &str) -> String {
+    format!(
+        "{}{}/{}",
+        synap_store::REPLAY_ROOT_PREFIX,
+        std::process::id(),
+        draft
+    )
+}
+
+fn draft_still_readable(engine: &Engine, draft: &str, id: EntityId, title: &str) {
+    let root = Volume::draft_root_name(draft);
+    assert_eq!(
+        engine
+            .get_entity_at(&root, id)
+            .expect("the user's draft must stay readable")["fields"]["title"],
+        title
+    );
+}
+
+#[test]
+fn a_failed_replay_keeps_the_draft_and_leaves_no_temp_root() {
+    use synap_runtime::ImportOptions;
+    let file = TempFile::new();
+    let dir = temp_dir();
+    let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
+    let mut engine = Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
+        .expect("open");
+    let id = EntityId::new();
+    write_bound_item(&dir, id, "原来的");
+    engine
+        .import_text(&dir, ImportOptions::default())
+        .expect("seed main");
+
+    let draft = engine.open_draft().expect("draft");
+    engine
+        .write_in_draft(
+            &draft,
+            id,
+            &TraitId::parse("std/Titled", 1).expect("trait"),
+            "set_title",
+            &map(&[("title", text("草稿改过"))]),
+        )
+        .expect("draft write");
+    // 注入提交失败：main 删掉了重放要挂上去的实体，这一步的提交必然失败。
+    engine.delete(id).expect("main delete");
+    let error = engine.apply_draft(&draft, true).expect_err("replay must fail");
+    assert!(!error.to_string().is_empty());
+    assert!(
+        engine
+            .volume()
+            .root(&replay_root_name(&draft))
+            .expect("root")
+            .is_none(),
+        "a failed replay leaves no temporary root behind"
+    );
+    draft_still_readable(&engine, &draft, id, "草稿改过");
+    drop(engine);
+
+    // 重启：草稿还在，可读；遗留的重放根（如果有）归这次打开回收。
+    let volume = Volume::open(&file.0, None).expect("reopen");
+    let engine = Engine::open(volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
+        .expect("open again");
+    assert!(engine.list_drafts().expect("drafts").contains(&draft));
+    draft_still_readable(&engine, &draft, id, "草稿改过");
+}
+
+#[test]
+fn a_replay_stops_when_its_recorded_read_can_no_longer_be_proven() {
+    use synap_runtime::ImportOptions;
+    let file = TempFile::new();
+    let dir = temp_dir();
+    let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
+    let mut engine = Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
+        .expect("open");
+    let id = EntityId::new();
+    write_bound_item(&dir, id, "被读过");
+    engine
+        .import_text(&dir, ImportOptions::default())
+        .expect("seed main");
+
+    let draft = engine.open_draft().expect("draft");
+    let root = Volume::draft_root_name(&draft);
+    let queries = serde_json::json!({ "q": { "projection": "test.bound/titles" } });
+    let body = serde_json::json!({ "queries": queries });
+    let before = read_group_at(&engine, &body, &root).expect("draft group read");
+    engine
+        .note_group(&draft, &queries, &before)
+        .expect("record the group read");
+
+    // 注入读取失败：main 换了定义，这条查询当时用的修订已经不在了。
+    engine
+        .plugin_via_draft(BOUND_V2.as_bytes(), true)
+        .expect("replace main definitions");
+    match engine.apply_draft(&draft, true).expect("apply") {
+        synap_runtime::DraftApply::Warning { entities } => {
+            assert!(!entities.is_empty(), "the changed dependency must be named");
+        }
+        synap_runtime::DraftApply::Applied => {
+            panic!("an unprovable read must refuse the replay")
+        }
+    }
+    assert!(
+        engine
+            .volume()
+            .root(&replay_root_name(&draft))
+            .expect("root")
+            .is_none(),
+        "a refused replay leaves no temporary root behind"
+    );
+    draft_still_readable(&engine, &draft, id, "被读过");
+    // 草稿仍按自己的快照回答同一组查询。
+    let again = read_group_at(&engine, &body, &root).expect("draft read");
+    assert_eq!(again["results"], before["results"]);
+}
+
+#[test]
+fn a_restart_reclaims_a_replay_root_left_by_a_crash() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
+    let engine = Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
+        .expect("open");
+    let name = engine
+        .volume()
+        .fork_replay_root("crashed")
+        .expect("fork a replay root");
+    assert!(
+        name.starts_with(synap_store::REPLAY_ROOT_PREFIX),
+        "the temp root must be recognisable: {name}"
+    );
+    assert!(engine.volume().root(&name).expect("root").is_some());
+    drop(engine);
+
+    let volume = Volume::open(&file.0, None).expect("reopen");
+    let engine = Engine::open(volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
+        .expect("open again");
+    assert!(
+        engine.volume().root(&name).expect("root").is_none(),
+        "exclusive restart reclaims the leftover replay root"
+    );
 }
