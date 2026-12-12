@@ -77,8 +77,23 @@ pub struct CreatedVolume {
 
 impl Volume {
     /// 新建卷文件。两种存放方式都会把主密钥交还调用方。
+    ///
+    /// 路径上已有东西时原样留着：`create_new` 失败直接返回。只有本次确实建出来的
+    /// 文件才会在收尾失败时回收。要把建库判断和创建放在同一边界时，先
+    /// [`VolumeLock::try_acquire`]，再调 [`Volume::create_with_lock`]。
     pub fn create(path: &Path, custody: MasterCustody) -> Result<CreatedVolume, StoreError> {
-        let lock_file = lock_volume(path)?;
+        Self::create_with_lock(path, custody, VolumeLock::try_acquire(path)?)
+    }
+
+    /// 在已取得的卷锁内新建卷。锁跟着卷一起释放。
+    pub fn create_with_lock(
+        path: &Path,
+        custody: MasterCustody,
+        lock: VolumeLock,
+    ) -> Result<CreatedVolume, StoreError> {
+        let guard = lock.into_file();
+        // 先复制出第二个句柄再动任何东西；失败时还没创建文件，无需回收。
+        let shared_lock = guard.try_clone()?;
         let created = CryptoHeader::create(custody);
         let session = created.header.unlock(&created.master)?;
         let mut options = std::fs::OpenOptions::new();
@@ -89,13 +104,15 @@ impl Volume {
             options.mode(0o600);
         }
         let file = options.open(path)?;
-        match finish(file, created.header, session, path, lock_file) {
+        match finish(file, created.header, session, path, shared_lock) {
             Ok(volume) => Ok(CreatedVolume {
                 volume,
                 master: created.master,
             }),
             Err(err) => {
+                // 这个文件是本次 `create_new` 建出来的；回收时仍握着卷锁。
                 let _ = std::fs::remove_file(path);
+                drop(guard);
                 Err(err)
             }
         }
@@ -103,7 +120,16 @@ impl Volume {
 
     /// 打开已有的卷。主密钥明文在卷头里时，`master` 可以是 `None`。
     pub fn open(path: &Path, master: Option<&MasterKey>) -> Result<Self, StoreError> {
-        let lock_file = lock_volume(path)?;
+        Self::open_with_lock(path, master, VolumeLock::try_acquire(path)?)
+    }
+
+    /// 在已取得的卷锁内打开卷。锁跟着卷一起释放。
+    pub fn open_with_lock(
+        path: &Path,
+        master: Option<&MasterKey>,
+        lock: VolumeLock,
+    ) -> Result<Self, StoreError> {
+        let lock_file = lock.into_file();
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -380,20 +406,40 @@ impl Volume {
     }
 }
 
-fn lock_volume(path: &Path) -> Result<File, StoreError> {
-    let mut lock_path = path.as_os_str().to_os_string();
-    lock_path.push(".lock");
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+/// 卷文件的排他边界：建库判断、创建、打开都先取得它。
+///
+/// 取得的守卫要交给 [`Volume::create_with_lock`] / [`Volume::open_with_lock`]，
+/// 让同一个进程不会对同一路径重复加锁。持有期间其他进程或线程的
+/// [`VolumeLock::try_acquire`] 立即失败，而不是等到一半才发现路径已被占用。
+pub struct VolumeLock {
+    file: File,
+}
+
+impl VolumeLock {
+    /// 尝试取得排他锁；已被其他进程或线程持有时立即失败。
+    pub fn try_acquire(path: &Path) -> Result<Self, StoreError> {
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(lock_path)?;
+        file.try_lock()
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        Ok(Self { file })
     }
-    let lock = options.open(lock_path)?;
-    lock.try_lock()
-        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-    Ok(lock)
+
+    fn into_file(self) -> File {
+        self.file
+    }
+}
+
+fn lock_volume(path: &Path) -> Result<File, StoreError> {
+    Ok(VolumeLock::try_acquire(path)?.into_file())
 }
 
 fn finish(
