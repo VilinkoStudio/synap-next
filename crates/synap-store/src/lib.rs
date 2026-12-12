@@ -49,4 +49,4 @@ pub use round::{
 };
 pub use tables::{BLOCKS, DRAFTS, META, NODES, ROOTS, SYNC_IDS};
 pub use view::View;
-pub use volume::{CreatedVolume, Volume};
+pub use volume::{CreatedVolume, Volume, VolumeLock};

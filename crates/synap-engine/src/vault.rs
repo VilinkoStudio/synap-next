@@ -1,9 +1,16 @@
 //! 数据目录里的库。只有 `serve` 长期握着打开的卷，`init` 建完就放手。
+//!
+//! 建库判断（`vault.json` 和 `volume` 在不在）与发布在同一把卷锁内完成：
+//! 锁复用 [`synap_store::VolumeLock`] 的 `volume.lock`，判断通过后把同一个
+//! 守卫交给 `Volume::create_with_lock`，同进程不会重复加锁。只有本次
+//! `create_new` 建出来的文件会在失败时回收；竞争失败、已有配置、已有卷一律
+//! 不动。中途退出留下半套文件时，下次打开报 [`VaultError::Incomplete`]，
+//! 不自动删除或覆盖，人工确认后再处理。
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use synap_store::{MasterCustody, MasterKey, Volume};
+use synap_store::{MasterCustody, MasterKey, Volume, VolumeLock};
 
 use crate::config::{ConfigError, VaultConfig};
 
@@ -28,11 +35,14 @@ impl Opened {
 
 /// 目录还是空的时候建库。已经有库就拒绝，避免把卷盖掉。
 pub fn create(data_dir: &Path, server_name: &str) -> Result<VaultConfig, VaultError> {
-    if config_exists(data_dir) || volume_path(data_dir).exists() {
-        return Err(VaultError::AlreadyInitialized(data_dir.to_path_buf()));
+    match open_locked(data_dir, server_name, None, true) {
+        Ok(opened) => Ok(opened.config),
+        // 库被另一个进程打开着时锁会失败；两个文件齐全就按“已经建过”报告。
+        Err(VaultError::Store(_)) if config_exists(data_dir) && volume_path(data_dir).exists() => {
+            Err(VaultError::AlreadyInitialized(data_dir.to_path_buf()))
+        }
+        Err(err) => Err(err),
     }
-    let opened = create_new(data_dir, server_name)?;
-    Ok(opened.config)
 }
 
 /// `serve` 用。没有库就建一个，有库就打开。
@@ -46,26 +56,48 @@ pub fn open_or_create_with_key(
     server_name: &str,
     master: Option<&MasterKey>,
 ) -> Result<Opened, VaultError> {
+    open_locked(data_dir, server_name, master, false)
+}
+
+/// 在卷锁内做建库判断并发布。
+///
+/// `require_empty` 为真（`init`）时，两件里已有任何一件就拒绝；为假（`serve`）
+/// 时两件齐全就打开，只缺一件则报 [`VaultError::Incomplete`] 并且不碰任何文件。
+fn open_locked(
+    data_dir: &Path,
+    server_name: &str,
+    master: Option<&MasterKey>,
+    require_empty: bool,
+) -> Result<Opened, VaultError> {
+    std::fs::create_dir_all(data_dir).map_err(|err| VaultError::Io(err.to_string()))?;
+    let path = volume_path(data_dir);
+    // 竞争失败在这里就退出，不会走到创建或回收。
+    let lock = VolumeLock::try_acquire(&path).map_err(|err| VaultError::Store(err.to_string()))?;
     let has_config = config_exists(data_dir);
-    let has_volume = volume_path(data_dir).exists();
+    let has_volume = path.exists();
+    if require_empty && (has_config || has_volume) {
+        return Err(VaultError::AlreadyInitialized(data_dir.to_path_buf()));
+    }
     match (has_config, has_volume) {
-        (true, true) => open_existing(data_dir, master),
-        (false, false) => create_new(data_dir, server_name),
+        (true, true) => open_existing_locked(data_dir, master, lock),
+        (false, false) => create_new_locked(data_dir, server_name, lock),
         _ => Err(VaultError::Incomplete(data_dir.to_path_buf())),
     }
 }
 
-fn create_new(data_dir: &Path, server_name: &str) -> Result<Opened, VaultError> {
-    std::fs::create_dir_all(data_dir).map_err(|err| VaultError::Io(err.to_string()))?;
+fn create_new_locked(
+    data_dir: &Path,
+    server_name: &str,
+    lock: VolumeLock,
+) -> Result<Opened, VaultError> {
     let path = volume_path(data_dir);
-    let created = Volume::create(&path, MasterCustody::Embedded).map_err(|err| {
-        let _ = std::fs::remove_file(&path);
-        VaultError::Store(err.to_string())
-    })?;
+    let created = Volume::create_with_lock(&path, MasterCustody::Embedded, lock)
+        .map_err(|err| VaultError::Store(err.to_string()))?;
     let config = VaultConfig::new(server_name.to_owned(), now_ms());
     if let Err(err) = VaultConfig::init(data_dir, &config) {
-        drop(created);
+        // 卷是本次在锁内 `create_new` 出来的；回收时仍握着卷锁，不会误删别人的。
         let _ = std::fs::remove_file(&path);
+        drop(created);
         return Err(VaultError::Config(err));
     }
     Ok(Opened {
@@ -75,9 +107,13 @@ fn create_new(data_dir: &Path, server_name: &str) -> Result<Opened, VaultError> 
     })
 }
 
-fn open_existing(data_dir: &Path, master: Option<&MasterKey>) -> Result<Opened, VaultError> {
+fn open_existing_locked(
+    data_dir: &Path,
+    master: Option<&MasterKey>,
+    lock: VolumeLock,
+) -> Result<Opened, VaultError> {
     let config = VaultConfig::load(data_dir)?;
-    let volume = Volume::open(&volume_path(data_dir), master)
+    let volume = Volume::open_with_lock(&volume_path(data_dir), master, lock)
         .map_err(|err| VaultError::Store(err.to_string()))?;
     Ok(Opened {
         created: false,
@@ -146,6 +182,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn config_publication_failure_reclaims_only_the_new_volume() {
+        let dir = TempDir::new("vault-config-fail");
+        std::fs::create_dir_all(&dir.path).unwrap();
+        // 占住配置路径，模拟发布失败；这个目录不是本次建的，不能被删。
+        let config_path = VaultConfig::path(&dir.path);
+        std::fs::create_dir(&config_path).unwrap();
+        let lock = VolumeLock::try_acquire(&volume_path(&dir.path)).unwrap();
+        let result = create_new_locked(&dir.path, "n1", lock);
+        assert!(matches!(result, Err(VaultError::Config(_))));
+        assert!(!volume_path(&dir.path).exists());
+        assert!(config_path.is_dir());
     }
 
     #[test]
