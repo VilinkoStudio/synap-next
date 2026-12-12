@@ -101,9 +101,7 @@ impl Engine {
         let components: Vec<Value> = registry
             .definitions()
             .components()
-            .map(|(plugin, def)| {
-                component_entry(plugin.id(), def)
-            })
+            .map(|(plugin, def)| component_entry(plugin.id(), def))
             .collect();
         let schemas: Vec<Value> = registry
             .definitions()
@@ -466,10 +464,7 @@ type SchemaHeads = Vec<(SchemaId, BlockHash)>;
 
 impl RootMetadata<'_> {
     /// Resolve a data block using definitions and revisions from this root.
-    pub(crate) fn schema_of(
-        &self,
-        block: &Block,
-    ) -> Result<Option<VersionedName>, EngineError> {
+    pub(crate) fn schema_of(&self, block: &Block) -> Result<Option<VersionedName>, EngineError> {
         schema_for_block(
             &self.versions,
             self.registry().definitions(),
@@ -710,7 +705,17 @@ fn sys_backlinks_entry() -> Value {
 }
 
 fn projection_entry(meta: crate::registry::ProjectionMeta) -> Value {
-    json!({ "name": meta.name, "plugin": meta.plugin_id, "from": meta.trait_id.to_string() })
+    // 单个数据源写成字符串，多个写成数组：和声明里的 `from` 同形。
+    let from = if meta.traits.len() == 1 {
+        json!(meta.traits[0].to_string())
+    } else {
+        json!(meta
+            .traits
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>())
+    };
+    json!({ "name": meta.name, "plugin": meta.plugin_id, "from": from })
 }
 
 /// 视图的匹配条件：索引、详情、`describe` 共用同一份形状。

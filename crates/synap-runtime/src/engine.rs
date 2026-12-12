@@ -38,8 +38,6 @@ pub const SYS_TIMELINE: &str = "sys/timeline";
 
 /// Reverse references from user entities.
 pub const SYS_BACKLINKS: &str = "sys/backlinks";
-/// Inverted index over user text.
-pub const SYS_FTS: &str = "sys/fts";
 
 pub fn sys_backlinks_namespace() -> ProjNamespace {
     ProjNamespace {
@@ -48,18 +46,10 @@ pub fn sys_backlinks_namespace() -> ProjNamespace {
     }
 }
 
-pub fn sys_fts_namespace() -> ProjNamespace {
-    ProjNamespace {
-        proj_id: SYS_FTS.into(),
-        def_hash: *blake3::hash(b"synap:sys/fts@1").as_bytes(),
-    }
-}
-
 fn system_namespace(name: &str) -> Option<ProjNamespace> {
     match name {
         SYS_TIMELINE => Some(sys_timeline_namespace()),
         SYS_BACKLINKS => Some(sys_backlinks_namespace()),
-        SYS_FTS => Some(sys_fts_namespace()),
         _ => None,
     }
 }
@@ -1404,7 +1394,11 @@ impl Engine {
         args: &CanonicalValue,
     ) -> Result<(), EngineError> {
         if self.volume.view(MAIN_ROOT)?.heads(&entity)?.is_empty() {
-            let genesis = Hlc { physical_ms: 0, logical: 0, node_id: 0 };
+            let genesis = Hlc {
+                physical_ms: 0,
+                logical: 0,
+                node_id: 0,
+            };
             self.insert_new(MAIN_ROOT, entity, schema, args, genesis)?;
         }
         Ok(())
@@ -1544,7 +1538,10 @@ impl Engine {
                 self.insert_with(&registry, root, entity, &schema, &value, None)
             }
             "delete" => {
-                let entity = args["entity"].as_str().unwrap_or("").parse::<EntityId>()
+                let entity = args["entity"]
+                    .as_str()
+                    .unwrap_or("")
+                    .parse::<EntityId>()
                     .map_err(|err| EngineError::Draft(err.to_string()))?;
                 self.delete_at(root, entity, None)
             }
@@ -2149,8 +2146,12 @@ impl Engine {
             .iter()
             .map(|step| {
                 let mut item = json!({ "tool": step.tool, "ok": step.ok });
-                if step.ok && step.tool == "batch" && step.args["ops"].as_array()
-                    .is_some_and(|ops| ops.iter().any(|op| op["tool"] == "delete")) {
+                if step.ok
+                    && step.tool == "batch"
+                    && step.args["ops"]
+                        .as_array()
+                        .is_some_and(|ops| ops.iter().any(|op| op["tool"] == "delete"))
+                {
                     item["contains_delete"] = json!(true);
                 }
                 if let Some(plugin) = step.args.get("plugin").and_then(|value| value.as_str()) {
@@ -2652,30 +2653,6 @@ fn incompatible(stored: &BTreeMap<DefKey, DefinitionRecord>, candidate: &Plugin)
     None
 }
 
-fn diff(
-    before: Option<(IndexKey, Vec<u8>)>,
-    after: Option<(IndexKey, Vec<u8>)>,
-    ops: &mut Vec<ProjChange>,
-) {
-    match (before, after) {
-        (None, None) => {}
-        (Some((key, _)), None) => ops.push(ProjChange::Delete { key }),
-        (None, Some((key, value))) => ops.push(ProjChange::Put { key, value }),
-        (Some((old_key, old_value)), Some((new_key, new_value))) => {
-            let same_key = old_key == new_key;
-            if !same_key {
-                ops.push(ProjChange::Delete { key: old_key });
-            }
-            if !same_key || old_value != new_value {
-                ops.push(ProjChange::Put {
-                    key: new_key,
-                    value: new_value,
-                });
-            }
-        }
-    }
-}
-
 /// 投影驱动：把 `World` 里变化的实体算成各命名空间的行变更。
 ///
 /// 输入全是提交时定稿的数据（`changed`/`all`），不碰存储；
@@ -2701,7 +2678,9 @@ impl EngineDriver {
     }
 }
 
-type JobOut = Result<(Option<Row>, Option<Row>), String>;
+/// 一条实体在某条投影里的全部行，按索引键有序。
+type EntityRows = BTreeMap<IndexKey, Vec<u8>>;
+type JobOut = Result<(EntityRows, EntityRows), String>;
 
 impl EngineDriver {
     /// 已加载插件的投影和各自的命名空间。
@@ -2725,11 +2704,7 @@ impl ProjectionDriver for EngineDriver {
             .into_iter()
             .map(|(_, namespace)| namespace)
             .collect();
-        set.extend([
-            sys_timeline_namespace(),
-            sys_backlinks_namespace(),
-            sys_fts_namespace(),
-        ]);
+        set.extend([sys_timeline_namespace(), sys_backlinks_namespace()]);
         set
     }
 
@@ -2740,12 +2715,11 @@ impl ProjectionDriver for EngineDriver {
 
         // Built-in projections share the same snapshot and incremental update path.
         type RowGenerator = fn(EntityId, &[Block]) -> BTreeMap<IndexKey, Vec<u8>>;
-        let projections: [(_, RowGenerator); 3] = [
+        let projections: [(_, RowGenerator); 2] = [
             (sys_timeline_namespace(), |id, blocks| {
                 sys_timeline_row(id, blocks).into_iter().collect()
             }),
             (sys_backlinks_namespace(), sys_backlinks_rows),
-            (sys_fts_namespace(), crate::search::fts_rows),
         ];
         for (sys_ns, rows) in projections {
             let mut ops = Vec::new();
@@ -2837,23 +2811,23 @@ impl ProjectionDriver for EngineDriver {
                 entities.push(target.entity);
                 let meta = meta.clone();
                 jobs.push(move |registry: &Registry| -> JobOut {
-                    let row = |state: &Option<(VersionedName, CanonicalValue)>| match state {
+                    let rows = |state: &Option<(VersionedName, CanonicalValue)>| match state {
                         Some((schema, payload)) => registry
-                            .projection_row(&meta, target.entity, schema, payload)
+                            .projection_rows(&meta, target.entity, schema, payload)
                             .map_err(|error| error.to_string()),
-                        None => Ok(None),
+                        None => Ok(EntityRows::new()),
                     };
                     // before 出错时它当初也没写进索引（同一份代码、同一份数据），
                     // 按缺席处理；after 出错要报出来，记成这个实体的问题。
-                    let before = row(&target.before).unwrap_or(None);
-                    let after = row(&target.after)?;
+                    let before = rows(&target.before).unwrap_or_default();
+                    let after = rows(&target.after)?;
                     Ok((before, after))
                 });
             }
             let mut ops = Vec::new();
             for (result, entity) in self.pool.run_many(jobs).into_iter().zip(entities) {
                 match result.map_err(|error| StoreError::Worker(error.to_string()))? {
-                    Ok((before, after)) => diff(before, after, &mut ops),
+                    Ok((before, after)) => diff_many(before, after, &mut ops),
                     Err(message) => {
                         note(
                             &self.notes,

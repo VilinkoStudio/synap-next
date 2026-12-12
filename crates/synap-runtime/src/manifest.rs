@@ -137,17 +137,19 @@ pub struct ImplDef {
     pub doc: String,
 }
 
-/// 一条投影声明。源只能是 Trait。
+/// 一条投影声明。源只能是 Trait（一个或一组）。
 #[derive(Debug)]
 pub struct ProjectionDef {
     /// 投影名，形如 `namespace/name`。
     pub name: String,
-    /// 数据源能力。
-    pub trait_id: TraitId,
+    /// 数据源能力。命中其中任意一个 Trait 的实体都进这条投影。
+    pub traits: Vec<TraitId>,
     /// 先过滤，可选。
     pub filter: Option<FnId>,
-    /// 产出一行的 key 与 value。
-    pub map: FnId,
+    /// 产出一行（0～1）的 key 与 value。和 `flat_map` 二选一。
+    pub map: Option<FnId>,
+    /// 产出多行（0～N）的 key 与 value。和 `map` 二选一。
+    pub flat_map: Option<FnId>,
 }
 
 /// `view` 在实体卡框里的槽位。
@@ -238,9 +240,7 @@ impl ViewDensity {
             .into_iter()
             .find(|density| density.as_str() == text)
             .ok_or_else(|| {
-                PluginError::manifest(format!(
-                    "unknown density `{text}`; use chip/row/card/page"
-                ))
+                PluginError::manifest(format!("unknown density `{text}`; use chip/row/card/page"))
             })
     }
 
@@ -399,9 +399,8 @@ fn install(lua: &Lua, sink: &Sink) -> mlua::Result<()> {
             lua.create_function(move |lua, trait_id: String| {
                 let sink = sink.clone();
                 lua.create_function(move |lua, spec: Table| {
-                    let schema: String = spec
-                        .raw_get::<Option<String>>("schema")?
-                        .ok_or_else(|| {
+                    let schema: String =
+                        spec.raw_get::<Option<String>>("schema")?.ok_or_else(|| {
                             mlua::Error::RuntimeError(
                                 "impl block needs `schema = \"<ns/name@major>\"`".to_owned(),
                             )
@@ -1228,11 +1227,33 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
             "projection `{name}` must be namespace/name"
         )));
     }
-    let trait_id = match spec.raw_get::<Option<String>>("from")? {
-        Some(text) => parse_trait(&text)?,
+    let traits = match opt_value(spec, "from")? {
+        Some(Value::String(text)) => vec![parse_trait(&text.to_str()?)?],
+        Some(Value::Table(list)) => {
+            let mut traits: Vec<TraitId> = Vec::new();
+            for item in list.sequence_values::<String>() {
+                let trait_id = parse_trait(&item?)?;
+                // 去重但保留作者写的顺序：`from` 的顺序决定短名冲突时的优先级。
+                if !traits.contains(&trait_id) {
+                    traits.push(trait_id);
+                }
+            }
+            if traits.is_empty() {
+                return Err(PluginError::manifest(format!(
+                    "projection `{name}`: `from` must list at least one trait"
+                )));
+            }
+            traits
+        }
+        Some(other) => {
+            return Err(PluginError::manifest(format!(
+                "projection `{name}`: `from` must be a trait id or an array of them, got `{}`",
+                other.type_name()
+            )));
+        }
         None => {
             return Err(PluginError::manifest(format!(
-                "projection `{name}` needs `from = \"<trait@major>\"`"
+                "projection `{name}` needs `from = \"<trait@major>\"` or `from = {{ ... }}`"
             )));
         }
     };
@@ -1244,7 +1265,10 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
     // 只认这几个键：拼错的 `fitler` 必须当场报错，不能悄悄变成没人读的字段。
     for pair in spec.clone().pairs::<String, Value>() {
         let (key, _) = pair?;
-        if !matches!(key.as_str(), "from" | "filter" | "map" | "index") {
+        if !matches!(
+            key.as_str(),
+            "from" | "filter" | "map" | "flat_map" | "index"
+        ) {
             return Err(PluginError::manifest(format!(
                 "projection `{name}`: unknown field `{key}`"
             )));
@@ -1260,16 +1284,40 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
         )?),
         None => None,
     };
-    let map = match spec.raw_get::<Option<Function>>("map")? {
-        Some(function) => required_registered(
-            lua,
-            sink,
-            Value::Function(function),
-            FnId::ProjectionMap { projection: index },
-        )?,
-        None => {
+    // `map` 产出 0～1 行，`flat_map` 产出 0～N 行；一条投影必须且只能选一个。
+    let (map, flat_map) = match (opt_value(spec, "map")?, opt_value(spec, "flat_map")?) {
+        (Some(_), Some(_)) => {
             return Err(PluginError::manifest(format!(
-                "projection `{name}` needs `map = function ... end`"
+                "projection `{name}`: `map` and `flat_map` are mutually exclusive"
+            )));
+        }
+        (Some(Value::Function(function)), None) => (
+            Some(required_registered(
+                lua,
+                sink,
+                Value::Function(function),
+                FnId::ProjectionMap { projection: index },
+            )?),
+            None,
+        ),
+        (None, Some(Value::Function(function))) => (
+            None,
+            Some(required_registered(
+                lua,
+                sink,
+                Value::Function(function),
+                FnId::ProjectionFlatMap { projection: index },
+            )?),
+        ),
+        (None, None) => {
+            return Err(PluginError::manifest(format!(
+                "projection `{name}` needs exactly one of `map = function ... end` / `flat_map = function ... end`"
+            )));
+        }
+        (Some(other), _) | (_, Some(other)) => {
+            return Err(PluginError::manifest(format!(
+                "projection `{name}`: `map` / `flat_map` must be a function, got `{}`",
+                other.type_name()
             )));
         }
     };
@@ -1278,9 +1326,10 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
         .projections
         .push(ProjectionDef {
             name: name.to_owned(),
-            trait_id,
+            traits,
             filter,
             map,
+            flat_map,
         });
     Ok(())
 }
@@ -1322,9 +1371,9 @@ fn declare_view(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), Pl
     let slot = ViewSlot::parse(&slot_text).map_err(|error| with_view(&prefix, error))?;
 
     let density_values = match opt_value(spec, "density")? {
-        Some(Value::Table(table)) => {
-            table.sequence_values::<String>().collect::<mlua::Result<Vec<_>>>()?
-        }
+        Some(Value::Table(table)) => table
+            .sequence_values::<String>()
+            .collect::<mlua::Result<Vec<_>>>()?,
         Some(other) => {
             return Err(PluginError::manifest(format!(
                 "{prefix}: `density` must be a list of chip/row/card/page, got `{}`",
@@ -1378,7 +1427,12 @@ fn declare_view(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), Pl
     let source = declaration_source(lua, sink, "view", &id.to_string())?;
 
     let mut collected = sink.borrow_mut();
-    if collected.declarations.views.iter().any(|view| view.id == id) {
+    if collected
+        .declarations
+        .views
+        .iter()
+        .any(|view| view.id == id)
+    {
         return Err(PluginError::manifest(format!(
             "{prefix}: declared more than once"
         )));
@@ -1461,11 +1515,11 @@ fn declaration_source(
         .rev()
         .find(|index| lines[*index].contains(&needle))
         .or_else(|| (0..lines.len()).find(|index| lines[*index].contains(&needle)))
-        .ok_or_else(|| {
-            PluginError::manifest(format!("{keyword} `{id}`: source span not found"))
-        })?;
+        .ok_or_else(|| PluginError::manifest(format!("{keyword} `{id}`: source span not found")))?;
     let end = declaration_end(lines, start).ok_or_else(|| {
-        PluginError::manifest(format!("{keyword} `{id}`: unbalanced braces in declaration"))
+        PluginError::manifest(format!(
+            "{keyword} `{id}`: unbalanced braces in declaration"
+        ))
     })?;
     Ok(lines[start..=end].join("\n"))
 }

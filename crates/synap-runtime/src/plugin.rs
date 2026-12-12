@@ -180,6 +180,15 @@ end
 
         freeze_std(&lua)?;
 
+        // 全文分词是宿主提供的纯函数：没有 IO，结果确定，插件拿它建倒排投影。
+        // 在 `freeze_std` 之后挂上真实全局，只读环境里就能直接用。
+        let tokenize = lua.create_function(|_, text: String| {
+            Ok(crate::search::tokenize_pub(&text, false)
+                .into_iter()
+                .collect::<Vec<String>>())
+        })?;
+        lua.globals().raw_set("tokenize", tokenize)?;
+
         // 插件 chunk 的环境：读真实全局，写未知全局报错。
         let env = lua.create_table()?;
         let metatable = lua.create_table()?;
