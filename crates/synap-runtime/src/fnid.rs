@@ -52,4 +52,9 @@ pub enum FnId {
         /// 投影在插件声明里的下标。
         projection: usize,
     },
+    /// 投影的 `flat_map`。
+    ProjectionFlatMap {
+        /// 投影在插件声明里的下标。
+        projection: usize,
+    },
 }

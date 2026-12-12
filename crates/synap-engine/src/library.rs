@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar, NodeHash, SyncId, TraitId};
-use synap_runtime::{Engine, VersionedName, STDLIB};
+use synap_runtime::{Engine, VersionedName, SEARCH_PLUGIN, STDLIB};
 use synap_store::{KeyWindow, ScanDir, StoreError, Volume, MAIN_HISTORY};
 use synap_surface::{DraftAction, DraftCommand, Library, LibraryError, MetadataQuery, VaultFacts};
 
@@ -156,6 +156,7 @@ pub fn plugin_sources(data_dir: &Path) -> Result<Vec<Vec<u8>>, VaultError> {
         include_bytes!("ui_settings.lua").to_vec(),
         include_bytes!("workspace.lua").to_vec(),
         include_bytes!("terminal.lua").to_vec(),
+        SEARCH_PLUGIN.as_bytes().to_vec(),
     ];
     let dir = data_dir.join("plugins");
     if !dir.exists() {

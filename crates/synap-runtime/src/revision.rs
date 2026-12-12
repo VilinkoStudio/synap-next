@@ -96,7 +96,7 @@ enum Shape {
     },
     Projection {
         name: String,
-        trait_id: TraitId,
+        traits: Vec<TraitId>,
     },
     /// 声明式视图。`render` 只经由 `source` 参与修订：布局调整就是新修订，不改形状。
     View {
@@ -176,6 +176,9 @@ impl DefinitionRecord {
             return Ok(());
         }
         let breaks = shape_breaks(&self.shape, &next.shape);
+        // 投影同名即兼容：`from` 增减 Trait、`map`↔`flat_map` 切换只改变同一条
+        // 定义的修订（`def_hash` 覆盖它们），命名空间随之切换并重建，
+        // 不拒绝安装。读侧按修订解析游标，旧命名空间在重建期间继续服务。
         if breaks.is_empty() {
             Ok(())
         } else {
@@ -403,12 +406,23 @@ fn projection_record(
     if let Some(filter) = &def.filter {
         functions.insert("filter".to_owned(), body(bodies, filter)?);
     }
-    functions.insert("map".to_owned(), body(bodies, &def.map)?);
+    // 行的基数改变就是形状改变：`map` 与 `flat_map` 各占一个函数槽。
+    let (slot, id) = match (&def.map, &def.flat_map) {
+        (Some(id), None) => ("map", id),
+        (None, Some(id)) => ("flat_map", id),
+        _ => {
+            return Err(PluginError::manifest(format!(
+                "projection `{}` must declare exactly one of `map` / `flat_map`",
+                def.name
+            )));
+        }
+    };
+    functions.insert(slot.to_owned(), body(bodies, id)?);
     Ok(finish(
         owner,
         Shape::Projection {
             name: def.name.clone(),
-            trait_id: def.trait_id.clone(),
+            traits: def.traits.clone(),
         },
         functions,
     ))
@@ -613,6 +627,7 @@ fn shape_breaks(old: &Shape, new: &Shape) -> Vec<String> {
             }
             breaks
         }
+        (Shape::Projection { .. }, Shape::Projection { .. }) => Vec::new(),
         _ => Vec::new(),
     }
 }
@@ -841,13 +856,25 @@ fn emit(record: &DefinitionRecord) -> String {
             out.push('}');
             out
         }
-        Shape::Projection { name, trait_id } => {
-            let mut out = format!("projection \"{name}\" {{\n  from = \"{trait_id}\",\n");
+        Shape::Projection { name, traits } => {
+            let from = if traits.len() == 1 {
+                format!("\"{}\"", traits[0])
+            } else {
+                let list = traits
+                    .iter()
+                    .map(|trait_id| format!("\"{trait_id}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{{ {list} }}")
+            };
+            let mut out = format!("projection \"{name}\" {{\n  from = {from},\n");
             if let Some(filter) = record.functions.get("filter") {
                 out.push_str(&format!("  filter = {},\n", body_of("filter", filter)));
             }
-            if let Some(map) = record.functions.get("map") {
-                out.push_str(&format!("  map = {},\n", body_of("map", map)));
+            for slot in ["map", "flat_map"] {
+                if let Some(source) = record.functions.get(slot) {
+                    out.push_str(&format!("  {slot} = {},\n", body_of(slot, source)));
+                }
             }
             out.push_str("  index = true,\n}");
             out
@@ -963,10 +990,13 @@ fn encode(owner: &str, shape: &Shape, functions: &BTreeMap<String, String>) -> V
             put_name(&mut buf, schema);
             put_str(&mut buf, doc);
         }
-        Shape::Projection { name, trait_id } => {
+        Shape::Projection { name, traits } => {
             put_str(&mut buf, "projection");
             put_str(&mut buf, name);
-            put_trait(&mut buf, trait_id);
+            put_u32(&mut buf, traits.len() as u32);
+            for trait_id in traits {
+                put_trait(&mut buf, trait_id);
+            }
         }
         Shape::View {
             id,
@@ -1090,10 +1120,15 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
             schema: take_name(&mut cur)?,
             doc: take_str(&mut cur)?,
         },
-        "projection" => Shape::Projection {
-            name: take_str(&mut cur)?,
-            trait_id: take_trait(&mut cur)?,
-        },
+        "projection" => {
+            let name = take_str(&mut cur)?;
+            let count = take_u32(&mut cur)?;
+            let mut traits = Vec::new();
+            for _ in 0..count {
+                traits.push(take_trait(&mut cur)?);
+            }
+            Shape::Projection { name, traits }
+        }
         "view" => {
             let id = take_name(&mut cur)?;
             let schema = match take_opt_str(&mut cur)? {
@@ -1322,8 +1357,8 @@ mod tests {
 
 #[cfg(test)]
 mod synthesize_tests {
-    use crate::plugin::Plugin;
     use super::synthesize;
+    use crate::plugin::Plugin;
 
     fn roundtrip(source: &str) -> String {
         let plugin = Plugin::load(source.as_bytes()).unwrap();
@@ -1389,7 +1424,10 @@ projection "test.proj/by_name" {
     #[test]
     fn multi_line_functions_roundtrip() {
         let out = roundtrip(MULTI_LINE);
-        assert!(out.contains("upgrade = function(old) return old end,"), "{out}");
+        assert!(
+            out.contains("upgrade = function(old) return old end,"),
+            "{out}"
+        );
     }
 
     #[test]

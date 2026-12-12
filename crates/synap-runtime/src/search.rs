@@ -1,9 +1,9 @@
 //! Root-local, covering inverted index for user text.
-use crate::{engine::IndexedEntity, sys_fts_namespace, Engine, EngineError};
+use crate::{Engine, EngineError, SEARCH_PROJECTION};
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use synap_core::{Block, CanonicalValue, EntityId, IndexKey, KeyComponent, KeyScalar};
+use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar};
 use synap_store::{KeyBound, KeyWindow, ScanDir, MAIN_ROOT};
 
 const MAX_TERMS: usize = 256;
@@ -61,71 +61,13 @@ fn tokenize(text: &str, query: bool, terms: &mut BTreeSet<String>) {
     }
 }
 
-fn collect(value: &CanonicalValue, terms: &mut BTreeSet<String>) {
-    if terms.len() >= MAX_TERMS {
-        return;
-    }
-    match value {
-        CanonicalValue::String(s) => tokenize(s, false, terms),
-        CanonicalValue::List(items) => {
-            for value in items {
-                collect(value, terms);
-            }
-        }
-        CanonicalValue::Map(map) => {
-            for (k, v) in map {
-                if k != "$ref" {
-                    collect(v, terms);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-pub(crate) fn fts_rows(entity: EntityId, blocks: &[Block]) -> BTreeMap<IndexKey, Vec<u8>> {
-    let Some(mut doc) = IndexedEntity::read(entity, blocks) else {
-        return BTreeMap::new();
-    };
-    let mut title_terms = BTreeSet::new();
-    if let Some(title) = doc.fields.remove("title") {
-        collect(&title, &mut title_terms);
-    }
-    let mut terms = title_terms.clone();
-    for field in ["tags", "body", "text"] {
-        if let Some(value) = doc.fields.remove(field) {
-            if field != "tags" {
-                if let CanonicalValue::String(s) = &value {
-                    if !s.trim().is_empty() {
-                        doc.cover.entry("excerpt".into()).or_insert_with(|| {
-                            CanonicalValue::String(s.chars().take(160).collect())
-                        });
-                    }
-                }
-            }
-            collect(&value, &mut terms);
-        }
-    }
-    for (field, value) in &doc.fields {
-        if field != "$ref" {
-            collect(value, &mut terms);
-        }
-    }
-    let covers = [false, true].map(|in_title| {
-        let mut cover = doc.cover.clone();
-        cover.insert("in_title".into(), CanonicalValue::Bool(in_title));
-        CanonicalValue::Map(cover).encode()
-    });
+/// 沙箱里的 `tokenize(text)`：纯函数，返回排好序的词项数组。
+///
+/// 与索引侧用同一条分词规则，插件的 `flat_map` 才和宿主读得懂同一批词。
+pub fn tokenize_pub(text: &str, query: bool) -> BTreeSet<String> {
+    let mut terms = BTreeSet::new();
+    tokenize(text, query, &mut terms);
     terms
-        .into_iter()
-        .map(|term| {
-            let cover = covers[usize::from(title_terms.contains(&term))].clone();
-            (
-                IndexKey::new(vec![KeyComponent::asc(KeyScalar::Text(term))], entity),
-                cover,
-            )
-        })
-        .collect()
 }
 
 impl Engine {
@@ -135,6 +77,9 @@ impl Engine {
     }
 
     /// Intersect term postings from one immutable root snapshot.
+    ///
+    /// 倒排由 `synap.search/terms` 插件投影维护；插件没装时没有命名空间，返回空。
+    /// 结果按（命中标题, `at_ms`）降序，排序和截断都在解码 JSON 之前完成。
     pub fn search_at(
         &self,
         root: &str,
@@ -142,14 +87,16 @@ impl Engine {
         limit: usize,
     ) -> Result<Vec<Value>, EngineError> {
         self.check_draft_root(root)?;
-        let mut terms = BTreeSet::new();
-        tokenize(query, true, &mut terms);
+        let terms = tokenize_pub(query, true);
         if terms.is_empty() {
             return Ok(Vec::new());
         }
+        let Some(namespace) = self.projection_namespace_at(root, SEARCH_PROJECTION) else {
+            return Ok(Vec::new());
+        };
         let view = self.volume().view(root)?;
-        let namespace = sys_fts_namespace();
-        let mut matches: Option<BTreeMap<EntityId, (bool, Value)>> = None;
+        // 每个命中的实体保留原始覆盖值字节，等排序截断后再解码成 JSON。
+        let mut matches: Option<BTreeMap<EntityId, (bool, i64, Vec<u8>)>> = None;
         for term in terms {
             let window = if term.chars().all(han) {
                 KeyWindow::Prefix(vec![KeyComponent::asc(KeyScalar::Text(term))])
@@ -171,12 +118,23 @@ impl Engine {
                     if matches.as_ref().is_some_and(|m| !m.contains_key(&id)) {
                         continue;
                     }
-                    let mut cover = crate::to_json(&CanonicalValue::decode(&row.value)?);
-                    let title = cover.as_object_mut().and_then(|m| m.remove("in_title"))
-                        == Some(Value::Bool(true));
-                    cover["id"] = Value::String(id.to_string());
-                    let (rank, _) = hits.entry(id).or_insert((false, cover));
-                    *rank |= title || matches.as_ref().is_some_and(|m| m[&id].0);
+                    let cover = CanonicalValue::decode(&row.value)?;
+                    let CanonicalValue::Map(map) = &cover else {
+                        continue;
+                    };
+                    let in_title = matches!(map.get("in_title"), Some(CanonicalValue::Bool(true)));
+                    // 插件覆盖值里的 `at_ms` 目前恒为 0（`t` 表不提供写入时间）。
+                    let at_ms = match map.get("at_ms") {
+                        Some(CanonicalValue::Int(value)) => *value,
+                        _ => 0,
+                    };
+                    // 实体在前几个词项里已经在标题命中的排名要带过来。
+                    let prior_title = matches
+                        .as_ref()
+                        .and_then(|m| m.get(&id))
+                        .is_some_and(|entry| entry.0);
+                    let (rank, _, _) = hits.entry(id).or_insert((prior_title, at_ms, row.value));
+                    *rank |= in_title;
                 }
                 let Some(key) = page.resume else {
                     break;
@@ -184,16 +142,22 @@ impl Engine {
                 from = Some(KeyBound::Exclusive(key));
             }
             if hits.is_empty() {
-                return Ok(vec![]);
+                return Ok(Vec::new());
             }
             matches = Some(hits);
         }
-        let mut results: Vec<_> = matches.unwrap_or_default().into_values().collect();
-        results.sort_by_key(|(title, value)| Reverse((*title, value["at_ms"].as_i64())));
-        Ok(results
-            .into_iter()
-            .take(limit.clamp(1, 200))
-            .map(|(_, v)| v)
-            .collect())
+        let mut results: Vec<(EntityId, (bool, i64, Vec<u8>))> =
+            matches.unwrap_or_default().into_iter().collect();
+        results.sort_by_key(|(_, (in_title, at_ms, _))| Reverse((*in_title, *at_ms)));
+        let mut out = Vec::new();
+        for (id, (_, _, bytes)) in results.into_iter().take(limit.clamp(1, 200)) {
+            let mut cover = crate::to_json(&CanonicalValue::decode(&bytes)?);
+            if let Some(map) = cover.as_object_mut() {
+                map.remove("in_title");
+                map.insert("id".to_owned(), Value::String(id.to_string()));
+            }
+            out.push(cover);
+        }
+        Ok(out)
     }
 }

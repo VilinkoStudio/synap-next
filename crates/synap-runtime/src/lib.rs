@@ -25,8 +25,8 @@ mod view_validate;
 
 pub use describe::AUTHORING_GUIDE;
 pub use engine::{
-    sys_backlinks_namespace, sys_fts_namespace, BatchOp, DraftApply, Engine, EngineError, Issue,
-    BATCH_OP_LIMIT, SYS_BACKLINKS, SYS_FTS, SYS_TIMELINE,
+    sys_backlinks_namespace, BatchOp, DraftApply, Engine, EngineError, Issue, BATCH_OP_LIMIT,
+    SYS_BACKLINKS, SYS_TIMELINE,
 };
 pub use error::PluginError;
 pub use fnid::FnId;
@@ -47,3 +47,9 @@ pub use types::{IntType, TypeSpec, VersionedName};
 
 /// 随运行时发行的标准库源码。它和第三方插件走同一条加载路径。
 pub const STDLIB: &str = include_str!("../stdlib/std.lua");
+
+/// 随运行时发行的全文搜索插件：对可检索文本建一条覆盖倒排投影。
+pub const SEARCH_PLUGIN: &str = include_str!("../stdlib/search.lua");
+
+/// 搜索插件的投影名。`Engine::search` 只读这条命名空间。
+pub const SEARCH_PROJECTION: &str = "synap.search/terms";

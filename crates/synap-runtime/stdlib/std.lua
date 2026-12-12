@@ -33,6 +33,14 @@ trait "std/Tagged@1" {
   doc = "带标签",
 }
 
+-- 可检索文本的显式契约。三个字段都可选：写了 `Searchable` 就只认它
+-- （不回落），没写就按 `Titled` / `HasText` / `Tagged` 回落。
+trait "std/Searchable@1" {
+  read = { title = "text?", corpus = "text?", tags = "[text]?" },
+  doc = "可检索的文本：标题、整段语料与标签。三者全空表示不参与搜索；"
+    .. "没有这个 Trait 时回落到 std/Titled 的 title、std/HasText 的 body、std/Tagged 的 tags。",
+}
+
 trait "std/Tree@1" {
   read = { children = "[ref]" },
   write = { set_children = { args = { children = "[ref]" } } },

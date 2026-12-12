@@ -250,7 +250,15 @@ pub fn summarize_describe(describe: &Value) -> String {
             out.push_str("Projections:\n");
             for proj in projections {
                 let name = proj.get("name").and_then(Value::as_str).unwrap_or("?");
-                let from = proj.get("from").and_then(Value::as_str).unwrap_or("?");
+                let from = match proj.get("from") {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    _ => "?".to_owned(),
+                };
                 let _ = writeln!(out, "- `{name}` (from `{from}`)");
             }
         }

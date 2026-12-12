@@ -24,6 +24,9 @@ use crate::types::{TypeSpec, VersionedName};
 /// Schema 自有字段在 payload 里的分区名。用户别名不能以 `$` 开头。
 pub const SELF_PARTITION: &str = "$self";
 
+/// 一条 `flat_map` 投影对单个实体最多产出的行数。写错的遍历不能把索引撑爆。
+pub const MAX_PROJECTION_ROWS: usize = 512;
+
 type Site = (usize, usize);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,8 +51,8 @@ pub struct ProjectionMeta {
     pub index: usize,
     /// 投影名。
     pub name: String,
-    /// 数据源 Trait。
-    pub trait_id: TraitId,
+    /// 数据源 Trait。命中其中任意一个的实体都进这条投影。
+    pub traits: Vec<TraitId>,
     /// 插件 id。
     pub plugin_id: String,
 }
@@ -224,7 +227,7 @@ impl Definitions {
                     plugin,
                     index,
                     name: def.name.clone(),
-                    trait_id: def.trait_id.clone(),
+                    traits: def.traits.clone(),
                     plugin_id: owner.id().to_owned(),
                 });
             }
@@ -260,7 +263,7 @@ impl Definitions {
         self.revisions.records.get(key)
     }
 
-    /// 投影命名空间的定义哈希：这条投影、它的 Trait、相关 Impl 和组件。
+    /// 投影命名空间的定义哈希：这条投影、它的数据源 Trait（全部）、相关 Impl 和组件。
     pub fn projection_hash(&self, meta: &ProjectionMeta) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"synap-projection-v3");
@@ -268,12 +271,15 @@ impl Definitions {
         if let Some(revision) = self.revisions.projections.get(&meta.name) {
             hasher.update(revision);
         }
-        hasher.update(meta.trait_id.to_string().as_bytes());
-        if let Some(revision) = self.revisions.traits.get(&meta.trait_id) {
-            hasher.update(revision);
+        // `from` 本身有序（作者写的顺序），按原顺序进哈希；短名冲突时它决定谁胜出。
+        for trait_id in &meta.traits {
+            hasher.update(trait_id.to_string().as_bytes());
+            if let Some(revision) = self.revisions.traits.get(trait_id) {
+                hasher.update(revision);
+            }
         }
         for ((trait_id, schema), revision) in &self.revisions.impls {
-            if trait_id == &meta.trait_id {
+            if meta.traits.contains(trait_id) {
                 hasher.update(schema.to_string().as_bytes());
                 hasher.update(revision);
             }
@@ -281,7 +287,7 @@ impl Definitions {
         let mut components: Vec<(&VersionedName, &[u8; 32])> = Vec::new();
         for plugin in &self.plugins {
             for component in &plugin.declarations().components {
-                if component.traits.iter().any(|id| id == &meta.trait_id) {
+                if component.traits.iter().any(|id| meta.traits.contains(id)) {
                     if let Some(revision) = self.revisions.components.get(&component.id) {
                         components.push((&component.id, revision));
                     }
@@ -542,7 +548,9 @@ impl Definitions {
     fn validate_projections(&self) -> Result<(), PluginError> {
         for plugin in &self.plugins {
             for def in &plugin.declarations().projections {
-                self.trait_def(&def.trait_id)?;
+                for trait_id in &def.traits {
+                    self.trait_def(trait_id)?;
+                }
             }
         }
         Ok(())
@@ -1698,7 +1706,45 @@ impl Registry {
         Ok(out)
     }
 
-    /// 跑一条投影的一行。
+    /// 一条实体在这条投影里的全部行。
+    ///
+    /// `from` 是 OR 并集：命中任意一个数据源 Trait 的实体都进来。
+    /// `map` 产出 0～1 行，`flat_map` 产出 0～N 行（上限 [`MAX_PROJECTION_ROWS`]）。
+    pub fn projection_rows(
+        &self,
+        meta: &ProjectionMeta,
+        entity: EntityId,
+        schema: &VersionedName,
+        payload: &CanonicalValue,
+    ) -> Result<BTreeMap<IndexKey, Vec<u8>>, PluginError> {
+        // 数据源按完整的 TraitId（含命名空间和大版本）匹配，不按短名。
+        let resolved = self.defs.schema(schema)?;
+        if !meta.traits.iter().any(|id| resolved.traits.contains(id)) {
+            return Ok(BTreeMap::new());
+        }
+        let def = &self.defs.plugins[meta.plugin].declarations().projections[meta.index];
+        let table = self.projection_table(meta, entity, schema, resolved, payload)?;
+        if let Some(filter) = &def.filter {
+            let verdict = self.invoke(meta.plugin, filter, (table.clone(),), Budget::default())?;
+            match verdict {
+                Value::Nil | Value::Boolean(false) => return Ok(BTreeMap::new()),
+                _ => {}
+            }
+        }
+        if let Some(map) = &def.map {
+            return self.map_row(meta, entity, map, table);
+        }
+        let Some(flat_map) = &def.flat_map else {
+            return Err(PluginError::manifest(format!(
+                "projection `{}` has neither `map` nor `flat_map`",
+                meta.name
+            )));
+        };
+        self.flat_map_rows(meta, entity, flat_map, table)
+    }
+
+    /// 跑一条投影的一行。`flat_map` 投影只取第一行；需要全部行时用
+    /// [`Registry::projection_rows`]。
     pub fn projection_row(
         &self,
         meta: &ProjectionMeta,
@@ -1706,57 +1752,80 @@ impl Registry {
         schema: &VersionedName,
         payload: &CanonicalValue,
     ) -> Result<Option<(IndexKey, Vec<u8>)>, PluginError> {
-        // 数据源按完整的 TraitId（含命名空间和大版本）匹配，不按短名。
-        let resolved = self.defs.schema(schema)?;
-        if !resolved.traits.contains(&meta.trait_id) {
-            return Ok(None);
+        Ok(self
+            .projection_rows(meta, entity, schema, payload)?
+            .into_iter()
+            .next())
+    }
+
+    /// 算子看到的 `t`：一个实体当前具备的全部 Trait 值，按短名分组。
+    ///
+    /// 数据源 Trait 按 `from` 的顺序先占短名；其余 Trait 短名冲突时 std/ 优先，
+    /// 再按 TraitId 顺序。某个无关 Trait 的 extract 出错只让它缺席，不连累这一行；
+    /// 数据源 Trait 读不出来是这条投影的错误。
+    fn projection_table(
+        &self,
+        meta: &ProjectionMeta,
+        entity: EntityId,
+        schema: &VersionedName,
+        resolved: &ResolvedSchema,
+        payload: &CanonicalValue,
+    ) -> Result<mlua::Table, PluginError> {
+        let mut ordered: Vec<&TraitId> = Vec::new();
+        for trait_id in &meta.traits {
+            if resolved.traits.contains(trait_id) && !ordered.contains(&trait_id) {
+                ordered.push(trait_id);
+            }
         }
-        let Some(source) = self.extract(schema, &meta.trait_id, payload)? else {
-            return Ok(None);
-        };
-        // 闭包里用短名读能力（`t.Checkable`）。数据源占它自己的短名；
-        // 其余 Trait 短名冲突时 std/ 优先，再按 TraitId 顺序；
-        // 某个无关 Trait 的 extract 出错只让它缺席，不连累这一行。
-        let mut others: Vec<TraitId> = resolved
+        let mut others: Vec<&TraitId> = resolved
             .traits
             .iter()
-            .filter(|id| **id != meta.trait_id)
-            .cloned()
+            .filter(|id| !meta.traits.contains(id))
             .collect();
-        others.sort_by_key(|id| (!id.name().starts_with("std/"), id.clone()));
-        let mut traits: BTreeMap<String, CanonicalValue> = BTreeMap::new();
-        traits.insert(short_name(&meta.trait_id), source);
-        for trait_id in others {
-            let short = short_name(&trait_id);
-            if traits.contains_key(&short) {
-                continue;
-            }
-            if let Ok(Some(value)) = self.extract(schema, &trait_id, payload) {
-                traits.insert(short, value);
-            }
-        }
-        let def = &self.defs.plugins[meta.plugin].declarations().projections[meta.index];
+        others.sort_by_key(|id| (!id.name().starts_with("std/"), (*id).clone()));
+        ordered.extend(others);
+
         let lua = self.interpreters[meta.plugin].lua();
         let table = lua.create_table()?;
-        for (name, value) in &traits {
-            table.raw_set(name.as_str(), lua_value::push(lua, value)?)?;
-        }
-        table.raw_set("id", lua_value::push(lua, &CanonicalValue::Ref(entity))?)?;
-
-        if let Some(filter) = &def.filter {
-            let verdict = self.invoke(meta.plugin, filter, (table.clone(),), Budget::default())?;
-            match verdict {
-                Value::Nil | Value::Boolean(false) => return Ok(None),
-                _ => {}
+        let mut used: BTreeSet<String> = BTreeSet::new();
+        for trait_id in ordered {
+            let short = short_name(trait_id);
+            if !used.insert(short.clone()) {
+                continue;
+            }
+            let source = meta.traits.contains(trait_id);
+            match self.extract(schema, trait_id, payload) {
+                Ok(Some(value)) => {
+                    table.raw_set(short.as_str(), lua_value::push(lua, &value)?)?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if source {
+                        return Err(error);
+                    }
+                }
             }
         }
+        table.raw_set("id", lua_value::push(lua, &CanonicalValue::Ref(entity))?)?;
+        table.raw_set("schema", schema.to_string())?;
+        Ok(table)
+    }
+
+    /// `map`：一次调用产出 0～1 行（`key` 数组，`value` 覆盖值）。
+    fn map_row(
+        &self,
+        meta: &ProjectionMeta,
+        entity: EntityId,
+        id: &FnId,
+        table: mlua::Table,
+    ) -> Result<BTreeMap<IndexKey, Vec<u8>>, PluginError> {
         let values =
-            self.interpreters[meta.plugin].invoke_multi(&def.map, (table,), Budget::default())?;
+            self.interpreters[meta.plugin].invoke_multi(id, (table,), Budget::default())?;
         let mut values = values.into_iter();
         let key = values.next().unwrap_or(Value::Nil);
         let value = values.next().unwrap_or(Value::Nil);
         let Value::Table(key) = key else {
-            return Ok(None);
+            return Ok(BTreeMap::new());
         };
         let mut parts = Vec::new();
         for (index, item) in key.sequence_values::<Value>().enumerate() {
@@ -1765,7 +1834,59 @@ impl Registry {
             parts.push(KeyComponent::asc(key_scalar(canonical, &meta.name)?));
         }
         let value = lua_value::take_any(value, &format!("{} value", meta.name))?;
-        Ok(Some((IndexKey::new(parts, entity), value.encode())))
+        Ok(BTreeMap::from([(
+            IndexKey::new(parts, entity),
+            value.encode(),
+        )]))
+    }
+
+    /// `flat_map`：一次调用产出一张 `{ key = {...}, value = ... }` 的数组。
+    fn flat_map_rows(
+        &self,
+        meta: &ProjectionMeta,
+        entity: EntityId,
+        id: &FnId,
+        table: mlua::Table,
+    ) -> Result<BTreeMap<IndexKey, Vec<u8>>, PluginError> {
+        let values =
+            self.interpreters[meta.plugin].invoke_multi(id, (table,), Budget::default())?;
+        let rows = values.into_iter().next().unwrap_or(Value::Nil);
+        let Value::Table(rows) = rows else {
+            return Ok(BTreeMap::new());
+        };
+        let mut out: BTreeMap<IndexKey, Vec<u8>> = BTreeMap::new();
+        for (index, pair) in rows.sequence_values::<Value>().enumerate() {
+            if index >= MAX_PROJECTION_ROWS {
+                return Err(PluginError::manifest(format!(
+                    "projection `{}` too many rows for entity {entity} (>{MAX_PROJECTION_ROWS})",
+                    meta.name
+                )));
+            }
+            let pair = pair?;
+            let Value::Table(pair) = pair else {
+                return Err(PluginError::manifest(format!(
+                    "projection `{}` flat_map row {index} must be a table with `key` and `value`",
+                    meta.name
+                )));
+            };
+            let key = pair.raw_get::<Value>("key")?;
+            let Value::Table(key) = key else {
+                return Err(PluginError::manifest(format!(
+                    "projection `{}` flat_map row {index} must have a `key` array",
+                    meta.name
+                )));
+            };
+            let mut parts = Vec::new();
+            for (slot, item) in key.sequence_values::<Value>().enumerate() {
+                let item = item?;
+                let canonical = lua_value::take_any(item, &format!("{} key[{slot}]", meta.name))?;
+                parts.push(KeyComponent::asc(key_scalar(canonical, &meta.name)?));
+            }
+            let value = pair.raw_get::<Value>("value")?;
+            let value = lua_value::take_any(value, &format!("{} value", meta.name))?;
+            out.insert(IndexKey::new(parts, entity), value.encode());
+        }
+        Ok(out)
     }
 
     /// 跑一条跨线程可描述的单函数任务。
