@@ -2785,11 +2785,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "synap-node"
+name = "synap-net"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "futures-util",
+ "http",
+ "rustls",
+ "serde",
+ "serde_json",
+ "synap-core",
+ "synap-engine",
+ "synap-relay",
+ "synap-runtime",
+ "synap-store",
+ "synap-surface",
+ "synap-sync",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+]
+
+[[package]]
+name = "synap-node"
+version = "0.1.0"
+dependencies = [
+ "axum",
  "clap",
  "futures-util",
  "serde",
@@ -2798,14 +2819,13 @@ dependencies = [
  "synap-engine",
  "synap-http",
  "synap-mcp",
- "synap-relay",
+ "synap-net",
  "synap-runtime",
  "synap-store",
  "synap-surface",
- "synap-sync",
  "thiserror",
  "tokio",
- "tokio-tungstenite 0.28.0",
+ "tokio-tungstenite 0.29.0",
 ]
 
 [[package]]

@@ -20,6 +20,8 @@ use crate::vault::{self, VaultError};
 pub struct Session {
     pub created: bool,
     pub server_name: String,
+    /// Public identity of the opened volume, including on first creation.
+    pub device_id: synap_store::DeviceId,
     pub library: Arc<EngineLibrary>,
 }
 
@@ -149,10 +151,13 @@ pub fn open_session_with_key(
     let created = opened.created;
     let name = opened.config.server_name.clone();
     let sources = plugin_sources(data_dir)?;
-    let library = EngineLibrary::spawn(data_dir.to_path_buf(), opened.into_volume(), sources)?;
+    let volume = opened.into_volume();
+    let device_id = volume.device_id();
+    let library = EngineLibrary::spawn(data_dir.to_path_buf(), volume, sources)?;
     Ok(Session {
         created,
         server_name: name,
+        device_id,
         library: Arc::new(library),
     })
 }

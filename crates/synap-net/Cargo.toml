@@ -1,0 +1,30 @@
+[package]
+name = "synap-net"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Relay WebSocket sync for a Synap vault"
+
+[dependencies]
+synap-core.workspace = true
+synap-engine = { path = "../synap-engine" }
+synap-sync = { path = "../synap-sync" }
+synap-surface = { path = "../synap-surface" }
+base64 = "0.22"
+futures-util = "0.3"
+http = "1"
+# tokio-tungstenite 关掉了 rustls 默认特性；代码里显式安装 aws-lc-rs provider
+# （与 rig 一致；Cargo.lock 里没有 ring，不会出现两个 provider 打架）。
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net"] }
+# wss 走 rustls + webpki 内置根证书；与 rig 用的是同一条依赖线。
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+axum = "0.8"
+synap-relay = { path = "../synap-relay" }
+synap-runtime.workspace = true
+synap-store.workspace = true

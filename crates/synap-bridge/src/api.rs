@@ -34,10 +34,12 @@ use crate::ai::{AiConfigState, AiRuntime};
 use crate::frb_generated::StreamSink;
 use synap_ai::IntentHint;
 use synap_engine::{EngineLibrary, MainWatcher};
+use synap_net::{SyncConfig, SyncState};
 use synap_surface::{
     capabilities, draft_target, page_limit, required_draft_id, DraftAction, DraftCommand, Library,
     LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT, DEFAULT_SEARCH_LIMIT,
 };
+use tokio::sync::watch;
 
 /// FRB codegen 入口:普通 pub fn 即可被扫到,不需要手写 extern C.
 /// 所有载荷都是 JSON 字符串:进出与 HTTP body 同形,Dart 侧同一个解析器.
@@ -49,7 +51,22 @@ struct Bridge {
     server_name: String,
     data_dir: String,
     library: Option<std::sync::Arc<EngineLibrary>>,
+    sync_session: u64,
+    peers: HashMap<String, SyncPeer>,
     subs: HashMap<u64, WatchSub>,
+}
+
+struct SyncPeer {
+    // Keep the stop channel open for the lifetime of this peer.
+    _stop: watch::Sender<()>,
+    status: watch::Receiver<SyncState>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SyncPeer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// 一条 watch 订阅的两端：取消信号（让循环退出）与任务句柄（保证
@@ -106,6 +123,8 @@ fn init_bridge() -> Result<Mutex<Bridge>, String> {
         server_name: String::new(),
         data_dir: String::new(),
         library: None,
+        sync_session: 0,
+        peers: HashMap::new(),
         subs: HashMap::new(),
     }))
 }
@@ -205,8 +224,15 @@ fn open_bridge_vault(
     bridge.server_name = name.clone();
     bridge.data_dir = data_dir;
     bridge.library = Some(session.library);
+    bridge.sync_session += 1;
 
-    Ok(serde_json::json!({"created": created, "server_name": name}).to_string())
+    Ok(serde_json::json!({
+        "created": created,
+        "server_name": name,
+        "device_id": session.device_id.to_string(),
+        "sync_session": bridge.sync_session.to_string(),
+    })
+    .to_string())
 }
 
 /// Protection metadata is readable while the vault is locked.
@@ -366,6 +392,7 @@ pub fn bridge_close_vault() {
             *cfg = AiConfigState::default();
         }
     }
+    bridge.peers.clear();
     for (_, sub) in bridge.subs.drain() {
         sub.stop();
     }
@@ -374,6 +401,72 @@ pub fn bridge_close_vault() {
     }
     bridge.ai_by_vault.clear();
     bridge.opened_at = None;
+}
+
+/// Manage local relay connections. A stale settings dialog must not be able to
+/// start a transfer after a vault switch, even when reopening the same path.
+pub fn bridge_sync(
+    session: String,
+    action: String,
+    id: Option<String>,
+    url: Option<String>,
+    api_key: Option<String>,
+) -> Result<String, String> {
+    let mut bridge = bridge_state()?;
+    if bridge.library.is_none() || session.parse::<u64>().ok() != Some(bridge.sync_session) {
+        return Err(json_error(
+            "conflict",
+            "本地库连接已变更，请重新打开同步设置",
+        ));
+    }
+    let peer_id = || {
+        id.filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| json_error("invalid_query", "缺少同步对端标识"))
+    };
+    match action.as_str() {
+        "start" => {
+            let id = peer_id()?;
+            let config = SyncConfig {
+                relay_url: url.unwrap_or_default(),
+                api_key: api_key.filter(|key| !key.is_empty()),
+                poll_secs: 3,
+            };
+            config
+                .validate()
+                .map_err(|err| json_error("invalid_query", err))?;
+            let library = bridge.opened()?;
+            let (stop, stop_rx) = watch::channel(());
+            let (tx, status) = watch::channel(SyncState::Connecting);
+            bridge.peers.remove(&id);
+            let task = bridge
+                .rt
+                .spawn(synap_net::run_sync(library, config, stop_rx, tx));
+            bridge.peers.insert(
+                id,
+                SyncPeer {
+                    _stop: stop,
+                    status,
+                    task,
+                },
+            );
+        }
+        "stop" => {
+            bridge.peers.remove(&peer_id()?);
+        }
+        "status" => {}
+        _ => return Err(json_error("invalid_query", "未知同步操作")),
+    }
+
+    let mut peers = serde_json::Map::with_capacity(bridge.peers.len());
+    for (id, peer) in &bridge.peers {
+        let state = if peer.task.is_finished() {
+            serde_json::json!({"state": "error", "message": "同步已停止，请重新连接"})
+        } else {
+            serde_json::json!(&*peer.status.borrow())
+        };
+        peers.insert(id.clone(), state);
+    }
+    Ok(serde_json::json!({"peers": peers}).to_string())
 }
 
 /// `GET /v1/status` 的镜像.
@@ -1121,6 +1214,64 @@ view "test.coffee/brew_card@1" {
         library.delete_entity(&id).unwrap();
         assert_eq!(library.delete_in(&id, None).unwrap_err().status, 409);
         drop(library);
+        bridge_close_vault();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_stops_on_close_and_rejects_late_commands_after_reopen() {
+        let _session = SESSION_TEST.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("synap-sync-bridge-{}", std::process::id()));
+        let open =
+            || decoded(&bridge_open_vault(dir.display().to_string(), "test".into()).unwrap());
+        let first = open();
+        let session = first["sync_session"].as_str().unwrap();
+        // Hold the TCP handshake open: remove/close must not wait for a relay response.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/v1/sync/ws", listener.local_addr().unwrap());
+        let start = |id: &str, url: &str| {
+            bridge_sync(
+                session.into(),
+                "start".into(),
+                Some(id.into()),
+                Some(url.into()),
+                Some("private-key".into()),
+            )
+        };
+        let raw = start("one", &url).unwrap();
+        assert!(!raw.contains("private-key"));
+        assert_eq!(decoded(&raw)["peers"]["one"]["state"], "connecting");
+        let err = start("one", "http://localhost:8790").unwrap_err();
+        assert_eq!(decoded(&err)["error"]["code"], "invalid_query");
+        let active = decoded(&start("two", &format!("{url}/other")).unwrap());
+        assert_eq!(active["peers"].as_object().unwrap().len(), 2);
+        let remaining = bridge_sync(
+            session.into(),
+            "stop".into(),
+            Some("one".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(decoded(&remaining)["peers"]["one"].is_null());
+        let mut old = bridge_state().unwrap().peers["two"].status.clone();
+        bridge_close_vault();
+        bridge_state().unwrap().rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while old.changed().await.is_ok() {}
+            })
+            .await
+            .expect("relay worker dropped on close");
+        });
+        let reopened = open();
+        assert_eq!(reopened["device_id"], first["device_id"]);
+        assert_eq!(
+            decoded(&start("late", &url).unwrap_err())["error"]["code"],
+            "conflict"
+        );
+        let current = reopened["sync_session"].as_str().unwrap();
+        let status = bridge_sync(current.into(), "status".into(), None, None, None).unwrap();
+        assert_eq!(decoded(&status)["peers"], serde_json::json!({}));
         bridge_close_vault();
         std::fs::remove_dir_all(dir).unwrap();
     }

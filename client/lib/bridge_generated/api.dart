@@ -4,12 +4,12 @@
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
 import 'frb_generated.dart';
-
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `ai`, `bridge_state`, `init_bridge`, `json_error_frame`, `json_error`, `json_library_error_frame`, `lib_error`, `library_server_name`, `open_bridge_vault`, `opened`, `parse_json`, `read_blocking`, `required_id`, `snapshot_frame`, `target`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Bridge`, `ReadRequest`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `fmt`
+// These functions are ignored because they are not marked as `pub`: `ai`, `bridge_error_frame`, `bridge_state`, `ended`, `ends_subscription`, `init_bridge`, `json_error_frame`, `json_error`, `json_library_error_frame`, `lib_error`, `library_server_name`, `open_bridge_vault`, `opened`, `parse_json`, `read_blocking`, `required_id`, `results_of`, `snapshot_frame`, `start_watch`, `stop`, `target`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Bridge`, `ReadRequest`, `SyncPeer`, `WatchSub`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`, `fmt`
+// These functions are ignored (category: IgnoreBecauseNotAllowedOwner): `emit`
 
 Future<String> bridgePing() => RustLib.instance.api.crateApiBridgePing();
 
@@ -92,6 +92,22 @@ Future<String> bridgeVaultMaintenance({
 /// 关库:取消全部订阅,放掉引擎(库线程随之退出).
 Future<void> bridgeCloseVault() =>
     RustLib.instance.api.crateApiBridgeCloseVault();
+
+/// Manage local relay connections. A stale settings dialog must not be able to
+/// start a transfer after a vault switch, even when reopening the same path.
+Future<String> bridgeSync({
+  required String session,
+  required String action,
+  String? id,
+  String? url,
+  String? apiKey,
+}) => RustLib.instance.api.crateApiBridgeSync(
+  session: session,
+  action: action,
+  id: id,
+  url: url,
+  apiKey: apiKey,
+);
 
 /// `GET /v1/status` 的镜像.
 Future<String> bridgeStatus() => RustLib.instance.api.crateApiBridgeStatus();
@@ -215,10 +231,10 @@ Future<String> bridgeDraft({
   expectedRoot: expectedRoot,
 );
 
-/// `WS /v1/watch` 的镜像:同一订阅模型的单订阅版.
-/// 首帧整窗快照,后续帧同形(`type`/`snapshot`/`results`);
-/// 错误帧 `{"type":"error","id","error":{"code","message"}}` 与 WS 逐字节同形,
-/// 订阅错误只终止该订阅.取消用 `bridge_watch_cancel`,与 WS `unsubscribe` 对应.
+/// `WS /v1/watch` 的镜像:同一订阅模型的单订阅版.契约与
+/// `crates/synap-http/src/watch.rs` 模块文档逐条一致:
+/// 首帧整窗快照;整组 `results` 不变不发帧;`retryable` 错误保留订阅,
+/// 其余错误终止订阅;取消无回执且可重复;传输层不重连;关库取消全部订阅.
 ///
 /// `sub_id` 由 Dart 侧分配(`RangeStore` 每代唯一),取消时原样带回.
 Stream<String> bridgeWatchStart({
@@ -284,3 +300,8 @@ Future<String> bridgeAiDraftAction({
   action: action,
   followUp: followUp,
 );
+
+abstract class WatchSink {
+  /// 发送一帧；返回 `false` 表示接收端已消失，该订阅应当结束。
+  Future<bool> emit({required String frame});
+}

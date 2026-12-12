@@ -22,7 +22,6 @@
 //! `synap-node --version` 仍是本机这个二进制的版本，不访问服务器。
 
 mod client;
-mod sync;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -589,14 +588,27 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     });
     if let Some(relay_url) = args.relay.clone() {
         let library = sync_library.clone();
-        let config = sync::SyncConfig {
+        let config = synap_net::SyncConfig {
             relay_url,
             api_key: args.relay_key.clone(),
             poll_secs: args.sync_interval_secs,
         };
+        if let Err(err) = config.validate() {
+            return Err(format!("relay options: {err}").into());
+        }
         let sync_stop = stop_rx.clone();
+        let (sync_status, mut sync_state) =
+            tokio::sync::watch::channel(synap_net::SyncState::Connecting);
         tokio::spawn(async move {
-            sync::run_sync(library, config, sync_stop).await;
+            synap_net::run_sync(library, config, sync_stop, sync_status).await;
+        });
+        tokio::spawn(async move {
+            while sync_state.changed().await.is_ok() {
+                eprintln!(
+                    "synap-sync: {}",
+                    sync_state_line(&sync_state.borrow_and_update())
+                );
+            }
         });
     }
     let app = axum::serve(
@@ -626,6 +638,18 @@ fn print_status(body: &serde_json::Value) {
 
 async fn wait_stop(mut stop: tokio::sync::watch::Receiver<()>) {
     let _ = stop.changed().await;
+}
+
+/// 一行一个状态变化：CLI 日志要能看出在连、在对账、还是退避重试。
+fn sync_state_line(state: &synap_net::SyncState) -> String {
+    match state {
+        synap_net::SyncState::Connecting => "connecting".to_owned(),
+        synap_net::SyncState::Syncing => "reconciling".to_owned(),
+        synap_net::SyncState::Live => "live".to_owned(),
+        synap_net::SyncState::Retrying { message, retry_secs } => {
+            format!("{message}; retry in {retry_secs}s")
+        }
+    }
 }
 
 #[cfg(test)]

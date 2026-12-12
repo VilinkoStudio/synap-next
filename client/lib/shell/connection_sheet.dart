@@ -11,6 +11,7 @@ import 'settings_panes/ai_pane.dart';
 import 'settings_panes/appearance_pane.dart';
 import 'settings_panes/connection_pane.dart';
 import 'settings_panes/sidebar_pane.dart';
+import 'settings_panes/sync_pane.dart';
 import 'vault_data_pane.dart';
 import 'vault_security_pane.dart';
 
@@ -19,6 +20,7 @@ enum SettingsTab {
   appearance,
   sidebar,
   connection,
+  sync,
   data,
   security,
   ai,
@@ -29,6 +31,7 @@ enum SettingsTab {
 /// 规范的桌面端多页分页设置框（左分类栏 + 右侧设置面板）：
 /// - 外观：平台设计规范、明暗模式；
 /// - 连接与库：本地 FFI / 远端 HTTP、库路径与节点 URL；
+/// - 同步：本地内核的 synap-relay 对端；远端节点由 `--relay` 启动参数管理；
 /// - AI 终端：场景终端整理助手的 OpenAI-compatible 端点配置（配好即自动整理）；
 /// - 插件与定义：实时目录元数据；
 /// - 关于与调试：Synap 标志、协议检查器入口。
@@ -179,66 +182,89 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                               style: t.textStyle(SynapTextRole.title),
                             ),
                           ),
-                          SynapNavTile(
-                            icon: Icons.palette_outlined,
-                            label: '外观',
-                            selected: _tab == SettingsTab.appearance,
-                            onTap: () =>
-                                setState(() => _tab = SettingsTab.appearance),
-                          ),
-                          SynapNavTile(
-                            icon: Icons.view_sidebar_outlined,
-                            label: '侧栏',
-                            selected: _tab == SettingsTab.sidebar,
-                            onTap: () =>
-                                setState(() => _tab = SettingsTab.sidebar),
-                          ),
-                          SynapNavTile(
-                            icon: Icons.storage_outlined,
-                            label: '连接与库',
-                            selected: _tab == SettingsTab.connection,
-                            onTap: () =>
-                                setState(() => _tab = SettingsTab.connection),
-                          ),
-                          SynapNavTile(
-                            icon: Icons.auto_awesome_outlined,
-                            label: 'AI 终端',
-                            selected: _tab == SettingsTab.ai,
-                            trailing: widget.aiController.isConfigured
-                                ? const SynapBadge(
-                                    label: '已启用',
-                                    tone: SynapTone.ok,
-                                  )
-                                : null,
-                            onTap: () => setState(() => _tab = SettingsTab.ai),
-                          ),
-                          SynapNavTile(
-                            icon: Icons.import_export,
-                            label: '数据与备份',
-                            selected: _tab == SettingsTab.data,
-                            onTap: () =>
-                                setState(() => _tab = SettingsTab.data),
-                          ),
-                          SynapNavTile(
-                            icon: Icons.lock_outline,
-                            label: '安全与恢复',
-                            selected: _tab == SettingsTab.security,
-                            onTap: () =>
-                                setState(() => _tab = SettingsTab.security),
-                          ),
-                          SynapNavTile(
-                            icon: Icons.schema_outlined,
-                            label: '插件与定义',
-                            selected: _tab == SettingsTab.catalog,
-                            onTap: () =>
-                                setState(() => _tab = SettingsTab.catalog),
-                          ),
-                          SynapNavTile(
-                            icon: Icons.info_outline_rounded,
-                            label: '关于与调试',
-                            selected: _tab == SettingsTab.about,
-                            onTap: () =>
-                                setState(() => _tab = SettingsTab.about),
+                          Expanded(
+                            child: SingleChildScrollView(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  SynapNavTile(
+                                    icon: Icons.palette_outlined,
+                                    label: '外观',
+                                    selected: _tab == SettingsTab.appearance,
+                                    onTap: () => setState(
+                                      () => _tab = SettingsTab.appearance,
+                                    ),
+                                  ),
+                                  SynapNavTile(
+                                    icon: Icons.view_sidebar_outlined,
+                                    label: '侧栏',
+                                    selected: _tab == SettingsTab.sidebar,
+                                    onTap: () => setState(
+                                      () => _tab = SettingsTab.sidebar,
+                                    ),
+                                  ),
+                                  SynapNavTile(
+                                    icon: Icons.storage_outlined,
+                                    label: '连接与库',
+                                    selected: _tab == SettingsTab.connection,
+                                    onTap: () => setState(
+                                      () => _tab = SettingsTab.connection,
+                                    ),
+                                  ),
+                                  SynapNavTile(
+                                    icon: Icons.sync_rounded,
+                                    label: '同步',
+                                    selected: _tab == SettingsTab.sync,
+                                    onTap: () =>
+                                        setState(() => _tab = SettingsTab.sync),
+                                  ),
+                                  SynapNavTile(
+                                    icon: Icons.auto_awesome_outlined,
+                                    label: 'AI 终端',
+                                    selected: _tab == SettingsTab.ai,
+                                    trailing: widget.aiController.isConfigured
+                                        ? const SynapBadge(
+                                            label: '已启用',
+                                            tone: SynapTone.ok,
+                                          )
+                                        : null,
+                                    onTap: () =>
+                                        setState(() => _tab = SettingsTab.ai),
+                                  ),
+                                  SynapNavTile(
+                                    icon: Icons.import_export,
+                                    label: '数据与备份',
+                                    selected: _tab == SettingsTab.data,
+                                    onTap: () =>
+                                        setState(() => _tab = SettingsTab.data),
+                                  ),
+                                  SynapNavTile(
+                                    icon: Icons.lock_outline,
+                                    label: '安全与恢复',
+                                    selected: _tab == SettingsTab.security,
+                                    onTap: () => setState(
+                                      () => _tab = SettingsTab.security,
+                                    ),
+                                  ),
+                                  SynapNavTile(
+                                    icon: Icons.schema_outlined,
+                                    label: '插件与定义',
+                                    selected: _tab == SettingsTab.catalog,
+                                    onTap: () => setState(
+                                      () => _tab = SettingsTab.catalog,
+                                    ),
+                                  ),
+                                  SynapNavTile(
+                                    icon: Icons.info_outline_rounded,
+                                    label: '关于与调试',
+                                    selected: _tab == SettingsTab.about,
+                                    onTap: () => setState(
+                                      () => _tab = SettingsTab.about,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
                         ],
                       ),
@@ -270,6 +296,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
       SettingsTab.appearance => '外观',
       SettingsTab.sidebar => '侧栏',
       SettingsTab.connection => '连接与库',
+      SettingsTab.sync => '同步',
       SettingsTab.security => '安全与恢复',
       SettingsTab.data => '数据与备份',
       SettingsTab.ai => 'AI 终端',
@@ -294,19 +321,43 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
           ),
           if (showTabs) ...[
             const SizedBox(height: 10),
-            SynapSegment<SettingsTab>(
-              value: _tab,
-              items: const [
-                (value: SettingsTab.appearance, label: '外观', icon: null),
-                (value: SettingsTab.sidebar, label: '侧栏', icon: null),
-                (value: SettingsTab.connection, label: '连接', icon: null),
-                (value: SettingsTab.security, label: '安全', icon: null),
-                (value: SettingsTab.data, label: '数据', icon: null),
-                (value: SettingsTab.ai, label: 'AI', icon: null),
-                (value: SettingsTab.catalog, label: '插件', icon: null),
-                (value: SettingsTab.about, label: '关于', icon: null),
-              ],
-              onChanged: (v) => setState(() => _tab = v),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                // 窄屏可横向滚动；固定最小宽度也保证 Cupertino 分段控件
+                // 始终拿到有限宽度，不会因无界约束而崩。
+                final width = constraints.maxWidth < 480
+                    ? 480.0
+                    : constraints.maxWidth;
+                return SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: SizedBox(
+                    width: width,
+                    child: SynapSegment<SettingsTab>(
+                      value: _tab,
+                      items: const [
+                        (
+                          value: SettingsTab.appearance,
+                          label: '外观',
+                          icon: null,
+                        ),
+                        (value: SettingsTab.sidebar, label: '侧栏', icon: null),
+                        (
+                          value: SettingsTab.connection,
+                          label: '连接',
+                          icon: null,
+                        ),
+                        (value: SettingsTab.sync, label: '同步', icon: null),
+                        (value: SettingsTab.security, label: '安全', icon: null),
+                        (value: SettingsTab.data, label: '数据', icon: null),
+                        (value: SettingsTab.ai, label: 'AI', icon: null),
+                        (value: SettingsTab.catalog, label: '插件', icon: null),
+                        (value: SettingsTab.about, label: '关于', icon: null),
+                      ],
+                      onChanged: (v) => setState(() => _tab = v),
+                    ),
+                  ),
+                );
+              },
             ),
           ],
         ],
@@ -331,6 +382,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
           urlController: _urlCtrl,
           onApply: _applyConnection,
         ),
+        SettingsTab.sync => SyncPane(session: widget.liveSession),
         SettingsTab.data => VaultDataPane(
           key: ValueKey(
             '${widget.liveSession.mode}/${widget.liveSession.localVaultDir}',

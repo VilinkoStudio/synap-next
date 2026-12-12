@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../bridge_generated/api.dart' as bridge;
+import 'sync_peers.dart';
+import 'sync_peers_io.dart';
 import 'synap_backend.dart';
 import 'vault_security_io.dart';
 
@@ -11,7 +13,9 @@ import 'vault_security_io.dart';
 /// 所有入出载荷与 `HttpBackend` 逐字节同形（JSON 字符串），视图、`RangeStore` 与宿主
 /// 完全无感底层是本地 FFI 还是远端 HTTP。
 /// Web 构建永不 import 本文件（见 `backend_factory.dart` 条件导出）。
-class FfiBackend extends SynapBackend with ContextCapture implements PluginManagement {
+class FfiBackend extends SynapBackend
+    with ContextCapture
+    implements PluginManagement, SyncPeerHost {
   FfiBackend({String? dataDir, this.serverName = 'synap-local'})
     : dataDir = dataDir ?? defaultLocalVaultDir();
 
@@ -22,6 +26,7 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   Future<void>? _openFuture;
   bool _opened = false;
   bool _closed = false;
+  SyncPeersController? _syncPeers;
 
   /// 本实例开出的 watch 订阅；`close()` 逐个取消，不依赖关库顺带清理。
   final Set<BigInt> _subs = <BigInt>{};
@@ -35,24 +40,64 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   Future<void> _openNow() async {
     try {
       final protection = await vaultProtection(dataDir);
+      final String opened;
       if (protection['custody'] == 'external') {
         final master = await vaultMaster(protection['device_id'] as String);
         if (master == null) {
           throw StateError('库已锁定。请在设置的「安全与恢复」中输入恢复码');
         }
-        await bridge.bridgeOpenProtectedVault(
+        opened = await bridge.bridgeOpenProtectedVault(
           dataDir: dataDir,
           serverName: serverName,
           masterKey: master,
         );
       } else {
-        await bridge.bridgeOpenVault(dataDir: dataDir, serverName: serverName);
+        opened = await bridge.bridgeOpenVault(
+          dataDir: dataDir,
+          serverName: serverName,
+        );
       }
       _opened = true;
+      // Sync is an optional companion of the vault. A relay/prefs/keychain
+      // problem must never turn a successful open into a failed one.
+      await _openSync(opened);
     } catch (e) {
       _openFuture = null;
       throw StateError('打开本地库失败（$dataDir）：$e');
     }
+  }
+
+  Future<void> _openSync(String openedJson) async {
+    try {
+      final opened = _decodeMap(openedJson);
+      final session = opened['sync_session'];
+      final deviceId = opened['device_id'];
+      if (session is! String ||
+          session.isEmpty ||
+          deviceId is! String ||
+          deviceId.isEmpty) {
+        return;
+      }
+      final peers = await SyncPeersController.open(
+        vaultPath: dataDir,
+        deviceId: deviceId,
+        session: session,
+      );
+      _syncPeers = peers;
+      await peers.restoreEnabled();
+    } catch (_) {
+      // Keep the local vault usable even when sync settings cannot load.
+    }
+  }
+
+  /// Relay peers configured for this vault. Available once [open] succeeded.
+  @override
+  SyncPeers get syncPeers {
+    final peers = _syncPeers;
+    if (peers == null) {
+      throw StateError('本地库尚未打开，同步设置不可用');
+    }
+    return peers;
   }
 
   Map<String, dynamic> _decodeMap(String raw) {
@@ -121,23 +166,26 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
             return;
           }
           _subs.add(subId);
-          subscription = bridge.bridgeWatchStart(
-            subId: subId,
-            queriesJson: jsonEncode(queries),
-          ).listen((frame) {
-            try {
-              final value = jsonDecode(frame);
-              if (value is Map) frames.add(value.cast<String, dynamic>());
-            } on FormatException {
-              // Ignore malformed frames from the transport.
-            }
-          }, onError: (Object error, StackTrace stack) {
-            _subs.remove(subId);
-            frames.addError(error, stack);
-          }, onDone: () {
-            _subs.remove(subId);
-            frames.close();
-          });
+          subscription = bridge
+              .bridgeWatchStart(subId: subId, queriesJson: jsonEncode(queries))
+              .listen(
+                (frame) {
+                  try {
+                    final value = jsonDecode(frame);
+                    if (value is Map) frames.add(value.cast<String, dynamic>());
+                  } on FormatException {
+                    // Ignore malformed frames from the transport.
+                  }
+                },
+                onError: (Object error, StackTrace stack) {
+                  _subs.remove(subId);
+                  frames.addError(error, stack);
+                },
+                onDone: () {
+                  _subs.remove(subId);
+                  frames.close();
+                },
+              );
         } catch (error, stack) {
           if (!cancelled) {
             frames.addError(error, stack);
@@ -170,8 +218,9 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
     String id,
     String trait,
     String method,
-    Map<String, dynamic> args, {String? draft}
-  ) async {
+    Map<String, dynamic> args, {
+    String? draft,
+  }) async {
     await _ensureOpen();
     await bridge.bridgeCallEntity(
       id: id,
@@ -183,7 +232,11 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   }
 
   @override
-  Future<List<dynamic>> search(String query, {int? limit, String? draft}) async {
+  Future<List<dynamic>> search(
+    String query, {
+    int? limit,
+    String? draft,
+  }) async {
     await _ensureOpen();
     final raw = await bridge.bridgeSearch(
       query: query,
@@ -208,7 +261,11 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   }
 
   @override
-  Future<String> createEntity(String schema, Map<String, dynamic> args, {String? draft}) async {
+  Future<String> createEntity(
+    String schema,
+    Map<String, dynamic> args, {
+    String? draft,
+  }) async {
     await _ensureOpen();
     final raw = await bridge.bridgeCreateEntity(
       schema: schema,
@@ -228,12 +285,14 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
       throw ArgumentError.value(action, 'action', 'use applyReviewedDraft');
     }
     await _ensureOpen();
-    return _decodeMap(await bridge.bridgeDraft(
-      action: action,
-      id: id,
-      rebase: false,
-      limit: BigInt.from(20),
-    ));
+    return _decodeMap(
+      await bridge.bridgeDraft(
+        action: action,
+        id: id,
+        rebase: false,
+        limit: BigInt.from(20),
+      ),
+    );
   }
 
   @override
@@ -245,31 +304,46 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   @override
   Future<String> pluginSource(String plugin) async {
     await _ensureOpen();
-    return _decodeMap(await bridge.bridgeMetadata(kind: 'plugin_source', id: plugin))['source'] as String;
+    return _decodeMap(
+          await bridge.bridgeMetadata(kind: 'plugin_source', id: plugin),
+        )['source']
+        as String;
   }
 
   @override
   Future<Map<String, dynamic>> stagePlugin(String draft, String source) async {
     await _ensureOpen();
-    return _decodeMap(await bridge.bridgePlugin(source: source, install: true, draft: draft));
+    return _decodeMap(
+      await bridge.bridgePlugin(source: source, install: true, draft: draft),
+    );
   }
 
   @override
-  Future<Map<String, dynamic>> stageRemoveView(String draft, String view) async {
+  Future<Map<String, dynamic>> stageRemoveView(
+    String draft,
+    String view,
+  ) async {
     await _ensureOpen();
-    return _decodeMap(await bridge.bridgeStageRemoveView(draft: draft, view: view));
+    return _decodeMap(
+      await bridge.bridgeStageRemoveView(draft: draft, view: view),
+    );
   }
 
   @override
-  Future<Map<String, dynamic>> applyReviewedDraft(String draft, String root) async {
+  Future<Map<String, dynamic>> applyReviewedDraft(
+    String draft,
+    String root,
+  ) async {
     await _ensureOpen();
-    return _decodeMap(await bridge.bridgeDraft(
-      action: 'apply',
-      id: draft,
-      rebase: false,
-      limit: BigInt.from(20),
-      expectedRoot: root,
-    ));
+    return _decodeMap(
+      await bridge.bridgeDraft(
+        action: 'apply',
+        id: draft,
+        rebase: false,
+        limit: BigInt.from(20),
+        expectedRoot: root,
+      ),
+    );
   }
 
   @override
@@ -306,6 +380,11 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    final syncPeers = _syncPeers;
+    _syncPeers = null;
+    try {
+      syncPeers?.dispose();
+    } catch (_) {}
     final subs = _subs.toList(growable: false);
     _subs.clear();
     try {
