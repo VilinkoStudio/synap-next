@@ -388,10 +388,11 @@ schema "mem/note" {
 | `std/Members` | `members: [ref]` | set | `std/Context` |
 | `std/Attention` | `reason: string, since: hlc, due: time?` | lww | `std/Attention` |
 
-另有两个不由组件提供、而由 Schema 直接实现的 Trait：
+另有两个不由组件提供、而由 Schema 直接实现的 Trait（以及一个可选的检索语料 Trait）：
 
 * **`std/Construct`**：构造契约（§7）。
 * **`std/Capturable`**：统一入口的识别契约。它挂在 Schema 上而不是实例上——`capture(text) → { confidence, args }?`，返回 `nil` 表示“这段话不归我”。宿主把一段输入交给所有实现者，按置信度给出建议，用户确认后以 `args` 走 `Construct`。纯函数、确定性，不依赖 AI；接了 AI 时，AI 只是另一个给出 `args` 的来源。
+* **`std/Searchable@1`（可选）**：搜索语料契约（`read = { title = "text?", corpus = "text?", tags = "[text]?" }`）。未显式实现时，内置搜索插件自动回退到标准 `Titled` / `HasText` / `Tagged` 抽取语料；显式实现则完全以 `Searchable` 为准（返回空语料即可主动排除出搜索）。
 
 以及一个随标准库发布的 Schema：
 
@@ -444,8 +445,8 @@ projection "todo/open_by_due" {
 
 | 算子 | 状态 | 说明 |
 | --- | --- | --- |
-| `from(Trait)` | — | 数据源：当前具备该能力的实体的 Delta |
-| `filter` / `map` / `flat_map` | 无 | 逐条处理 |
+| `from(Trait \| [Trait])` | — | 数据源：具备单个 Trait 或命中列表中任意一个 Trait（OR 并集）的实体 Delta |
+| `filter` / `map` / `flat_map` | 无 | 逐条处理；`map` 产出 0～1 行，`flat_map` 产出 0～N 行（用于 `by_tag`、全文倒排等一对多索引） |
 | `get(ref)`（闭包内） | 依赖追踪 | 读被引用实体的 Trait 值；它变了，重算读过它的记录。代替 join 处理跨实体条件 |
 | `group_by` + `count` / `sum` | 有 | 只提供可逆聚合，删除即减回 |
 | `join` | 有 | 两个 `index` 的有序归并连接 |
@@ -484,7 +485,7 @@ B-Tree 擅长两件事：按 key 定位（`O(log n)`）和从当前位置顺着�
 * **快照读。** 每次 `range` 读的是某一个根下面的那棵投影树（005 §2）。树的节点只增不改，后台同步写入再多也不阻塞滚动，也读不到半新半旧；带上草稿，读到的就是草稿里的样子。
 * **`watch` 判定很便宜。** 每次写入产生一个新根，新旧两棵投影树一比，就是这次的 Delta；比较只走变了的路径。每个命名空间按 key 有序维护活跃区间，一个 Delta 只需对数时间查它落在哪些区间里；没人 watch 的区间什么都不做。Delta 合批后推送。
 
-所有前台形态都是这三个原语的组合：无限滚动 = 连续 `range` + `watch` 已加载区间；按日期跳转 = 从日期 key 开始 `range`；反向链接 = 对 `sys/backlinks` 按目标 ID 前缀 `range`；搜索 = 对倒排索引几次 `range` 后在内存里求交。宿主侧怎么用它们拼出丝滑滚动，见 007。
+所有前台形态都是这三个原语的组合：无限滚动 = 连续 `range` + `watch` 已加载区间；按日期跳转 = 从日期 key 开始 `range`；反向链接 = 对 `sys/backlinks` 按目标 ID 前缀 `range`；搜索 = 内置 Lua 搜索插件（`synap.search`）用 `from = { "std/Searchable@1", "std/Titled@1", "std/HasText@1", "std/Tagged@1" }` + `flat_map`（调沙箱内置纯函数 `tokenize(text)`）维护常驻倒排投影 `synap.search/terms`，对外 `search` 接口只是对这张投影做几次 `range`（含 `text_prefix` 文本前缀扫描）后在内存求交排序的薄转发——内核不硬编码任何搜索专用存储或字段扫描规则。宿主侧怎么用它们拼出丝滑滚动，见 007。
 
 HTTP 上的落定形状（task1）：`POST /v1/read` 与 `WS /v1/watch` 共用同一套语义，
 实现只有一处（`synap_runtime::read_group`），HTTP 只做 JSON/WS 翻译。
