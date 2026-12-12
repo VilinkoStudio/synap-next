@@ -178,26 +178,39 @@ class _FakeShellSession extends LiveSessionController {
   String? _entity;
   String _view = 'sys/timeline';
 
-  static const _pages = [
+  static const _allPages = <WorkspacePage>[
     (
       id: 'sys/timeline',
       title: '时间线',
       projection: 'sys/timeline',
       viewId: null,
+      window: null,
+      tags: ['日常'],
+      position: -40,
+      listed: true,
     ),
     (
       id: 'synap.workspace/attention',
       title: '待处理',
       projection: 'synap.workspace/attention',
       viewId: null,
+      window: null,
+      tags: ['日常'],
+      position: -20,
+      listed: true,
     ),
     (
-      id: 'synap.workspace/contexts',
-      title: '全部情景',
-      projection: 'synap.workspace/contexts',
+      id: 'sys/timeline.today',
+      title: '今日',
+      projection: 'sys/timeline',
       viewId: null,
+      window: 'today',
+      tags: ['日常'],
+      position: -30,
+      listed: true,
     ),
   ];
+  final _listed = {for (final page in _allPages) page.id};
 
   @override
   SynapBackend get backend => fake;
@@ -234,11 +247,28 @@ class _FakeShellSession extends LiveSessionController {
   ];
 
   @override
-  List<WorkspacePage> get pages => _pages;
+  List<WorkspacePage> get pages => [
+    for (final page in _allPages)
+      if (_listed.contains(page.id)) page,
+  ];
+
+  @override
+  List<WorkspacePage> get allPages => _allPages;
 
   @override
   WorkspacePage? pageById(String? id) =>
-      _pages.where((p) => p.id == id).firstOrNull;
+      pages.where((p) => p.id == id).firstOrNull;
+
+  @override
+  Future<void> setPageListed(String pageId, bool listed) async {
+    fake.lastCallMethod = 'set_listed';
+    if (listed) {
+      _listed.add(pageId);
+    } else {
+      _listed.remove(pageId);
+    }
+    notifyListeners();
+  }
 
   @override
   String? get activeView => _view;
@@ -256,12 +286,15 @@ class _FakeShellSession extends LiveSessionController {
   List<String> get entityStack => _entity == null ? const [] : [_entity!];
 
   @override
-  void selectView(String viewId) {
-    if (pageById(viewId) == null) return;
-    _view = viewId;
+  void selectPage(String pageId) {
+    if (pageById(pageId) == null) return;
+    _view = pageId;
     _entity = null;
     notifyListeners();
   }
+
+  @override
+  void selectView(String viewId) => selectPage(viewId);
 
   @override
   void openEntity(String entityId) {
@@ -353,8 +386,26 @@ void main() {
 
       expect(find.text('时间线'), findsWidgets);
       expect(find.text('待处理'), findsWidgets);
-      expect(find.text('全部情景'), findsWidgets);
+      expect(find.text('日常'), findsWidgets);
     }
+  });
+
+  testWidgets('关闭页面 listed 后侧栏立即移除该页', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final session = _FakeShellSession(_FakeShellBackend());
+    addTearDown(session.dispose);
+    await _pumpShell(tester, session);
+
+    expect(find.text('待处理'), findsWidgets);
+    await session.setPageListed('synap.workspace/attention', false);
+    await tester.pumpAndSettle();
+    expect(session.fake.lastCallMethod, 'set_listed');
+    expect(find.text('待处理'), findsNothing);
   });
 
   testWidgets('桌面端投影行点进详情、Trait 渲染与返回', (tester) async {

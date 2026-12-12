@@ -23,8 +23,6 @@ import 'package:synap_client/store/range_store.dart';
 
 const String _entityId = '01a263a0-0000-7000-8000-0000000000a1';
 
-Map<String, dynamic> _node(String kind) => <String, dynamic>{r'$node': kind};
-
 Map<String, dynamic> _get(String path) => <String, dynamic>{
   r'$node': 'get',
   'path': path,

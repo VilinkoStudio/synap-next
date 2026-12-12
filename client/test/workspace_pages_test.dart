@@ -27,8 +27,8 @@ void main() {
     );
     expect(directoryUpdates.current.map((p) => p.title), [
       '时间线',
-      '待处理',
-      '全部情景',
+      '今日',
+      '待办',
     ]);
 
     final id = (await main.captureDraft('open'))['id'] as String;
@@ -65,7 +65,10 @@ void main() {
       await directoryUpdates.moveNext().timeout(const Duration(seconds: 5)),
       isTrue,
     );
-    expect(directoryUpdates.current, staged);
+    expect(
+      directoryUpdates.current.map((p) => p.id),
+      staged.map((p) => p.id),
+    );
     await main.callEntity(first, 'synap.workspace/Page@1', 'set_listed', {
       'listed': false,
     });

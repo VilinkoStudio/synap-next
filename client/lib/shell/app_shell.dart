@@ -12,6 +12,7 @@ import '../design/synap_kit.dart';
 import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
 import '../scene/live_host_views.dart';
+import '../scene/sidebar_model.dart';
 import '../scene/host_containers.dart';
 import '../views/create_form.dart';
 import '../views/generic_trait_view.dart' show shortId;
@@ -23,7 +24,7 @@ import 'workspace_directory.dart';
 import 'workspace_history.dart';
 
 /// 桌面窗口放得下常驻侧栏的最小宽度。
-const double kWideBreakpoint = 1080;
+const double kWideBreakpoint = SynapBreakpoints.wideSidebar;
 
 /// 手机和平板各有三个稳定目的地。桌面和浏览器共用投影目录。
 class SynapAppShell extends StatefulWidget {
@@ -207,7 +208,9 @@ class _SynapAppShellState extends State<SynapAppShell> {
         : '记录 ${shortId(entity ?? '')}';
     final title = entity != null
         ? entityTitle
-        : (live.pageById(live.activeView)?.title ?? 'Synap');
+        : (live.contextById(live.activeContext)?.title ??
+              live.pageById(live.activeView)?.title ??
+              'Synap');
     final lenses = <String, String>{
       if (entity == null && live.activeView != null)
         for (final lens in HostLens.values) lens.name: lens.label,
@@ -262,30 +265,41 @@ class _SynapAppShellState extends State<SynapAppShell> {
   Widget _liveStage(LiveSessionController session) {
     final id = session.currentEntityId;
     final backend = session.backend;
-    final stage = LiveHostStage(
-      showProjectionHeading: false,
-      onEntityTitle: (title) {
-        if (mounted &&
-            session.currentEntityId == id &&
-            identical(backend, session.backend)) {
-          final heading = (backend, id, title);
-          if (_entityHeading != heading) {
-            setState(() => _entityHeading = heading);
-          }
-        }
-      },
-      session: session,
-      onOpenSettings: () => _openSettings(SettingsTab.connection),
-      onSeedDemo: _seedDemo,
-    );
+    final contextId = session.activeContext;
+    final stage = contextId != null && id == null
+        ? ContextWorkspaceView(
+            key: ValueKey((backend, contextId)),
+            session: session,
+            contextId: contextId,
+            ai: widget.aiController,
+          )
+        : LiveHostStage(
+            showProjectionHeading: false,
+            onEntityTitle: (title) {
+              if (mounted &&
+                  session.currentEntityId == id &&
+                  identical(backend, session.backend)) {
+                final heading = (backend, id, title);
+                if (_entityHeading != heading) {
+                  setState(() => _entityHeading = heading);
+                }
+              }
+            },
+            session: session,
+            onOpenSettings: () => _openSettings(SettingsTab.connection),
+            onSeedDemo: _seedDemo,
+          );
     return LiveSceneTerminal(
       key: ValueKey((
         session.backend,
         session.currentEntityId,
         session.activeView,
+        contextId,
       )),
       session: session,
       ai: widget.aiController,
+      sceneId: contextId,
+      sceneTitle: session.contextById(contextId)?.title,
       stage: stage,
       onSettings: () => _openSettings(SettingsTab.ai),
     );
@@ -368,7 +382,11 @@ class _SynapAppShellState extends State<SynapAppShell> {
                   liveSession: widget.liveSession,
                   styleController: widget.styleController,
                   onSelectScene: (id) {
-                    widget.liveSession.selectView(id);
+                    widget.liveSession.selectPage(id);
+                    Navigator.of(context).pop();
+                  },
+                  onSelectContext: (id) {
+                    widget.liveSession.selectContext(id);
                     Navigator.of(context).pop();
                   },
                   onOpenSettings: ([tab = SettingsTab.appearance]) {
@@ -387,7 +405,8 @@ class _SynapAppShellState extends State<SynapAppShell> {
               child: _SceneSidebar(
                 liveSession: widget.liveSession,
                 styleController: widget.styleController,
-                onSelectScene: widget.liveSession.selectView,
+                onSelectScene: widget.liveSession.selectPage,
+                onSelectContext: widget.liveSession.selectContext,
                 onOpenSettings: _openSettings,
               ),
             ),
@@ -462,7 +481,9 @@ class _HeaderChrome extends StatelessWidget {
     final t = SynapTokens.of(context);
     final stack = liveSession.entityStack;
     final rootTitle =
-        liveSession.pageById(liveSession.activeView)?.title ?? 'Synap';
+        liveSession.contextById(liveSession.activeContext)?.title ??
+        liveSession.pageById(liveSession.activeView)?.title ??
+        'Synap';
     final showLens = stack.isEmpty && liveSession.activeView != null;
 
     return Container(
@@ -586,19 +607,41 @@ class _BreadcrumbItem extends StatelessWidget {
   }
 }
 
-/// 左侧场景导航栏：顶部快捷入口 + 分组场景列表 + 底部平台规范快切与连接状态。
+/// 左侧场景导航栏：顶部快捷入口 + 按标签分组的页面/情景 + 底部设置入口。
 class _SceneSidebar extends StatelessWidget {
   const _SceneSidebar({
     required this.liveSession,
     required this.styleController,
     required this.onSelectScene,
+    required this.onSelectContext,
     required this.onOpenSettings,
   });
 
   final LiveSessionController liveSession;
   final StyleController styleController;
   final ValueChanged<String> onSelectScene;
+  final ValueChanged<String> onSelectContext;
   final void Function([SettingsTab tab]) onOpenSettings;
+
+  Future<void> _newContext(BuildContext context) async {
+    final result = await showDialog<({String title, String tag})>(
+      context: context,
+      builder: (_) => const _NewContextDialog(),
+    );
+    if (result == null || !context.mounted) return;
+    try {
+      await liveSession.createContext(
+        title: result.title,
+        tags: result.tag.isEmpty ? const [] : [result.tag],
+      );
+    } catch (error) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('新建情景失败：$error')));
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -607,6 +650,11 @@ class _SceneSidebar extends StatelessWidget {
       BackendMode.localFfi => 'FFI 本地',
       BackendMode.remoteHttp => 'HTTP 节点',
     };
+    final groups = buildSidebarGroups(
+      pages: liveSession.pages,
+      contexts: liveSession.contexts,
+    );
+    final activeContext = liveSession.activeContext;
 
     return Container(
       color: t.sidebarBg,
@@ -645,29 +693,50 @@ class _SceneSidebar extends StatelessWidget {
             ),
           ),
 
-          // 场景列表：直接按当前库的页面目录平铺。
+          // 场景列表：页面与情景按首标签分组，日常永远排第一。
           Expanded(
             child: ListView(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               children: [
-                if (liveSession.pages.isEmpty)
+                if (liveSession.pages.isEmpty && liveSession.contexts.isEmpty)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(10, 12, 10, 8),
                     child: Text(
-                      '当前库暂无页面\n可在「设置 → 连接与库」切到已有节点',
+                      '当前库暂无页面或情景\n可在「设置 → 连接与库」切到已有节点',
                       style: t
                           .textStyle(SynapTextRole.caption)
                           .copyWith(height: 1.5),
                     ),
-                  )
-                else
-                  for (final p in workspaceDirectory(liveSession))
+                  ),
+                for (final group in groups) ...[
+                  _SidebarGroupHeader(
+                    label: group.label,
+                    onAdd: group.key == '情景'
+                        ? () => _newContext(context)
+                        : null,
+                  ),
+                  for (final item in group.items)
                     SynapNavTile(
-                      icon: Icons.view_stream_outlined,
-                      label: p.title,
-                      selected: liveSession.activeView == p.id,
-                      onTap: () => onSelectScene(p.id),
+                      icon: item is SidebarContextItem
+                          ? Icons.layers_outlined
+                          : Icons.view_stream_outlined,
+                      label: item.title,
+                      selected: item is SidebarContextItem
+                          ? activeContext == item.id
+                          : activeContext == null &&
+                                liveSession.activeView == item.id,
+                      trailing:
+                          item is SidebarContextItem && item.memberCount > 0
+                          ? Text(
+                              '${item.memberCount}',
+                              style: t.textStyle(SynapTextRole.caption),
+                            )
+                          : null,
+                      onTap: () => item is SidebarContextItem
+                          ? onSelectContext(item.id)
+                          : onSelectScene(item.id),
                     ),
+                ],
               ],
             ),
           ),
@@ -689,6 +758,89 @@ class _SceneSidebar extends StatelessWidget {
               onTap: () => onOpenSettings(SettingsTab.appearance),
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _NewContextDialog extends StatefulWidget {
+  const _NewContextDialog();
+
+  @override
+  State<_NewContextDialog> createState() => _NewContextDialogState();
+}
+
+class _NewContextDialogState extends State<_NewContextDialog> {
+  final _title = TextEditingController();
+  final _tag = TextEditingController();
+
+  @override
+  void dispose() {
+    _title.dispose();
+    _tag.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final title = _title.text.trim();
+    if (title.isEmpty) return;
+    Navigator.pop(context, (title: title, tag: _tag.text.trim()));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('新建情景'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SynapTextField(
+            controller: _title,
+            autofocus: true,
+            hintText: '情景名称',
+            onSubmitted: (_) => _submit(),
+          ),
+          const SizedBox(height: 10),
+          SynapTextField(controller: _tag, hintText: '可选分组标签，如 日常 / 工作'),
+        ],
+      ),
+      actions: [
+        SynapButton(
+          label: '取消',
+          kind: SynapButtonKind.ghost,
+          onPressed: () => Navigator.pop(context),
+        ),
+        SynapButton(
+          label: '创建',
+          kind: SynapButtonKind.primary,
+          onPressed: _submit,
+        ),
+      ],
+    );
+  }
+}
+
+class _SidebarGroupHeader extends StatelessWidget {
+  const _SidebarGroupHeader({required this.label, this.onAdd});
+
+  final String label;
+  final VoidCallback? onAdd;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SynapTokens.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(10, 12, 4, 4),
+      child: Row(
+        children: [
+          Expanded(child: Text(label, style: t.sectionLabelStyle)),
+          if (onAdd != null)
+            SynapIconButton(
+              icon: Icons.add_rounded,
+              tooltip: '新建情景',
+              onPressed: onAdd,
+            ),
         ],
       ),
     );

@@ -26,6 +26,7 @@ class DemoPreset {
       'body':
           '把重心留给清晨的寺社、街角独立咖啡馆与书店。'
           '订票、待办、一路花销与日记按真实发生顺序留在成员流里。',
+      'tags': ['日常'],
     });
     created.add(japan);
     final synap = await backend.createEntity('std/context@1', {
@@ -75,6 +76,18 @@ class DemoPreset {
       synap,
     );
 
+    // 一条可勾选待办：创建时刻即今日时间线，未完成状态进入待办投影。
+    try {
+      await _ensureTodoSchema(backend);
+      final todo = await backend.createEntity('synap.demo/todo@1', {
+        'title': '确认镰仓一日游的车票',
+        'text': '把江之电一日券和伴手礼预算 600 元一起确认。',
+      });
+      created.add(todo);
+    } catch (_) {
+      // 旧节点没有安装演示 schema 时，跳过这条可选待办。
+    }
+
     // 一条场景终端示例：本地配好模型服务后由 AI 队列消化，
     // 未配置时静静躺在时间线里，不挡任何交互。
     await backend.createEntity('synap.terminal/entry@2', {
@@ -84,6 +97,46 @@ class DemoPreset {
     });
 
     return created;
+  }
+
+  static const String _todoPlugin = '''
+plugin "synap.demo" { api = 1 }
+
+schema "synap.demo/todo" {
+  compose = { title = "std/Title@1", text = "std/Text@1", check = "std/Check@1", time = "std/Time@1?", tags = "std/Tags@1?" },
+  args = { title = "text", text = "text?", at = "time?", tags = "[string]?" },
+  construct = function(args)
+    return { title = args.title, body = args.text or "", done = false, at = args.at, tags = args.tags or {} }
+  end,
+  doc = "演示待办：可勾选、带时间点，进入时间线与待办投影。",
+}
+''';
+
+  /// 演示待办需要 `Checkable + Temporal`，内置 schema 不提供组合；
+  /// 有插件安装能力的后端才补装一个最小演示 schema。
+  static Future<void> _ensureTodoSchema(SynapBackend backend) async {
+    if (backend is! PluginManagement) return;
+    final plugin = backend as PluginManagement;
+    final catalog = await backend.catalog();
+    final schemas = catalog['schemas'] as List? ?? const [];
+    if (schemas.any(
+      (schema) => schema is Map && schema['id'] == 'synap.demo/todo@1',
+    )) {
+      return;
+    }
+    final draft = (await plugin.captureDraft('open'))['id'] as String;
+    try {
+      await plugin.stagePlugin(draft, _todoPlugin);
+      final result = await plugin.applyReviewedDraft(draft);
+      if (result['applied'] != true) {
+        throw StateError('演示待办 schema 未能应用');
+      }
+    } catch (_) {
+      try {
+        await plugin.captureDraft('discard', draft);
+      } catch (_) {}
+      rethrow;
+    }
   }
 
   static Future<String?> _findDemoContext(SynapBackend backend) async {

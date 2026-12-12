@@ -7,6 +7,7 @@ import '../backend/ai_controller.dart';
 import '../backend/demo_preset.dart';
 import '../backend/live_session.dart';
 import 'mobile_capture_sheet.dart';
+import '../design/synap_tokens.dart';
 import '../scene/live_host_views.dart';
 import '../scene/host_containers.dart';
 import '../store/range_store.dart';
@@ -25,7 +26,7 @@ enum _Tab {
   final IconData icon, appleIcon;
 }
 
-enum _PageKind { tool, entity, attention, terminal, archive }
+enum _PageKind { tool, entity, context, attention, terminal, archive }
 
 class _Destination {
   _Destination(this.kind, this.id, this.title);
@@ -196,7 +197,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
 
   void _context(String id, String label) {
     _remember('contexts', id, recentContexts);
-    _entity(id, label);
+    _push(_Destination(_PageKind.context, id, label));
   }
 
   Widget _section(String text) => Padding(
@@ -556,6 +557,22 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
         ai: widget.ai,
         onSettings: widget.onAiSettings,
       );
+    } else if (p.kind == _PageKind.context) {
+      body = LiveSceneTerminal(
+        session: live,
+        sceneId: p.id,
+        sceneTitle: p.title,
+        onOpenEntity: _entity,
+        ai: widget.ai,
+        onSettings: widget.onAiSettings,
+        stage: ContextWorkspaceView(
+          key: ValueKey((live.backend, p.id)),
+          session: live,
+          contextId: p.id,
+          ai: widget.ai,
+          onOpenEntity: _entity,
+        ),
+      );
     } else if (p.kind == _PageKind.entity) {
       body = LiveEntityPageView(
         key: ValueKey(p.id),
@@ -609,7 +626,10 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
             )
           : AppBar(title: Text(title), actions: actions),
       body: body,
-      floatingActionButton: widget.apple || p?.kind == _PageKind.terminal
+      floatingActionButton:
+          widget.apple ||
+              p?.kind == _PageKind.terminal ||
+              p?.kind == _PageKind.context
           ? null
           : FloatingActionButton(
               heroTag: null,
@@ -632,7 +652,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
 
   @override
   Widget build(BuildContext context) {
-    final wide = MediaQuery.sizeOf(context).width >= 720;
+    final wide = MediaQuery.sizeOf(context).width >= SynapBreakpoints.twoPane;
     final children = [
       for (final t in _Tab.values)
         NavigatorPopHandler<Object?>(
@@ -709,10 +729,14 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
           child: Row(
             children: [
               NavigationRail(
-                labelType: MediaQuery.sizeOf(context).width >= 1080
+                labelType:
+                    MediaQuery.sizeOf(context).width >=
+                        SynapBreakpoints.wideSidebar
                     ? NavigationRailLabelType.none
                     : NavigationRailLabelType.all,
-                extended: MediaQuery.sizeOf(context).width >= 1080,
+                extended:
+                    MediaQuery.sizeOf(context).width >=
+                    SynapBreakpoints.wideSidebar,
                 selectedIndex: tab.index,
                 onDestinationSelected: select,
                 destinations: [

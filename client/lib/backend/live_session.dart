@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../store/projection_rows.dart';
 import '../store/range_store.dart';
 import '../store/ui_settings.dart';
 import 'backend_factory.dart';
@@ -54,7 +55,11 @@ class LiveSessionController extends ChangeNotifier {
   List<String> _projections = const [];
 
   StreamSubscription<List<WorkspacePage>>? _directory;
+  StreamSubscription<List<WorkspacePage>>? _allPagesWatch;
+  StreamSubscription<List<WorkspaceContext>>? _contextWatch;
   List<WorkspacePage> _registered = const [];
+  List<WorkspacePage> _allPages = const [];
+  List<WorkspaceContext> _contexts = const [];
   int _catalogRequest = 0;
 
   List<WorkspacePage> get pages => projections.contains(workspacePages)
@@ -67,13 +72,32 @@ class LiveSessionController extends ChangeNotifier {
                 title: entry.value,
                 projection: entry.key,
                 viewId: null,
+                window: null,
+                tags: const <String>[],
+                position: 0,
+                listed: true,
               ),
         ];
   WorkspacePage? pageById(String? id) =>
       pages.where((p) => p.id == id).firstOrNull;
 
+  /// 设置页使用的完整页面目录（含未列出页）；旧节点没有该投影时为空。
+  List<WorkspacePage> get allPages => _allPages;
+
+  /// 情景目录；旧节点没有该投影时为空。
+  List<WorkspaceContext> get contexts => _contexts;
+
+  WorkspaceContext? contextById(String? id) =>
+      _contexts.where((c) => c.id == id).firstOrNull;
+
+  /// 当前选中的情景；与 [activeView] 互斥。
+  String? get activeContext => _activeContext;
+
   /// Page identity is independent of the projection it queries.
   String? _activeView;
+
+  /// 情景身份与页面互斥：选中情景时页面视图让位。
+  String? _activeContext;
 
   /// 投影列表视角：`row`（紧凑行）| `card`（卡片瀑布流）
   final _projectionLens = SavedViewChoice();
@@ -223,7 +247,7 @@ class LiveSessionController extends ChangeNotifier {
         _directory = watchWorkspacePages(backend).listen(
           (pages) {
             if (!identical(backend, _backend) ||
-                listEquals(pages, _registered)) {
+                sameWorkspacePages(pages, _registered)) {
               return;
             }
             _registered = pages;
@@ -249,6 +273,36 @@ class LiveSessionController extends ChangeNotifier {
         );
       } else {
         _resolvePage();
+      }
+      if (projs.contains(workspaceAllPages)) {
+        _allPagesWatch =
+            watchWorkspacePages(
+              backend,
+              projection: workspaceAllPages,
+              queryKey: 'main',
+            ).listen((all) {
+              if (!identical(backend, _backend) ||
+                  sameWorkspacePages(all, _allPages)) {
+                return;
+              }
+              _allPages = all;
+              notifyListeners();
+            }, onError: (Object _) {});
+      }
+      if (projs.contains(workspaceContexts)) {
+        _contextWatch =
+            watchProjectionRows<WorkspaceContext>(
+              backend,
+              projection: workspaceContexts,
+              fromRow: contextFromRow,
+            ).listen((contexts) {
+              if (!identical(backend, _backend) ||
+                  sameWorkspaceContexts(contexts, _contexts)) {
+                return;
+              }
+              _contexts = contexts;
+              notifyListeners();
+            }, onError: (Object _) {});
       }
       notifyListeners();
     } catch (e) {
@@ -278,6 +332,7 @@ class LiveSessionController extends ChangeNotifier {
   }
 
   void _resolvePage() {
+    if (_activeContext != null) return;
     final current = pageById(_activeView);
     // Older clients saved projection names. Resolve those only to listed pages.
     final next =
@@ -293,16 +348,58 @@ class LiveSessionController extends ChangeNotifier {
     }
   }
 
-  void selectView(String viewId) {
-    final page = pageById(viewId);
+  void selectView(String viewId) => selectPage(viewId);
+
+  /// 打开一个页面：清掉情景选择与实体栈，订阅该页面的投影。
+  void selectPage(String pageId) {
+    final page = pageById(pageId);
     if (page == null) return;
-    _activeView = viewId;
-    settings?.setText(_viewPreferenceKey, viewId);
+    _activeContext = null;
+    _activeView = pageId;
+    settings?.setText(_viewPreferenceKey, pageId);
     _entityStack.clear();
     if (_backend != null) {
       _openProjectionStore(page.projection);
     }
     notifyListeners();
+  }
+
+  /// 打开一个情景：页面让位，投影 store 停掉，由情景工作区自己读实体。
+  void selectContext(String contextId) {
+    _activeContext = contextId;
+    _activeView = null;
+    _entityStack.clear();
+    _disposeStore();
+    notifyListeners();
+  }
+
+  /// 设置页开关：只改 Page 的 listed 字段，侧栏由 pages 订阅自动刷新。
+  Future<void> setPageListed(String pageId, bool listed) async {
+    final backend = _backend;
+    if (backend == null) return;
+    await backend.callEntity(pageId, 'synap.workspace/Page@1', 'set_listed', {
+      'listed': listed,
+    });
+  }
+
+  /// 新建情景并立即打开它；`std/context@1` 一次落成标题/正文/标签/成员。
+  Future<String?> createContext({
+    required String title,
+    String body = '',
+    List<String> tags = const [],
+  }) async {
+    final backend = _backend;
+    final clean = title.trim();
+    if (backend == null || clean.isEmpty) return null;
+    final id = await backend.createEntity('std/context@1', {
+      'title': clean,
+      'text': body,
+      'tags': tags,
+      'members': const <Object>[],
+    });
+    if (!identical(backend, _backend)) return id;
+    selectContext(id);
+    return id;
   }
 
   void setProjectionLens(String lens) {
@@ -357,8 +454,15 @@ class LiveSessionController extends ChangeNotifier {
   Future<void> _teardownBackend() async {
     _directory?.cancel();
     _directory = null;
+    _allPagesWatch?.cancel();
+    _allPagesWatch = null;
+    _contextWatch?.cancel();
+    _contextWatch = null;
     _registered = const [];
+    _allPages = const [];
+    _contexts = const [];
     _activeView = null;
+    _activeContext = null;
     _projections = const [];
     _catalog = null;
     _projectionLens.bind(null, '');
@@ -376,6 +480,8 @@ class LiveSessionController extends ChangeNotifier {
   void dispose() {
     _connectGen++;
     _directory?.cancel();
+    _allPagesWatch?.cancel();
+    _contextWatch?.cancel();
     _projectionLens.dispose();
     _disposeStore();
     final backend = _backend;

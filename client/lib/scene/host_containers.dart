@@ -160,9 +160,9 @@ class HostContainer extends StatelessWidget {
       case HostLens.card:
         return LayoutBuilder(
           builder: (_, constraints) {
-            final cols = constraints.maxWidth >= 900
+            final cols = constraints.maxWidth >= SynapBreakpoints.canvasWide
                 ? 3
-                : constraints.maxWidth >= 560
+                : constraints.maxWidth >= SynapBreakpoints.dialogNarrow
                 ? 2
                 : 1;
             final wall = Column(

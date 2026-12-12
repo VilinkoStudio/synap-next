@@ -28,6 +28,26 @@ enum SynapTone { neutral, accent, ok, warn, danger }
 /// 012 文本角色。
 enum SynapTextRole { title, subtitle, body, caption, code }
 
+/// 跨场景共用的响应式断点（逻辑像素）。
+abstract final class SynapBreakpoints {
+  const SynapBreakpoints._();
+
+  /// 对话框窄布局上限。
+  static const double dialogNarrow = 560;
+
+  /// 内容区水平内边距切换点。
+  static const double padding = 600;
+
+  /// 双栏布局切换点。
+  static const double twoPane = 720;
+
+  /// 宽画布上限。
+  static const double canvasWide = 900;
+
+  /// 宽侧栏切换点。
+  static const double wideSidebar = 1080;
+}
+
 /// Synap 统一视觉规范 Token（挂载在 `ThemeData.extensions`）。
 ///
 /// 相当于 Vue 里的 CSS Design Tokens：
