@@ -110,7 +110,8 @@ impl "synap.workspace/Page@1" {
   set_listed = function(r, a) r.listed = a.listed return r end,
 }
 
--- 允许对旧库里未带标签的页面随时补打或修改侧栏分组标签。
+-- 页面标签的普通写入口：用户在设置里补打/修改/清空分组标签都走这里。
+-- 旧库的一次性迁移不在这里判断，`library.rs` 只在能证实旧版创世预设时才补标签。
 impl "std/Tagged@1" {
   schema = "synap.workspace/page@1",
   extract = function(r)

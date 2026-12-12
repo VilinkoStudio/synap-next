@@ -23,6 +23,9 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   bool _opened = false;
   bool _closed = false;
 
+  /// 本实例开出的 watch 订阅；`close()` 逐个取消，不依赖关库顺带清理。
+  final Set<BigInt> _subs = <BigInt>{};
+
   Future<void> _ensureOpen() {
     if (_closed) return Future.error(StateError('本地库连接已关闭'));
     if (_opened) return Future<void>.value();
@@ -74,14 +77,35 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   }
 
   @override
-  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async {
+  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) =>
+      _readGroup(queries, null);
+
+  @override
+  Future<Map<String, dynamic>> readIn(
+    Map<String, dynamic> queries,
+    String draft,
+  ) => _readGroup(queries, draft);
+
+  Future<Map<String, dynamic>> _readGroup(
+    Map<String, dynamic> queries,
+    String? draft,
+  ) async {
     await _ensureOpen();
-    final raw = await bridge.bridgeRead(queriesJson: jsonEncode(queries));
+    // Same request body as `POST /v1/read`: draft lives next to the queries.
+    final raw = await bridge.bridgeRead(
+      bodyJson: jsonEncode({
+        'queries': queries,
+        if (draft != null) 'draft': draft,
+      }),
+    );
     return _decodeMap(raw);
   }
 
   @override
   Stream<WatchFrame> watch(Map<String, dynamic> queries) {
+    if (_closed) {
+      return Stream<WatchFrame>.error(StateError('本地库连接已关闭'));
+    }
     final subId = BigInt.from(_nextSubId++);
     late final StreamController<WatchFrame> frames;
     StreamSubscription<String>? subscription;
@@ -91,6 +115,12 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
         try {
           await _ensureOpen();
           if (cancelled) return;
+          if (_closed) {
+            frames.addError(StateError('本地库连接已关闭'));
+            await frames.close();
+            return;
+          }
+          _subs.add(subId);
           subscription = bridge.bridgeWatchStart(
             subId: subId,
             queriesJson: jsonEncode(queries),
@@ -101,7 +131,13 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
             } on FormatException {
               // Ignore malformed frames from the transport.
             }
-          }, onError: frames.addError, onDone: frames.close);
+          }, onError: (Object error, StackTrace stack) {
+            _subs.remove(subId);
+            frames.addError(error, stack);
+          }, onDone: () {
+            _subs.remove(subId);
+            frames.close();
+          });
         } catch (error, stack) {
           if (!cancelled) {
             frames.addError(error, stack);
@@ -111,7 +147,7 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
       },
       onCancel: () async {
         cancelled = true;
-        if (subscription == null) return;
+        _subs.remove(subId);
         try {
           await bridge.bridgeWatchCancel(subId: subId);
         } finally {
@@ -147,6 +183,31 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   }
 
   @override
+  Future<List<dynamic>> search(String query, {int? limit, String? draft}) async {
+    await _ensureOpen();
+    final raw = await bridge.bridgeSearch(
+      query: query,
+      limit: limit == null ? null : BigInt.from(limit),
+      draft: draft,
+    );
+    final results = _decodeMap(raw)['results'];
+    if (results is List) return results;
+    throw StateError('synap-bridge search returned no results array: $raw');
+  }
+
+  @override
+  Future<void> deleteEntity(String id, {String? draft}) async {
+    await _ensureOpen();
+    await bridge.bridgeDeleteEntity(id: id, draft: draft);
+  }
+
+  @override
+  Future<Map<String, dynamic>> capabilities() async {
+    await _ensureOpen();
+    return _decodeMap(await bridge.bridgeCapabilities());
+  }
+
+  @override
   Future<String> createEntity(String schema, Map<String, dynamic> args, {String? draft}) async {
     await _ensureOpen();
     final raw = await bridge.bridgeCreateEntity(
@@ -162,8 +223,17 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
 
   @override
   Future<Map<String, dynamic>> captureDraft(String action, [String? id]) async {
+    if (action == 'apply') {
+      // Publishing needs the root from the review, not just the draft id.
+      throw ArgumentError.value(action, 'action', 'use applyReviewedDraft');
+    }
     await _ensureOpen();
-    return _decodeMap(await bridge.bridgeDraft(action: action, id: id, rebase: false, limit: BigInt.from(20)));
+    return _decodeMap(await bridge.bridgeDraft(
+      action: action,
+      id: id,
+      rebase: false,
+      limit: BigInt.from(20),
+    ));
   }
 
   @override
@@ -191,7 +261,16 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
   }
 
   @override
-  Future<Map<String, dynamic>> applyReviewedDraft(String draft) => captureDraft('apply', draft);
+  Future<Map<String, dynamic>> applyReviewedDraft(String draft, String root) async {
+    await _ensureOpen();
+    return _decodeMap(await bridge.bridgeDraft(
+      action: 'apply',
+      id: draft,
+      rebase: false,
+      limit: BigInt.from(20),
+      expectedRoot: root,
+    ));
+  }
 
   @override
   Future<Map<String, dynamic>> schemaInfo(String id) async {
@@ -221,14 +300,27 @@ class FfiBackend extends SynapBackend with ContextCapture implements PluginManag
     return _decodeMap(raw);
   }
 
+  /// 关掉本实例的全部独立连接：先取消自己开的订阅，再关本地库。
+  /// 可重复调用；关后新 `watch`/请求都直接报错。
   @override
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    final subs = _subs.toList(growable: false);
+    _subs.clear();
     try {
       await _openFuture;
-      if (_opened) await bridge.bridgeCloseVault();
     } catch (_) {}
+    for (final id in subs) {
+      try {
+        await bridge.bridgeWatchCancel(subId: id);
+      } catch (_) {}
+    }
+    if (_opened) {
+      try {
+        await bridge.bridgeCloseVault();
+      } catch (_) {}
+    }
   }
 }
 

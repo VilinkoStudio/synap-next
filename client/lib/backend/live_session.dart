@@ -49,6 +49,7 @@ class LiveSessionController extends ChangeNotifier {
   RangeStore? _store;
 
   bool _connecting = false;
+  bool _disconnected = false;
   String? _error;
   Map<String, dynamic>? _status;
   Map<String, dynamic>? _catalog;
@@ -109,6 +110,10 @@ class LiveSessionController extends ChangeNotifier {
 
   BackendMode get mode => _mode;
   String get nodeUrl => _nodeUrl;
+
+  /// 连接代次：每次 `connect()`（含切库重连）递增。异步结果与订阅回调
+  /// 都按它丢弃迟到结果；backend 对象身份之外的第二个判据。
+  int get generation => _connectGen;
   String get _viewPreferenceKey => _mode == BackendMode.localFfi
       ? 'activeView.local.$_localVaultDir'
       : 'activeView.remote.$_nodeUrl';
@@ -116,6 +121,10 @@ class LiveSessionController extends ChangeNotifier {
   SynapBackend? get backend => _backend;
   RangeStore? get store => _store;
   bool get connecting => _connecting;
+
+  /// 会话级订阅（页面/情景目录）已断开：数据还在，但推送停了。
+  /// 重连由会话层 `connect()` 负责，不靠传输自动重试。
+  bool get disconnected => _disconnected;
   String? get error => _error;
   Map<String, dynamic>? get status => _status;
   Map<String, dynamic>? get catalog => _catalog;
@@ -207,14 +216,13 @@ class LiveSessionController extends ChangeNotifier {
     final gen = ++_connectGen;
     _connecting = true;
     _error = null;
+    _disconnected = false;
     notifyListeners();
 
     await _teardownBackend();
     if (gen != _connectGen) return;
 
-    final backend = (_mode == BackendMode.remoteHttp || !kBundledBackend)
-        ? HttpBackend(baseUrl: _nodeUrl)
-        : createDefaultBackend(_nodeUrl, dataDir: _localVaultDir);
+    final backend = createBackend(_nodeUrl, _localVaultDir);
     _backend = backend;
 
     try {
@@ -270,6 +278,12 @@ class LiveSessionController extends ChangeNotifier {
             _error = '$error';
             notifyListeners();
           },
+          onDone: () {
+            if (!identical(backend, _backend)) return;
+            _disconnected = true;
+            _connecting = false;
+            notifyListeners();
+          },
         );
       } else {
         _resolvePage();
@@ -287,7 +301,11 @@ class LiveSessionController extends ChangeNotifier {
               }
               _allPages = all;
               notifyListeners();
-            }, onError: (Object _) {});
+            }, onError: (Object _) {}, onDone: () {
+              if (!identical(backend, _backend)) return;
+              _disconnected = true;
+              notifyListeners();
+            });
       }
       if (projs.contains(workspaceContexts)) {
         _contextWatch =
@@ -302,10 +320,18 @@ class LiveSessionController extends ChangeNotifier {
               }
               _contexts = contexts;
               notifyListeners();
-            }, onError: (Object _) {});
+            }, onError: (Object _) {}, onDone: () {
+              if (!identical(backend, _backend)) return;
+              _disconnected = true;
+              notifyListeners();
+            });
       }
       notifyListeners();
     } catch (e) {
+      if (gen != _connectGen) return;
+      // 连接失败与切库走同一条销毁路径：取消订阅、关掉半开的 backend，
+      // 不留一个“看起来还在、实际没有会话”的对象。
+      await _teardownBackend();
       if (gen != _connectGen) return;
       _connecting = false;
       _error = '$e';
@@ -315,6 +341,14 @@ class LiveSessionController extends ChangeNotifier {
       notifyListeners();
     }
   }
+
+  /// 建一个 backend。生产只有远端 HTTP 与本地 FFI 两种；测试用子类覆盖
+  /// 它来固定异步次序（流逝/迟到的 Future），不引入第二套连接逻辑。
+  @protected
+  SynapBackend createBackend(String nodeUrl, String vaultDir) =>
+      (_mode == BackendMode.remoteHttp || !kBundledBackend)
+          ? HttpBackend(baseUrl: nodeUrl)
+          : createDefaultBackend(nodeUrl, dataDir: vaultDir);
 
   Future<void> refreshCatalog() async {
     final backend = _backend;
@@ -452,12 +486,17 @@ class LiveSessionController extends ChangeNotifier {
   }
 
   Future<void> _teardownBackend() async {
-    _directory?.cancel();
+    // 先等订阅真正取消，再关 backend：否则旧连接的迟到帧可能落到新会话上。
+    final watches = [_directory, _allPagesWatch, _contextWatch];
     _directory = null;
-    _allPagesWatch?.cancel();
     _allPagesWatch = null;
-    _contextWatch?.cancel();
     _contextWatch = null;
+    for (final watch in watches) {
+      try {
+        await watch?.cancel();
+      } catch (_) {}
+    }
+    _disconnected = false;
     _registered = const [];
     _allPages = const [];
     _contexts = const [];
@@ -465,6 +504,7 @@ class LiveSessionController extends ChangeNotifier {
     _activeContext = null;
     _projections = const [];
     _catalog = null;
+    _status = null;
     _projectionLens.bind(null, '');
     _disposeStore();
     final prev = _backend;

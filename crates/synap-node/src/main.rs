@@ -13,7 +13,7 @@
 //! synap-node status
 //! synap-node version
 //! synap-node export --data-dir <dir> --out <dir>      # 节点停着时用
-//! synap-node import --data-dir <dir> --from <dir> [--draft] [--delete-missing]
+//! synap-node import --data-dir <dir> --from <dir> [--draft] [--delete-missing [--allow-empty]]
 //! ```
 //!
 //! `serve` 同时起两个 listener：App HTTP（默认 `127.0.0.1:8790`）与
@@ -32,7 +32,10 @@ use synap_engine::{MainWatcher, library, vault};
 use clap::{Parser, Subcommand};
 use synap_http::build_app_router_with_watch;
 use synap_mcp::build_router as build_mcp_router;
-use synap_surface::{DraftAction, DraftCommand, NodeState};
+use synap_surface::{
+    draft_target, page_limit, required_draft_id, DraftAction, DraftCommand, NodeState,
+    DEFAULT_ROWS_LIMIT,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "synap-node", about = "Headless Synap node", version)]
@@ -92,9 +95,12 @@ struct ImportArgs {
     /// 写进一份新草稿，打印变更集，不应用到 main。
     #[arg(long)]
     draft: bool,
-    /// 目录里没有的实体写删除标记。默认关闭。
+    /// 目录里没有的实体写删除标记。默认关闭；输入不完整时整个导入被拒绝。
     #[arg(long)]
     delete_missing: bool,
+    /// 目录里一个实体文件都没有时，也按 --delete-missing 清空。默认拒绝。
+    #[arg(long)]
+    allow_empty: bool,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -201,9 +207,11 @@ impl RemoteArgs {
     /// 一次数据操作的路径。给了 `--draft` 就带上它，没给才是 main；
     /// 空字符串是打错了，不会悄悄落到 main。
     fn data_path(&self, path: &str) -> anyhow::Result<String> {
-        match self.draft.as_deref() {
+        // The shared rule decides: only a missing `--draft` means main; an
+        // explicitly empty or blank id is an input error. A valid id is kept
+        // exactly as typed so padding cannot alias another draft.
+        match draft_target(self.draft.as_deref()).map_err(|err| err.message)? {
             None => Ok(path.to_owned()),
-            Some("") => Err("--draft must not be empty; omit it to use main".into()),
             Some(id) => Ok(with_draft(path, id)),
         }
     }
@@ -330,6 +338,10 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Rows(args) => {
+            // The same default and upper bound as HTTP/FFI; a value above the
+            // cap is rejected here instead of relying on the server's message.
+            let _ = page_limit(Some(args.limit), DEFAULT_ROWS_LIMIT)
+                .map_err(|err| err.message)?;
             let mut path = format!(
                 "/v1/rows?projection={}&limit={}",
                 encode_query(&args.projection),
@@ -362,7 +374,11 @@ async fn main() -> anyhow::Result<()> {
         Commands::Draft(args) => draft_command(args),
         Commands::Import(args) => {
             let from = args.from.clone();
-            let delete_missing = args.delete_missing;
+            let options = synap_runtime::ImportOptions {
+                delete_missing: args.delete_missing,
+                root: None,
+                allow_empty: args.allow_empty,
+            };
             let into_draft = args.draft;
             let (report, changeset) = library::with_engine(&args.data_dir, move |engine| {
                 let (root, id) = if into_draft {
@@ -371,20 +387,43 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     (None, None)
                 };
-                let report = engine
-                    .import_text(
-                        &from,
-                        synap_runtime::ImportOptions {
-                            delete_missing,
-                            root,
-                        },
-                    )
-                    .map_err(|err| err.to_string())?;
-                let changeset = match &id {
-                    Some(id) => Some(engine.changeset(id, 20).map_err(|err| err.to_string())?),
-                    None => None,
+                let options = synap_runtime::ImportOptions { root, ..options };
+                // 一份已校验的输入同时用于预演和提交：计划读一次目录，提交不再读。
+                let result = (|| {
+                    let plan = engine
+                        .plan_import(&from, &options)
+                        .map_err(|err| err.to_string())?;
+                    let report = engine
+                        .apply_import_plan(plan)
+                        .map_err(|err| err.to_string())?;
+                    let changeset = match &id {
+                        Some(id) => Some(engine.changeset(id, 20).map_err(|err| err.to_string())?),
+                        None => None,
+                    };
+                    Ok((report, changeset))
+                })();
+                // 只丢这次为预览新建的草稿；用户已有的草稿不动。
+                // 有文件导入失败时这份草稿不能留下来当预览，和报错一样算失败。
+                let failed = match &result {
+                    Err(_) => true,
+                    Ok((report, _)) => !report.errors.is_empty(),
                 };
-                Ok((report, changeset))
+                if failed {
+                    if let Some(id) = &id {
+                        if let Err(discard) = engine.discard_draft(id) {
+                            return Err(match &result {
+                                Err(error) => {
+                                    format!("{error}; could not discard preview draft {id}: {discard}")
+                                }
+                                Ok((report, _)) => format!(
+                                    "{} files could not be imported; could not discard preview draft {id}: {discard}",
+                                    report.errors.len()
+                                ),
+                            });
+                        }
+                    }
+                }
+                result
             })?;
             let verb = if into_draft { "draft" } else { "wrote" };
             println!(
@@ -418,12 +457,31 @@ fn draft_command(args: DraftArgs) -> anyhow::Result<()> {
         DraftAction::Batch => read_ops(args.ops.as_deref())?,
         _ => None,
     };
+    // Publishing always confirms a review. The CLI reads the changeset root
+    // first and applies exactly that root, so it cannot publish a draft that
+    // moved after the review. `--rebase` only matters when that fresh review
+    // itself reports `main_moved`.
+    let root = if args.action == DraftAction::Apply {
+        let id = required_draft_id(args.id.as_deref()).map_err(|err| err.message)?;
+        let review = client::get_json(
+            &args.remote.url,
+            &format!("/v1/drafts/{id}?limit={}", args.limit),
+        )?;
+        let root = review["root"]
+            .as_str()
+            .filter(|root| !root.is_empty())
+            .ok_or("the draft review did not return a publishable root")?;
+        Some(root.to_owned())
+    } else {
+        None
+    };
     let command = DraftCommand::from_parts(
         args.action,
         args.id.as_deref(),
         Some(args.n),
         args.rebase,
         args.limit,
+        root.as_deref(),
         ops,
     )
     .map_err(|err| err.message)?;
@@ -442,12 +500,6 @@ fn draft_command(args: DraftArgs) -> anyhow::Result<()> {
         DraftCommand::ApplyIfCurrent { id, rebase, root } => client::send_json(
             &args.remote.url, "POST", &format!("/v1/drafts/{id}/apply"),
             Some(&serde_json::json!({ "rebase": rebase, "expected_root": root })),
-        )?,
-        DraftCommand::Apply { id, rebase } => client::send_json(
-            &args.remote.url,
-            "POST",
-            &format!("/v1/drafts/{id}/apply"),
-            Some(&serde_json::json!({ "rebase": rebase })),
         )?,
         DraftCommand::Discard { id } => client::send_json(
             &args.remote.url,
@@ -1101,10 +1153,17 @@ projection "vilinko.todo/open_by_due" {
         }
         // 草稿应用（快进）改变 main：推送带上新行…若新行落在区间里。
         // `drafted`(due=15) 插在 s0(10) 与 s2(30) 之间，原区间 [s0,s2] 含它。
+        let review = library
+            .draft(DraftCommand::Changeset {
+                id: draft_id.clone(),
+                limit: 20,
+            })
+            .unwrap();
         library
-            .draft(DraftCommand::Apply {
+            .draft(DraftCommand::ApplyIfCurrent {
                 id: draft_id.clone(),
                 rebase: true,
+                root: review["root"].as_str().unwrap().to_owned(),
             })
             .unwrap();
         let grown = ws_next(&mut read).await;

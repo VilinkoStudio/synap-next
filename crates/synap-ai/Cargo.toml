@@ -15,3 +15,6 @@ synap-surface = { path = "../synap-surface" }
 synap-tools = { path = "../synap-tools" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

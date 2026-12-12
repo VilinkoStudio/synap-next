@@ -76,7 +76,7 @@ projection "me.course/failing" {
 --            ui.sparkline({points}) ui.media({blob})
 --   input    ui.button({label, icon, kind, on_tap}) ui.toggle({value, label, on_change})
 --            ui.stars({value, max, on_change}) ui.select({value, options, on_change})
---   actions  ui.call(trait, method, args) ui.construct(schema, prefill) ui.open(ref_expr, {density})
+--   actions  ui.call(trait, method, args) ui.construct(schema, prefill) ui.open(ref_expr)
 --   compose  ui.embed({ref, density}) ui.container({projection, key_prefix, lens, item_density})
 -- gap: xs|sm|md|lg  align: start|center|end|stretch  role: title|subtitle|body|caption|code
 -- tone: neutral|accent|ok|warn|danger  kind: primary|secondary|ghost|danger

@@ -58,6 +58,20 @@ fn plugin_installed_from_cli_is_discoverable_only_in_its_draft_until_apply() {
         );
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
+    let cli_err = |args: &[&str]| {
+        let out = Command::new(NODE)
+            .args(args)
+            .env("SYNAP_NODE_URL", &url)
+            .env("TOKIO_WORKER_THREADS", "1")
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "{args:?} unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
 
     let before = cli(&["describe"]);
     let plugin = server.dir.join("example.lua");
@@ -103,6 +117,36 @@ fn plugin_installed_from_cli_is_discoverable_only_in_its_draft_until_apply() {
     )
     .is_err());
 
+    // Node carries the same target, limit and error contract as HTTP/FFI:
+    // errors are errors, never an empty page.
+    let over = cli_err(&[
+        "rows",
+        "--projection",
+        "me.course/failing",
+        "--limit",
+        "1001",
+    ]);
+    assert!(over.contains("limit must be at most 1000"), "{over}");
+    let unknown = cli_err(&["rows", "--projection", "me.course/absent"]);
+    assert!(unknown.contains("unknown_projection"), "{unknown}");
+    let blank = cli_err(&[
+        "rows",
+        "--projection",
+        "me.course/failing",
+        "--draft",
+        " ",
+    ]);
+    assert!(blank.contains("draft id must not be empty"), "{blank}");
+    let missing_draft = cli_err(&[
+        "rows",
+        "--projection",
+        "me.course/failing",
+        "--draft",
+        "no-such-draft",
+    ]);
+    assert!(missing_draft.contains("draft_missing"), "{missing_draft}");
+
+    // `draft apply` reads the review root and publishes exactly that root.
     assert_eq!(cli(&["draft", "apply", "--id", id])["applied"], true);
     assert_eq!(
         client::get_json(&url, "/v1/schemas?id=me.course%2Fgrade%401").unwrap(),

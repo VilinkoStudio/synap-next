@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:adwaitter/adwaitter.dart' as adw;
 import 'package:fluent_ui/fluent_ui.dart' as fluent;
@@ -153,8 +155,25 @@ Map<String, dynamic> _row() => <String, dynamic>{
   },
 };
 
+Map<String, dynamic> _sharedFixtureRender() {
+  const candidates = <String>[
+    '../crates/synap-runtime/tests/fixtures/declarative/container_prefix.json',
+    'crates/synap-runtime/tests/fixtures/declarative/container_prefix.json',
+  ];
+  final file = candidates
+      .map(File.new)
+      .where((f) => f.existsSync())
+      .firstOrNull;
+  expect(file, isNotNull, reason: '缺少共享夹具 ${candidates.first}');
+  final json = jsonDecode(file!.readAsStringSync()) as Map<String, dynamic>;
+  return json['render'] as Map<String, dynamic>;
+}
+
 class _FakeBackend extends SynapBackend {
-  _FakeBackend() : _catalogValue = _catalog();
+  _FakeBackend({this.cardRender}) : _catalogValue = _catalog();
+
+  final Map<String, dynamic>? cardRender;
+  final List<Map<String, dynamic>> snapshotQueries = <Map<String, dynamic>>[];
 
   Map<String, dynamic> _catalogValue;
   int rating = 2;
@@ -192,6 +211,14 @@ class _FakeBackend extends SynapBackend {
   Map<String, dynamic> _snapshot(Map<String, dynamic> queries) {
     final main = queries['main'];
     final projection = main is Map ? main['projection'] : null;
+    if (main is Map) {
+      snapshotQueries.add(<String, dynamic>{
+        'projection': projection,
+        if (main['prefix'] != null) 'prefix': main['prefix'],
+        'direction': main['direction'],
+        'window': main['window'],
+      });
+    }
     final rows = projection == 'coffee/recent'
         ? <dynamic>[_row()]
         : <dynamic>[];
@@ -269,7 +296,7 @@ class _FakeBackend extends SynapBackend {
   Future<Map<String, dynamic>> viewInfo(String id, {String? draft}) async {
     viewInfoCalls.add(id);
     final render = switch (id) {
-      'coffee/brew_card@1' => _brewCardAst(),
+      'coffee/brew_card@1' => cardRender ?? _brewCardAst(),
       'coffee/brew_rating@1' => _brewRatingAst(),
       _ => <String, dynamic>{},
     };
@@ -476,6 +503,37 @@ void main() {
     expect(find.byIcon(Icons.star_rounded), findsNWidgets(5));
     expect(find.text('粉水比'), findsNothing);
     expect(find.text('蜜桃与红茶尾韵'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('共享夹具：实体页的容器视图把 key_prefix 带进真实订阅', (tester) async {
+    final fake = _FakeBackend(cardRender: _sharedFixtureRender());
+    final session = _FakeSession(fake);
+    addTearDown(session.dispose);
+
+    await _pumpHost(tester, session);
+    await tester.tap(find.text('耶加雪菲 · 冲煮'));
+    await tester.pumpAndSettle();
+
+    final shelf = fake.snapshotQueries
+        .where((query) => query['projection'] == 'reading/shelf')
+        .toList();
+    expect(shelf, isNotEmpty, reason: 'ui.container 必须发起真实订阅');
+    expect(
+      shelf.any(
+        (query) =>
+            query['prefix'] is List &&
+            (query['prefix'] as List).length == 1 &&
+            (query['prefix'] as List).first == _entityId,
+      ),
+      isTrue,
+      reason: '实体页的 id 前缀必须进入查询',
+    );
+    expect(
+      shelf.any((query) => query['prefix'] == null),
+      isTrue,
+      reason: '没有 row 时 row.* 前缀为空 = 整条投影',
+    );
     expect(tester.takeException(), isNull);
   });
 }

@@ -1,10 +1,10 @@
 //! 审查里复现过的问题：坏插件、坏实体不能让库打不开或卡住。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use synap_core::CanonicalValue;
-use synap_runtime::{Engine, PluginError, Registry, VersionedName, STDLIB};
+use synap_core::{BlockHash, CanonicalValue, EntityId};
+use synap_runtime::{Engine, EngineError, PluginError, Registry, VersionedName, STDLIB};
 use synap_store::{KeyWindow, MasterCustody, ScanDir, Volume, MAIN_ROOT};
 
 struct TempFile(PathBuf);
@@ -391,6 +391,7 @@ fn export_then_import_writes_nothing_and_edits_become_new_blocks() {
             ImportOptions {
                 delete_missing: true,
                 root: Some(synap_store::Volume::draft_root_name(&draft)),
+                allow_empty: false,
             },
         )
         .expect("import into a draft");
@@ -412,6 +413,7 @@ fn export_then_import_writes_nothing_and_edits_become_new_blocks() {
             ImportOptions {
                 delete_missing: true,
                 root: None,
+                allow_empty: false,
             },
         )
         .expect("import");
@@ -705,6 +707,7 @@ fn a_draft_import_replays_together_with_a_later_main_write() {
             ImportOptions {
                 delete_missing: false,
                 root: Some(synap_store::Volume::draft_root_name(&draft)),
+                allow_empty: false,
             },
         )
         .expect("import into the draft");
@@ -796,6 +799,245 @@ schema "test.memo/note" { fields = { title = "text" } }
     assert_eq!(left.plugin_version("test.memo"), version);
     let entity = left.get_entity(id).expect("still readable");
     assert_eq!(entity["fields"]["note"], "hello");
+}
+
+// ---- 破坏性导入要求输入完整 ------------------------------------------------
+
+fn diary_engine() -> (TempFile, Engine) {
+    let file = TempFile::new();
+    let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
+    let engine = Engine::open(created.volume, &[STDLIB.as_bytes(), DIARY.as_bytes()], 1)
+        .expect("open");
+    (file, engine)
+}
+
+fn create_entry(engine: &mut Engine, title: &str, body: &str) -> EntityId {
+    engine
+        .create(
+            &name("test.diary/entry@1"),
+            &map(&[("title", text(title)), ("text", text(body))]),
+        )
+        .expect("create")
+}
+
+/// 导出两份日记，返回目录；目录里的文件就是完整输入。
+fn seeded() -> (TempFile, Engine, Vec<EntityId>, PathBuf) {
+    let (file, mut engine) = diary_engine();
+    let ids = vec![
+        create_entry(&mut engine, "浅草", "早晨"),
+        create_entry(&mut engine, "第二天", "傍晚"),
+    ];
+    let dir = temp_dir();
+    engine.export_text(&dir).expect("export");
+    (file, engine, ids, dir)
+}
+
+fn entry_path(dir: &Path, id: EntityId) -> PathBuf {
+    dir.join("test.diary").join("entry").join(format!("{id}.md"))
+}
+
+struct Snapshot {
+    root: String,
+    heads: Vec<BlockHash>,
+    drafts: Vec<String>,
+}
+
+fn snapshot(engine: &Engine) -> Snapshot {
+    let view = engine.volume().view(MAIN_ROOT).expect("view");
+    let root = view.root().hex();
+    let mut heads = Vec::new();
+    for entity in view.entities().expect("entities") {
+        heads.extend(view.heads(&entity).expect("heads"));
+    }
+    heads.sort();
+    drop(view);
+    Snapshot {
+        root,
+        heads,
+        drafts: engine.list_drafts().expect("drafts"),
+    }
+}
+
+fn assert_untouched(engine: &Engine, before: &Snapshot) {
+    let after = snapshot(engine);
+    assert_eq!(after.root, before.root, "main root changed");
+    assert_eq!(after.heads, before.heads, "entity heads changed");
+    assert_eq!(after.drafts, before.drafts, "drafts changed");
+}
+
+#[test]
+fn destructive_import_refuses_missing_empty_unreadable_broken_and_duplicate_input() {
+    use synap_runtime::ImportOptions;
+    let (_file, mut engine, ids, exported) = seeded();
+    // 用户已经开着一份草稿：这些被拒绝的导入不能把草稿列表也算乱。
+    engine.open_draft().expect("existing draft");
+    let before = snapshot(&engine);
+
+    let empty = temp_dir();
+    std::fs::create_dir_all(&empty).unwrap();
+
+    let unreadable = temp_dir();
+    engine.export_text(&unreadable).unwrap();
+    std::fs::write(unreadable.join("x.md"), [0xff, 0xfe, 0x00]).unwrap();
+
+    let broken = temp_dir();
+    engine.export_text(&broken).unwrap();
+    std::fs::write(broken.join("broken.md"), "no frontmatter").unwrap();
+
+    let duplicate = temp_dir();
+    engine.export_text(&duplicate).unwrap();
+    let first = entry_path(&duplicate, ids[0]);
+    std::fs::copy(&first, duplicate.join("copy.md")).unwrap();
+
+    let missing = exported.join("does-not-exist");
+    let error = engine
+        .import_text(
+            &missing,
+            ImportOptions {
+                delete_missing: true,
+                ..ImportOptions::default()
+            },
+        )
+        .expect_err("a missing directory must be refused");
+    assert!(matches!(error, EngineError::Io(_)), "{error}");
+
+    for dir in [&empty, &unreadable, &broken, &duplicate] {
+        let error = engine
+            .import_text(
+                &dir,
+                ImportOptions {
+                    delete_missing: true,
+                    ..ImportOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, EngineError::ImportRefused(_)),
+            "{}: {error}",
+            dir.display()
+        );
+        assert_untouched(&engine, &before);
+        assert_eq!(engine.get_entity(ids[0]).unwrap()["deleted"], false);
+    }
+    let _ = std::fs::remove_dir_all(&empty);
+    let _ = std::fs::remove_dir_all(&unreadable);
+    let _ = std::fs::remove_dir_all(&broken);
+    let _ = std::fs::remove_dir_all(&duplicate);
+    let _ = std::fs::remove_dir_all(&exported);
+}
+
+#[test]
+fn destructive_import_tombstones_only_missing_objects_and_only_once() {
+    use synap_runtime::ImportOptions;
+    let (_file, mut engine, ids, dir) = seeded();
+    let before = block_count(&engine);
+
+    // 完整输入原样导入：一个块都不写。
+    let report = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: true,
+                ..ImportOptions::default()
+            },
+        )
+        .expect("complete input");
+    assert_eq!(report.writes(), 0, "{report:?}");
+    assert_eq!(block_count(&engine), before);
+
+    // 删掉一个文件：只有确实缺席的对象拿到 Tombstone。
+    std::fs::remove_file(entry_path(&dir, ids[1])).unwrap();
+    let report = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: true,
+                ..ImportOptions::default()
+            },
+        )
+        .expect("one missing entity");
+    assert_eq!(
+        (report.unchanged, report.updated, report.created, report.deleted),
+        (1, 0, 0, 1),
+        "{report:?}"
+    );
+    assert_eq!(block_count(&engine), before + 1);
+    assert_eq!(engine.get_entity(ids[1]).unwrap()["deleted"], true);
+
+    // 再导入一次：已经 Tombstone 的对象不再写块。
+    let report = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: true,
+                ..ImportOptions::default()
+            },
+        )
+        .expect("repeated import");
+    assert_eq!(report.writes(), 0, "{report:?}");
+    assert_eq!(block_count(&engine), before + 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clearing_an_empty_directory_needs_explicit_confirmation() {
+    use synap_runtime::ImportOptions;
+    let (_file, mut engine, ids, dir) = seeded();
+    for id in &ids {
+        std::fs::remove_file(entry_path(&dir, *id)).unwrap();
+    }
+    let before = snapshot(&engine);
+
+    let error = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: true,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(error, EngineError::ImportRefused(_)), "{error}");
+    assert_untouched(&engine, &before);
+
+    // 明确确认后才清空。
+    let report = engine
+        .import_text(
+            &dir,
+            ImportOptions {
+                delete_missing: true,
+                allow_empty: true,
+                ..ImportOptions::default()
+            },
+        )
+        .expect("confirmed empty import");
+    assert_eq!(report.deleted, 2, "{report:?}");
+    for id in &ids {
+        assert_eq!(engine.get_entity(*id).unwrap()["deleted"], true);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn applying_a_plan_does_not_rescan_the_directory() {
+    use synap_runtime::ImportOptions;
+    let (_file, mut engine, ids, dir) = seeded();
+    let path = entry_path(&dir, ids[0]);
+    let original = std::fs::read_to_string(&path).expect("file");
+    std::fs::write(&path, original.replace("早晨", "计划时")).unwrap();
+
+    let plan = engine
+        .plan_import(&dir, &ImportOptions::default())
+        .expect("plan");
+    assert_eq!(plan.writes(), 1, "{:?}", plan.report());
+
+    // 计划之后目录又变了：提交必须还是计划里那一份，不能第二次扫描。
+    std::fs::write(&path, original.replace("早晨", "计划后")).unwrap();
+    let report = engine.apply_import_plan(plan).expect("apply");
+    assert_eq!(report.updated, 1, "{report:?}");
+    let fields = engine.get_entity(ids[0]).unwrap()["fields"].clone();
+    assert_eq!(fields["body"], "计划时", "{fields}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

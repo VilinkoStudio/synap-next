@@ -38,6 +38,9 @@ pub struct ImportOptions {
     pub delete_missing: bool,
     /// 写到这个根。空就是 main。给草稿的根名时，main 不动。
     pub root: Option<String>,
+    /// 目录里一个实体文件都没有时，仍按 `delete_missing` 清空这个根。
+    /// 默认拒绝：空的或放错的目录不能把整个库删掉。
+    pub allow_empty: bool,
 }
 
 /// 导出的结果。
@@ -71,6 +74,93 @@ impl ImportReport {
     pub fn writes(&self) -> usize {
         self.updated + self.created + self.deleted
     }
+}
+
+/// 一次扫描并按差异算好的导入计划。
+///
+/// 扫描、解析和校验只做一次：预演和提交都拿同一份 `ImportPlan`，提交阶段不再读目录，
+/// 目录在两次读取之间变化不会把没看到的文件当成删除。
+#[derive(Debug, Default)]
+pub struct ImportPlan {
+    root: String,
+    entries: Vec<PlanEntry>,
+    report: ImportReport,
+}
+
+#[derive(Debug)]
+struct PlanEntry {
+    entity: EntityId,
+    schema: VersionedName,
+    /// `None` 是 Tombstone。
+    payload: Option<CanonicalValue>,
+    heads: Vec<Block>,
+}
+
+impl ImportPlan {
+    /// 计划写入的目标根。
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    /// 这份计划的结果计数和逐文件错误。
+    pub fn report(&self) -> &ImportReport {
+        &self.report
+    }
+
+    /// 计划要写多少个块。
+    pub fn writes(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+struct ScannedFile {
+    path: PathBuf,
+    entity: EntityId,
+    schema: VersionedName,
+    payload: CanonicalValue,
+}
+
+/// 扫描解析的结果。坏文件按路径记在 `errors` 里，路径已排序，同一份输入顺序稳定。
+struct ScannedImport {
+    files: Vec<ScannedFile>,
+    errors: Vec<(PathBuf, String)>,
+    /// 目录里扫到的 `.md` 文件数，包括读不出来或解析失败的。
+    files_seen: usize,
+}
+
+fn scan(dir: &Path) -> Result<ScannedImport, EngineError> {
+    let mut paths = Vec::new();
+    collect_md(dir, &dir.join(PLUGIN_DIR), &mut paths)?;
+    paths.sort();
+    let files_seen = paths.len();
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        let parsed = std::fs::read_to_string(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| parse(&text));
+        match parsed {
+            Ok((entity, schema, payload)) => {
+                if !seen.insert(entity) {
+                    errors.push((path, format!("entity {entity} appears twice")));
+                    continue;
+                }
+                files.push(ScannedFile {
+                    path,
+                    entity,
+                    schema,
+                    payload,
+                });
+            }
+            Err(message) => errors.push((path, message)),
+        }
+    }
+    Ok(ScannedImport {
+        files,
+        errors,
+        files_seen,
+    })
 }
 
 struct Current {
@@ -107,95 +197,139 @@ impl Engine {
         Ok(report)
     }
 
-    /// 从明文目录按差异导入。一个文件出错只跳过它自己。
-    pub fn import_text(
-        &mut self,
+    /// 扫描目录并按差异算出计划。扫描和校验只做一次，提交阶段不再读目录。
+    ///
+    /// 破坏性计划（`delete_missing`）只在输入完整时才做差集：目录缺失、遍历失败、
+    /// 文件读不出来、解析失败、实体重复或对不上 Schema 都直接拒绝，一个块也不写。
+    /// 目录里一个实体文件都没有时还要 `allow_empty` 明确确认。
+    pub fn plan_import(
+        &self,
         dir: &Path,
-        options: ImportOptions,
-    ) -> Result<ImportReport, EngineError> {
-        let mut report = ImportReport::default();
-        let mut files = Vec::new();
-        collect_md(dir, &dir.join(PLUGIN_DIR), &mut files)?;
-        files.sort();
-        let root = options.root.as_deref().unwrap_or(MAIN_ROOT);
+        options: &ImportOptions,
+    ) -> Result<ImportPlan, EngineError> {
+        let scanned = scan(dir)?;
+        if options.delete_missing && scanned.files_seen == 0 && !options.allow_empty {
+            return Err(EngineError::ImportRefused(format!(
+                "{} 里没有任何实体文件；确认要清空这个根时加 allow_empty",
+                dir.display()
+            )));
+        }
+        let root = options.root.as_deref().unwrap_or(MAIN_ROOT).to_owned();
         // 读基准和写目标必须是同一个根：草稿导入按草稿自己的树算差异，
         // 否则 main 在草稿打开后动过的块会被当成父块引用，导入直接失败。
-        let registry = self.registry_at(root)?;
-        let current = self.current_entities_at(root)?;
+        let registry = self.registry_at(&root)?;
+        let current = self.current_entities_at(&root)?;
+        let mut report = ImportReport {
+            errors: scanned.errors,
+            ..ImportReport::default()
+        };
+        let mut entries = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut blocks = Vec::new();
 
-        for path in files {
-            let parsed = std::fs::read_to_string(&path)
-                .map_err(|error| error.to_string())
-                .and_then(|text| parse(&text));
-            let (entity, schema, payload) = match parsed {
-                Ok(parsed) => parsed,
-                Err(message) => {
-                    report.errors.push((path, message));
-                    continue;
-                }
-            };
-            if !seen.insert(entity) {
+        for file in scanned.files {
+            seen.insert(file.entity);
+            if let Err(error) = registry.fields(&file.schema, &file.payload) {
                 report
                     .errors
-                    .push((path, format!("entity {entity} appears twice")));
+                    .push((file.path, format!("does not fit {}: {error}", file.schema)));
                 continue;
             }
-            if let Err(error) = registry.fields(&schema, &payload) {
-                report
-                    .errors
-                    .push((path, format!("does not fit {schema}: {error}")));
-                continue;
-            }
-            match current.get(&entity) {
+            match current.get(&file.entity) {
                 Some(existing) => {
-                    if existing.schema.name != schema.name {
+                    if existing.schema.name != file.schema.name {
                         report.errors.push((
-                            path,
-                            format!("entity {entity} is a {}, not a {schema}", existing.schema),
+                            file.path,
+                            format!(
+                                "entity {} is a {}, not a {}",
+                                file.entity, existing.schema, file.schema
+                            ),
                         ));
                         continue;
                     }
-                    if existing.payload.as_ref() == Some(&payload) {
+                    if existing.payload.as_ref() == Some(&file.payload) {
                         report.unchanged += 1;
                         continue;
                     }
-                    blocks.push((entity, schema, Some(payload), existing.heads.clone()));
+                    entries.push(PlanEntry {
+                        entity: file.entity,
+                        schema: file.schema,
+                        payload: Some(file.payload),
+                        heads: existing.heads.clone(),
+                    });
                     report.updated += 1;
                 }
                 None => {
-                    blocks.push((entity, schema, Some(payload), Vec::new()));
+                    entries.push(PlanEntry {
+                        entity: file.entity,
+                        schema: file.schema,
+                        payload: Some(file.payload),
+                        heads: Vec::new(),
+                    });
                     report.created += 1;
                 }
             }
         }
+        // 坏文件不在 `seen` 里，差集会把它当成「目录里没有」而写 Tombstone。
+        // 所以先确认整份输入都读入并校验过，才允许算 delete-missing 差集。
+        if options.delete_missing && !report.errors.is_empty() {
+            let (path, reason) = &report.errors[0];
+            return Err(EngineError::ImportRefused(format!(
+                "{} 有 {} 个文件不能导入（例如 {}: {reason}）；输入不完整，拒绝删除缺失实体",
+                dir.display(),
+                report.errors.len(),
+                path.display()
+            )));
+        }
         if options.delete_missing {
             for (entity, existing) in &current {
                 if existing.payload.is_some() && !seen.contains(entity) {
-                    blocks.push((
-                        *entity,
-                        existing.schema.clone(),
-                        None,
-                        existing.heads.clone(),
-                    ));
+                    entries.push(PlanEntry {
+                        entity: *entity,
+                        schema: existing.schema.clone(),
+                        payload: None,
+                        heads: existing.heads.clone(),
+                    });
                     report.deleted += 1;
                 }
             }
         }
-        // 整个目录一次提交：要么全部进这个根，要么它不变。
-        let mut batch = Vec::with_capacity(blocks.len());
+        Ok(ImportPlan {
+            root,
+            entries,
+            report,
+        })
+    }
+
+    /// 提交一份已经算好的计划：块来自同一份已校验输入，这里不再读目录。
+    /// 整个计划的块一次提交：要么全部进这个根，要么它不变。
+    pub fn apply_import_plan(
+        &mut self,
+        plan: ImportPlan,
+    ) -> Result<ImportReport, EngineError> {
+        let ImportPlan {
+            root,
+            entries,
+            report,
+        } = plan;
+        let registry = self.registry_at(&root)?;
+        let mut batch = Vec::with_capacity(entries.len());
         let mut created = Vec::new();
         let mut reads = Vec::new();
         let mut writes = Vec::new();
-        for (entity, schema, payload, heads) in blocks {
-            if heads.is_empty() {
-                created.push(entity.to_string());
+        for entry in entries {
+            if entry.heads.is_empty() {
+                created.push(entry.entity.to_string());
             } else {
-                reads.push(entity.to_string());
+                reads.push(entry.entity.to_string());
             }
-            writes.push(entity.to_string());
-            batch.push(self.raw_block(entity, &schema, payload, &heads, &registry)?);
+            writes.push(entry.entity.to_string());
+            batch.push(self.raw_block(
+                entry.entity,
+                &entry.schema,
+                entry.payload,
+                &entry.heads,
+                &registry,
+            )?);
         }
         if !batch.is_empty() {
             let encoded: Vec<String> = batch
@@ -228,11 +362,22 @@ impl Engine {
                         .commit_draft_step(None, CommitBatch::of_blocks(batch), step)?;
                 }
                 None => {
-                    self.volume().commit(root, None, CommitBatch::of_blocks(batch))?;
+                    self.volume().commit(&root, None, CommitBatch::of_blocks(batch))?;
                 }
             }
         }
         Ok(report)
+    }
+
+    /// 从明文目录按差异导入。非破坏性导入里一个坏文件只跳过它自己；
+    /// 破坏性导入要求整份输入都能读、能解析，否则整个拒绝。
+    pub fn import_text(
+        &mut self,
+        dir: &Path,
+        options: ImportOptions,
+    ) -> Result<ImportReport, EngineError> {
+        let plan = self.plan_import(dir, &options)?;
+        self.apply_import_plan(plan)
     }
 
     /// 每个数据实体当前的状态。多 Head 时取 Hlc 最新的一个作为内容。
@@ -363,8 +508,11 @@ fn entity_path(dir: &Path, schema: &VersionedName, entity: EntityId) -> PathBuf 
 }
 
 fn collect_md(dir: &Path, skip: &Path, out: &mut Vec<PathBuf>) -> Result<(), EngineError> {
-    if !dir.exists() {
-        return Ok(());
+    if !dir.is_dir() {
+        return Err(EngineError::Io(format!(
+            "{} is not a readable directory",
+            dir.display()
+        )));
     }
     for entry in std::fs::read_dir(dir).map_err(io)? {
         let path = entry.map_err(io)?.path();

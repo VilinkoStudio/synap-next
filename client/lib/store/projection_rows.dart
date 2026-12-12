@@ -113,7 +113,8 @@ Stream<List<T>> watchProjectionRows<T>(
               output.addError(StateError('${frame['error']}'));
               return;
             }
-            if (frame['type'] != 'snapshot') return; // 未知帧直接丢。
+            // `snapshot` = 远端根快照，`local` = 草稿本地重读；账本形状相同。
+            if (frame['type'] != 'snapshot' && frame['type'] != 'local') return;
             final result = _resultOf(frame, queryKey);
             if (result == null) return;
             final rows = _rowsOf(result, fromRow);

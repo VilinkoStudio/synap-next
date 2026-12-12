@@ -42,7 +42,7 @@ pub use read::{
 };
 pub use registry::{Definitions, ProjectionMeta, Registry, SELF_PARTITION};
 pub use task::{Budget, Task, TaskOutcome};
-pub use text::{from_json, to_json, ExportReport, ImportOptions, ImportReport};
+pub use text::{from_json, to_json, ExportReport, ImportOptions, ImportPlan, ImportReport};
 pub use types::{IntType, TypeSpec, VersionedName};
 
 /// 随运行时发行的标准库源码。它和第三方插件走同一条加载路径。

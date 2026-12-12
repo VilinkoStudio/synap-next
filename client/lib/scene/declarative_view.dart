@@ -64,7 +64,12 @@ class DeclarativeViewRenderer extends StatefulWidget {
   final Map<String, dynamic>? catalog;
   final ValueChanged<String>? onOpenEntity;
   final Widget Function(String ref, Density density)? onEmbed;
-  final Widget Function(String projection, String? lens, Density itemDensity)?
+  final Widget Function(
+    String projection,
+    String? lens,
+    Density itemDensity,
+    List<Object?>? prefix,
+  )?
   onContainer;
 
   /// 当前递归深度（`embed` / `container` 每进入一层 +1）。

@@ -4,13 +4,16 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar, NodeHash, SyncId, TraitId};
-use synap_runtime::{Engine, VersionedName, SEARCH_PLUGIN, STDLIB};
+use synap_runtime::{Engine, EngineError, Issue, VersionedName, SEARCH_PLUGIN, STDLIB};
 use synap_store::{KeyWindow, ScanDir, StoreError, Volume, MAIN_HISTORY};
-use synap_surface::{DraftAction, DraftCommand, Library, LibraryError, MetadataQuery, VaultFacts};
+use synap_surface::{
+    draft_target as shared_draft_target, page_limit, DraftAction, DraftCommand, ErrorCode, Library,
+    LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT,
+};
 
 use crate::vault::{self, VaultError};
 
@@ -128,6 +131,10 @@ enum Job {
 }
 
 /// 打开或新建卷，装上标准库和 `plugins` 目录里的源码。
+///
+/// 预设只在这里做一次性的工作：缺页的新库补种、旧库的预设页迁移。之后的每次打开
+/// 只读检查块头，没有能证实的旧版预设时不写 main。离线命令行（[`with_engine`]）
+/// 不补种也不迁移。
 pub fn open_session(data_dir: &Path, server_name: &str) -> Result<Session, SessionError> {
     open_session_with_key(data_dir, server_name, None)
 }
@@ -222,16 +229,22 @@ impl EngineLibrary {
         let (ready_tx, ready_rx) = mpsc::channel();
         let (watch_tx, _) = tokio::sync::watch::channel(None);
         let watch_tx_thread = watch_tx.clone();
+        let startup_issues = Arc::new(Mutex::new(Vec::new()));
+        let startup_issues_thread = startup_issues.clone();
+        let metadata_issues = startup_issues.clone();
         let thread = std::thread::Builder::new()
             .name("synap-engine".to_owned())
             .spawn(move || {
                 let borrowed: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
                 match Engine::open(volume, &borrowed, 0).and_then(|mut engine| {
-                    if let Err(err) = seed_workspace_pages(&mut engine) {
-                        for issue in engine.issues() {
-                            eprintln!("synap-engine startup issue: {}: {}", issue.subject, issue.message);
-                        }
-                        return Err(err);
+                    // 只有存储故障会从这里上抛：那种情况库不可信，不能靠一条 Issue 掩盖。
+                    // 可选预设（缺插件、坏 payload、多 Head）只记 Issue，库照常打开。
+                    let issues = seed_workspace_pages(&mut engine)?;
+                    for issue in &issues {
+                        eprintln!("synap-engine startup issue: {}: {}", issue.subject, issue.message);
+                    }
+                    if let Ok(mut slot) = startup_issues_thread.lock() {
+                        *slot = issues;
                     }
                     Ok(engine)
                 }) {
@@ -242,7 +255,7 @@ impl EngineLibrary {
                             let _ = watch_tx_thread.send_replace(root);
                         }
                         let _ = ready_tx.send(Ok(()));
-                        engine_thread(engine, rx, &data_dir, watch_tx_thread);
+                        engine_thread(engine, rx, &data_dir, watch_tx_thread, metadata_issues);
                     }
                     Err(err) => {
                         let _ = ready_tx.send(Err(err.to_string()));
@@ -276,6 +289,7 @@ fn engine_thread(
     rx: mpsc::Receiver<Job>,
     _data_dir: &Path,
     watch_tx: tokio::sync::watch::Sender<Option<String>>,
+    startup_issues: Arc<Mutex<Vec<Issue>>>,
 ) {
     // 空闲大约半分钟就回收一次。回收只删标记不到的节点，进过 main 的块留下。
     loop {
@@ -290,7 +304,7 @@ fn engine_thread(
         match job {
             Job::Maintenance { command, reply } => {
                 let result = crate::maintenance::execute(&mut engine, _data_dir, command)
-                    .map_err(|message| LibraryError { status: 400, message });
+                    .map_err(|message| LibraryError::invalid(message));
                 let _ = reply.send(result);
             }
             Job::Shutdown(reply) => {
@@ -299,12 +313,8 @@ fn engine_thread(
                 return;
             }
             Job::Security { command, reply } => {
-                let result = crate::security::execute(engine.volume(), _data_dir, command).map_err(
-                    |message| LibraryError {
-                        status: 400,
-                        message,
-                    },
-                );
+                let result = crate::security::execute(engine.volume(), _data_dir, command)
+                    .map_err(LibraryError::invalid);
                 let _ = reply.send(result);
             }
             Job::Root(reply) => {
@@ -384,7 +394,9 @@ fn engine_thread(
                 reply,
             } => {
                 let root = root_name(draft.as_deref());
-                let result = match query {
+                let wants_issues = draft.is_none()
+                    && matches!(&query, MetadataQuery::Catalog | MetadataQuery::Describe);
+                let mut result = match query {
                     MetadataQuery::Catalog => engine.catalog_at(&root),
                     MetadataQuery::Schema(name) => engine.schema_info_at(&root, &name),
                     MetadataQuery::Trait(name) => engine.trait_info_at(&root, &name),
@@ -394,6 +406,11 @@ fn engine_thread(
                     MetadataQuery::View(id) => engine.view_info_at(&root, &id),
                     MetadataQuery::Describe => engine.describe_at(&root),
                 };
+                if wants_issues {
+                    if let Ok(value) = &mut result {
+                        append_startup_issues(value, &startup_issues);
+                    }
+                }
                 let _ = reply.send(result.map_err(engine_error));
             }
             Job::Get {
@@ -509,19 +526,284 @@ fn read_group(
     queries: &serde_json::Value,
     draft: Option<&str>,
 ) -> Result<serde_json::Value, LibraryError> {
-    synap_runtime::read_group_at(engine, &serde_json::json!({ "queries": queries }), &root_name(draft)).map_err(|err| {
-        LibraryError {
-            status: err.status,
-            message: err.message,
-        }
+    // A missing draft is `draft_missing`, never an "unknown projection" at a
+    // root that does not exist.
+    if let Some(id) = draft {
+        engine
+            .volume()
+            .draft_steps(id)
+            .map_err(|err| engine_error(err.into()))?;
+    }
+    synap_runtime::read_group_at(
+        engine,
+        &serde_json::json!({ "queries": queries }),
+        &root_name(draft),
+    )
+    .map_err(|err| {
+        // The runtime already knows the reason; forward its code instead of
+        // guessing one from the status a second time.
+        LibraryError::coded(
+            err.status,
+            ErrorCode::parse(err.code).unwrap_or(ErrorCode::Internal),
+            err.message,
+        )
     })
 }
 
-fn seed_workspace_pages(engine: &mut Engine) -> Result<(), synap_runtime::EngineError> {
-    let schema = VersionedName::parse("synap.workspace/page@1").expect("builtin page schema");
-    if engine.registry().schema_revision(&schema).is_none() {
-        return Ok(());
+/// 旧版（独立 workspace 插件那几版）预种的工作区页。ID 属于预设专用命名空间，
+/// 用户自建页面拿到的是新的 v7 ID，不会撞上。
+struct LegacyPage {
+    id: &'static str,
+    title: &'static str,
+    projection: &'static str,
+    position: i64,
+    /// 旧版默认列出、新版应默认收起的那条。
+    conceal: bool,
+}
+
+const LEGACY_PAGES: [LegacyPage; 2] = [
+    LegacyPage {
+        id: "00000000-0000-7000-8000-000000000101",
+        title: "时间线",
+        projection: "sys/timeline",
+        position: -30,
+        conceal: false,
+    },
+    LegacyPage {
+        id: "00000000-0000-7000-8000-000000000102",
+        title: "待处理",
+        projection: "synap.workspace/attention",
+        position: -20,
+        conceal: true,
+    },
+];
+
+/// 已下线的「全部情景」中转页。只在能证实是旧版创世块时删除。
+const LEGACY_CONTEXTS_PAGE: LegacyPage = LegacyPage {
+    id: "00000000-0000-7000-8000-000000000103",
+    title: "全部情景",
+    projection: "synap.workspace/contexts",
+    position: -10,
+    conceal: false,
+};
+
+/// 旧页面在块链上的可证身份。只有能证明「这是旧版创世预设、还没被用户改过」才允许迁移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyPresetState {
+    /// 仍是旧版创世块：从头迁移。
+    Untouched,
+    /// 迁移已经写过 `tags`，收尾那一步没落盘（中断恢复）：只补剩下的一步。
+    TagsMigrated,
+    /// 用户改过、不是这条预设、或块链读不出来：不动。
+    Edited,
+}
+
+/// 一条 page payload 的平坦字段。`tags` 为 `None` 表示 payload 里没有标签槽——
+/// 旧版构造器不写它；`Some(vec![])` 是用户显式清空过标签，两者不能混为一谈。
+struct PageShape {
+    title: String,
+    projection: String,
+    position: i64,
+    view_empty: bool,
+    window_empty: bool,
+    listed: bool,
+    tags: Option<Vec<String>>,
+}
+
+fn page_shape(
+    engine: &Engine,
+    schema: &VersionedName,
+    block: &synap_core::Block,
+) -> Result<PageShape, EngineError> {
+    let payload = CanonicalValue::decode(&block.payload)?;
+    let fields = engine.registry().fields(schema, &payload)?;
+    let text = |name: &str| match fields.get(name) {
+        Some(CanonicalValue::String(value)) => value.clone(),
+        _ => String::new(),
+    };
+    let missing = |name: &str| matches!(fields.get(name), None | Some(CanonicalValue::Null));
+    // payload 顶层按组件别名分区；旧版 compose 里没有 `tags`，所以「没有这个分区」
+    // 才是没被迁移过的证据，分区里的空列表是用户自己清空的。
+    let tags = match &payload {
+        CanonicalValue::Map(map) => match map.get("tags") {
+            None => None,
+            Some(CanonicalValue::Map(partition)) => Some(
+                partition
+                    .get("tags")
+                    .and_then(string_list)
+                    .unwrap_or_default(),
+            ),
+            Some(_) => Some(Vec::new()),
+        },
+        _ => None,
+    };
+    Ok(PageShape {
+        title: text("title"),
+        projection: text("projection"),
+        position: match fields.get("position") {
+            Some(CanonicalValue::Int(value)) => *value,
+            _ => 0,
+        },
+        view_empty: missing("view_id"),
+        window_empty: missing("window"),
+        listed: matches!(fields.get("listed"), Some(CanonicalValue::Bool(true))),
+        tags,
+    })
+}
+
+fn string_list(value: &CanonicalValue) -> Option<Vec<String>> {
+    let CanonicalValue::List(items) = value else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            CanonicalValue::String(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+impl PageShape {
+    /// 旧版创世块的字段形状：没有标签槽、默认列出、没有任何窗口/视图覆盖。
+    fn is_legacy(&self, page: &LegacyPage) -> bool {
+        self.title == page.title
+            && self.projection == page.projection
+            && self.position == page.position
+            && self.view_empty
+            && self.window_empty
+            && self.listed
+            && self.tags.is_none()
     }
+}
+
+/// 迁移写进去的标签只有这一个值；重开时用它认自己写过的中间态。
+fn tags_are_daily(tags: &Option<Vec<String>>) -> bool {
+    matches!(tags.as_deref(), Some([tag]) if tag == "日常")
+}
+
+fn is_genesis(hlc: &synap_core::Hlc) -> bool {
+    hlc.physical_ms == 0 && hlc.logical == 0 && hlc.node_id == 0
+}
+
+fn legacy_page_state(
+    engine: &Engine,
+    schema: &VersionedName,
+    page: &LegacyPage,
+) -> Result<LegacyPresetState, EngineError> {
+    let entity: EntityId = page.id.parse().expect("builtin page id");
+    let view = engine.volume().view(synap_store::MAIN_ROOT)?;
+    let heads = view.heads(&entity)?;
+    let [head] = heads.as_slice() else {
+        // 没有头（还没种/已 GC）或多 Head（未合并的冲突）：都不当作可迁移的旧预设。
+        return Ok(LegacyPresetState::Edited);
+    };
+    let Some(block) = view.block(head)? else {
+        return Ok(LegacyPresetState::Edited);
+    };
+    if block.header.is_tombstone {
+        return Ok(LegacyPresetState::Edited);
+    }
+    let shape = page_shape(engine, schema, &block)?;
+    if shape.is_legacy(page) {
+        return Ok(if is_genesis(&block.header.hlc) {
+            LegacyPresetState::Untouched
+        } else {
+            // 字段没变但不是创世时钟：用户动过别处（或同步来过），不再迁移。
+            LegacyPresetState::Edited
+        });
+    }
+    // 中断恢复：上一块是旧版创世块（payload 里没有标签槽），当前块恰好是本迁移写入的
+    // `tags = ["日常"]`，其余字段仍与旧版一致、且还没收起。只补「收起」这一步。
+    if !page.conceal
+        || !shape.listed
+        || !tags_are_daily(&shape.tags)
+        || shape.title != page.title
+        || shape.projection != page.projection
+        || shape.position != page.position
+        || !shape.view_empty
+        || !shape.window_empty
+    {
+        return Ok(LegacyPresetState::Edited);
+    }
+    let [parent] = block.header.parents.as_slice() else {
+        return Ok(LegacyPresetState::Edited);
+    };
+    let Some(parent_block) = view.block(parent)? else {
+        return Ok(LegacyPresetState::Edited);
+    };
+    if parent_block.header.is_tombstone || !is_genesis(&parent_block.header.hlc) {
+        return Ok(LegacyPresetState::Edited);
+    }
+    let parent_shape = page_shape(engine, schema, &parent_block)?;
+    Ok(if parent_shape.is_legacy(page) {
+        LegacyPresetState::TagsMigrated
+    } else {
+        LegacyPresetState::Edited
+    })
+}
+
+fn migrate_legacy_page(
+    engine: &mut Engine,
+    schema: &VersionedName,
+    page: &LegacyPage,
+) -> Result<(), EngineError> {
+    let entity: EntityId = page.id.parse().expect("builtin page id");
+    let tagged = TraitId::parse("std/Tagged", 1).expect("std/Tagged@1");
+    let page_trait = TraitId::parse("synap.workspace/Page", 1).expect("synap.workspace/Page@1");
+    let daily = synap_runtime::from_json(&serde_json::json!({ "tags": ["日常"] }))
+        .expect("daily tags args");
+    let hide = synap_runtime::from_json(&serde_json::json!({ "listed": false }))
+        .expect("set_listed false args");
+
+    match legacy_page_state(engine, schema, page)? {
+        LegacyPresetState::Edited => Ok(()),
+        LegacyPresetState::Untouched => {
+            engine.write(entity, &tagged, "set_tags", &daily)?;
+            if page.conceal {
+                engine.write(entity, &page_trait, "set_listed", &hide)?;
+            }
+            Ok(())
+        }
+        LegacyPresetState::TagsMigrated => {
+            engine.write(entity, &page_trait, "set_listed", &hide)?;
+            Ok(())
+        }
+    }
+}
+
+/// 可选预设的失败不等于库坏了；只有存储层故障必须上抛。
+fn is_storage_fault(err: &EngineError) -> bool {
+    matches!(err, EngineError::Store(_))
+}
+
+fn preset_issue(subject: &str, message: &str) -> Issue {
+    Issue {
+        subject: subject.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+/// 补种工作区预设并一次性迁移旧版预设页。
+///
+/// 三条路径各自独立：
+/// - 新库/缺页：`ensure_preset` 只给没有头块的预设写创世块；墓碑、改名、清标签后的头都算已有。
+/// - 旧库迁移：只在 [`legacy_page_state`] 能证实旧版本身份时写；写完块头就变了，
+///   之后再打开自然不再匹配——不需要额外的迁移标记。
+/// - 常规启动：全部预设都有头、旧页面都已迁移/被改过时只读检查，不写 main。
+///
+/// 返回不阻断打开的可选预设问题；存储故障原样上抛，交给调用方判断库不可用。
+fn seed_workspace_pages(engine: &mut Engine) -> Result<Vec<Issue>, EngineError> {
+    let schema = VersionedName::parse("synap.workspace/page@1").expect("builtin page schema");
+    let mut issues = Vec::new();
+    if engine.registry().schema_revision(&schema).is_none() {
+        issues.push(preset_issue(
+            "preset workspace pages",
+            "schema synap.workspace/page@1 is not installed; sidebar presets are skipped",
+        ));
+        return Ok(issues);
+    }
+
     // 所有默认侧栏入口均作为真实页面实体入库，以 `tags = ["日常"]` 归入侧栏首个分组；
     // 是否在侧栏展示由 `listed` 控制（可在设置中实时开关），不再预种「全部情景」中转页。
     for (id, title, projection, position, window, listed) in [
@@ -539,70 +821,70 @@ fn seed_workspace_pages(engine: &mut Engine) -> Result<(), synap_runtime::Engine
             "tags": ["日常"],
         }))
         .expect("builtin page arguments");
-        engine.ensure_preset(id.parse().expect("builtin page id"), &schema, &args)?;
+        let entity: EntityId = id.parse().expect("builtin page id");
+        match engine.ensure_preset(entity, &schema, &args) {
+            Ok(()) => {}
+            Err(err) if is_storage_fault(&err) => return Err(err),
+            Err(err) => issues.push(preset_issue(&format!("preset {id}"), &err.to_string())),
+        }
     }
 
-    migrate_legacy_workspace_pages(engine)?;
-    Ok(())
+    for page in &LEGACY_PAGES {
+        match migrate_legacy_page(engine, &schema, page) {
+            Ok(()) => {}
+            Err(err) if is_storage_fault(&err) => return Err(err),
+            Err(err) => issues.push(preset_issue(
+                &format!("preset {}", page.id),
+                &err.to_string(),
+            )),
+        }
+    }
+
+    let contexts_page: EntityId = LEGACY_CONTEXTS_PAGE
+        .id
+        .parse()
+        .expect("legacy contexts page id");
+    match legacy_page_state(engine, &schema, &LEGACY_CONTEXTS_PAGE) {
+        Ok(LegacyPresetState::Untouched) => match engine.delete(contexts_page) {
+            Ok(()) => {}
+            Err(err) if is_storage_fault(&err) => return Err(err),
+            Err(err) => issues.push(preset_issue(
+                &format!("preset {}", LEGACY_CONTEXTS_PAGE.id),
+                &err.to_string(),
+            )),
+        },
+        Ok(_) => {}
+        Err(err) if is_storage_fault(&err) => return Err(err),
+        Err(err) => issues.push(preset_issue(
+            &format!("preset {}", LEGACY_CONTEXTS_PAGE.id),
+            &err.to_string(),
+        )),
+    }
+
+    Ok(issues)
 }
 
-/// 升级旧版库里已预种的工作区页面：
-/// - 为早期的「时间线」「待处理」补上 `tags = ["日常"]`（不覆盖已有标签）；
-/// - 若「待处理」从未被用户改过（仍停留在创世 HLC）且为默认列出，收起为 `listed = false`；
-/// - 若旧的「全部情景」中转页从未被用户改过，将其标为删除，避免在侧栏和设置里残留。
-fn migrate_legacy_workspace_pages(engine: &mut Engine) -> Result<(), synap_runtime::EngineError> {
-    let tagged_trait = TraitId::parse("std/Tagged", 1).expect("std/Tagged@1");
-    let page_trait =
-        TraitId::parse("synap.workspace/Page", 1).expect("synap.workspace/Page@1");
-    let daily_tags = synap_runtime::from_json(&serde_json::json!({ "tags": ["日常"] }))
-        .expect("daily tags args");
-
-    let is_untouched_genesis = |engine: &Engine, entity: synap_core::EntityId| -> Result<bool, synap_runtime::EngineError> {
-        let view = engine.volume().view(synap_store::MAIN_ROOT)?;
-        let heads = view.heads(&entity)?;
-        if heads.len() != 1 {
-            return Ok(false);
-        }
-        let Some(block) = view.block(&heads[0])? else {
-            return Ok(false);
-        };
-        Ok(!block.header.is_tombstone
-            && block.header.hlc.physical_ms == 0
-            && block.header.hlc.logical == 0
-            && block.header.hlc.node_id == 0)
+/// `describe`/`catalog` 的 `issues` 是客户端和维护命令的问题入口。启动时补种/迁移
+/// 的可选预设问题并进同一份清单，不另开一套。
+fn append_startup_issues(value: &mut serde_json::Value, startup: &Mutex<Vec<Issue>>) {
+    let Ok(issues) = startup.lock() else {
+        return;
     };
-
-    for (raw_id, hide_if_untouched) in [
-        ("00000000-0000-7000-8000-000000000101", false),
-        ("00000000-0000-7000-8000-000000000102", true),
-    ] {
-        let entity: synap_core::EntityId = raw_id.parse().expect("builtin page id");
-        let Ok(doc) = engine.get_entity_at(synap_store::MAIN_ROOT, entity) else {
-            continue;
-        };
-        if doc["deleted"] == true {
-            continue;
-        }
-        let has_tags = doc["traits"]["std/Tagged@1"]["tags"]
-            .as_array()
-            .is_some_and(|tags| !tags.is_empty());
-        let untouched = is_untouched_genesis(engine, entity)?;
-        if !has_tags {
-            engine.write(entity, &tagged_trait, "set_tags", &daily_tags)?;
-        }
-        if hide_if_untouched && untouched && doc["traits"]["synap.workspace/Page@1"]["listed"] == true {
-            let hide = synap_runtime::from_json(&serde_json::json!({ "listed": false }))
-                .expect("set_listed false args");
-            engine.write(entity, &page_trait, "set_listed", &hide)?;
-        }
+    if issues.is_empty() {
+        return;
     }
-
-    let contexts_page: synap_core::EntityId =
-        "00000000-0000-7000-8000-000000000103".parse().expect("legacy contexts page id");
-    if is_untouched_genesis(engine, contexts_page)? {
-        engine.delete(contexts_page)?;
+    let Some(list) = value
+        .get_mut("issues")
+        .and_then(|issues| issues.as_array_mut())
+    else {
+        return;
+    };
+    for issue in issues.iter() {
+        list.push(serde_json::json!({
+            "subject": issue.subject,
+            "message": issue.message,
+        }));
     }
-    Ok(())
 }
 
 fn read_custody(engine: &Engine) -> Result<String, String> {
@@ -663,23 +945,40 @@ fn draft_command(
             .map_err(engine_error),
         DraftCommand::Changeset { id, limit } => engine.changeset(&id, limit).map_err(engine_error),
         DraftCommand::ApplyIfCurrent { id, rebase, root } => {
+            // Reviewed publish. The comparison and the publication run in this
+            // one engine job, so no other draft write can slip between them.
+            // The reviewer decides `rebase`: a plain review leaves it off, so a
+            // moved main is a conflict instead of a silent replay.
             let current = engine.volume().draft_record(&id)
                 .map_err(|err| engine_error(err.into()))?;
             if current.hash().hex() != root {
-                return Err(LibraryError { status: 409, message: "draft changed after review".into() });
+                return Err(LibraryError::draft_changed(&id));
             }
-            // Both the check and publication run in this single library job.
-            draft_command(engine, DraftCommand::Apply { id, rebase })
-        }
-        DraftCommand::Apply { id, rebase } => {
-            match engine.apply_draft(&id, rebase).map_err(engine_error)? {
-                synap_runtime::DraftApply::Applied => Ok(serde_json::json!({ "applied": true })),
-                synap_runtime::DraftApply::Warning { entities } => {
-                    Ok(serde_json::json!({ "applied": false, "warning": entities }))
-                }
-            }
+            // `apply_draft` re-checks the base/main relation inside the store
+            // write transaction. A rebase is only allowed when the review that
+            // produced the token already acknowledged main had moved.
+            apply_result(engine, &id, rebase)
         }
         DraftCommand::Batch { id, ops } => batch_in(engine, &id, ops),
+    }
+}
+
+fn apply_result(
+    engine: &mut Engine,
+    draft: &str,
+    rebase: bool,
+) -> Result<serde_json::Value, LibraryError> {
+    match engine.apply_draft(draft, rebase) {
+        Ok(synap_runtime::DraftApply::Applied) => Ok(serde_json::json!({ "applied": true })),
+        Ok(synap_runtime::DraftApply::Warning { entities }) => {
+            Ok(serde_json::json!({ "applied": false, "warning": entities }))
+        }
+        // The store rejects the publish for exactly one reason: main moved
+        // after the review and the caller did not confirm a replay.
+        Err(EngineError::Store(
+            StoreError::ExpectedRootMismatch { .. } | StoreError::DraftStale,
+        )) => Err(LibraryError::main_moved(draft)),
+        Err(err) => Err(engine_error(err)),
     }
 }
 
@@ -689,30 +988,22 @@ fn batch_in(
     ops: serde_json::Value,
 ) -> Result<serde_json::Value, LibraryError> {
     let ops: Vec<synap_runtime::BatchOp> = match ops {
-        serde_json::Value::Array(_) => serde_json::from_value(ops).map_err(|err| LibraryError {
-            status: 400,
-            message: format!("batch ops must be an array of operations: {err}"),
+        serde_json::Value::Array(_) => serde_json::from_value(ops).map_err(|err| {
+            LibraryError::invalid(format!("batch ops must be an array of operations: {err}"))
         })?,
         _ => {
-            return Err(LibraryError {
-                status: 400,
-                message: "batch ops must be an array of operations".to_owned(),
-            })
+            return Err(LibraryError::invalid(
+                "batch ops must be an array of operations",
+            ))
         }
     };
     engine.batch_in_draft(draft, ops).map_err(engine_error)
 }
 
-/// 显式点名草稿时，空 id 是调用错误，绝不悄悄退回 main。
+/// 显式点名草稿时，空 id 与纯空白都是调用错误，绝不悄悄退回 main。
+/// 规则只有 [`synap_surface::draft_target`] 一份，这里只补 `String` 所有权。
 fn draft_target(draft: Option<&str>) -> Result<Option<String>, LibraryError> {
-    match draft {
-        None => Ok(None),
-        Some("") => Err(LibraryError {
-            status: 400,
-            message: "draft id must not be empty".to_owned(),
-        }),
-        Some(id) => Ok(Some(id.to_owned())),
-    }
+    shared_draft_target(draft).map(|id| id.map(str::to_owned))
 }
 
 fn root_name(draft: Option<&str>) -> Cow<'static, str> {
@@ -739,10 +1030,13 @@ fn read_rows(
     let root = root_name(draft);
     let namespace = engine
         .projection_namespace_at(&root, projection)
-        .ok_or_else(|| LibraryError {
-            status: 404,
-            message: format!("projection `{projection}` is unknown"),
-        })?;
+        .ok_or_else(|| LibraryError::unknown_projection(projection))?;
+    // `limit=0` 是唯一兼容的空页：目标与投影都已校验，错误不会被这个空页盖住。
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    // 窗口上限只有 surface 一张表；库不悄悄截断也不返回空页。
+    let limit = page_limit(Some(limit), DEFAULT_ROWS_LIMIT)?;
     // 前缀是 `range` 的窗口；没有前缀就顺着整条索引走。
     let window = match key {
         Some(key) => KeyWindow::Prefix(
@@ -757,20 +1051,14 @@ fn read_rows(
         .volume()
         .view(&root)
         .and_then(|view| view.projection_range(&namespace, &window, ScanDir::Forward, None, limit))
-        .map_err(|err| LibraryError {
-            status: 500,
-            message: err.to_string(),
-        })?;
+        .map_err(|err| LibraryError::internal(err.to_string()))?;
     let rows = page
         .rows
         .into_iter()
         .map(|row| {
             CanonicalValue::decode(&row.value)
                 .map(|value| synap_runtime::to_json(&value))
-                .map_err(|err| LibraryError {
-                    status: 500,
-                    message: err.to_string(),
-                })
+                .map_err(|err| LibraryError::internal(err.to_string()))
         })
         .collect::<Result<Vec<_>, _>>()?;
     if let Some(id) = draft {
@@ -781,10 +1069,7 @@ fn read_rows(
 
 /// 把 `["fact", -1800000000000]` 变成排序键前缀的标量。
 fn key_scalars(value: serde_json::Value) -> Result<Vec<KeyScalar>, LibraryError> {
-    let bad = |message: &str| LibraryError {
-        status: 400,
-        message: message.to_owned(),
-    };
+    let bad = LibraryError::invalid;
     let serde_json::Value::Array(items) = value else {
         return Err(bad("key must be a JSON array of scalars"));
     };
@@ -917,10 +1202,7 @@ impl MainWatcher for EngineLibrary {
 }
 
 fn store_error(err: StoreError) -> LibraryError {
-    LibraryError {
-        status: 500,
-        message: err.to_string(),
-    }
+    LibraryError::internal(err.to_string())
 }
 
 impl Library for EngineLibrary {
@@ -959,10 +1241,8 @@ impl Library for EngineLibrary {
         draft: &str,
         view: &str,
     ) -> Result<serde_json::Value, LibraryError> {
-        let view = VersionedName::parse(view).map_err(|err| LibraryError {
-            status: 400,
-            message: err.to_string(),
-        })?;
+        let view =
+            VersionedName::parse(view).map_err(|err| LibraryError::invalid(err.to_string()))?;
         let (reply, rx) = mpsc::channel();
         self.ask(
             Job::RemoveView {
@@ -993,10 +1273,8 @@ impl Library for EngineLibrary {
     }
 
     fn create_entity(&self, schema: &str, args: serde_json::Value) -> Result<String, LibraryError> {
-        let schema = VersionedName::parse(schema).map_err(|err| LibraryError {
-            status: 400,
-            message: err.to_string(),
-        })?;
+        let schema =
+            VersionedName::parse(schema).map_err(|err| LibraryError::invalid(err.to_string()))?;
         let args = object_args(args)?;
         let (reply, rx) = mpsc::channel();
         self.ask(
@@ -1018,18 +1296,14 @@ impl Library for EngineLibrary {
         args: serde_json::Value,
     ) -> Result<(), LibraryError> {
         let entity = parse_entity(entity)?;
-        let (name, major) = trait_name.rsplit_once('@').ok_or_else(|| LibraryError {
-            status: 400,
-            message: format!("trait `{trait_name}` must end with @major"),
+        let (name, major) = trait_name.rsplit_once('@').ok_or_else(|| {
+            LibraryError::invalid(format!("trait `{trait_name}` must end with @major"))
         })?;
-        let major: u16 = major.parse().map_err(|_| LibraryError {
-            status: 400,
-            message: format!("trait `{trait_name}` has a bad major version"),
+        let major: u16 = major.parse().map_err(|_| {
+            LibraryError::invalid(format!("trait `{trait_name}` has a bad major version"))
         })?;
-        let trait_id = TraitId::parse(name, major).map_err(|_| LibraryError {
-            status: 400,
-            message: format!("trait `{name}` is not namespace/name"),
-        })?;
+        let trait_id = TraitId::parse(name, major)
+            .map_err(|_| LibraryError::invalid(format!("trait `{name}` is not namespace/name")))?;
         let args = object_args(args)?;
         let (reply, rx) = mpsc::channel();
         self.ask(
@@ -1089,10 +1363,8 @@ impl Library for EngineLibrary {
         args: serde_json::Value,
         draft: Option<&str>,
     ) -> Result<String, LibraryError> {
-        let schema = VersionedName::parse(schema).map_err(|err| LibraryError {
-            status: 400,
-            message: err.to_string(),
-        })?;
+        let schema =
+            VersionedName::parse(schema).map_err(|err| LibraryError::invalid(err.to_string()))?;
         let args = object_args(args)?;
         let (reply, rx) = mpsc::channel();
         self.ask(
@@ -1127,18 +1399,14 @@ impl Library for EngineLibrary {
         draft: Option<&str>,
     ) -> Result<(), LibraryError> {
         let entity = parse_entity(entity)?;
-        let (name, major) = trait_name.rsplit_once('@').ok_or_else(|| LibraryError {
-            status: 400,
-            message: format!("trait `{trait_name}` must end with @major"),
+        let (name, major) = trait_name.rsplit_once('@').ok_or_else(|| {
+            LibraryError::invalid(format!("trait `{trait_name}` must end with @major"))
         })?;
-        let major: u16 = major.parse().map_err(|_| LibraryError {
-            status: 400,
-            message: format!("trait `{trait_name}` has a bad major version"),
+        let major: u16 = major.parse().map_err(|_| {
+            LibraryError::invalid(format!("trait `{trait_name}` has a bad major version"))
         })?;
-        let trait_id = TraitId::parse(name, major).map_err(|_| LibraryError {
-            status: 400,
-            message: format!("trait `{name}` is not namespace/name"),
-        })?;
+        let trait_id = TraitId::parse(name, major)
+            .map_err(|_| LibraryError::invalid(format!("trait `{name}` is not namespace/name")))?;
         let args = object_args(args)?;
         let (reply, rx) = mpsc::channel();
         self.ask(
@@ -1179,6 +1447,14 @@ impl Library for EngineLibrary {
         EngineLibrary::read_group(self, &queries)
     }
 
+    fn read_group_in(
+        &self,
+        queries: serde_json::Value,
+        draft: Option<&str>,
+    ) -> Result<serde_json::Value, LibraryError> {
+        EngineLibrary::read_group_in(self, &queries, draft)
+    }
+
     fn get_in(&self, entity: &str, draft: Option<&str>) -> Result<serde_json::Value, LibraryError> {
         let entity = parse_entity(entity)?;
         let (reply, rx) = mpsc::channel();
@@ -1199,17 +1475,13 @@ impl Library for EngineLibrary {
 }
 
 fn parse_entity(entity: &str) -> Result<EntityId, LibraryError> {
-    entity.parse().map_err(|_| LibraryError {
-        status: 400,
-        message: format!("entity id `{entity}` is not a uuid v7"),
-    })
+    entity
+        .parse()
+        .map_err(|_| LibraryError::invalid(format!("entity id `{entity}` is not a uuid v7")))
 }
 
 fn stopped() -> LibraryError {
-    LibraryError {
-        status: 500,
-        message: "library thread stopped".to_owned(),
-    }
+    LibraryError::internal("library thread stopped")
 }
 
 fn object_args(value: serde_json::Value) -> Result<CanonicalValue, LibraryError> {
@@ -1217,45 +1489,60 @@ fn object_args(value: serde_json::Value) -> Result<CanonicalValue, LibraryError>
         return Ok(CanonicalValue::map());
     }
     if !value.is_object() {
-        return Err(LibraryError {
-            status: 400,
-            message: "args must be a JSON object".to_owned(),
-        });
+        return Err(LibraryError::invalid("args must be a JSON object"));
     }
-    synap_runtime::from_json(&value).map_err(|message| LibraryError {
-        status: 400,
-        message,
-    })
+    synap_runtime::from_json(&value).map_err(LibraryError::invalid)
 }
 
+/// The one place an engine failure becomes a typed surface error. The reason
+/// comes from the variant, never from a status code chosen afterwards.
 fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
-    let status = match &err {
-        synap_runtime::EngineError::EntityNotFound(_)
-        | synap_runtime::EngineError::UnknownSchema(_)
-        | synap_runtime::EngineError::UnknownProjection(_)
-        | synap_runtime::EngineError::UnknownPlugin(_)
-        | synap_runtime::EngineError::UnknownView(_)
-        | synap_runtime::EngineError::Store(StoreError::DraftMissing(_)) => 404,
-        synap_runtime::EngineError::RuntimeDefinition(_) => 403,
-        synap_runtime::EngineError::Deleted(_)
-        | synap_runtime::EngineError::MultipleHeads { .. }
-        | synap_runtime::EngineError::PluginConflict(_)
-        | synap_runtime::EngineError::Store(
+    let message = err.to_string();
+    match &err {
+        synap_runtime::EngineError::EntityNotFound(entity) => {
+            LibraryError::not_found(format!("entity `{entity}` does not exist"))
+        }
+        synap_runtime::EngineError::UnknownSchema(name) => {
+            LibraryError::not_found(format!("schema `{name}` is unknown"))
+        }
+        synap_runtime::EngineError::UnknownProjection(name) => {
+            LibraryError::coded(
+                404,
+                ErrorCode::UnknownProjection,
+                format!("projection `{name}` is unknown"),
+            )
+            .with_details(serde_json::json!({ "projection": name.to_string() }))
+        }
+        synap_runtime::EngineError::UnknownPlugin(name) => {
+            LibraryError::not_found(format!("plugin `{name}` is unknown"))
+        }
+        synap_runtime::EngineError::UnknownView(name) => {
+            LibraryError::not_found(format!("view `{name}` is unknown"))
+        }
+        synap_runtime::EngineError::Store(StoreError::DraftMissing(draft)) => {
+            LibraryError::draft_missing(draft)
+        }
+        synap_runtime::EngineError::RuntimeDefinition(_) => LibraryError::forbidden(message),
+        synap_runtime::EngineError::Deleted(_) => {
+            LibraryError::coded(409, ErrorCode::Internal, message)
+        }
+        synap_runtime::EngineError::MultipleHeads { .. }
+        | synap_runtime::EngineError::PluginConflict(_) => {
+            LibraryError::coded(409, ErrorCode::Internal, message)
+        }
+        synap_runtime::EngineError::Store(
             StoreError::ExpectedRootMismatch { .. } | StoreError::DraftStale,
-        ) => 409,
+        ) => LibraryError::coded(409, ErrorCode::MainMoved, message),
         synap_runtime::EngineError::AmbiguousSchema(_)
         | synap_runtime::EngineError::Plugin(_)
         | synap_runtime::EngineError::Draft(_)
-        | synap_runtime::EngineError::Codec(_) => 400,
+        | synap_runtime::EngineError::Codec(_)
+        | synap_runtime::EngineError::ImportRefused(_) => LibraryError::invalid(message),
+        synap_runtime::EngineError::AppliedReload { .. } => LibraryError::applied_reload(message),
         synap_runtime::EngineError::Store(_)
         | synap_runtime::EngineError::Pool(_)
         | synap_runtime::EngineError::Worker(_)
-        | synap_runtime::EngineError::Io(_)
-        | synap_runtime::EngineError::AppliedReload { .. } => 500,
-    };
-    LibraryError {
-        status,
-        message: err.to_string(),
+        | synap_runtime::EngineError::Io(_) => LibraryError::internal(message),
     }
 }
 
@@ -1268,6 +1555,9 @@ pub enum SessionError {
 }
 
 /// 不起服务，直接在本进程里打开库做一件事（导出、导入）。节点在跑时库被锁住，会打不开。
+///
+/// 这是一次性的离线访问：装定义、开库，但**不**补种预设、不跑旧页面迁移，因此不会因为
+/// 打开而写 main。需要预设工作的是 [`open_session`]。
 pub fn with_engine<T>(
     data_dir: &Path,
     run: impl FnOnce(&mut Engine) -> Result<T, String>,
@@ -1312,6 +1602,407 @@ mod tests {
         TempDir(path)
     }
 
+    /// Publish a draft the way a reviewer does: read the changeset root first,
+    /// then apply exactly that root.
+    fn apply_reviewed(library: &EngineLibrary, id: &str, rebase: bool) -> serde_json::Value {
+        let review = library
+            .draft(DraftCommand::Changeset {
+                id: id.to_owned(),
+                limit: DEFAULT_ROWS_LIMIT,
+            })
+            .expect("changeset before apply");
+        let root = review["root"].as_str().expect("reviewed root").to_owned();
+        library
+            .draft(DraftCommand::ApplyIfCurrent {
+                id: id.to_owned(),
+                rebase,
+                root,
+            })
+            .expect("apply")
+    }
+
+    /// 不经过 `open_session` 的预设补种，直接打开引擎，用来构造旧库和冲突场景。
+    fn open_engine(dir: &Path) -> Engine {
+        let opened = vault::open_or_create(dir, "legacy").unwrap();
+        let sources = plugin_sources(dir).unwrap();
+        let borrowed: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
+        Engine::open(opened.into_volume(), &borrowed, 0).unwrap()
+    }
+
+    /// 旧版 workspace 插件写进盘的 page payload：`title` 分区 + `$self`，没有 tags 分区。
+    fn legacy_page_args(title: &str, projection: &str, position: i64) -> serde_json::Value {
+        serde_json::json!({
+            "title": { "title": title },
+            "$self": { "projection": projection, "position": position, "listed": true },
+        })
+    }
+
+    fn commit_page_block(
+        engine: &mut Engine,
+        id: &str,
+        payload: serde_json::Value,
+        parents: Vec<synap_core::BlockHash>,
+        hlc: synap_core::Hlc,
+    ) {
+        let schema = VersionedName::parse("synap.workspace/page@1").unwrap();
+        let revision = engine.registry().schema_revision(&schema).unwrap();
+        let block = synap_core::Block {
+            header: synap_core::BlockHeader {
+                entity_id: id.parse().unwrap(),
+                parents,
+                schema_id: synap_core::SchemaId::parse("synap.workspace/page").unwrap(),
+                schema_version: revision,
+                hlc,
+                author: None,
+                is_tombstone: false,
+            },
+            payload: synap_runtime::from_json(&payload).unwrap().encode(),
+        };
+        engine
+            .volume()
+            .commit(
+                synap_store::MAIN_ROOT,
+                None,
+                synap_store::CommitBatch::of_blocks(vec![block]),
+            )
+            .unwrap();
+    }
+
+    fn genesis_clock() -> synap_core::Hlc {
+        synap_core::Hlc {
+            physical_ms: 0,
+            logical: 0,
+            node_id: 0,
+        }
+    }
+
+    /// 造一个升级前的库：三条旧版预设都是创世块，没有 tags 槽。
+    fn legacy_vault(dir: &Path) {
+        let mut engine = open_engine(dir);
+        for (id, title, projection, position) in [
+            (
+                "00000000-0000-7000-8000-000000000101",
+                "时间线",
+                "sys/timeline",
+                -30,
+            ),
+            (
+                "00000000-0000-7000-8000-000000000102",
+                "待处理",
+                "synap.workspace/attention",
+                -20,
+            ),
+            (
+                "00000000-0000-7000-8000-000000000103",
+                "全部情景",
+                "synap.workspace/contexts",
+                -10,
+            ),
+        ] {
+            commit_page_block(
+                &mut engine,
+                id,
+                legacy_page_args(title, projection, position),
+                Vec::new(),
+                genesis_clock(),
+            );
+        }
+        drop(engine);
+    }
+
+    #[test]
+    fn workspace_presets_seed_once_and_user_edits_survive_reopen() {
+        use serde_json::json;
+        const TIMELINE: &str = "00000000-0000-7000-8000-000000000101";
+        const TODAY: &str = "00000000-0000-7000-8000-000000000104";
+        const TODOS: &str = "00000000-0000-7000-8000-000000000105";
+        let dir = temp_dir();
+        let all = json!({
+            "all": {"projection":"synap.workspace/all_pages","window":{"kind":"page","limit":20}}
+        });
+        let root_after_edits;
+        {
+            let library = open_session(&dir.0, "presets").unwrap().library;
+            assert_eq!(
+                library.read_group(&all).unwrap()["results"]["all"]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                4,
+                "新库应只生成四条预设页"
+            );
+            // 用户清空标签、改名、删除。重开时都不能被预设补种或迁移复写。
+            library
+                .call_entity(TIMELINE, "std/Tagged@1", "set_tags", json!({"tags": []}))
+                .unwrap();
+            library
+                .call_entity(
+                    TODOS,
+                    "std/Titled@1",
+                    "set_title",
+                    json!({"title":"我的待办"}),
+                )
+                .unwrap();
+            library.delete_in(TODAY, None).unwrap();
+            root_after_edits = library.root().unwrap();
+        }
+        for round in 0..2 {
+            let library = open_session(&dir.0, "presets").unwrap().library;
+            assert_eq!(
+                library.root().unwrap(),
+                root_after_edits,
+                "第 {round} 次重开是常规启动，不应写 main"
+            );
+            assert_eq!(
+                library.get_entity(TIMELINE).unwrap()["traits"]["std/Tagged@1"]["tags"],
+                json!([]),
+                "清空过的标签不能被迁移补回来"
+            );
+            assert_eq!(
+                library.get_entity(TODOS).unwrap()["fields"]["title"],
+                "我的待办"
+            );
+            assert_eq!(library.get_entity(TODAY).unwrap()["deleted"], true);
+            assert_eq!(
+                library.read_group(&all).unwrap()["results"]["all"]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                3
+            );
+            drop(library);
+        }
+    }
+
+    #[test]
+    fn legacy_workspace_presets_migrate_once_and_leave_user_pages_alone() {
+        use serde_json::json;
+        const TIMELINE: &str = "00000000-0000-7000-8000-000000000101";
+        const ATTENTION: &str = "00000000-0000-7000-8000-000000000102";
+        const CONTEXTS: &str = "00000000-0000-7000-8000-000000000103";
+        let dir = temp_dir();
+        legacy_vault(&dir.0);
+        let all = json!({
+            "all": {"projection":"synap.workspace/all_pages","window":{"kind":"page","limit":20}}
+        });
+        let root_after_migration;
+        let user_page;
+        {
+            let library = open_session(&dir.0, "legacy").unwrap().library;
+            user_page = library
+                .create_entity(
+                    "synap.workspace/page@1",
+                    json!({"title":"时间线","projection":"sys/timeline","position":5}),
+                )
+                .unwrap();
+            assert_eq!(
+                library.get_entity(TIMELINE).unwrap()["traits"]["std/Tagged@1"]["tags"],
+                json!(["日常"])
+            );
+            let attention = library.get_entity(ATTENTION).unwrap();
+            assert_eq!(attention["fields"]["listed"], false);
+            assert_eq!(attention["traits"]["std/Tagged@1"]["tags"], json!(["日常"]));
+            assert_eq!(library.get_entity(CONTEXTS).unwrap()["deleted"], true);
+            assert_eq!(
+                library.read_group(&all).unwrap()["results"]["all"]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                5,
+                "三条旧预设升级成四条加上用户页，下线页不再出现"
+            );
+            // 迁移过的旧页面被用户清空标签后，空标签同样不是再次迁移的许可。
+            library
+                .call_entity(TIMELINE, "std/Tagged@1", "set_tags", json!({"tags": []}))
+                .unwrap();
+            root_after_migration = library.root().unwrap();
+        }
+        for round in 0..2 {
+            let library = open_session(&dir.0, "legacy").unwrap().library;
+            assert_eq!(
+                library.root().unwrap(),
+                root_after_migration,
+                "第 {round} 次重开不应再迁移"
+            );
+            let user = library.get_entity(&user_page).unwrap();
+            assert_eq!(
+                library.get_entity(TIMELINE).unwrap()["traits"]["std/Tagged@1"]["tags"],
+                json!([]),
+                "用户清空的标签不能按旧版迁移补回来"
+            );
+            assert_eq!(user["deleted"], false, "同名用户页不能被当成旧预设");
+            assert_eq!(user["fields"]["title"], "时间线");
+            assert_eq!(
+                user["traits"]["std/Tagged@1"]["tags"],
+                json!([]),
+                "用户页不该被迁移打上日常标签"
+            );
+            assert_eq!(
+                library.get_entity(ATTENTION).unwrap()["fields"]["listed"],
+                false
+            );
+            drop(library);
+        }
+    }
+
+    #[test]
+    fn interrupted_legacy_migration_resumes_without_duplicate_writes() {
+        use serde_json::json;
+        let dir = temp_dir();
+        legacy_vault(&dir.0);
+        // 模拟上一次迁移写完 tags 就被中断：还没有收起 102，也还没删 103。
+        {
+            let mut engine = open_engine(&dir.0);
+            let tagged = TraitId::parse("std/Tagged", 1).unwrap();
+            let daily = synap_runtime::from_json(&json!({"tags": ["日常"]})).unwrap();
+            for id in [
+                "00000000-0000-7000-8000-000000000101",
+                "00000000-0000-7000-8000-000000000102",
+            ] {
+                engine
+                    .write(id.parse().unwrap(), &tagged, "set_tags", &daily)
+                    .unwrap();
+            }
+            drop(engine);
+        }
+        let root_after;
+        {
+            let library = open_session(&dir.0, "interrupted").unwrap().library;
+            let attention = library
+                .get_entity("00000000-0000-7000-8000-000000000102")
+                .unwrap();
+            assert_eq!(
+                attention["fields"]["listed"], false,
+                "中断在收尾那一步时，重开要补齐"
+            );
+            assert_eq!(attention["traits"]["std/Tagged@1"]["tags"], json!(["日常"]));
+            assert_eq!(
+                library
+                    .get_entity("00000000-0000-7000-8000-000000000103")
+                    .unwrap()["deleted"],
+                true
+            );
+            root_after = library.root().unwrap();
+        }
+        let library = open_session(&dir.0, "interrupted").unwrap().library;
+        assert_eq!(library.root().unwrap(), root_after, "补齐后重开不应再写");
+    }
+
+    #[test]
+    fn conflicted_preset_does_not_block_the_library() {
+        use serde_json::json;
+        const TIMELINE: &str = "00000000-0000-7000-8000-000000000101";
+        let dir = temp_dir();
+        legacy_vault(&dir.0);
+        {
+            let mut engine = open_engine(&dir.0);
+            let timeline: EntityId = TIMELINE.parse().unwrap();
+            let genesis = engine
+                .volume()
+                .view(synap_store::MAIN_ROOT)
+                .unwrap()
+                .heads(&timeline)
+                .unwrap()[0];
+            for (logical, title) in [(0u16, "时间线"), (1u16, "时间线冲突")] {
+                commit_page_block(
+                    &mut engine,
+                    TIMELINE,
+                    legacy_page_args(title, "sys/timeline", -30),
+                    vec![genesis],
+                    synap_core::Hlc {
+                        physical_ms: 1,
+                        logical,
+                        node_id: 7,
+                    },
+                );
+            }
+            drop(engine);
+        }
+        let library = open_session(&dir.0, "conflicted").unwrap().library;
+        let context = library
+            .create_entity("std/context@1", json!({"title":"普通实体"}))
+            .unwrap();
+        assert_eq!(
+            library.get_entity(&context).unwrap()["fields"]["title"],
+            "普通实体"
+        );
+        let error = library
+            .call_entity(
+                TIMELINE,
+                "synap.workspace/Page@1",
+                "set_listed",
+                json!({"listed": false}),
+            )
+            .unwrap_err();
+        assert!(error.message.contains("heads"), "{error:?}");
+    }
+
+    #[test]
+    fn missing_workspace_plugin_reports_issue_but_keeps_other_entities() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let opened = vault::open_or_create(&dir.0, "bare").unwrap();
+        let sources = [STDLIB.as_bytes()];
+        let mut engine = Engine::open(opened.into_volume(), &sources, 0).unwrap();
+        let issues = seed_workspace_pages(&mut engine).unwrap();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].subject.contains("preset"));
+        assert!(issues[0].message.contains("synap.workspace/page@1"));
+        let schema = VersionedName::parse("std/context@1").unwrap();
+        let args = synap_runtime::from_json(&json!({"title":"仍可用"})).unwrap();
+        let context = engine.create(&schema, &args).unwrap();
+        assert!(engine.get_entity(context).is_ok());
+    }
+
+    #[test]
+    fn unreadable_preset_is_reported_without_blocking_the_library() {
+        use serde_json::json;
+        const TIMELINE: &str = "00000000-0000-7000-8000-000000000101";
+        let dir = temp_dir();
+        {
+            let engine = open_engine(&dir.0);
+            let schema = VersionedName::parse("synap.workspace/page@1").unwrap();
+            let revision = engine.registry().schema_revision(&schema).unwrap();
+            let block = synap_core::Block {
+                header: synap_core::BlockHeader {
+                    entity_id: TIMELINE.parse().unwrap(),
+                    parents: Vec::new(),
+                    schema_id: synap_core::SchemaId::parse("synap.workspace/page").unwrap(),
+                    schema_version: revision,
+                    hlc: genesis_clock(),
+                    author: None,
+                    is_tombstone: false,
+                },
+                payload: b"not-a-page".to_vec(),
+            };
+            engine
+                .volume()
+                .commit(
+                    synap_store::MAIN_ROOT,
+                    None,
+                    synap_store::CommitBatch::of_blocks(vec![block]),
+                )
+                .unwrap();
+            drop(engine);
+        }
+        let library = open_session(&dir.0, "corrupt").unwrap().library;
+        let desc = library.metadata(MetadataQuery::Describe, None).unwrap();
+        let issues = desc["issues"].as_array().unwrap();
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue["subject"] == json!(format!("preset {TIMELINE}"))),
+            "启动时的预设问题要出现在 describe 的 issues 里: {issues:?}"
+        );
+        let context = library
+            .create_entity("std/context@1", json!({"title":"仍可用"}))
+            .unwrap();
+        assert_eq!(
+            library.get_entity(&context).unwrap()["fields"]["title"],
+            "仍可用"
+        );
+    }
+
     #[test]
     fn pages_are_registered_in_the_draft_and_survive_reopen() {
         use serde_json::json;
@@ -1333,7 +2024,7 @@ mod tests {
         assert!(rows[2]["key"].is_string());
         assert_eq!(rows[2]["value"]["id"]["$ref"], page);
         assert_eq!(library.read_group(&query).unwrap()["results"]["pages"]["rows"].as_array().unwrap().len(), 2);
-        library.draft(DraftCommand::Apply { id: draft, rebase: false }).unwrap();
+        apply_reviewed(&library, &draft, false);
         drop(library);
         let library = open_session(&dir.0, "pages").unwrap().library;
         assert_eq!(library.read_group(&query).unwrap()["results"]["pages"]["rows"].as_array().unwrap(), rows);
@@ -1437,15 +2128,7 @@ mod tests {
             )
             .unwrap();
         assert!(library.get_entity(&note).is_err());
-        assert_eq!(
-            library
-                .draft(DraftCommand::Apply {
-                    id: draft,
-                    rebase: false
-                })
-                .unwrap()["applied"],
-            true
-        );
+        assert_eq!(apply_reviewed(&library, &draft, false)["applied"], true);
         assert_eq!(
             library.get_entity(&context).unwrap()["traits"]["std/Context@1"]["members"][0]["$ref"],
             note
@@ -1979,12 +2662,7 @@ projection "synap.workspace/pages" {
             "{with_entity}"
         );
 
-        library
-            .draft(DraftCommand::Apply {
-                id: id.clone(),
-                rebase: true,
-            })
-            .expect("apply");
+        apply_reviewed(&library, &id, true);
         let main = library
             .metadata(MetadataQuery::Describe, None)
             .expect("describe main after apply");
@@ -2029,12 +2707,7 @@ projection "synap.workspace/pages" {
                 .len(),
             1
         );
-        let applied = library
-            .draft(DraftCommand::Apply {
-                id: id.clone(),
-                rebase: true,
-            })
-            .expect("apply");
+        let applied = apply_reviewed(&library, &id, true);
         assert_eq!(applied["applied"], true, "{applied}");
         assert_eq!(
             library.rows("me.course/failing", None, 10).unwrap().len(),
@@ -2090,12 +2763,7 @@ projection "synap.workspace/pages" {
             })
             .expect("changeset");
         assert_eq!(staged["entities"]["created"], 2, "{staged}");
-        library
-            .draft(DraftCommand::Apply {
-                id: id.clone(),
-                rebase: true,
-            })
-            .expect("apply");
+        apply_reviewed(&library, &id, true);
         assert_eq!(
             library.rows("me.course/failing", None, 10).unwrap().len(),
             2

@@ -84,11 +84,16 @@ projection "aaa.consumer/titles" {
     assert!(preview["created"].as_u64().unwrap() >= 1);
     assert_eq!(preview["errors"], json!([]));
     let draft = preview["draft"].as_str().unwrap().to_owned();
+    let root = preview["changeset"]["root"]
+        .as_str()
+        .expect("preview carries the reviewed root")
+        .to_owned();
     let result = target
         .library
-        .draft(DraftCommand::Apply {
+        .draft(DraftCommand::ApplyIfCurrent {
             id: draft,
             rebase: false,
+            root,
         })
         .unwrap();
     assert_eq!(result["applied"], true);
@@ -152,4 +157,31 @@ fn invalid_import_discards_partial_draft_and_preserves_main() {
             temp.path().join("missing")
         ))
         .is_err());
+}
+
+#[test]
+fn invalid_import_keeps_user_drafts_and_preserves_main() {
+    let temp = tempfile::tempdir().unwrap();
+    let library = open_session(&temp.path().join("vault"), "test")
+        .unwrap()
+        .library;
+    let user = library.draft(DraftCommand::Open).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let source = temp.path().join("import");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("bad.md"), "invalid record").unwrap();
+    let before = library.root().unwrap();
+    let preview = library
+        .maintenance(MaintenanceCommand::PreviewImport(source))
+        .unwrap();
+    assert!(preview["draft"].is_null());
+    assert_eq!(preview["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(library.root().unwrap(), before);
+    // 只丢预演草稿；用户自己开的那份还在。
+    assert_eq!(
+        library.draft(DraftCommand::List).unwrap()["drafts"],
+        json!([user])
+    );
 }

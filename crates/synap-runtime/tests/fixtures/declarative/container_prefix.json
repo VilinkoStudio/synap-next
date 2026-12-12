@@ -1,0 +1,43 @@
+{
+  "view": "reading/shelf_fixture@1",
+  "render": {
+    "$node": "col",
+    "gap": "sm",
+    "children": [
+      {
+        "$node": "container",
+        "projection": "reading/shelf",
+        "key_prefix": { "$node": "get", "path": "id" },
+        "lens": "row",
+        "item_density": "row"
+      },
+      {
+        "$node": "container",
+        "projection": "reading/shelf",
+        "key_prefix": { "$node": "get", "path": "row.author" },
+        "lens": "card",
+        "item_density": "card"
+      },
+      {
+        "$node": "container",
+        "projection": "reading/shelf",
+        "lens": "timeline"
+      },
+      {
+        "$node": "embed",
+        "ref": { "$node": "get", "path": "id" },
+        "density": "card"
+      },
+      {
+        "$node": "each",
+        "list": { "$node": "get", "path": "row.tags" },
+        "var": "tag",
+        "item": {
+          "$node": "container",
+          "projection": "reading/shelf",
+          "key_prefix": { "$node": "get", "path": "tag" }
+        }
+      }
+    ]
+  }
+}
