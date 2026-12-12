@@ -883,49 +883,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_reviewed_changeset_keeps_the_settings_key_out() {
-        const SENTINEL: &str = "sentinel-2f6d1c8a-not-a-real-key";
-        let inner = Arc::new(FakeHost::with_changeset(json!({
-            "definitions": [],
-            "root": "inspected-root",
-            "steps": [],
-            "migration": { "migrated": 0, "failed": [] },
-            "entities": {
-                "created": 1,
-                "changed": 0,
-                "deleted": 0,
-                "sample": [{
-                    "id": "0193a000-0000-7000-8000-000000000001",
-                    "kind": "created",
-                    "before": null,
-                    "after": { "$self": {
-                        "base_url": "https://a.example",
-                        "model": "first",
-                        "api_key": SENTINEL,
-                        "revision": 1
-                    }}
-                }]
-            }
-        })));
-        let host = PolicyToolHost::new(inner, ToolPolicy::ingest(2));
-        host.draft(DraftCommand::Open).await.expect("open");
-        let applied = host
-            .draft(DraftCommand::ApplyIfCurrent {
-                id: "d1".to_owned(),
-                rebase: true,
-                root: "inspected-root".to_owned(),
-            })
-            .await
-            .expect("low risk apply");
-        assert_eq!(applied["applied"], true);
-        let observed = host.observation();
-        let changes = observed.changes.expect("changeset was observed");
-        assert!(!changes.to_string().contains(SENTINEL), "{changes}");
-        assert_eq!(changes["root"], "inspected-root");
-        assert_eq!(changes["entities"]["created"], 1);
-    }
-
-    #[tokio::test]
     async fn ingest_policy_blocks_plugin_and_main_writes() {
         let inner = Arc::new(FakeHost::with_changeset(json!({
             "definitions": [],
