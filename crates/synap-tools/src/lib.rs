@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use synap_surface::{DraftAction, DraftCommand, ErrorCode, LibraryError, DEFAULT_CHANGESET_LIMIT};
 
+pub mod execute;
 pub mod redact;
 
 /// Tool names. Keep in sync with `specs()`.
@@ -332,24 +333,12 @@ pub trait ToolHost: Send + Sync {
 
     /// Parse `args` for `name` and run it. Unknown names and bad arguments are
     /// reported as tool errors so the model can correct itself.
+    ///
+    /// Argument decoding lives in [`execute::ToolCall::decode`], the same entry
+    /// the in-process and MCP hosts use. This method only routes a decoded call
+    /// to the overridable per-tool hooks (which is where policy decorators
+    /// hook in).
     async fn dispatch(&self, name: &str, args: Value) -> Result<Value, ToolError> {
-        // Every tool takes a JSON object (or nothing). A string here means the
-        // provider could not parse the model's arguments. Say so without
-        // echoing arbitrary caller text back into the model or the trace.
-        if let Value::String(_) = &args {
-            return Err(ToolError::new(format!(
-                "arguments for `{name}` are not valid JSON; send one JSON object"
-            )));
-        }
-        if !args.is_object() && !args.is_null() {
-            return Err(ToolError::new(format!(
-                "arguments for `{name}` must be a JSON object"
-            )));
-        }
-        fn parse<T: serde::de::DeserializeOwned>(args: Value, name: &str) -> Result<T, ToolError> {
-            serde_json::from_value(args)
-                .map_err(|error| ToolError::new(format!("bad arguments for `{name}`: {error}")))
-        }
         fn no_args(args: &Value, name: &str) -> Result<(), ToolError> {
             if args.as_object().is_some_and(|map| !map.is_empty()) {
                 return Err(ToolError::new(format!("`{name}` takes no arguments")));
@@ -361,25 +350,16 @@ pub trait ToolHost: Send + Sync {
                 no_args(&args, name)?;
                 self.status().await
             }
-            names::DESCRIBE => {
-                let parsed: DescribeArgs = if args.is_null() {
-                    DescribeArgs { draft: None }
-                } else {
-                    parse(args, name)?
-                };
-                self.describe_in(parsed.draft.as_deref()).await
-            }
-            names::SEARCH => self.search(parse(args, name)?).await,
-            names::QUERY => self.query(parse(args, name)?).await,
-            names::GET => self.get(parse(args, name)?).await,
-            names::CONSTRUCT => self.construct(parse(args, name)?).await,
-            names::CALL => self.call(parse(args, name)?).await,
-            names::PLUGIN => self.plugin(parse(args, name)?).await,
-            names::DRAFT => {
-                let parsed: DraftArgs = parse(args, name)?;
-                self.draft(parsed.command()?).await
-            }
-            other => Err(ToolError::new(format!("unknown tool `{other}`"))),
+            other => match execute::ToolCall::decode(other, args)? {
+                execute::ToolCall::Describe { draft } => self.describe_in(draft.as_deref()).await,
+                execute::ToolCall::Search(parsed) => self.search(parsed).await,
+                execute::ToolCall::Query(parsed) => self.query(parsed).await,
+                execute::ToolCall::Get(parsed) => self.get(parsed).await,
+                execute::ToolCall::Construct(parsed) => self.construct(parsed).await,
+                execute::ToolCall::Call(parsed) => self.call(parsed).await,
+                execute::ToolCall::Plugin(parsed) => self.plugin(parsed).await,
+                execute::ToolCall::Draft(command) => self.draft(command).await,
+            },
         };
         // One gate for every transport: project the value while it is still
         // structured, before any host serializes, previews or truncates it.

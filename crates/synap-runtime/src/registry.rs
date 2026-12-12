@@ -52,6 +52,9 @@ pub struct ProjectionMeta {
     /// 投影名。
     pub name: String,
     /// 数据源 Trait。命中其中任意一个的实体都进这条投影。
+    ///
+    /// 它只决定谁进得来。实体进来之后，算子还能读到 Schema 上别的 Trait，
+    /// 那些是影响结果的依赖，由 `Definitions::projection_hash` 一并覆盖。
     pub traits: Vec<TraitId>,
     /// 插件 id。
     pub plugin_id: String,
@@ -263,10 +266,18 @@ impl Definitions {
         self.revisions.records.get(key)
     }
 
-    /// 投影命名空间的定义哈希：这条投影、它的数据源 Trait（全部）、相关 Impl 和组件。
+    /// 投影命名空间的定义哈希。
+    ///
+    /// 一行内容只取决于两件事，指纹就覆盖这两件事：
+    /// - 哪些实体进得来：`from` 的数据源 Trait（`meta.traits`，保持作者写的顺序）。
+    ///   进不进得来只看它，指纹不会把 `from` 变宽。
+    /// - 算子能读到什么：能进入这条投影的 Schema 上**全部**可读 Trait、它们的实现
+    ///   和组合进来的组件。辅助 Trait 不在 `from` 里，却同样改变 `t` 的内容，
+    ///   换了实现就是换了结果，所以必须进指纹——`synap.workspace/todos` 的 `from`
+    ///   只有 `std/Checkable@1`，行却读 `t.Temporal.at`。
     pub fn projection_hash(&self, meta: &ProjectionMeta) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"synap-projection-v3");
+        hasher.update(b"synap-projection-v4");
         hasher.update(meta.name.as_bytes());
         if let Some(revision) = self.revisions.projections.get(&meta.name) {
             hasher.update(revision);
@@ -278,26 +289,48 @@ impl Definitions {
                 hasher.update(revision);
             }
         }
+        // 能进入这条投影的 Schema（带任意一个数据源 Trait），以及它们暴露给算子的
+        // 全部 Trait 与组件。Schema 定义决定实体怎么解码，所以也进指纹。
+        let mut schemas: BTreeSet<&VersionedName> = BTreeSet::new();
+        let mut reachable: BTreeSet<&TraitId> = BTreeSet::new();
+        let mut components: BTreeSet<&VersionedName> = BTreeSet::new();
+        for (schema, resolved) in &self.schemas {
+            if !resolved.traits.iter().any(|id| meta.traits.contains(id)) {
+                continue;
+            }
+            hasher.update(schema.to_string().as_bytes());
+            if let Some(revision) = self.revisions.schemas.get(schema) {
+                hasher.update(revision);
+            }
+            schemas.insert(schema);
+            reachable.extend(&resolved.traits);
+            for site in resolved.components.values() {
+                components.insert(&self.component(*site).1.id);
+            }
+        }
+        // 辅助 Trait 的读形状。数据源 Trait 在上面按 `from` 的顺序进过了。
+        for trait_id in &reachable {
+            if meta.traits.contains(*trait_id) {
+                continue;
+            }
+            hasher.update(trait_id.to_string().as_bytes());
+            if let Some(revision) = self.revisions.traits.get(*trait_id) {
+                hasher.update(revision);
+            }
+        }
+        // 实现只算这些 Schema 上的：别的 Schema 进不来，它的实现改不了这一行。
         for ((trait_id, schema), revision) in &self.revisions.impls {
-            if meta.traits.contains(trait_id) {
+            if reachable.contains(trait_id) && schemas.contains(schema) {
+                hasher.update(trait_id.to_string().as_bytes());
                 hasher.update(schema.to_string().as_bytes());
                 hasher.update(revision);
             }
         }
-        let mut components: Vec<(&VersionedName, &[u8; 32])> = Vec::new();
-        for plugin in &self.plugins {
-            for component in &plugin.declarations().components {
-                if component.traits.iter().any(|id| meta.traits.contains(id)) {
-                    if let Some(revision) = self.revisions.components.get(&component.id) {
-                        components.push((&component.id, revision));
-                    }
-                }
-            }
-        }
-        components.sort_by(|left, right| left.0.cmp(right.0));
-        for (name, revision) in components {
+        for name in components {
             hasher.update(name.to_string().as_bytes());
-            hasher.update(revision);
+            if let Some(revision) = self.revisions.components.get(name) {
+                hasher.update(revision);
+            }
         }
         hasher.update(&crate::plugin::HOST_API.to_le_bytes());
         *hasher.finalize().as_bytes()
@@ -1763,6 +1796,9 @@ impl Registry {
     /// 数据源 Trait 按 `from` 的顺序先占短名；其余 Trait 短名冲突时 std/ 优先，
     /// 再按 TraitId 顺序。某个无关 Trait 的 extract 出错只让它缺席，不连累这一行；
     /// 数据源 Trait 读不出来是这条投影的错误。
+    ///
+    /// 这里放进 `t` 的每个 Trait 都是这一行结果的依赖，`projection_hash` 必须
+    /// 覆盖它们的定义；`from` 只决定哪些实体值得算这一行。
     fn projection_table(
         &self,
         meta: &ProjectionMeta,

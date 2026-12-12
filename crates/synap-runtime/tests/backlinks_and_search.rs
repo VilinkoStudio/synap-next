@@ -224,26 +224,123 @@ fn search_intersects_terms_ranks_titles_and_retracts_old_tokens() {
     assert!(e.search("耶加雪菲", 20).unwrap().is_empty());
 }
 
+/// 系统对象的 `Searchable` 里三个字段全空就是“不参与搜索”。
+const SYSTEM_OBJECT: &str = r#"
+plugin "synap.terminal" { api = 1 }
+schema "synap.terminal/entry" {
+  compose = { title = "std/Title@1" },
+}
+impl "std/Searchable@1" {
+  schema = "synap.terminal/entry@1",
+  extract = function(r) return {} end,
+}
+"#;
+
+/// 同一个语料里的业务对象：没有写 `Searchable`，按 `Titled` 回落参与搜索。
+/// 第二个 Schema 故意借用 `synap.settings/`：命名空间前缀既不保护也不隐藏。
+const BUSINESS_OBJECTS: &str = r#"
+plugin "test.pages" { api = 1 }
+schema "test.pages/page" {
+  compose = { title = "std/Title@1" },
+}
+schema "synap.settings/borrowed" {
+  compose = { title = "std/Title@1" },
+}
+"#;
+
 #[test]
-fn search_skips_internal_entities() {
+fn search_visibility_follows_declarations_not_namespace_prefixes() {
     let vault = Vault::new();
-    let plugins = ["synap.terminal", "synap.settings", "synap.workspace"].map(|ns| {
-        format!(
-            r#"plugin "{ns}" {{ api = 1 }}
-schema "{ns}/page" {{ fields = {{ title = "text" }} }}"#
-        )
-    });
-    let mut sources: Vec<&[u8]> = plugins.iter().map(String::as_bytes).collect();
-    sources.push(SEARCH_PLUGIN.as_bytes());
+    let sources = [
+        SYSTEM_OBJECT.as_bytes(),
+        BUSINESS_OBJECTS.as_bytes(),
+        SEARCH_PLUGIN.as_bytes(),
+    ];
     let mut e = vault.create(&sources);
-    for ns in ["synap.terminal", "synap.settings", "synap.workspace"] {
+    let make = |e: &mut Engine, schema: &str, title: &str| {
         e.create(
-            &VersionedName::parse(&format!("{ns}/page@1")).unwrap(),
-            &from_json(&json!({"title":"private"})).unwrap(),
+            &VersionedName::parse(schema).unwrap(),
+            &from_json(&json!({ "title": title })).unwrap(),
         )
-        .unwrap();
-    }
-    assert!(e.search("pri", 20).unwrap().is_empty());
+        .unwrap()
+    };
+    let hidden = make(&mut e, "synap.terminal/entry@1", "coffee private");
+    let page = make(&mut e, "test.pages/page@1", "coffee page");
+    let borrowed = make(&mut e, "synap.settings/borrowed@1", "coffee borrowed");
+
+    // 空 `Searchable` 是作者声明：这条 Schema 的实体不进搜索语料。
+    assert!(e.search("private", 20).unwrap().is_empty());
+    // 改名到系统命名空间也不会被藏起来，业务对象照常可检索。
+    let mut expected = vec![page, borrowed];
+    expected.sort();
+    assert_eq!(
+        e.search("coff", 20)
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|id| json!(id.to_string()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !e.search("coff", 20)
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == json!(hidden.to_string())),
+        "the declared opt-out must keep the system object out of every term"
+    );
+}
+
+#[test]
+fn search_order_is_deterministic_across_reopen_and_rebuild() {
+    let vault = Vault::new();
+    let mut e = vault.create(&[SEARCH_PLUGIN.as_bytes()]);
+    // 先写标题命中的一批，再写正文命中的一批：按写入时间排会得到相反的组序，
+    // 组内也不是 id 序（每批 8 条，巧合概率 1/8!）。
+    let title: Vec<EntityId> = (0..8).map(|_| create(&mut e, "coffee", "正文")).collect();
+    let body: Vec<EntityId> = (0..8).map(|_| create(&mut e, "正文", "coffee")).collect();
+    let order = |e: &Engine| -> Vec<String> {
+        e.search("cof", 20)
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mut sorted_body = body.clone();
+    sorted_body.sort();
+    let mut sorted_title = title.clone();
+    sorted_title.sort();
+    let expected: Vec<String> = sorted_title
+        .iter()
+        .chain(sorted_body.iter())
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(order(&e), expected, "title hits first, then entity id");
+    // 投影里没有写入时刻，结果就不该带一个恒为 0 的 `at_ms`。
+    assert!(
+        e.search("cof", 20)
+            .unwrap()
+            .iter()
+            .all(|row| row.get("at_ms").is_none()),
+        "the cover carries no timestamp"
+    );
+
+    // 重开：同一份覆盖值，同一份顺序。
+    drop(e);
+    let e = Engine::open_with_workers(
+        Volume::open(&vault.0, None).unwrap(),
+        &[SEARCH_PLUGIN.as_bytes()],
+        1,
+        1,
+    )
+    .unwrap();
+    assert_eq!(order(&e), expected);
+
+    // 整棵重建：行从块重新算出来，顺序还是同一份。
+    e.rebuild_projections(MAIN_ROOT).unwrap();
+    assert_eq!(order(&e), expected);
 }
 
 #[test]

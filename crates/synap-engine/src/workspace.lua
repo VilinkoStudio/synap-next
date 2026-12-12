@@ -88,7 +88,7 @@ schema "synap.workspace/page" {
       listed = listed,
     }
   end,
-  doc = "用户可打开的工作区页面。projection 是数据源，window 可选时间窗（如 today），tags 决定侧栏分组（如 日常）。",
+  doc = "用户可打开的工作区页面。projection 是数据源，window 可选时间窗（如 today），tags 决定侧栏分组（如 日常）。页面不参与搜索。",
 }
 
 impl "synap.workspace/Page@1" {
@@ -120,6 +120,17 @@ impl "std/Tagged@1" {
   set_tags = function(r, a)
     r.tags = a.tags
     return r
+  end,
+}
+
+-- 保护边界：页面是导航用的系统对象，不是检索语料。空 `Searchable` 就是作者显式
+-- 声明的“不参与搜索”（见 `std/Searchable@1`），比按 Schema 名字前缀排除更牢靠：
+-- 改名不会漏，业务 Schema 也不会因为叫了 `synap.*` 就被藏起来。它与页面的
+-- `listed` 是两件事：`listed` 管侧栏里的业务可见性，这里管搜索语料。
+impl "std/Searchable@1" {
+  schema = "synap.workspace/page@1",
+  extract = function(r)
+    return {}
   end,
 }
 

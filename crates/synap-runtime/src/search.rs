@@ -1,7 +1,6 @@
 //! Root-local, covering inverted index for user text.
 use crate::{Engine, EngineError, SEARCH_PROJECTION};
 use serde_json::Value;
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar};
 use synap_store::{KeyBound, KeyWindow, ScanDir, MAIN_ROOT};
@@ -79,7 +78,7 @@ impl Engine {
     /// Intersect term postings from one immutable root snapshot.
     ///
     /// 倒排由 `synap.search/terms` 插件投影维护；插件没装时没有命名空间，返回空。
-    /// 结果按（命中标题, `at_ms`）降序，排序和截断都在解码 JSON 之前完成。
+    /// 结果先按「标题是否命中」、再按实体 id 升序，排序和截断都在解码 JSON 之前完成。
     pub fn search_at(
         &self,
         root: &str,
@@ -96,7 +95,7 @@ impl Engine {
         };
         let view = self.volume().view(root)?;
         // 每个命中的实体保留原始覆盖值字节，等排序截断后再解码成 JSON。
-        let mut matches: Option<BTreeMap<EntityId, (bool, i64, Vec<u8>)>> = None;
+        let mut matches: Option<BTreeMap<EntityId, (bool, Vec<u8>)>> = None;
         for term in terms {
             let window = if term.chars().all(han) {
                 KeyWindow::Prefix(vec![KeyComponent::asc(KeyScalar::Text(term))])
@@ -123,17 +122,12 @@ impl Engine {
                         continue;
                     };
                     let in_title = matches!(map.get("in_title"), Some(CanonicalValue::Bool(true)));
-                    // 插件覆盖值里的 `at_ms` 目前恒为 0（`t` 表不提供写入时间）。
-                    let at_ms = match map.get("at_ms") {
-                        Some(CanonicalValue::Int(value)) => *value,
-                        _ => 0,
-                    };
                     // 实体在前几个词项里已经在标题命中的排名要带过来。
                     let prior_title = matches
                         .as_ref()
                         .and_then(|m| m.get(&id))
                         .is_some_and(|entry| entry.0);
-                    let (rank, _, _) = hits.entry(id).or_insert((prior_title, at_ms, row.value));
+                    let (rank, _) = hits.entry(id).or_insert((prior_title, row.value));
                     *rank |= in_title;
                 }
                 let Some(key) = page.resume else {
@@ -146,11 +140,14 @@ impl Engine {
             }
             matches = Some(hits);
         }
-        let mut results: Vec<(EntityId, (bool, i64, Vec<u8>))> =
+        let mut results: Vec<(EntityId, (bool, Vec<u8>))> =
             matches.unwrap_or_default().into_iter().collect();
-        results.sort_by_key(|(_, (in_title, at_ms, _))| Reverse((*in_title, *at_ms)));
+        // 覆盖值里没有时间（`t` 表只给字段，不给块的写入时刻），所以顺序只由
+        // 「标题是否命中」和实体 id 决定：标题命中在前，同分按 id 升序。重开和
+        // 整棵重建都走同一份输入，得到同一份顺序。
+        results.sort_by_key(|(id, (in_title, _))| (!*in_title, *id));
         let mut out = Vec::new();
-        for (id, (_, _, bytes)) in results.into_iter().take(limit.clamp(1, 200)) {
+        for (id, (_, bytes)) in results.into_iter().take(limit.clamp(1, 200)) {
             let mut cover = crate::to_json(&CanonicalValue::decode(&bytes)?);
             if let Some(map) = cover.as_object_mut() {
                 map.remove("in_title");

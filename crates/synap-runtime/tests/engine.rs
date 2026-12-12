@@ -1863,3 +1863,397 @@ fn migrate_entity_retries_a_stale_head_and_only_migrates_once() {
     assert_eq!(v2.migrate_entity(entity).expect("already current"), None);
     assert_eq!(head_chain(&v2, entity).len(), 2, "重复重试不能再迁移一次");
 }
+
+const PROVIDER: &str = r#"
+plugin "zzz.provider" { api = 1 }
+
+trait "zzz.provider/Labeled@1" {
+  read = { label = "text" },
+  write = { set_label = { args = { label = "text" } } },
+}
+
+component "zzz.provider/Label@1" {
+  fields = { label = "text" },
+  impl = { "zzz.provider/Labeled@1" },
+  construct = function(a) return { label = a.label } end,
+}
+
+schema "zzz.provider/box" {
+  compose = { label = "zzz.provider/Label@1" },
+  args = { label = "text" },
+  construct = function(a) return { label = a.label } end,
+}
+
+impl "zzz.provider/Labeled@1" {
+  schema = "zzz.provider/box@1",
+  extract = function(r) return { label = r.label } end,
+  set_label = function(r, a) r.label = a.label; return r end,
+}
+
+projection "zzz.provider/boxes" {
+  from = "zzz.provider/Labeled@1",
+  map = function(t) return { t.Labeled.label }, { id = t.id, label = t.Labeled.label } end,
+  index = true,
+}
+"#;
+
+const CONSUMER: &str = r#"
+plugin "aaa.consumer" { api = 1 }
+
+schema "aaa.consumer/card" {
+  compose = { label = "zzz.provider/Label@1" },
+  fields = { note = "text" },
+  args = { label = "text", note = "text?" },
+  construct = function(a) return { label = a.label, note = a.note or "" } end,
+}
+
+impl "zzz.provider/Labeled@1" {
+  schema = "aaa.consumer/card@1",
+  extract = function(r) return { label = r.label } end,
+  set_label = function(r, a) r.label = a.label; return r end,
+}
+
+projection "aaa.consumer/cards" {
+  from = "zzz.provider/Labeled@1",
+  map = function(t)
+    local label = t.Labeled and t.Labeled.label or ""
+    local note = t.Card and t.Card.note or ""
+    return { label }, { id = t.id, label = label, note = note }
+  end,
+  index = true,
+}
+"#;
+
+fn main_defs(engine: &Engine) -> Vec<(Vec<u8>, synap_core::BlockHash)> {
+    engine
+        .volume()
+        .view(MAIN_ROOT)
+        .expect("view")
+        .defs()
+        .expect("defs")
+}
+
+/// 收件箱是一个候选集：文件顺序（aaa 在 zzz 前）不是依赖顺序，结果与顺序无关。
+#[test]
+fn inbox_install_order_does_not_change_the_definition_set() {
+    let forward_file = TempFile::new();
+    let forward = Volume::create(&forward_file.path, MasterCustody::Embedded).expect("create");
+    let forward = Engine::open(
+        forward.volume,
+        &[STDLIB.as_bytes(), PROVIDER.as_bytes(), CONSUMER.as_bytes()],
+        7,
+    )
+    .expect("open forward");
+    assert!(
+        forward.plugin_version("zzz.provider").is_some(),
+        "{:?}",
+        forward.issues()
+    );
+    assert!(
+        forward.plugin_version("aaa.consumer").is_some(),
+        "{:?}",
+        forward.issues()
+    );
+
+    let backward_file = TempFile::new();
+    let backward = Volume::create(&backward_file.path, MasterCustody::Embedded).expect("create");
+    let backward = Engine::open(
+        backward.volume,
+        &[STDLIB.as_bytes(), CONSUMER.as_bytes(), PROVIDER.as_bytes()],
+        7,
+    )
+    .expect("open backward");
+    assert!(
+        backward.plugin_version("zzz.provider").is_some(),
+        "{:?}",
+        backward.issues()
+    );
+    assert!(
+        backward.plugin_version("aaa.consumer").is_some(),
+        "{:?}",
+        backward.issues()
+    );
+    assert_eq!(
+        main_defs(&forward),
+        main_defs(&backward),
+        "the definition set must not depend on inbox order"
+    );
+}
+
+/// 逆序安装后移除收件箱重开：跨插件 impl、组件、投影都留在库里，读写照常。
+#[test]
+fn inbox_plugins_survive_reopening_without_the_inbox() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut engine = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), CONSUMER.as_bytes(), PROVIDER.as_bytes()],
+        7,
+    )
+    .expect("open");
+    assert!(engine.issues().is_empty(), "{:?}", engine.issues());
+
+    let box_args = map(&[("label", text("provider box"))]);
+    let card_args = map(&[("label", text("consumer card")), ("note", text("hello"))]);
+    let provider_box = engine
+        .create(&name("zzz.provider/box@1"), &box_args)
+        .expect("provider entity");
+    let card = engine
+        .create(&name("aaa.consumer/card@1"), &card_args)
+        .expect("consumer entity");
+    assert_eq!(
+        engine.get_entity(card).expect("card")["fields"]["note"],
+        "hello"
+    );
+
+    let boxes = engine
+        .projection_namespace("zzz.provider/boxes")
+        .expect("provider projection");
+    let cards = engine
+        .projection_namespace("aaa.consumer/cards")
+        .expect("consumer projection");
+    assert_eq!(rows(&engine, &boxes).len(), 2);
+    assert_eq!(rows(&engine, &cards).len(), 2);
+    drop(engine);
+
+    // 收件箱移除（只剩 std）：定义从 defs 读回，两个插件都还在，写方法照常工作。
+    let mut engine = reopen(&file.path, &[STDLIB]);
+    assert!(
+        engine.plugin_version("zzz.provider").is_some(),
+        "{:?}",
+        engine.issues()
+    );
+    assert!(
+        engine.plugin_version("aaa.consumer").is_some(),
+        "{:?}",
+        engine.issues()
+    );
+    assert_eq!(
+        engine.get_entity(provider_box).expect("box")["fields"]["label"],
+        "provider box"
+    );
+    assert_eq!(
+        engine.get_entity(card).expect("card")["fields"]["label"],
+        "consumer card"
+    );
+
+    let labeled = trait_id("zzz.provider/Labeled@1");
+    engine
+        .write(
+            card,
+            &labeled,
+            "set_label",
+            &map(&[("label", text("relabelled"))]),
+        )
+        .expect("cross-plugin write method");
+    assert_eq!(
+        engine.get_entity(card).expect("card")["fields"]["label"],
+        "relabelled"
+    );
+    let cards = engine
+        .projection_namespace("aaa.consumer/cards")
+        .expect("consumer projection");
+    assert_eq!(rows(&engine, &cards).len(), 2);
+    // 新实体也能建：定义与旧数据一起可用。
+    engine
+        .create(&name("aaa.consumer/card@1"), &card_args)
+        .expect("new consumer entity");
+}
+
+const ORPHAN: &str = r#"
+plugin "mmm.orphan" { api = 1 }
+trait "mmm.orphan/HasLabel@1" { read = { label = "text" } }
+schema "mmm.orphan/item" {
+  compose = { label = "zzz.provider/Label@1" },
+  fields = { note = "text" },
+  args = { label = "text" },
+  construct = function(a) return { label = a.label, note = "" } end,
+}
+"#;
+
+const DEPENDENT: &str = r#"
+plugin "nnn.dependent" { api = 1 }
+projection "nnn.dependent/labels" {
+  from = "mmm.orphan/HasLabel@1",
+  map = function(t) return { t.HasLabel.label }, { id = t.id } end,
+  index = true,
+}
+"#;
+
+/// 缺依赖只停用相关插件（包括依赖它的那层），无关插件照常安装与读写。
+#[test]
+fn a_missing_dependency_disables_only_its_own_plugin() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut engine = Engine::open(
+        created.volume,
+        &[
+            STDLIB.as_bytes(),
+            TODO.as_bytes(),
+            ORPHAN.as_bytes(),
+            DEPENDENT.as_bytes(),
+        ],
+        7,
+    )
+    .expect("open");
+    assert!(
+        engine.plugin_version("vilinko.todo").is_some(),
+        "{:?}",
+        engine.issues()
+    );
+    assert!(engine.plugin_version("mmm.orphan").is_none());
+    assert!(engine.plugin_version("nnn.dependent").is_none());
+    assert!(
+        engine
+            .issues()
+            .iter()
+            .any(|issue| issue.subject == "plugin mmm.orphan"
+                && issue.message.contains("missing dependency")
+                && issue.message.contains("zzz.provider/Label@1")),
+        "{:?}",
+        engine.issues()
+    );
+    assert!(
+        engine
+            .issues()
+            .iter()
+            .any(|issue| issue.subject == "plugin nnn.dependent"
+                && issue
+                    .message
+                    .contains("depends on disabled plugin `mmm.orphan`")),
+        "{:?}",
+        engine.issues()
+    );
+    engine
+        .create(&name("vilinko.todo/item@1"), &args("无关插件", 1, "open"))
+        .expect("unrelated plugin still works");
+    let error = engine
+        .create(&name("mmm.orphan/item@1"), &map(&[("label", text("x"))]))
+        .expect_err("the orphan schema must not be installed");
+    assert!(error.to_string().contains("mmm.orphan/item@1"), "{error}");
+}
+
+const PING: &str = r#"
+plugin "test.ping" { api = 1 }
+trait "test.ping/Mark@1" { read = { name = "text" } }
+schema "test.ping/item" {
+  compose = { base = "test.pong/Base@1" },
+  fields = { name = "text" },
+  args = { name = "text" },
+  construct = function(a) return { name = a.name } end,
+}
+"#;
+
+const PONG: &str = r#"
+plugin "test.pong" { api = 1 }
+component "test.pong/Base@1" {
+  fields = { extra = "text" },
+  impl = { "test.ping/Mark@1" },
+  construct = function(a) return { extra = "" } end,
+}
+"#;
+
+/// 互相依赖的插件一起停用并报环，无关插件不受影响。
+#[test]
+fn a_dependency_cycle_disables_only_the_plugins_in_it() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut engine = Engine::open(
+        created.volume,
+        &[
+            STDLIB.as_bytes(),
+            TODO.as_bytes(),
+            PING.as_bytes(),
+            PONG.as_bytes(),
+        ],
+        7,
+    )
+    .expect("open");
+    assert!(
+        engine.plugin_version("vilinko.todo").is_some(),
+        "{:?}",
+        engine.issues()
+    );
+    assert!(engine.plugin_version("test.ping").is_none());
+    assert!(engine.plugin_version("test.pong").is_none());
+    let cycle: Vec<_> = engine
+        .issues()
+        .into_iter()
+        .filter(|issue| issue.message.contains("dependency cycle"))
+        .collect();
+    assert_eq!(cycle.len(), 2, "{cycle:?}");
+    engine
+        .create(&name("vilinko.todo/item@1"), &args("仍然可用", 1, "open"))
+        .expect("unrelated plugin still works");
+}
+
+const BAD_UPGRADE_V1: &str = r#"
+plugin "test.upgrade" { api = 1 }
+schema "test.upgrade/item" {
+  fields = { name = "text" },
+  args = { name = "text" },
+  construct = function(a) return { name = a.name } end,
+}
+"#;
+
+const BAD_UPGRADE_V2: &str = r#"
+plugin "test.upgrade" { api = 1 }
+schema "test.upgrade/item" {
+  fields = { title = "text" },
+  args = { title = "text" },
+  construct = function(a) return { title = a.title } end,
+}
+"#;
+
+/// 坏升级被拒绝：已生效的旧版本定义、已有实体与写路径都不被替换。
+#[test]
+fn a_bad_upgrade_from_the_inbox_keeps_the_installed_version() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut engine = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), BAD_UPGRADE_V1.as_bytes()],
+        7,
+    )
+    .expect("open v1");
+    let id = engine
+        .create(
+            &name("test.upgrade/item@1"),
+            &map(&[("name", text("keep"))]),
+        )
+        .expect("create");
+    let version = engine.plugin_version("test.upgrade").expect("v1");
+    drop(engine);
+
+    let volume = Volume::open(&file.path, None).expect("reopen");
+    let mut engine = Engine::open(volume, &[STDLIB.as_bytes(), BAD_UPGRADE_V2.as_bytes()], 7)
+        .expect("the vault still opens");
+    assert_eq!(engine.plugin_version("test.upgrade"), Some(version));
+    assert!(
+        engine
+            .issues()
+            .iter()
+            .any(|issue| issue.subject == "plugin test.upgrade"
+                && issue.message.contains("incompatible change")),
+        "{:?}",
+        engine.issues()
+    );
+    assert_eq!(
+        engine.get_entity(id).expect("entity")["fields"]["name"],
+        "keep"
+    );
+    engine
+        .create(
+            &name("test.upgrade/item@1"),
+            &map(&[("name", text("still v1"))]),
+        )
+        .expect("the v1 definition still writes");
+    drop(engine);
+
+    let bare = reopen(&file.path, &[STDLIB]);
+    assert_eq!(bare.plugin_version("test.upgrade"), Some(version));
+    assert_eq!(
+        bare.get_entity(id).expect("entity")["fields"]["name"],
+        "keep"
+    );
+}

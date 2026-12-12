@@ -176,6 +176,19 @@ projection "aaa.consumer/titles" {
     assert!(preview["created"].as_u64().unwrap() >= 1);
     assert_eq!(preview["errors"], json!([]));
     let draft = preview["draft"].as_str().unwrap().to_owned();
+    // 导出文件名把 aaa.consumer 排在 zzz.provider 前；预览仍按依赖顺序装上，
+    // 草稿里能读到 consumer 的投影，发布前 main 还不知道它。
+    assert!(
+        target
+            .library
+            .rows_in("aaa.consumer/titles", None, 100, Some(&draft))
+            .is_ok(),
+        "the consumer must be staged after its provider"
+    );
+    assert!(target
+        .library
+        .rows("aaa.consumer/titles", None, 100)
+        .is_err());
     let root = preview["changeset"]["root"]
         .as_str()
         .expect("preview carries the reviewed root")
@@ -189,6 +202,10 @@ projection "aaa.consumer/titles" {
         })
         .unwrap();
     assert_eq!(result["applied"], true);
+    assert!(target
+        .library
+        .rows("aaa.consumer/titles", None, 100)
+        .is_ok());
     assert_eq!(
         target.library.get_entity(&id).unwrap()["fields"]["text"],
         "portable content"

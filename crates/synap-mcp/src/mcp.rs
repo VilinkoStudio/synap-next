@@ -19,13 +19,11 @@ use rmcp::{
 
 use synap_tools::descriptions;
 use synap_tools::{
-    CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs, PluginArgs, QueryArgs, SearchArgs,
-    StatusArgs,
+    execute::ToolCall, CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs, PluginArgs,
+    QueryArgs, SearchArgs, StatusArgs,
 };
 
-use synap_surface::{
-    page_limit, Library, LibraryError, MetadataQuery, NodeState, DEFAULT_ROWS_LIMIT,
-};
+use synap_surface::NodeState;
 
 #[derive(Debug, Clone)]
 pub struct NodeMcp {
@@ -43,28 +41,24 @@ impl NodeMcp {
 }
 
 impl NodeMcp {
-    /// 库调用会阻塞到引擎线程做完，放到阻塞线程池里等。
-    async fn with_library<T, F>(&self, tool: &str, run: F) -> Result<String, String>
-    where
-        T: serde::Serialize + Send + 'static,
-        F: FnOnce(&dyn Library) -> Result<T, LibraryError> + Send + 'static,
-    {
+    /// Run one decoded call through the shared execution mapping.
+    ///
+    /// The blocking library work goes to the blocking pool; this method only
+    /// frames the result as the MCP text block. Argument decoding, the
+    /// success/error envelope and the T4 projection all live in
+    /// [`synap_tools::execute`], shared with the in-process host.
+    async fn with_call(&self, call: ToolCall) -> Result<String, String> {
         let library = self
             .state
             .library
             .clone()
             .ok_or_else(|| "no vault is open on this node".to_owned())?;
-        let result = tokio::task::spawn_blocking(move || run(library.as_ref()))
-            .await
-            .map_err(|err| err.to_string())?;
+        let result =
+            tokio::task::spawn_blocking(move || synap_tools::execute::run(library.as_ref(), call))
+                .await
+                .map_err(|err| err.to_string())?;
         match result {
-            Ok(value) => {
-                // Project secret fields while the result is still structured:
-                // MCP output is the caller's whole view of the vault.
-                let mut value = serde_json::to_value(&value).map_err(|err| err.to_string())?;
-                synap_tools::redact::redact_result(tool, &mut value);
-                serde_json::to_string(&value).map_err(|err| err.to_string())
-            }
+            Ok(value) => serde_json::to_string(&value).map_err(|err| err.to_string()),
             Err(err) if err.committed => Err(format!(
                 "{} (the write is committed; do not retry it)",
                 err.message
@@ -81,10 +75,7 @@ impl NodeMcp {
         &self,
         Parameters(DescribeArgs { draft }): Parameters<DescribeArgs>,
     ) -> Result<String, String> {
-        self.with_library("describe", move |library| {
-            library.metadata(MetadataQuery::Describe, draft.as_deref())
-        })
-        .await
+        self.with_call(ToolCall::Describe { draft }).await
     }
 
     #[tool(description = descriptions::GET)]
@@ -92,18 +83,13 @@ impl NodeMcp {
         &self,
         Parameters(GetArgs { entity, draft }): Parameters<GetArgs>,
     ) -> Result<String, String> {
-        self.with_library("get", move |library| {
-            library.get_in(&entity, draft.as_deref())
-        })
-        .await
+        self.with_call(ToolCall::Get(GetArgs { entity, draft }))
+            .await
     }
 
     #[tool(description = descriptions::SEARCH)]
     async fn search(&self, Parameters(args): Parameters<SearchArgs>) -> Result<String, String> {
-        self.with_library("search", move |lib| {
-            lib.search(&args.query, args.limit.unwrap_or(20), args.draft.as_deref())
-        })
-        .await
+        self.with_call(ToolCall::Search(args)).await
     }
 
     #[tool(description = descriptions::QUERY)]
@@ -116,12 +102,12 @@ impl NodeMcp {
             draft,
         }): Parameters<QueryArgs>,
     ) -> Result<String, String> {
-        // Same default and upper bound as HTTP/FFI; out-of-range is an error,
-        // never a silent clamp.
-        let limit = page_limit(limit, DEFAULT_ROWS_LIMIT).map_err(|err| err.message)?;
-        self.with_library("query", move |library| {
-            library.rows_in(&projection, key, limit, draft.as_deref())
-        })
+        self.with_call(ToolCall::Query(QueryArgs {
+            projection,
+            limit,
+            key,
+            draft,
+        }))
         .await
     }
 
@@ -134,11 +120,11 @@ impl NodeMcp {
             draft,
         }): Parameters<ConstructArgs>,
     ) -> Result<String, String> {
-        self.with_library("construct", move |library| {
-            library
-                .create_in(&schema, args, draft.as_deref())
-                .map(|id| serde_json::json!({ "id": id }))
-        })
+        self.with_call(ToolCall::Construct(ConstructArgs {
+            schema,
+            args,
+            draft,
+        }))
         .await
     }
 
@@ -153,11 +139,13 @@ impl NodeMcp {
             draft,
         }): Parameters<CallArgs>,
     ) -> Result<String, String> {
-        self.with_library("call", move |library| {
-            library
-                .call_in(&entity, &trait_id, &method, args, draft.as_deref())
-                .map(|()| serde_json::json!({ "ok": true }))
-        })
+        self.with_call(ToolCall::Call(CallArgs {
+            entity,
+            trait_id,
+            method,
+            args,
+            draft,
+        }))
         .await
     }
 
@@ -170,17 +158,18 @@ impl NodeMcp {
             draft,
         }): Parameters<PluginArgs>,
     ) -> Result<String, String> {
-        self.with_library("plugin", move |library| {
-            library.plugin(&source, install, draft.as_deref())
-        })
+        self.with_call(ToolCall::Plugin(PluginArgs {
+            source,
+            install,
+            draft,
+        }))
         .await
     }
 
     #[tool(description = descriptions::DRAFT)]
     async fn draft(&self, Parameters(args): Parameters<DraftArgs>) -> Result<String, String> {
         let command = args.command().map_err(|err| err.message)?;
-        self.with_library("draft", move |library| library.draft(command))
-            .await
+        self.with_call(ToolCall::Draft(command)).await
     }
 
     #[tool(description = descriptions::STATUS)]

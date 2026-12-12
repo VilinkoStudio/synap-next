@@ -7,6 +7,7 @@
 //! behind host review. [`PolicyToolHost`] enforces those rules at the tool seam
 //! without adding policy to the kernel or the turn loop.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -16,6 +17,15 @@ use synap_tools::{
     names, specs, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost,
     ToolSpec,
 };
+
+/// The only tools a read-only harness may see.
+const READ_ONLY_TOOLS: &[&str] = &[
+    names::STATUS,
+    names::DESCRIBE,
+    names::SEARCH,
+    names::QUERY,
+    names::GET,
+];
 
 /// Whether the model may call the `plugin` tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +58,11 @@ pub enum ApplyGate {
 pub enum DraftPolicy {
     /// Writes to `main` and all draft actions pass through unchanged.
     Unrestricted,
+    /// No writes at all: read tools pass, `construct` / `call` / mutating
+    /// plugin installs are refused, and only `draft list` / `changeset` are
+    /// allowed. This is the Answer harness guarantee, enforced at the tool
+    /// seam rather than only by hiding tools from the catalog.
+    ReadOnly,
     /// Every write (`construct`, `call`, `plugin` with `install: true`) must
     /// target an explicit draft, and `draft apply` goes through [`ApplyGate`].
     RequireDraft {
@@ -66,6 +81,13 @@ pub struct ToolPolicy {
     pub plugin_access: PluginAccess,
     /// Draft and apply rules.
     pub draft_policy: DraftPolicy,
+    /// Schema names (without the `@major`) that only the reviewed Create /
+    /// Migrate workflow may create. Which schemas those are is a host
+    /// decision, so it lives here as configuration instead of a hard-coded
+    /// name check in the guard: the ingest harness reserves the page schema
+    /// because a new page has to be seen by a human before it joins the
+    /// sidebar, while a custom host can reserve its own or none at all.
+    pub reserved_schemas: BTreeSet<String>,
 }
 
 impl Default for ToolPolicy {
@@ -81,6 +103,7 @@ impl ToolPolicy {
         Self {
             plugin_access: PluginAccess::Allowed,
             draft_policy: DraftPolicy::Unrestricted,
+            reserved_schemas: BTreeSet::new(),
         }
     }
 
@@ -94,6 +117,18 @@ impl ToolPolicy {
                 apply: ApplyGate::AutoIfLowRisk { max_created },
                 pinned_draft: None,
             },
+            reserved_schemas: BTreeSet::from(["synap.workspace/page".to_owned()]),
+        }
+    }
+
+    /// Read-only policy for the Answer harness: no plugin, no writes, no draft
+    /// mutation.
+    #[must_use]
+    pub fn answer() -> Self {
+        Self {
+            plugin_access: PluginAccess::Denied,
+            draft_policy: DraftPolicy::ReadOnly,
+            reserved_schemas: BTreeSet::new(),
         }
     }
 
@@ -107,7 +142,15 @@ impl ToolPolicy {
                 apply: ApplyGate::HostOnly,
                 pinned_draft,
             },
+            reserved_schemas: BTreeSet::new(),
         }
+    }
+
+    /// Reserve one more schema for the reviewed workflow.
+    #[must_use]
+    pub fn with_reserved_schema(mut self, schema: impl Into<String>) -> Self {
+        self.reserved_schemas.insert(schema.into());
+        self
     }
 
     /// Pin an existing draft id on a `RequireDraft` policy.
@@ -117,7 +160,7 @@ impl ToolPolicy {
             DraftPolicy::RequireDraft { pinned_draft, .. } => {
                 *pinned_draft = Some(draft_id.into());
             }
-            DraftPolicy::Unrestricted => {
+            DraftPolicy::Unrestricted | DraftPolicy::ReadOnly => {
                 self.draft_policy = DraftPolicy::RequireDraft {
                     apply: ApplyGate::HostOnly,
                     pinned_draft: Some(draft_id.into()),
@@ -189,7 +232,7 @@ impl PolicyToolHost {
     pub fn new(inner: Arc<dyn ToolHost>, policy: ToolPolicy) -> Self {
         let initial_draft = match &policy.draft_policy {
             DraftPolicy::RequireDraft { pinned_draft, .. } => pinned_draft.clone(),
-            DraftPolicy::Unrestricted => None,
+            DraftPolicy::Unrestricted | DraftPolicy::ReadOnly => None,
         };
         Self {
             inner,
@@ -222,9 +265,13 @@ impl PolicyToolHost {
     /// this host allows.
     #[must_use]
     pub fn tools(&self) -> Vec<ToolSpec> {
+        let read_only = self.policy.draft_policy == DraftPolicy::ReadOnly;
         specs()
             .into_iter()
             .filter_map(|mut spec| {
+                if read_only && !READ_ONLY_TOOLS.contains(&spec.name.as_str()) {
+                    return None;
+                }
                 if spec.name == names::PLUGIN && self.policy.plugin_access == PluginAccess::Denied {
                     return None;
                 }
@@ -261,11 +308,14 @@ impl PolicyToolHost {
         }
     }
 
-    fn check_page_creation(&self, schema: &str) -> Result<(), ToolError> {
-        if schema.split('@').next() == Some("synap.workspace/page")
-            && matches!(self.policy.draft_policy, DraftPolicy::RequireDraft { apply: ApplyGate::AutoIfLowRisk { .. }, .. })
-        {
-            return Err(ToolError::status(403, "Use Create mode to register a workspace page for review"));
+    /// Refuse a schema this policy reserves for the reviewed workflow.
+    fn check_reserved_schema(&self, schema: &str) -> Result<(), ToolError> {
+        let name = schema.split('@').next().unwrap_or(schema);
+        if self.policy.reserved_schemas.iter().any(|held| held == name) {
+            return Err(ToolError::status(
+                403,
+                format!("Use Create mode to register `{name}` for review"),
+            ));
         }
         Ok(())
     }
@@ -283,6 +333,14 @@ impl PolicyToolHost {
 
     fn check_write_draft(&self, tool: &str, draft: Option<&str>) -> Result<(), ToolError> {
         let DraftPolicy::RequireDraft { pinned_draft, .. } = &self.policy.draft_policy else {
+            if self.policy.draft_policy == DraftPolicy::ReadOnly {
+                return Err(ToolError::status(
+                    403,
+                    format!(
+                        "`{tool}` is disabled in read-only mode; answer with the tools you have"
+                    ),
+                ));
+            }
             return Ok(());
         };
         let held = self.deletion_review_target();
@@ -353,7 +411,10 @@ impl PolicyToolHost {
         synap_tools::redact::redact_result(names::DRAFT, &mut changeset);
         let reason = assess_low_risk(&changeset, max_created);
         let root = changeset["root"].as_str().map(str::to_owned);
-        self.state.lock().expect("policy state lock poisoned").changes = Some(changeset);
+        self.state
+            .lock()
+            .expect("policy state lock poisoned")
+            .changes = Some(changeset);
         if let Some(reason) = reason {
             return Ok(self.record_held(draft_id, reason));
         }
@@ -470,7 +531,7 @@ impl ToolHost for PolicyToolHost {
     }
 
     async fn construct(&self, args: ConstructArgs) -> Result<Value, ToolError> {
-        self.check_page_creation(&args.schema)?;
+        self.check_reserved_schema(&args.schema)?;
         self.check_write_draft(names::CONSTRUCT, args.draft.as_deref())?;
         if let Some(draft) = &args.draft {
             self.record_draft(draft);
@@ -528,13 +589,22 @@ impl ToolHost for PolicyToolHost {
         if let DraftCommand::Batch { ops, .. } = &command {
             for op in ops.as_array().into_iter().flatten() {
                 if let Some(schema) = op.get("schema").and_then(Value::as_str) {
-                    self.check_page_creation(schema)?;
+                    self.check_reserved_schema(schema)?;
                 }
             }
         }
         let held = self.deletion_review_target();
         match &self.policy.draft_policy {
             DraftPolicy::Unrestricted => self.run_draft(command).await,
+            DraftPolicy::ReadOnly => match &command {
+                DraftCommand::List | DraftCommand::Changeset { .. } => {
+                    self.inner.draft(command).await
+                }
+                _ => Err(ToolError::status(
+                    403,
+                    "draft mutations are disabled in read-only mode",
+                )),
+            },
             DraftPolicy::RequireDraft {
                 apply,
                 pinned_draft,
@@ -722,18 +792,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reserved_schemas_are_policy_data_not_a_hard_coded_name() {
+        let page = |schema: &str| ConstructArgs {
+            schema: schema.into(),
+            args: json!({}),
+            draft: Some("d1".into()),
+        };
+        // 没有预设保留集合的同一份 guard 允许建页：判断来自策略，不来自 guard
+        // 里写死的 Schema 名字。
+        let open = PolicyToolHost::new(
+            Arc::new(FakeHost::with_changeset(json!({}))),
+            ToolPolicy::unrestricted(),
+        );
+        assert!(open.construct(page("synap.workspace/page@1")).await.is_ok());
+
+        // 宿主保留自己的 Schema 时同样被拒：命中的是策略，不是具体名字。
+        let reserved = PolicyToolHost::new(
+            Arc::new(FakeHost::with_changeset(json!({}))),
+            ToolPolicy::ingest(4).with_reserved_schema("test.ledger/entry"),
+        );
+        let err = reserved
+            .construct(page("test.ledger/entry@2"))
+            .await
+            .expect_err("a reserved schema must wait for review");
+        assert_eq!(err.status, Some(403), "{err}");
+    }
+
+    #[tokio::test]
     async fn navigation_entries_cannot_be_auto_ingested_in_a_batch_or_directly() {
         let host = PolicyToolHost::new(
             Arc::new(FakeHost::with_changeset(json!({}))),
             ToolPolicy::ingest(4),
         );
         let entry = ConstructArgs {
-            schema: "synap.workspace/page@1".into(), args: json!({}), draft: Some("d1".into()),
+            schema: "synap.workspace/page@1".into(),
+            args: json!({}),
+            draft: Some("d1".into()),
         };
         assert!(host.construct(entry).await.is_err());
-        assert!(host.draft(DraftCommand::Batch {
-            id: "d1".into(), ops: json!([{"op":"construct","schema":"synap.workspace/page@1","args":{}}]),
-        }).await.is_err());
+        assert!(host
+            .draft(DraftCommand::Batch {
+                id: "d1".into(),
+                ops: json!([{"op":"construct","schema":"synap.workspace/page@1","args":{}}]),
+            })
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn the_reviewed_changeset_keeps_the_settings_key_out() {
+        const SENTINEL: &str = "sentinel-2f6d1c8a-not-a-real-key";
+        let inner = Arc::new(FakeHost::with_changeset(json!({
+            "definitions": [],
+            "root": "inspected-root",
+            "steps": [],
+            "migration": { "migrated": 0, "failed": [] },
+            "entities": {
+                "created": 1,
+                "changed": 0,
+                "deleted": 0,
+                "sample": [{
+                    "id": "0193a000-0000-7000-8000-000000000001",
+                    "kind": "created",
+                    "before": null,
+                    "after": { "$self": {
+                        "base_url": "https://a.example",
+                        "model": "first",
+                        "api_key": SENTINEL,
+                        "revision": 1
+                    }}
+                }]
+            }
+        })));
+        let host = PolicyToolHost::new(inner, ToolPolicy::ingest(2));
+        host.draft(DraftCommand::Open).await.expect("open");
+        let applied = host
+            .draft(DraftCommand::ApplyIfCurrent {
+                id: "d1".to_owned(),
+                rebase: true,
+                root: "inspected-root".to_owned(),
+            })
+            .await
+            .expect("low risk apply");
+        assert_eq!(applied["applied"], true);
+        let observed = host.observation();
+        let changes = observed.changes.expect("changeset was observed");
+        assert!(!changes.to_string().contains(SENTINEL), "{changes}");
+        assert_eq!(changes["root"], "inspected-root");
+        assert_eq!(changes["entities"]["created"], 1);
     }
 
     #[tokio::test]
@@ -941,5 +1087,76 @@ mod tests {
             .expect("host-only hold");
         assert_eq!(held["held_for_review"], true);
         assert!(host.observation().held_for_review);
+    }
+
+    #[tokio::test]
+    async fn read_only_answer_policy_blocks_writes_even_when_dispatched_directly() {
+        let inner = Arc::new(FakeHost::with_changeset(json!({})));
+        let host = PolicyToolHost::new(inner.clone(), ToolPolicy::answer());
+
+        let tools: Vec<String> = host.tools().into_iter().map(|spec| spec.name).collect();
+        assert_eq!(
+            tools,
+            vec![
+                names::STATUS,
+                names::DESCRIBE,
+                names::SEARCH,
+                names::QUERY,
+                names::GET,
+            ],
+            "the catalog cannot offer a write tool in read-only mode"
+        );
+
+        // Reads still work through the same seam.
+        assert!(host
+            .dispatch("query", json!({"projection": "p"}))
+            .await
+            .is_ok());
+        assert!(host.dispatch("status", json!({})).await.is_ok());
+        assert!(host
+            .dispatch("draft", json!({"action": "changeset", "id": "d1"}))
+            .await
+            .is_ok());
+        assert!(host.draft(DraftCommand::List).await.is_ok());
+
+        // Every write path is refused at the policy seam, not only hidden from
+        // the catalog: no indirect write through `batch`, `plugin`, or apply.
+        for (name, args) in [
+            (
+                "construct",
+                json!({"schema": "mem/note@1", "args": {}, "draft": "d1"}),
+            ),
+            (
+                "call",
+                json!({
+                    "entity": "e", "trait": "std/Titled@1", "method": "set_title",
+                    "args": {}, "draft": "d1",
+                }),
+            ),
+            (
+                "plugin",
+                json!({"source": "plugin \"x\" {}", "install": true, "draft": "d1"}),
+            ),
+            ("draft", json!({"action": "open"})),
+            (
+                "draft",
+                json!({"action": "batch", "id": "d1", "ops": [{"op": "delete", "entity": "e"}]}),
+            ),
+            (
+                "draft",
+                json!({"action": "apply", "id": "d1", "expected_root": "root"}),
+            ),
+            ("draft", json!({"action": "discard", "id": "d1"})),
+        ] {
+            let error = host.dispatch(name, args).await.expect_err(name);
+            assert_eq!(error.status, Some(403), "{name}: {error}");
+        }
+        assert!(
+            inner.applied.lock().unwrap().is_empty(),
+            "read-only mode never publishes"
+        );
+        let observed = host.observation();
+        assert!(!observed.has_writes());
+        assert!(!observed.applied);
     }
 }

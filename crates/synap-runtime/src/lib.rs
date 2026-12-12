@@ -16,6 +16,7 @@ mod plugin;
 mod pool;
 mod read;
 mod registry;
+mod resolve;
 mod revision;
 mod search;
 mod task;
@@ -41,6 +42,11 @@ pub use read::{
     MAX_ROWS_PER_GROUP, MAX_WINDOW_ROWS,
 };
 pub use registry::{Definitions, ProjectionMeta, Registry, SELF_PARTITION};
+pub use resolve::{
+    overlay as overlay_definitions, registry_from_records as registry_from_definition_candidates,
+    resolve as validate_definitions, RejectKind, Rejection, Resolution,
+};
+pub use revision::{DefKey, DefinitionRecord};
 pub use task::{Budget, Task, TaskOutcome};
 pub use text::{from_json, to_json, ExportReport, ImportOptions, ImportPlan, ImportReport};
 pub use types::{IntType, TypeSpec, VersionedName};

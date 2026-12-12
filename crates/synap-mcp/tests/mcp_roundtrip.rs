@@ -249,8 +249,13 @@ impl Library for StubVault {
         Err(LibraryError::forbidden("read-only stub"))
     }
 
-    fn create_in(&self, _: &str, _: Value, _: Option<&str>) -> Result<String, LibraryError> {
-        Err(LibraryError::forbidden("read-only stub"))
+    fn create_in(
+        &self,
+        schema: &str,
+        _: Value,
+        draft: Option<&str>,
+    ) -> Result<String, LibraryError> {
+        Ok(format!("created-{schema}-{draft:?}"))
     }
 
     fn call_in(
@@ -261,21 +266,28 @@ impl Library for StubVault {
         _: Value,
         _: Option<&str>,
     ) -> Result<(), LibraryError> {
-        Err(LibraryError::forbidden("read-only stub"))
+        Ok(())
     }
 
-    fn read_group_in(&self, _: Value, _: Option<&str>) -> Result<Value, LibraryError> {
-        Ok(json!({}))
+    fn read_group_in(&self, queries: Value, _: Option<&str>) -> Result<Value, LibraryError> {
+        Ok(json!({ "results": { "q": {
+            "queries": queries,
+            "rows": [{ "value": { "id": "row-1" } }],
+        } } }))
     }
 
     fn rows_in(
         &self,
-        _: &str,
+        projection: &str,
         _: Option<Value>,
-        _: usize,
-        _: Option<&str>,
+        limit: usize,
+        draft: Option<&str>,
     ) -> Result<Vec<Value>, LibraryError> {
-        Ok(Vec::new())
+        Ok(vec![json!({
+            "projection": projection,
+            "limit": limit,
+            "draft": draft,
+        })])
     }
 
     fn get_in(&self, entity: &str, _: Option<&str>) -> Result<Value, LibraryError> {
@@ -289,6 +301,10 @@ impl Library for StubVault {
     fn draft(&self, command: DraftCommand) -> Result<Value, LibraryError> {
         match command {
             DraftCommand::Changeset { .. } => Ok(changeset()),
+            DraftCommand::Batch { ops, .. } => Ok(json!({
+                "results": [{ "index": 0, "entity": "ent-deleted", "op": ops }],
+            })),
+            DraftCommand::ApplyIfCurrent { id, .. } => Err(LibraryError::main_moved(&id)),
             _ => Ok(json!({ "draft": "d1" })),
         }
     }
@@ -391,6 +407,132 @@ async fn mcp_tool_results_project_the_settings_key() {
     assert_eq!(out.is_error, Some(true));
     let text = result_text(&out);
     assert!(!text.contains(SENTINEL), "error leaked: {text}");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn mcp_business_payloads_match_the_shared_execution() {
+    // The MCP listener is a transport: every business payload below must equal
+    // what the in-process host gets from `synap_tools::execute::run_json` on
+    // the same vault. Only the protocol envelope differs.
+    let state = Arc::new(
+        NodeState::new("mcp-test".to_string(), "/tmp/synap-mcp-test".to_string())
+            .with_library(Arc::new(StubVault)),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")),
+    );
+    let client = ClientConfig::default().serve(transport).await.unwrap();
+
+    let cases = [
+        ("describe", json!({})),
+        ("describe", json!({ "draft": "d1" })),
+        ("search", json!({ "query": "x", "draft": "d1" })),
+        ("get", json!({ "entity": NOTE_ID })),
+        (
+            "construct",
+            json!({ "schema": "mem/note@1", "args": { "title": "x" }, "draft": "d1" }),
+        ),
+        (
+            "call",
+            json!({
+                "entity": NOTE_ID,
+                "trait": "std/Titled@1",
+                "method": "set_title",
+                "args": { "title": "y" },
+                "draft": "d1",
+            }),
+        ),
+        (
+            "query",
+            json!({ "projection": "mem/recent", "limit": 2, "key": ["fact"] }),
+        ),
+        (
+            "query",
+            json!({ "projection": "mem/recent", "limit": 2, "draft": "d1" }),
+        ),
+        (
+            "draft",
+            json!({
+                "action": "batch",
+                "id": "d1",
+                "ops": [{ "op": "delete", "entity": "ent-1" }],
+            }),
+        ),
+        (
+            "plugin",
+            json!({ "source": "plugin \"x\" { api = 1 }", "install": false }),
+        ),
+        (
+            "plugin",
+            json!({ "source": "plugin \"x\" { api = 1 }", "install": true, "draft": "d1" }),
+        ),
+    ];
+    for (name, args) in cases {
+        let expected = synap_tools::execute::run_json(&StubVault, name, args.clone())
+            .unwrap_or_else(|error| panic!("{name} shared: {error}"));
+        let out = client
+            .call_tool(CallToolRequestParams::new(name).with_arguments(arguments(args)))
+            .await
+            .unwrap();
+        assert_ne!(
+            out.is_error,
+            Some(true),
+            "{name} failed: {}",
+            result_text(&out)
+        );
+        let actual: Value = serde_json::from_str(&result_text(&out)).unwrap();
+        assert_eq!(actual, expected, "{name} business payload drifted");
+    }
+
+    // limit: 0 on main is the one legacy empty page; out of range is an error
+    // in every surface, never a silent clamp.
+    let out = client
+        .call_tool(
+            CallToolRequestParams::new("query")
+                .with_arguments(arguments(json!({ "projection": "p", "limit": 0 }))),
+        )
+        .await
+        .unwrap();
+    assert_ne!(out.is_error, Some(true));
+    assert_eq!(result_text(&out), "[]");
+
+    for (name, args) in [
+        ("query", json!({ "projection": "p", "limit": 1001 })),
+        ("search", json!({ "query": "x", "limit": 1001 })),
+        ("search", json!({ "query": "x", "limit": 0 })),
+    ] {
+        let out = client
+            .call_tool(CallToolRequestParams::new(name).with_arguments(arguments(args)))
+            .await
+            .unwrap();
+        assert_eq!(out.is_error, Some(true), "{name} must reject the limit");
+        assert!(result_text(&out).contains("limit must be"));
+    }
+
+    // Review conflict: the shared mapping keeps `main_moved`, MCP reports it as
+    // a tool error instead of pretending the publish happened.
+    let apply = json!({
+        "action": "apply",
+        "id": "d1",
+        "expected_root": "root-old",
+        "rebase": false,
+    });
+    let expected =
+        synap_tools::execute::run_json(&StubVault, "draft", apply.clone()).expect_err("main moved");
+    assert_eq!(expected.code, Some(synap_surface::ErrorCode::MainMoved));
+    let out = client
+        .call_tool(CallToolRequestParams::new("draft").with_arguments(arguments(apply)))
+        .await
+        .unwrap();
+    assert_eq!(out.is_error, Some(true));
+    assert!(result_text(&out).contains("main moved"));
 
     server.abort();
 }

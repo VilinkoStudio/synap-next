@@ -26,7 +26,7 @@ use synap_store::{
 
 use crate::error::PluginError;
 use crate::SEARCH_PROJECTION;
-use crate::plugin::{Plugin, HOST_API};
+use crate::plugin::Plugin;
 use crate::pool::{Pool, PoolError};
 use crate::registry::{Definitions, ProjectionMeta, Registry};
 use crate::revision::{self, DefKey, DefinitionRecord};
@@ -788,9 +788,6 @@ impl Engine {
         let mut versions: BTreeMap<BlockHash, String> = BTreeMap::new();
         // 每个定义身份的当前记录。磁盘上的源码再盖过来。
         let mut stored: BTreeMap<DefKey, DefinitionRecord> = BTreeMap::new();
-        let mut installed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        // 冲突时先到的留下。标准库在加入前被排到最前，其余保持这个顺序。
-        let mut order: Vec<String> = Vec::new();
 
         // 1. 生效的定义只看 main 根上的 `defs` 树。库里别的定义块（旧修订、同步来的）
         //    不生效，只用来认出旧数据写在哪个 Schema 修订上。顺带把时钟追到库里最新的块。
@@ -837,92 +834,32 @@ impl Engine {
                 }
             }
         }
-        let mut by_owner: BTreeMap<String, Vec<DefinitionRecord>> = BTreeMap::new();
-        for record in stored.values() {
-            by_owner
-                .entry(record.owner().to_owned())
-                .or_default()
-                .push(record.clone());
+        // 2. 已存定义先收集引用与归属，再验证整批可满足：缺依赖、成环和坏源码
+        //    分别停用相关插件，无关插件与旧版可用定义照常生效。`sources` 是收件箱，
+        //    不在这里写 main。
+        let (registry, resolution) =
+            crate::resolve::registry_from_records(stored.values().cloned())?;
+        for rejection in resolution.rejected() {
+            issues.push(Issue {
+                subject: format!("plugin {}", rejection.owner),
+                message: format!("disabled: {rejection}"),
+            });
         }
-        // `BTreeMap` 本来就按 owner 排好序，逐个合成源码即可。
-        for (owner, records) in &by_owner {
-            installed.insert(
-                owner.clone(),
-                revision::synthesize(owner, HOST_API, records).into_bytes(),
-            );
-            order.push(owner.clone());
-        }
-
-        // 2. 逐个加入已经生效的插件：标准库先来，其余按出现顺序。冲突的那个被停用，库照常打开。
-        //    `sources` 是收件箱，不在这里写 main。
-        order.sort_by_key(|id| id != crate::plugin::STD_PLUGIN);
-        let mut accepted: Vec<Plugin> = Vec::new();
         let mut plugins: BTreeMap<String, BlockHash> = BTreeMap::new();
-        // 这次要生效的、和 `defs` 里不一样的定义：块和 `defs` 的变化一起提交。
-        let mut install = CommitBatch::default();
-        for id in order {
-            let source = &installed[&id];
-            let plugin = match Plugin::load(source) {
-                Ok(plugin) => plugin,
-                Err(error) => {
-                    issues.push(Issue {
-                        subject: format!("plugin {id}"),
-                        message: format!("disabled: {error}"),
-                    });
-                    continue;
+        for plugin in registry.definitions().plugins() {
+            plugins.insert(
+                plugin.id().to_owned(),
+                revision::fingerprint(plugin.records()),
+            );
+            for record in plugin.records() {
+                if record.schema_name().is_some() {
+                    versions.insert(
+                        BlockHash::from_bytes(record.revision()),
+                        plugin.id().to_owned(),
+                    );
                 }
-            };
-            let mut trial: Vec<Plugin> = accepted
-                .iter()
-                .map(|plugin| Plugin::load(plugin.source()))
-                .collect::<Result<_, _>>()?;
-            trial.push(plugin);
-            match crate::registry::Definitions::from_plugins(trial) {
-                Ok(_) => {
-                    let plugin = Plugin::load(source)?;
-                    // 这个插件不再声明的定义撤下，否则不带源码重开时会被合成回来。
-                    for previous in stored
-                        .values()
-                        .filter(|record| record.owner() == plugin.id())
-                    {
-                        if !plugin
-                            .records()
-                            .iter()
-                            .any(|record| record.key() == previous.key())
-                        {
-                            install.defs.push((previous.key().encode(), None));
-                        }
-                    }
-                    for record in plugin.records() {
-                        let current = stored.get(record.key()).map(DefinitionRecord::revision);
-                        if current != Some(record.revision()) {
-                            let block = revision::definition_block(record);
-                            install
-                                .defs
-                                .push((record.key().encode(), Some(block.hash()?)));
-                            install.blocks.push(block);
-                        }
-                        if record.schema_name().is_some() {
-                            versions.insert(
-                                BlockHash::from_bytes(record.revision()),
-                                plugin.id().to_owned(),
-                            );
-                        }
-                    }
-                    plugins.insert(id, revision::fingerprint(plugin.records()));
-                    accepted.push(plugin);
-                }
-                Err(error) => issues.push(Issue {
-                    subject: format!("plugin {id}"),
-                    message: format!("disabled: {error}"),
-                }),
             }
         }
-        // 驱动还没登记，这次提交只动 `defs`、`heads`、`blockset`。
-        if !install.defs.is_empty() {
-            volume.commit(MAIN_ROOT, None, install)?;
-        }
-        let registry = Registry::from_plugins(accepted)?;
 
         let pool = Arc::new(Pool::new(registry.definitions_arc(), workers)?);
         let issues = Arc::new(Mutex::new(issues));
@@ -2234,19 +2171,70 @@ impl Engine {
     /// `sources` 是 `plugins/` 收件箱。每个文件开一份草稿、装上、应用。
     /// 装不上就记 issue，main 的定义保持原样。已经生效且修订没变的源码跳过。
     fn accept_sources(&mut self, sources: &[&[u8]]) {
+        // 收件箱按一个候选集解析：文件名顺序不是依赖顺序，先收集再安装。
+        let mut candidates = Vec::new();
         for source in sources {
-            let plugin = match Plugin::load(source) {
-                Ok(plugin) => plugin,
-                Err(error) => {
-                    self.note(
-                        "plugin source".to_owned(),
-                        format!("cannot be loaded: {error}"),
-                    );
-                    continue;
+            match Plugin::load(source) {
+                Ok(plugin) => {
+                    self.startup_plugins.insert(plugin.id().to_owned());
+                    candidates.push((plugin, *source));
                 }
+                Err(error) => self.note(
+                    "plugin source".to_owned(),
+                    format!("cannot be loaded: {error}"),
+                ),
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let stored = match self.stored_defs(MAIN_ROOT) {
+            Ok(stored) => stored,
+            Err(error) => {
+                self.note(
+                    "plugin source".to_owned(),
+                    format!("cannot read the installed definitions: {error}"),
+                );
+                return;
+            }
+        };
+        let mut candidate_groups: Vec<Vec<DefinitionRecord>> = Vec::new();
+        let mut by_owner: BTreeMap<String, (&[u8], Plugin)> = BTreeMap::new();
+        for (plugin, source) in candidates {
+            let id = plugin.id().to_owned();
+            // 收件箱里的插件不能占用别的插件已声明的定义；冲突的只跳过这一份。
+            if let Some((key, previous)) = plugin.records().iter().find_map(|record| {
+                stored
+                    .get(record.key())
+                    .filter(|previous| previous.owner() != id)
+                    .map(|previous| (record.key().clone(), previous.owner().to_owned()))
+            }) {
+                self.note(
+                    format!("plugin {id}"),
+                    format!("not applied: `{key}` is already declared by plugin `{previous}`"),
+                );
+                continue;
+            }
+            candidate_groups.push(plugin.records().to_vec());
+            by_owner.insert(id, (source, plugin));
+        }
+        let resolution = crate::resolve::resolve(crate::resolve::overlay(
+            stored.values().cloned(),
+            candidate_groups,
+        ));
+        for rejection in resolution.rejected() {
+            if by_owner.contains_key(&rejection.owner) {
+                self.note(
+                    format!("plugin {}", rejection.owner),
+                    format!("not applied: {rejection}"),
+                );
+            }
+        }
+        for owner in resolution.order() {
+            let Some((source, plugin)) = by_owner.get(owner) else {
+                continue;
             };
-            self.startup_plugins.insert(plugin.id().to_owned());
-            if self.source_already_current(&plugin) {
+            if self.source_already_current(plugin) {
                 continue;
             }
             match self.plugin_via_draft(source, true) {
@@ -2441,7 +2429,13 @@ impl Engine {
         let removed = stored.remove(&key).ok_or_else(|| {
             EngineError::Draft(format!("view `{id}` is not installed on root `{root}`"))
         })?;
-        let registry = registry_from_records(stored.into_values())?;
+        let (registry, resolution) = crate::resolve::registry_from_records(stored.into_values())?;
+        for rejection in resolution.rejected() {
+            self.note(
+                format!("plugin {}", rejection.owner),
+                format!("disabled: {rejection}"),
+            );
+        }
         let batch = CommitBatch {
             blocks: Vec::new(),
             defs: vec![(key.encode(), None)],
@@ -2521,7 +2515,24 @@ impl Engine {
             return Ok(report.accepted + report.skipped);
         }
         // 候选注册表和迁移块先算出来：任何一步失败都不落盘，main 上不会留下半套定义。
-        let registry = registry_from_records(candidate.into_values())?;
+        // 帧里的定义走与安装、收件箱同一套候选集校验；有插件不可满足时整批拒绝，
+        // main 上的旧定义继续用（谁生效留给同步协调器决定）。
+        let incoming: BTreeSet<String> = blocks
+            .iter()
+            .filter(|block| block.header.schema_id.as_str() == "sys/definition")
+            .filter_map(|block| DefinitionRecord::decode(&block.payload).ok())
+            .map(|record| record.owner().to_owned())
+            .collect();
+        let (registry, resolution) = crate::resolve::registry_from_records(candidate.into_values())?;
+        if let Some(rejection) = resolution
+            .rejected()
+            .iter()
+            .find(|rejection| incoming.contains(&rejection.owner))
+        {
+            return Err(EngineError::Draft(format!(
+                "sync definitions refused: {rejection}"
+            )));
+        }
         let (_, migration) = self.migration_blocks(MAIN_ROOT, &registry)?;
         let target = self.commit_target(MAIN_ROOT, &registry)?;
         let mut batch = CommitBatch { blocks, defs };
@@ -2623,7 +2634,17 @@ impl Engine {
         for record in plugin.records() {
             candidate.insert(record.key().clone(), record.clone());
         }
-        let registry = registry_from_records(candidate.into_values())?;
+        let (registry, resolution) = crate::resolve::registry_from_records(candidate.into_values())?;
+        if !resolution.contains(plugin.id()) {
+            let reason = resolution
+                .rejection(plugin.id())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "the candidate definitions are not satisfiable".to_owned());
+            return Err(EngineError::Draft(format!(
+                "plugin `{}` cannot be installed: {reason}",
+                plugin.id()
+            )));
+        }
         let (migration, blocks) = self.migration_blocks(root, &registry)?;
         batch.blocks.extend(blocks);
         let deps = match draft {
@@ -2687,6 +2708,70 @@ impl Engine {
             )?;
         }
         result
+    }
+
+    /// 按依赖顺序把一组源码装进同一个草稿，导入与收件箱共用同一套候选集解析。
+    ///
+    /// 返回 `{ installed: [{index, plugin}], errors: [{index, message}] }`，
+    /// 下标指向调用方给的 `sources`。缺依赖、成环和坏源码分别记在 `errors` 里，
+    /// 能装的先装，不因一份坏文件挡住无关插件；调用方决定是否保留草稿。
+    pub fn stage_plugins(
+        &mut self,
+        draft: &str,
+        sources: &[&[u8]],
+    ) -> Result<serde_json::Value, EngineError> {
+        let root = Volume::draft_root_name(draft);
+        self.check_draft_root(&root)?;
+        let stored = self.stored_defs(&root)?;
+        let mut candidate_groups: Vec<Vec<DefinitionRecord>> = Vec::new();
+        let mut by_owner: BTreeMap<String, (usize, &[u8])> = BTreeMap::new();
+        let mut errors = Vec::new();
+        for (index, source) in sources.iter().enumerate() {
+            match Plugin::load(source) {
+                Ok(plugin) => {
+                    let id = plugin.id().to_owned();
+                    if let Some((key, previous)) = plugin.records().iter().find_map(|record| {
+                        stored
+                            .get(record.key())
+                            .filter(|previous| previous.owner() != id)
+                            .map(|previous| (record.key().clone(), previous.owner().to_owned()))
+                    }) {
+                        errors.push(json!({
+                            "index": index,
+                            "message": format!("`{key}` is already declared by plugin `{previous}`"),
+                        }));
+                        continue;
+                    }
+                    candidate_groups.push(plugin.records().to_vec());
+                    by_owner.insert(id, (index, *source));
+                }
+                Err(error) => errors.push(json!({
+                    "index": index,
+                    "message": format!("cannot be loaded: {error}"),
+                })),
+            }
+        }
+        let resolution = crate::resolve::resolve(crate::resolve::overlay(
+            stored.values().cloned(),
+            candidate_groups,
+        ));
+        let mut installed = Vec::new();
+        for owner in resolution.order() {
+            let Some((index, source)) = by_owner.get(owner) else {
+                continue;
+            };
+            match self.stage_plugin(draft, source) {
+                Ok(_) => installed.push(json!({"index": index, "plugin": owner})),
+                Err(error) => errors.push(json!({"index": index, "message": error.to_string()})),
+            }
+        }
+        for rejection in resolution.rejected() {
+            if let Some((index, _)) = by_owner.get(&rejection.owner) {
+                errors.push(json!({"index": index, "message": rejection.to_string()}));
+            }
+        }
+        errors.sort_by_key(|error| error["index"].as_u64());
+        Ok(json!({"installed": installed, "errors": errors}))
     }
 
     /// 不带 install：装进临时草稿，返回变更集，然后丢掉。带 install：装上并应用。
@@ -3029,7 +3114,14 @@ impl Engine {
             records.push(record);
         }
         drop(view);
-        registry_from_records(records)
+        let (registry, resolution) = crate::resolve::registry_from_records(records)?;
+        for rejection in resolution.rejected() {
+            self.note(
+                format!("plugin {}", rejection.owner),
+                format!("disabled: {rejection}"),
+            );
+        }
+        Ok(registry)
     }
 
     /// main 上的提交目标：用引擎当前的注册表和池。
@@ -3243,27 +3335,6 @@ fn namespace_in(registry: &Registry, name: &str) -> Option<ProjNamespace> {
         .into_iter()
         .find(|meta| meta.name == name)?;
     Some(namespace_for(registry.definitions(), &meta))
-}
-
-/// 一批定义记录按归属重新合成插件，再建注册表。std 排在最前。
-fn registry_from_records(
-    records: impl IntoIterator<Item = DefinitionRecord>,
-) -> Result<Registry, EngineError> {
-    let mut by_owner: BTreeMap<String, Vec<DefinitionRecord>> = BTreeMap::new();
-    for record in records {
-        by_owner
-            .entry(record.owner().to_owned())
-            .or_default()
-            .push(record);
-    }
-    let mut order: Vec<String> = by_owner.keys().cloned().collect();
-    order.sort_by_key(|id| id != crate::plugin::STD_PLUGIN);
-    let mut plugins = Vec::new();
-    for id in order {
-        let source = revision::synthesize(&id, HOST_API, &by_owner[&id]);
-        plugins.push(Plugin::load(source.as_bytes())?);
-    }
-    Ok(Registry::from_plugins(plugins)?)
 }
 
 /// `sys/plugin` 与 `sys/definition` 是运行时自己的块，不是业务实体。

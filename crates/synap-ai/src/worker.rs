@@ -520,15 +520,9 @@ impl JobContext {
         let mut agent_config = self.config.agent_config.clone();
         agent_config.system_prompt =
             profile.system_prompt(&scene_ctx, self.config.extra_instructions.as_deref());
-        let mut tools = guarded.tools();
-        if profile == HarnessProfile::Answer {
-            tools.retain(|tool| {
-                matches!(
-                    tool.name.as_str(),
-                    "describe" | "get" | "search" | "query" | "status"
-                )
-            });
-        }
+        // The policy already publishes a read-only catalog for Answer; no
+        // harness re-filters the list, so a direct dispatch cannot outrun it.
+        let tools = guarded.tools();
         let agent =
             Agent::new(Arc::clone(&self.model), guarded.clone(), agent_config).with_tools(tools);
 

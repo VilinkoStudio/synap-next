@@ -561,6 +561,108 @@ fn read_group(
     }
     Ok(result)
 }
+
+/// 旧版（独立 workspace 插件那几版）预种的工作区页。ID 属于预设专用命名空间，
+/// 用户自建页面拿到的是新的 v7 ID，不会撞上。
+struct LegacyPage {
+    id: &'static str,
+    title: &'static str,
+    projection: &'static str,
+    position: i64,
+    /// 旧版默认列出、新版应默认收起的那条。
+    conceal: bool,
+}
+
+const LEGACY_PAGES: [LegacyPage; 2] = [
+    LegacyPage {
+        id: "00000000-0000-7000-8000-000000000101",
+        title: "时间线",
+        projection: "sys/timeline",
+        position: -30,
+        conceal: false,
+    },
+    LegacyPage {
+        id: "00000000-0000-7000-8000-000000000102",
+        title: "待处理",
+        projection: "synap.workspace/attention",
+        position: -20,
+        conceal: true,
+    },
+];
+
+/// 已下线的「全部情景」中转页。只在能证实是旧版创世块时删除。
+const LEGACY_CONTEXTS_PAGE: LegacyPage = LegacyPage {
+    id: "00000000-0000-7000-8000-000000000103",
+    title: "全部情景",
+    projection: "synap.workspace/contexts",
+    position: -10,
+    conceal: false,
+};
+
+/// 旧页面在块链上的可证身份。只有能证明「这是旧版创世预设、还没被用户改过」才允许迁移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyPresetState {
+    /// 仍是旧版创世块：从头迁移。
+    Untouched,
+    /// 迁移已经写过 `tags`，收尾那一步没落盘（中断恢复）：只补剩下的一步。
+    TagsMigrated,
+    /// 用户改过、不是这条预设、或块链读不出来：不动。
+    Edited,
+}
+
+/// 一条 page payload 的平坦字段。`tags` 为 `None` 表示 payload 里没有标签槽——
+/// 旧版构造器不写它；`Some(vec![])` 是用户显式清空过标签，两者不能混为一谈。
+struct PageShape {
+    title: String,
+    projection: String,
+    position: i64,
+    view_empty: bool,
+    window_empty: bool,
+    listed: bool,
+    tags: Option<Vec<String>>,
+}
+
+fn page_shape(
+    engine: &Engine,
+    schema: &VersionedName,
+    block: &synap_core::Block,
+) -> Result<PageShape, EngineError> {
+    let payload = CanonicalValue::decode(&block.payload)?;
+    let fields = engine.registry().fields(schema, &payload)?;
+    let text = |name: &str| match fields.get(name) {
+        Some(CanonicalValue::String(value)) => value.clone(),
+        _ => String::new(),
+    };
+    let missing = |name: &str| matches!(fields.get(name), None | Some(CanonicalValue::Null));
+    // payload 顶层按组件别名分区；旧版 compose 里没有 `tags`，所以「没有这个分区」
+    // 才是没被迁移过的证据，分区里的空列表是用户自己清空的。
+    let tags = match &payload {
+        CanonicalValue::Map(map) => match map.get("tags") {
+            None => None,
+            Some(CanonicalValue::Map(partition)) => Some(
+                partition
+                    .get("tags")
+                    .and_then(string_list)
+                    .unwrap_or_default(),
+            ),
+            Some(_) => Some(Vec::new()),
+        },
+        _ => None,
+    };
+    Ok(PageShape {
+        title: text("title"),
+        projection: text("projection"),
+        position: match fields.get("position") {
+            Some(CanonicalValue::Int(value)) => *value,
+            _ => 0,
+        },
+        view_empty: missing("view_id"),
+        window_empty: missing("window"),
+        listed: matches!(fields.get("listed"), Some(CanonicalValue::Bool(true))),
+        tags,
+    })
+}
+
 fn string_list(value: &CanonicalValue) -> Option<Vec<String>> {
     let CanonicalValue::List(items) = value else {
         return None;

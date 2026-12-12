@@ -168,6 +168,68 @@ impl DefinitionRecord {
         })
     }
 
+    /// 这条定义引用到的其他定义，按身份去重。字段类型不算引用：
+    /// 它们只能是内置标量，不指向另一条定义。
+    ///
+    /// 依赖解析（[`crate::resolve`]）用它把一组候选定义连成图；同一条记录
+    /// 引用自己所属插件的另一条定义时也照常返回，由调用方忽略自环。
+    pub fn references(&self) -> Vec<DefKey> {
+        let mut found = std::collections::BTreeSet::new();
+        match &self.shape {
+            // Trait 的读写形状只由类型描述组成，不引用别的定义。
+            Shape::Trait { .. } => {}
+            Shape::Component { traits, .. } => {
+                for text in traits {
+                    if let Ok(id) = crate::types::parse_trait(text) {
+                        found.insert(DefKey::Trait(id));
+                    }
+                }
+            }
+            Shape::Schema {
+                compose, delegates, ..
+            } => {
+                for (name, _) in compose.values() {
+                    if let Ok(id) = VersionedName::parse(name) {
+                        found.insert(DefKey::Component(id));
+                    }
+                }
+                for text in delegates.keys() {
+                    if let Ok(id) = crate::types::parse_trait(text) {
+                        found.insert(DefKey::Trait(id));
+                    }
+                }
+            }
+            Shape::Impl {
+                trait_id, schema, ..
+            } => {
+                found.insert(DefKey::Trait(trait_id.clone()));
+                found.insert(DefKey::Schema(schema.clone()));
+            }
+            Shape::Projection { traits, .. } => {
+                for id in traits {
+                    found.insert(DefKey::Trait(id.clone()));
+                }
+            }
+            Shape::View {
+                schema,
+                projection,
+                traits,
+                ..
+            } => {
+                if let Some(schema) = schema {
+                    found.insert(DefKey::Schema(schema.clone()));
+                }
+                if let Some(projection) = projection {
+                    found.insert(DefKey::Projection(projection.clone()));
+                }
+                for id in traits {
+                    found.insert(DefKey::Trait(id.clone()));
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+
     /// 同号下的结构变化。函数体和文档的变化不是破坏。
     ///
     /// 破坏时返回给人看的原因，调用方应拒绝安装。
@@ -1123,25 +1185,35 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
         "projection" => {
             let name = take_str(&mut cur)?;
             let after_name = cur;
-            let parsed = (|| -> Result<_, PluginError> {
+            let modern = (|| -> Result<_, PluginError> {
                 let mut next = after_name;
-                let count = take_u32(&mut next)?;
-                let mut traits = Vec::new();
-                for _ in 0..count {
-                    traits.push(take_trait(&mut next)?);
-                }
+                let traits = take_projection_traits(&mut next)?;
                 let functions = take_functions(&mut next)?;
                 Ok((traits, functions))
             })();
-            if let Ok((traits, functions)) = parsed {
-                return Ok((owner, Shape::Projection { name, traits }, functions));
-            }
-            // 兼容旧版单 Trait 投影定义块（没有 traits 数组长度前缀）。
-            cur = after_name;
-            let trait_id = take_trait(&mut cur)?;
-            Shape::Projection {
-                name,
-                traits: vec![trait_id],
+            match modern {
+                Ok((traits, functions)) => {
+                    // 两种布局都读得通时拒绝：损坏的记录不能悄悄落进另一种合法格式。
+                    let mut older = after_name;
+                    if legacy_projection(&mut older).is_ok() {
+                        return Err(PluginError::manifest(
+                            "definition projection block is ambiguous between the current and the \
+                             legacy layout",
+                        ));
+                    }
+                    return Ok((owner, Shape::Projection { name, traits }, functions));
+                }
+                Err(modern_error) => {
+                    // 历史块（e00e1b0 之前）没有 traits 数组长度前缀。单独隔离在这里，
+                    // 只在当前布局严格解析失败后尝试，并用真实旧字节样本回归。
+                    let mut older = after_name;
+                    let (traits, functions) = legacy_projection(&mut older).map_err(|_| {
+                        PluginError::manifest(format!(
+                            "definition projection block is not a valid layout (current: {modern_error})"
+                        ))
+                    })?;
+                    return Ok((owner, Shape::Projection { name, traits }, functions));
+                }
             }
         }
         "view" => {
@@ -1187,6 +1259,27 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
     };
     let functions = take_functions(&mut cur)?;
     Ok((owner, shape, functions))
+}
+
+/// 当前布局的投影 Trait 列表：长度前缀 + 若干 Trait 引用。
+fn take_projection_traits(cur: &mut &[u8]) -> Result<Vec<TraitId>, PluginError> {
+    let count = take_u32(cur)?;
+    let mut traits = Vec::new();
+    for _ in 0..count {
+        traits.push(take_trait(cur)?);
+    }
+    Ok(traits)
+}
+
+/// 历史布局（`e00e1b0` 之前）的单 Trait 投影：名字后直接是 Trait 引用。
+///
+/// 这段历史格式只在这里解码，不参与当前布局的编码，也不新增版本标记。
+fn legacy_projection(
+    cur: &mut &[u8],
+) -> Result<(Vec<TraitId>, BTreeMap<String, String>), PluginError> {
+    let trait_id = take_trait(cur)?;
+    let functions = take_functions(cur)?;
+    Ok((vec![trait_id], functions))
 }
 
 fn take_functions(cur: &mut &[u8]) -> Result<BTreeMap<String, String>, PluginError> {
@@ -1373,31 +1466,6 @@ mod tests {
         assert_ne!(old.revision(), new.revision());
         assert!(old.ensure_compatible(&new).is_ok());
     }
-
-    #[test]
-    fn decodes_legacy_single_trait_projection_definition_block() {
-        let mut legacy = Vec::new();
-        put_str(&mut legacy, MAGIC);
-        put_str(&mut legacy, "synap.workspace");
-        put_str(&mut legacy, "projection");
-        put_str(&mut legacy, "synap.workspace/pages");
-        put_trait(&mut legacy, &crate::types::parse_trait("synap.workspace/Page@1").unwrap());
-        put_u32(&mut legacy, 1);
-        put_str(&mut legacy, "map");
-        put_str(&mut legacy, "function(t) return { t.id }, { id = t.id } end");
-
-        let decoded = DefinitionRecord::decode(&legacy).unwrap();
-        assert_eq!(decoded.owner(), "synap.workspace");
-        assert_eq!(decoded.key(), &DefKey::Projection("synap.workspace/pages".to_owned()));
-        match &decoded.shape {
-            Shape::Projection { name, traits } => {
-                assert_eq!(name, "synap.workspace/pages");
-                assert_eq!(traits.len(), 1);
-                assert_eq!(traits[0].to_string(), "synap.workspace/Page@1");
-            }
-            other => panic!("unexpected shape: {other:?}"),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1481,5 +1549,133 @@ projection "test.proj/by_name" {
         assert!(out.contains("filter = function(t)"), "{out}");
         assert!(out.contains("map = function(t)"), "{out}");
         assert!(!out.contains("filter = filter ="), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+    use crate::plugin::Plugin;
+
+    /// 从旧版数据库里取出的真实定义块 payload（`synap.workspace/pages`，
+    /// e00e1b0 之前的单 Trait 布局，260 字节）。按真实样本回归，不用当前
+    /// 编码器自证。
+    const LEGACY_PAGES: &str = "\
+0c00000073796e61702d6465662d7631\
+0f00000073796e61702e776f726b7370616365\
+0a00000070726f6a656374696f6e\
+1500000073796e61702e776f726b73706163652f7061676573\
+1400000073796e61702e776f726b73706163652f506167650100\
+01000000030000006d6170\
+9100000066756e6374696f6e2874292072657475726e207b20742e506167652e706f736974696f6e2c20742e6964207d2c207b206964203d20742e69642c207469746c65203d20742e5469746c65642e7469746c652c2070726f6a656374696f6e203d20742e506167652e70726f6a656374696f6e2c20766965775f6964203d20742e506167652e766965775f6964207d20656e64";
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        let digits: Vec<u8> = text
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        assert_eq!(digits.len() % 2, 0, "hex sample must have full bytes");
+        digits
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16).expect("hex")
+            })
+            .collect()
+    }
+
+    const MODERN: &str = r#"
+plugin "synap.workspace" { api = 1 }
+trait "synap.workspace/Page@1" { read = { position = "i64" } }
+projection "synap.workspace/pages" {
+  from = "synap.workspace/Page@1",
+  map = function(t) return { t.Page.position, t.id }, { id = t.id } end,
+  index = true,
+}
+"#;
+
+    fn modern_pages() -> DefinitionRecord {
+        let plugin = Plugin::load(MODERN.as_bytes()).expect("modern plugin");
+        plugin
+            .records()
+            .iter()
+            .find(|record| record.key() == &DefKey::Projection("synap.workspace/pages".to_owned()))
+            .cloned()
+            .expect("modern projection record")
+    }
+
+    #[test]
+    fn decodes_a_captured_legacy_projection_block() {
+        let bytes = hex_bytes(LEGACY_PAGES);
+        assert_eq!(bytes.len(), 260);
+        let decoded = DefinitionRecord::decode(&bytes).expect("legacy block decodes");
+        assert_eq!(decoded.owner(), "synap.workspace");
+        assert_eq!(
+            decoded.key(),
+            &DefKey::Projection("synap.workspace/pages".to_owned())
+        );
+        assert_eq!(decoded.canonical(), bytes.as_slice());
+        match &decoded.shape {
+            Shape::Projection { name, traits } => {
+                assert_eq!(name, "synap.workspace/pages");
+                assert_eq!(traits.len(), 1);
+                assert_eq!(traits[0].to_string(), "synap.workspace/Page@1");
+            }
+            other => panic!("unexpected shape: {other:?}"),
+        }
+        let function = decoded.functions.get("map").expect("map body");
+        assert!(function.starts_with("function(t)"), "{function}");
+        assert!(function.ends_with("end"), "{function}");
+
+        // 新旧两种布局读回同一条定义（身份与 Trait 集合一致）。
+        let modern = modern_pages();
+        assert_eq!(modern.key(), decoded.key());
+        assert_eq!(modern.references(), decoded.references());
+    }
+
+    #[test]
+    fn a_truncated_definition_block_is_never_read_as_another_layout() {
+        let legacy = hex_bytes(LEGACY_PAGES);
+        for length in 0..legacy.len() {
+            assert!(
+                DefinitionRecord::decode(&legacy[..length]).is_err(),
+                "legacy prefix of {length} bytes must not decode"
+            );
+        }
+
+        let modern = modern_pages();
+        let canonical = modern.canonical().to_vec();
+        for length in 0..canonical.len() {
+            let decoded = DefinitionRecord::decode(&canonical[..length]);
+            assert!(
+                decoded.is_err(),
+                "modern prefix of {length} bytes must not decode: {:?}",
+                decoded.map(|record| record.key().clone())
+            );
+        }
+    }
+
+    #[test]
+    fn a_corrupt_header_is_rejected_instead_of_guessed() {
+        let mut bytes = hex_bytes(LEGACY_PAGES);
+        bytes[0] ^= 0x01;
+        let error = DefinitionRecord::decode(&bytes).expect_err("bad magic must fail");
+        assert!(error.to_string().contains("bad header"), "{error}");
+
+        let mut bytes = hex_bytes(LEGACY_PAGES);
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        // 改的是函数体末字节：布局和长度都对，仍能读回，但修订不同——
+        // 解码必须如实给出这条记录，而不是另一条合法定义。
+        let decoded = DefinitionRecord::decode(&bytes).expect("length is intact");
+        assert_eq!(
+            decoded.key(),
+            &DefKey::Projection("synap.workspace/pages".to_owned())
+        );
+        assert_ne!(
+            decoded.revision(),
+            DefinitionRecord::decode(&hex_bytes(LEGACY_PAGES))
+                .unwrap()
+                .revision()
+        );
     }
 }
