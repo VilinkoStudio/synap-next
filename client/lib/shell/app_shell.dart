@@ -5,23 +5,20 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../backend/ai_controller.dart';
+import '../backend/demo_preset.dart';
 import '../backend/live_session.dart';
 import '../design/platform_style.dart';
 import '../design/synap_kit.dart';
 import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
-import '../scene/demo_scenes.dart';
 import '../scene/live_host_views.dart';
 import '../scene/host_containers.dart';
-import '../scene/scene_model.dart';
 import '../views/create_form.dart';
 import '../views/generic_trait_view.dart' show shortId;
 import 'connection_sheet.dart';
 import 'desktop_search.dart';
-import 'inspector_panel.dart';
 import 'live_terminal.dart';
 import 'mobile_workspace.dart';
-import 'scene_terminal.dart';
 import 'workspace_directory.dart';
 import 'workspace_history.dart';
 
@@ -32,16 +29,18 @@ const double kWideBreakpoint = 1080;
 class SynapAppShell extends StatefulWidget {
   const SynapAppShell({
     super.key,
-    required this.state,
     required this.liveSession,
     required this.aiController,
     required this.styleController,
+    this.bundledBackendAvailable = false,
+    this.bundledInitError,
   });
 
-  final WorkspaceState state;
   final LiveSessionController liveSession;
   final AiController aiController;
   final StyleController styleController;
+  final bool bundledBackendAvailable;
+  final String? bundledInitError;
 
   @override
   State<SynapAppShell> createState() => _SynapAppShellState();
@@ -86,9 +85,6 @@ class _SynapAppShellState extends State<SynapAppShell> {
             break;
           case 'capture':
             _newRecord();
-            break;
-          case 'inspector':
-            _inspector();
             break;
           case 'lens':
             _setLens(call.arguments as String);
@@ -137,51 +133,21 @@ class _SynapAppShellState extends State<SynapAppShell> {
     }
   }
 
-  void _inspector() {
-    if (widget.liveSession.isLive) return;
-    if (MediaQuery.sizeOf(context).width >= kWideBreakpoint) {
-      widget.state.toggleInspector();
-    } else {
-      _scaffoldKey.currentState?.openEndDrawer();
-    }
-  }
-
   void _back() {
     final live = widget.liveSession;
-    final state = widget.state;
-    final depth = live.isLive
-        ? live.entityStack.length
-        : state.entityStack.length;
+    final depth = live.entityStack.length;
     if (depth > 1) {
-      (live.isLive ? live.popToDepth : state.popToDepth)(depth - 2);
+      live.popToDepth(depth - 2);
     } else {
-      (live.isLive ? live.popToRoot : state.popToSceneRoot)();
+      live.popToRoot();
     }
   }
 
-  void _setLens(String id) {
-    final live = widget.liveSession;
-    if (live.isLive) {
-      live.setProjectionLens(id);
-    } else {
-      widget.state.setLens(widget.state.activeSceneId, id);
-    }
-  }
+  void _setLens(String id) => widget.liveSession.setProjectionLens(id);
 
   void _openSearch() => setState(() => _searchVisible = !_searchVisible);
   void _newRecord() async {
     final live = widget.liveSession;
-    if (!live.isLive) {
-      await showModalBottomSheet<void>(
-        context: context,
-        isScrollControlled: true,
-        builder: (ctx) => Padding(
-          padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(ctx).bottom),
-          child: SceneTerminalDock(state: widget.state, liveSession: live),
-        ),
-      );
-      return;
-    }
     final backend = live.backend;
     if (backend == null) return;
     final id = await openCreateForm(context, backend, live.catalog);
@@ -193,31 +159,27 @@ class _SynapAppShellState extends State<SynapAppShell> {
   void _syncHistory() {
     if (!kIsWeb) return;
     final live = widget.liveSession;
-    if (live.isLive && (live.catalog == null || live.connecting)) return;
-    final state = widget.state;
+    if (live.catalog == null || live.connecting) return;
     final uri = _pendingLocation;
     _pendingLocation = null;
     if (uri != null && uri.path == '/workspace') {
       final requested = uri.queryParameters['view'];
-      final view = live.isLive
-          ? (live.pageById(requested) ??
-                    live.pages
-                        .where((p) => p.projection == requested)
-                        .firstOrNull)
-                ?.id
-          : requested;
-      if (workspaceDirectory(state, live).any((e) => e.id == view)) {
-        (live.isLive ? live.selectView : state.selectScene)(view!);
+      final view =
+          (live.pageById(requested) ??
+                  live.pages
+                      .where((p) => p.projection == requested)
+                      .firstOrNull)
+              ?.id;
+      if (workspaceDirectory(live).any((e) => e.id == view)) {
+        live.selectView(view!);
         for (final id in uri.queryParametersAll['record'] ?? <String>[]) {
-          if (live.isLive || state.entityById(id) != null) {
-            (live.isLive ? live.openEntity : state.openEntity)(id);
-          }
+          live.openEntity(id);
         }
       }
     }
-    final view = live.isLive ? live.activeView : state.activeSceneId;
+    final view = live.activeView;
     if (view == null) return;
-    final stack = live.isLive ? live.entityStack : state.entityStack;
+    final stack = live.entityStack;
     final current = Uri(
       path: '/workspace',
       queryParameters: {'view': view, if (stack.isNotEmpty) 'record': stack},
@@ -235,11 +197,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
     _syncHistory();
     if (!_nativeHeader) return;
     final live = widget.liveSession;
-    final state = widget.state;
-    final entity = live.isLive
-        ? live.currentEntityId
-        : state.currentPageEntity?.id;
-    final scene = state.activeScene;
+    final entity = live.currentEntityId;
     final loaded = _entityHeading;
     final entityTitle =
         loaded != null &&
@@ -247,24 +205,20 @@ class _SynapAppShellState extends State<SynapAppShell> {
             loaded.$2 == entity
         ? loaded.$3
         : '记录 ${shortId(entity ?? '')}';
-    final title = live.isLive
-        ? (entity != null
-              ? entityTitle
-              : (live.pageById(live.activeView)?.title ?? 'Synap'))
-        : state.currentPageEntity?.title ?? scene.title;
+    final title = entity != null
+        ? entityTitle
+        : (live.pageById(live.activeView)?.title ?? 'Synap');
     final lenses = <String, String>{
-      if (entity == null && live.isLive && live.activeView != null)
+      if (entity == null && live.activeView != null)
         for (final lens in HostLens.values) lens.name: lens.label,
-      if (entity == null && !live.isLive && scene.lenses.length > 1)
-        for (final l in scene.lenses) l.id: l.label,
     };
     final data = {
       'title': title,
       'back': entity != null,
       'lenses': lenses,
       'lensOrder': lenses.keys.toList(),
-      'lens': live.isLive ? live.projectionLens : state.activeLensFor(scene.id),
-      'inspection': !live.isLive,
+      'lens': live.projectionLens,
+      'inspection': false,
     };
     final fingerprint = jsonEncode(data);
     if (_lastChrome == fingerprint) return;
@@ -276,11 +230,33 @@ class _SynapAppShellState extends State<SynapAppShell> {
     showWorkspaceSettingsDialog(
       context,
       styleController: widget.styleController,
-      state: widget.state,
+      bundledBackendAvailable: widget.bundledBackendAvailable,
+      bundledInitError: widget.bundledInitError,
       liveSession: widget.liveSession,
       aiController: widget.aiController,
       initialTab: initialTab,
     );
+  }
+
+  bool _seedingDemo = false;
+
+  Future<void> _seedDemo() async {
+    final session = widget.liveSession;
+    final backend = session.backend;
+    if (_seedingDemo || backend == null) return;
+    setState(() => _seedingDemo = true);
+    try {
+      await DemoPreset.seed(backend);
+      await session.refreshCatalog();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('载入演示失败：$e')));
+      }
+    } finally {
+      if (mounted) setState(() => _seedingDemo = false);
+    }
   }
 
   Widget _liveStage(LiveSessionController session) {
@@ -300,11 +276,8 @@ class _SynapAppShellState extends State<SynapAppShell> {
       },
       session: session,
       onOpenSettings: () => _openSettings(SettingsTab.connection),
-      onSwitchToDemo: () => session.switchMode(BackendMode.demo),
+      onSeedDemo: _seedDemo,
     );
-    if (session.mode != BackendMode.localFfi || session.backend == null) {
-      return stage;
-    }
     return LiveSceneTerminal(
       key: ValueKey((
         session.backend,
@@ -320,8 +293,10 @@ class _SynapAppShellState extends State<SynapAppShell> {
 
   @override
   Widget build(BuildContext context) {
-    final mobile = !kIsWeb &&
-        (defaultTargetPlatform == TargetPlatform.iOS || defaultTargetPlatform == TargetPlatform.android);
+    final mobile =
+        !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.iOS ||
+            defaultTargetPlatform == TargetPlatform.android);
     return CallbackShortcuts(
       bindings: {
         if (!kIsWeb && defaultTargetPlatform == TargetPlatform.linux)
@@ -335,7 +310,6 @@ class _SynapAppShellState extends State<SynapAppShell> {
         autofocus: true,
         child: ListenableBuilder(
           listenable: Listenable.merge([
-            widget.state,
             widget.liveSession,
             if (mobile) widget.aiController,
             widget.styleController,
@@ -354,7 +328,6 @@ class _SynapAppShellState extends State<SynapAppShell> {
                       session.nodeUrl,
                       session.localVaultDir,
                     )),
-                    state: widget.state,
                     session: session,
                     ai: widget.aiController,
                     apple:
@@ -376,12 +349,10 @@ class _SynapAppShellState extends State<SynapAppShell> {
     );
   }
 
-  /// 桌面 / 平板宽屏壳：左场景栏 + 顶栏 + 主画布 + 右侧上下文面板。
+  /// 桌面 / 平板宽屏壳：左场景栏 + 顶栏 + 主画布。
   Widget _buildDesktopShell(BuildContext context, {required bool isWide}) {
     final t = SynapTokens.of(context);
-    final live = widget.liveSession.isLive;
     final showPermanentSidebar = isWide && _sidebarExpanded;
-    final showInlineInspector = !live && isWide && widget.state.inspectorOpen;
 
     return Scaffold(
       key: _scaffoldKey,
@@ -394,34 +365,16 @@ class _SynapAppShellState extends State<SynapAppShell> {
               surfaceTintColor: Colors.transparent,
               child: SafeArea(
                 child: _SceneSidebar(
-                  state: widget.state,
                   liveSession: widget.liveSession,
                   styleController: widget.styleController,
                   onSelectScene: (id) {
-                    if (live) {
-                      widget.liveSession.selectView(id);
-                    } else {
-                      widget.state.selectScene(id);
-                    }
+                    widget.liveSession.selectView(id);
                     Navigator.of(context).pop();
                   },
                   onOpenSettings: ([tab = SettingsTab.appearance]) {
                     Navigator.of(context).pop();
                     _openSettings(tab);
                   },
-                ),
-              ),
-            ),
-      endDrawer: (live || showInlineInspector)
-          ? null
-          : Drawer(
-              width: 320,
-              backgroundColor: t.sidebarBg,
-              surfaceTintColor: Colors.transparent,
-              child: SafeArea(
-                child: InspectorPanel(
-                  state: widget.state,
-                  onClose: () => Navigator.of(context).pop(),
                 ),
               ),
             ),
@@ -432,12 +385,9 @@ class _SynapAppShellState extends State<SynapAppShell> {
             SizedBox(
               width: 248,
               child: _SceneSidebar(
-                state: widget.state,
                 liveSession: widget.liveSession,
                 styleController: widget.styleController,
-                onSelectScene: live
-                    ? widget.liveSession.selectView
-                    : widget.state.selectScene,
+                onSelectScene: widget.liveSession.selectView,
                 onOpenSettings: _openSettings,
               ),
             ),
@@ -455,11 +405,9 @@ class _SynapAppShellState extends State<SynapAppShell> {
                         _entityHeading?.$2 == widget.liveSession.currentEntityId
                         ? _entityHeading?.$3
                         : null,
-                    state: widget.state,
                     liveSession: widget.liveSession,
                     sidebarVisible: showPermanentSidebar,
                     onToggleSidebar: _toggleSidebar,
-                    onToggleInspector: _inspector,
                     onSearch: _openSearch,
                     onBack: _back,
                   ),
@@ -470,57 +418,29 @@ class _SynapAppShellState extends State<SynapAppShell> {
                     ),
                     child: SingleChildScrollView(
                       child: WorkspaceSearch(
-                        items: workspaceDirectory(
-                          widget.state,
-                          widget.liveSession,
-                        ),
+                        items: workspaceDirectory(widget.liveSession),
                         onClose: _openSearch,
                         onOpen: (id) {
-                          (live
-                              ? widget.liveSession.selectView
-                              : widget.state.selectScene)(id);
+                          widget.liveSession.selectView(id);
                           setState(() => _searchVisible = false);
                         },
                       ),
                     ),
                   ),
                 if (!_nativeHeader && !t.flatHeaderBar) const SynapDivider(),
-                Expanded(
-                  child: live
-                      ? _liveStage(widget.liveSession)
-                      : SceneStage(
-                          state: widget.state,
-                          onQuickCapture: _newRecord,
-                        ),
-                ),
-                if (widget.liveSession.mode != BackendMode.localFfi)
-                  SceneTerminalDock(
-                    state: widget.state,
-                    liveSession: widget.liveSession,
-                  ),
+                Expanded(child: _liveStage(widget.liveSession)),
               ],
             ),
           ),
-          if (showInlineInspector) ...[
-            const SynapDivider(vertical: true, pane: true),
-            SizedBox(
-              width: 304,
-              child: InspectorPanel(
-                state: widget.state,
-                onClose: () => widget.state.toggleInspector(false),
-              ),
-            ),
-          ],
         ],
       ),
     );
   }
 }
 
-/// 顶部工具栏（Chrome）：面包屑路径 + Lens 切换器 + 活跃情景胶囊 + 检查面板开关。
+/// 顶部工具栏（Chrome）：面包屑路径 + Lens 切换器。
 class _HeaderChrome extends StatelessWidget {
   const _HeaderChrome({
-    required this.state,
     required this.liveSession,
     required this.sidebarVisible,
     required this.onToggleSidebar,
@@ -528,40 +448,22 @@ class _HeaderChrome extends StatelessWidget {
     required this.onBack,
     required this.nativeCommands,
     this.entityHeading,
-    required this.onToggleInspector,
   });
 
-  final WorkspaceState state;
   final LiveSessionController liveSession;
   final bool sidebarVisible;
   final VoidCallback onToggleSidebar;
   final VoidCallback onSearch, onBack;
   final bool nativeCommands;
   final String? entityHeading;
-  final VoidCallback onToggleInspector;
 
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
-    final live = liveSession.isLive;
-    final scene = state.activeScene;
-    final stack = live ? liveSession.entityStack : state.entityStack;
-    final rootTitle = live
-        ? (liveSession.pageById(liveSession.activeView)?.title ?? 'Synap')
-        : scene.title;
-    final activeLens = state.activeLensFor(scene.id);
-    final activeCtx = state.activeContext;
-    final isLiveProjection =
-        live && stack.isEmpty && liveSession.activeView != null;
-
-    final lenses = <({String value, String label, IconData? icon})>[
-      if (!live && stack.isEmpty && scene.lenses.length > 1)
-        for (final lens in scene.lenses)
-          (value: lens.id, label: lens.label, icon: lens.icon),
-    ];
-    final selectedLens = live ? liveSession.projectionLens : activeLens;
-    void chooseLens(String id) =>
-        live ? liveSession.setProjectionLens(id) : state.setLens(scene.id, id);
+    final stack = liveSession.entityStack;
+    final rootTitle =
+        liveSession.pageById(liveSession.activeView)?.title ?? 'Synap';
+    final showLens = stack.isEmpty && liveSession.activeView != null;
 
     return Container(
       height: t.toolbarHeight,
@@ -594,9 +496,7 @@ class _HeaderChrome extends StatelessWidget {
                   _BreadcrumbItem(
                     label: rootTitle,
                     isCurrent: stack.isEmpty,
-                    onTap: stack.isEmpty
-                        ? null
-                        : (live ? liveSession.popToRoot : state.popToSceneRoot),
+                    onTap: stack.isEmpty ? null : liveSession.popToRoot,
                   ),
                   for (var i = 0; i < stack.length; i++) ...[
                     Padding(
@@ -608,17 +508,13 @@ class _HeaderChrome extends StatelessWidget {
                       ),
                     ),
                     _BreadcrumbItem(
-                      label: live
-                          ? (i == stack.length - 1 && entityHeading != null
-                                ? entityHeading!
-                                : '记录 ${shortId(stack[i])}…')
-                          : (state.entityById(stack[i])?.title ?? stack[i]),
+                      label: i == stack.length - 1 && entityHeading != null
+                          ? entityHeading!
+                          : '记录 ${shortId(stack[i])}…',
                       isCurrent: i == stack.length - 1,
                       onTap: i == stack.length - 1
                           ? null
-                          : () => live
-                                ? liveSession.popToDepth(i)
-                                : state.popToDepth(i),
+                          : () => liveSession.popToDepth(i),
                     ),
                   ],
                 ],
@@ -636,58 +532,11 @@ class _HeaderChrome extends StatelessWidget {
                   : '搜索 (Ctrl+K)',
               onPressed: onSearch,
             ),
-          if (isLiveProjection) ...[
+          if (showLens) ...[
             const SizedBox(width: 8),
             HostLensMenu(
               value: liveSession.projectionLens,
               onChanged: liveSession.setProjectionLens,
-            ),
-          ] else if (lenses.isNotEmpty) ...[
-            const SizedBox(width: 8),
-            if (MediaQuery.sizeOf(context).width < 720)
-              PopupMenuButton<String>(
-                tooltip: '切换视角',
-                initialValue: selectedLens,
-                onSelected: chooseLens,
-                icon: const Icon(Icons.view_agenda_outlined),
-                itemBuilder: (_) => [
-                  for (final lens in lenses)
-                    CheckedPopupMenuItem(
-                      value: lens.value,
-                      checked: lens.value == selectedLens,
-                      child: Text(lens.label),
-                    ),
-                ],
-              )
-            else
-              SynapSegment<String>(
-                value: selectedLens,
-                items: lenses,
-                onChanged: chooseLens,
-              ),
-          ],
-
-          // 活跃情景状态胶囊（演示态）
-          if (MediaQuery.sizeOf(context).width >= 720 &&
-              !live &&
-              activeCtx != null &&
-              scene.id != activeCtx.id) ...[
-            const SizedBox(width: 8),
-            SynapBadge(
-              label: '活跃 · ${activeCtx.title.split('·').first.trim()}',
-              tone: SynapTone.ok,
-              icon: Icons.radio_button_checked_rounded,
-              onTap: () => state.selectScene(activeCtx.id),
-            ),
-          ],
-
-          if (!live) ...[
-            const SizedBox(width: 8),
-            SynapIconButton(
-              icon: Icons.dock_rounded,
-              tooltip: '上下文与检查面板',
-              active: state.inspectorOpen,
-              onPressed: onToggleInspector,
             ),
           ],
         ],
@@ -740,14 +589,12 @@ class _BreadcrumbItem extends StatelessWidget {
 /// 左侧场景导航栏：顶部快捷入口 + 分组场景列表 + 底部平台规范快切与连接状态。
 class _SceneSidebar extends StatelessWidget {
   const _SceneSidebar({
-    required this.state,
     required this.liveSession,
     required this.styleController,
     required this.onSelectScene,
     required this.onOpenSettings,
   });
 
-  final WorkspaceState state;
   final LiveSessionController liveSession;
   final StyleController styleController;
   final ValueChanged<String> onSelectScene;
@@ -756,17 +603,9 @@ class _SceneSidebar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
-    final live = liveSession.isLive;
-    final builtin = state.scenes
-        .where((s) => s.group == SceneGroup.builtin)
-        .toList();
-    final userScenes = state.scenes
-        .where((s) => s.group == SceneGroup.user)
-        .toList();
     final modeBadge = switch (liveSession.mode) {
       BackendMode.localFfi => 'FFI 本地',
       BackendMode.remoteHttp => 'HTTP 节点',
-      BackendMode.demo => '离线演示',
     };
 
     return Container(
@@ -796,7 +635,7 @@ class _SceneSidebar extends StatelessWidget {
                     const Spacer(),
                     SynapBadge(
                       label: modeBadge,
-                      tone: live ? SynapTone.ok : SynapTone.neutral,
+                      tone: SynapTone.ok,
                       onTap: () => onOpenSettings(SettingsTab.connection),
                     ),
                   ],
@@ -806,71 +645,30 @@ class _SceneSidebar extends StatelessWidget {
             ),
           ),
 
-          // 场景列表：真实模式直接按 catalog 发现的投影平铺；演示模式按内置 + 用户场景平铺
+          // 场景列表：直接按当前库的页面目录平铺。
           Expanded(
             child: ListView(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              children: live
-                  ? [
-                      if (liveSession.pages.isEmpty)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(10, 12, 10, 8),
-                          child: Text(
-                            '当前库暂无页面\n可在「设置 → 连接与库」切到已有节点',
-                            style: t
-                                .textStyle(SynapTextRole.caption)
-                                .copyWith(height: 1.5),
-                          ),
-                        )
-                      else
-                        for (final p in workspaceDirectory(state, liveSession))
-                          SynapNavTile(
-                            icon: Icons.view_stream_outlined,
-                            label: p.title,
-                            selected: liveSession.activeView == p.id,
-                            onTap: () => onSelectScene(p.id),
-                          ),
-                    ]
-                  : [
-                      for (final s in builtin)
-                        SynapNavTile(
-                          icon: s.icon,
-                          label: s.title,
-                          selected: state.activeSceneId == s.id,
-                          trailing:
-                              s.id == 'attention' && state.attentionCount > 0
-                              ? _CountPill(count: state.attentionCount)
-                              : s.id == 'todos' && state.openTodoCount > 0
-                              ? _CountPill(count: state.openTodoCount)
-                              : null,
-                          onTap: () => onSelectScene(s.id),
-                        ),
-                      const Padding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 10,
-                        ),
-                        child: SynapDivider(),
-                      ),
-                      for (final s in userScenes)
-                        SynapNavTile(
-                          icon: s.icon,
-                          dotColor: s.dotColor,
-                          label: s.title,
-                          selected: state.activeSceneId == s.id,
-                          trailing: state.activeContextId == s.id
-                              ? const SynapBadge(
-                                  label: '活跃',
-                                  tone: SynapTone.ok,
-                                )
-                              : state.queueForScene(s.id).isNotEmpty
-                              ? _CountPill(
-                                  count: state.queueForScene(s.id).length,
-                                )
-                              : null,
-                          onTap: () => onSelectScene(s.id),
-                        ),
-                    ],
+              children: [
+                if (liveSession.pages.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 12, 10, 8),
+                    child: Text(
+                      '当前库暂无页面\n可在「设置 → 连接与库」切到已有节点',
+                      style: t
+                          .textStyle(SynapTextRole.caption)
+                          .copyWith(height: 1.5),
+                    ),
+                  )
+                else
+                  for (final p in workspaceDirectory(liveSession))
+                    SynapNavTile(
+                      icon: Icons.view_stream_outlined,
+                      label: p.title,
+                      selected: liveSession.activeView == p.id,
+                      onTap: () => onSelectScene(p.id),
+                    ),
+              ],
             ),
           ),
 
@@ -892,26 +690,6 @@ class _SceneSidebar extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _CountPill extends StatelessWidget {
-  const _CountPill({required this.count});
-
-  final int count;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = SynapTokens.of(context);
-    return Text(
-      '$count',
-      style: TextStyle(
-        fontSize: 11.5,
-        fontWeight: FontWeight.w600,
-        color: t.textMuted,
-        fontFeatures: const [FontFeature.tabularFigures()],
       ),
     );
   }

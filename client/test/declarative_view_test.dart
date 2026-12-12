@@ -6,7 +6,7 @@ import 'package:synap_client/backend/synap_backend.dart';
 import 'package:synap_client/design/platform_style.dart';
 import 'package:synap_client/design/synap_tokens.dart';
 import 'package:synap_client/scene/declarative_view.dart';
-import 'package:synap_client/scene/scene_model.dart';
+import 'package:synap_client/scene/view_types.dart';
 import 'package:synap_client/scene/synap_frame.dart';
 import 'package:synap_client/scene/view_matcher.dart';
 
@@ -14,186 +14,178 @@ import 'package:synap_client/scene/view_matcher.dart';
 Map<String, dynamic> _node(String kind) => <String, dynamic>{r'$node': kind};
 
 Map<String, dynamic> _get(String path) => <String, dynamic>{
-      r'$node': 'get',
-      'path': path,
-    };
+  r'$node': 'get',
+  'path': path,
+};
 
 Map<String, dynamic> _brewCardAst() => <String, dynamic>{
-      r'$node': 'col',
+  r'$node': 'col',
+  'gap': 'sm',
+  'children': <dynamic>[
+    <String, dynamic>{
+      r'$node': 'row',
       'gap': 'sm',
+      'wrap': true,
       'children': <dynamic>[
         <String, dynamic>{
-          r'$node': 'row',
-          'gap': 'sm',
-          'wrap': true,
-          'children': <dynamic>[
-            <String, dynamic>{
-              r'$node': 'metric',
-              'label': '粉水比',
-              'value': _get('Brew.ratio'),
-            },
-            <String, dynamic>{
-              r'$node': 'metric',
-              'label': '水温',
-              'value': <String, dynamic>{
-                r'$node': 'fmt',
-                'tpl': '{0} °C',
-                'args': <dynamic>[_get('Brew.temp_c')],
-              },
-            },
-            <String, dynamic>{
-              r'$node': 'metric',
-              'label': '耗时',
-              'value': <String, dynamic>{
-                r'$node': 'fmt',
-                'tpl': '{0} s',
-                'args': <dynamic>[_get('Brew.seconds')],
-              },
-            },
-          ],
+          r'$node': 'metric',
+          'label': '粉水比',
+          'value': _get('Brew.ratio'),
         },
         <String, dynamic>{
-          r'$node': 'when',
-          'cond': _get('Brew.curve'),
-          'then': <String, dynamic>{
-            r'$node': 'sparkline',
-            'points': _get('Brew.curve'),
+          r'$node': 'metric',
+          'label': '水温',
+          'value': <String, dynamic>{
+            r'$node': 'fmt',
+            'tpl': '{0} °C',
+            'args': <dynamic>[_get('Brew.temp_c')],
           },
         },
         <String, dynamic>{
-          r'$node': 'when',
-          'cond': <String, dynamic>{
-            r'$node': 'eq',
-            'left': _node('density'),
-            'right': 'page',
-          },
-          'then': <String, dynamic>{
-            r'$node': 'button',
-            'label': '按此参数再冲一杯',
-            'kind': 'ghost',
-            'on_tap': <String, dynamic>{
-              r'$node': 'construct',
-              'schema': 'coffee/brew@1',
-              'args': <String, dynamic>{
-                'ratio': _get('Brew.ratio'),
-                'bean': _get('Brew.bean'),
-              },
-            },
+          r'$node': 'metric',
+          'label': '耗时',
+          'value': <String, dynamic>{
+            r'$node': 'fmt',
+            'tpl': '{0} s',
+            'args': <dynamic>[_get('Brew.seconds')],
           },
         },
       ],
-    };
+    },
+    <String, dynamic>{
+      r'$node': 'when',
+      'cond': _get('Brew.curve'),
+      'then': <String, dynamic>{
+        r'$node': 'sparkline',
+        'points': _get('Brew.curve'),
+      },
+    },
+    <String, dynamic>{
+      r'$node': 'when',
+      'cond': <String, dynamic>{
+        r'$node': 'eq',
+        'left': _node('density'),
+        'right': 'page',
+      },
+      'then': <String, dynamic>{
+        r'$node': 'button',
+        'label': '按此参数再冲一杯',
+        'kind': 'ghost',
+        'on_tap': <String, dynamic>{
+          r'$node': 'construct',
+          'schema': 'coffee/brew@1',
+          'args': <String, dynamic>{
+            'ratio': _get('Brew.ratio'),
+            'bean': _get('Brew.bean'),
+          },
+        },
+      },
+    },
+  ],
+};
 
 Map<String, dynamic> _brewRatingAst() => <String, dynamic>{
-      r'$node': 'stars',
-      'value': _get('Brew.rating'),
-      'max': 5,
-      'on_change': <String, dynamic>{
-        r'$node': 'call',
-        'trait': 'coffee/Brew@1',
-        'method': 'set_rating',
-        'args': <String, dynamic>{
-          'rating': <String, dynamic>{r'$node': 'arg', 'name': 'value'},
-        },
-      },
-    };
+  r'$node': 'stars',
+  'value': _get('Brew.rating'),
+  'max': 5,
+  'on_change': <String, dynamic>{
+    r'$node': 'call',
+    'trait': 'coffee/Brew@1',
+    'method': 'set_rating',
+    'args': <String, dynamic>{
+      'rating': <String, dynamic>{r'$node': 'arg', 'name': 'value'},
+    },
+  },
+};
 
 ViewData _brewData() => const ViewData(
-      entityId: '01a263a0-0000-7000-8000-0000000000a1',
-      traits: <String, dynamic>{
-        'coffee/Brew@1': <String, dynamic>{
-          'ratio': 16.5,
-          'temp_c': 92,
-          'seconds': 28,
-          'rating': 2,
-          'curve': <dynamic>[1, 3, 2, 5, 4],
-          'bean': '耶加雪菲',
-        },
-      },
-    );
+  entityId: '01a263a0-0000-7000-8000-0000000000a1',
+  traits: <String, dynamic>{
+    'coffee/Brew@1': <String, dynamic>{
+      'ratio': 16.5,
+      'temp_c': 92,
+      'seconds': 28,
+      'rating': 2,
+      'curve': <dynamic>[1, 3, 2, 5, 4],
+      'bean': '耶加雪菲',
+    },
+  },
+);
 
 Map<String, dynamic> _catalog() => <String, dynamic>{
-      'views': <dynamic>[
-        <String, dynamic>{
-          'id': 'coffee/brew_card@1',
-          'plugin': 'coffee',
-          'revision': 'r-card',
-          'slot': 'body',
-          'density': <dynamic>['card', 'page'],
-          'label': '萃取参数',
-          'match': <String, dynamic>{
-            'schema': 'coffee/brew@1',
-            'traits': <dynamic>['coffee/Brew@1'],
-          },
-        },
-        <String, dynamic>{
-          'id': 'coffee/brew_rating@1',
-          'plugin': 'coffee',
-          'revision': 'r-rating',
-          'slot': 'trail',
-          'density': <dynamic>['row', 'card', 'page'],
-          'label': '冲煮评分',
-          'match': <String, dynamic>{
-            'traits': <dynamic>['coffee/Brew@1'],
-          },
-        },
-        <String, dynamic>{
-          'id': 'coffee/brew_multi@1',
-          'plugin': 'coffee',
-          'revision': 'r-multi-2',
-          'slot': 'body',
-          'density': <dynamic>['card'],
-          'label': '双 Trait',
-          'match': <String, dynamic>{
-            'traits': <dynamic>['coffee/Brew@1', 'std/Titled@1'],
-          },
-        },
-        <String, dynamic>{
-          'id': 'coffee/brew_multi3@1',
-          'plugin': 'coffee',
-          'revision': 'r-multi-3',
-          'slot': 'body',
-          'density': <dynamic>['card'],
-          'label': '三 Trait',
-          'match': <String, dynamic>{
-            'traits': <dynamic>[
-              'coffee/Brew@1',
-              'std/Titled@1',
-              'std/Tagged@1',
-            ],
-          },
-        },
-        <String, dynamic>{
-          'id': 'coffee/brew_single@1',
-          'plugin': 'coffee',
-          'revision': 'r-single',
-          'slot': 'body',
-          'density': <dynamic>['card'],
-          'label': '单 Trait',
-          'match': <String, dynamic>{
-            'traits': <dynamic>['coffee/Brew@1'],
-          },
-        },
-        <String, dynamic>{
-          'id': 'reading/shelf_row@1',
-          'plugin': 'reading',
-          'revision': 'r-shelf',
-          'slot': 'root',
-          'density': <dynamic>['row'],
-          'label': '书架行',
-          'match': <String, dynamic>{'projection': 'reading/shelf'},
-        },
-      ],
-    };
+  'views': <dynamic>[
+    <String, dynamic>{
+      'id': 'coffee/brew_card@1',
+      'plugin': 'coffee',
+      'revision': 'r-card',
+      'slot': 'body',
+      'density': <dynamic>['card', 'page'],
+      'label': '萃取参数',
+      'match': <String, dynamic>{
+        'schema': 'coffee/brew@1',
+        'traits': <dynamic>['coffee/Brew@1'],
+      },
+    },
+    <String, dynamic>{
+      'id': 'coffee/brew_rating@1',
+      'plugin': 'coffee',
+      'revision': 'r-rating',
+      'slot': 'trail',
+      'density': <dynamic>['row', 'card', 'page'],
+      'label': '冲煮评分',
+      'match': <String, dynamic>{
+        'traits': <dynamic>['coffee/Brew@1'],
+      },
+    },
+    <String, dynamic>{
+      'id': 'coffee/brew_multi@1',
+      'plugin': 'coffee',
+      'revision': 'r-multi-2',
+      'slot': 'body',
+      'density': <dynamic>['card'],
+      'label': '双 Trait',
+      'match': <String, dynamic>{
+        'traits': <dynamic>['coffee/Brew@1', 'std/Titled@1'],
+      },
+    },
+    <String, dynamic>{
+      'id': 'coffee/brew_multi3@1',
+      'plugin': 'coffee',
+      'revision': 'r-multi-3',
+      'slot': 'body',
+      'density': <dynamic>['card'],
+      'label': '三 Trait',
+      'match': <String, dynamic>{
+        'traits': <dynamic>['coffee/Brew@1', 'std/Titled@1', 'std/Tagged@1'],
+      },
+    },
+    <String, dynamic>{
+      'id': 'coffee/brew_single@1',
+      'plugin': 'coffee',
+      'revision': 'r-single',
+      'slot': 'body',
+      'density': <dynamic>['card'],
+      'label': '单 Trait',
+      'match': <String, dynamic>{
+        'traits': <dynamic>['coffee/Brew@1'],
+      },
+    },
+    <String, dynamic>{
+      'id': 'reading/shelf_row@1',
+      'plugin': 'reading',
+      'revision': 'r-shelf',
+      'slot': 'root',
+      'density': <dynamic>['row'],
+      'label': '书架行',
+      'match': <String, dynamic>{'projection': 'reading/shelf'},
+    },
+  ],
+};
 
 void main() {
   test('五级特异性排序：Pinned > Schema/Projection > 多 Trait > 单 Trait', () {
     final matcher = ViewMatcher.fromCatalog(_catalog());
-    const traits = <String>[
-      'coffee/Brew@1',
-      'std/Titled@1',
-      'std/Tagged@1',
-    ];
+    const traits = <String>['coffee/Brew@1', 'std/Titled@1', 'std/Tagged@1'];
 
     final matches = matcher.match(
       slot: 'body',
@@ -201,15 +193,12 @@ void main() {
       schema: 'coffee/brew@1',
       traits: traits,
     );
-    expect(
-      matches.map((m) => m.meta.id).toList(),
-      <String>[
-        'coffee/brew_card@1',
-        'coffee/brew_multi3@1',
-        'coffee/brew_multi@1',
-        'coffee/brew_single@1',
-      ],
-    );
+    expect(matches.map((m) => m.meta.id).toList(), <String>[
+      'coffee/brew_card@1',
+      'coffee/brew_multi3@1',
+      'coffee/brew_multi@1',
+      'coffee/brew_single@1',
+    ]);
     expect(matches.first.specificity, ViewSpecificity.schemaOrProjection);
     expect(matches[1].specificity, ViewSpecificity.multiTrait);
     expect(matches.last.specificity, ViewSpecificity.singleTrait);
@@ -256,8 +245,9 @@ void main() {
     expect(backend.viewInfoCalls, 1);
   });
 
-  testWidgets('brew_card@1 在 SynapFrame 中正确渲染（含 fmt / when / sparkline）',
-      (tester) async {
+  testWidgets('brew_card@1 在 SynapFrame 中正确渲染（含 fmt / when / sparkline）', (
+    tester,
+  ) async {
     await _pumpThemed(
       tester,
       SynapFrame(
@@ -279,7 +269,9 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('brew_rating@1 点击 stars 调用 callEntity(set_rating)', (tester) async {
+  testWidgets('brew_rating@1 点击 stars 调用 callEntity(set_rating)', (
+    tester,
+  ) async {
     final backend = _FakeBackend();
     await _pumpThemed(
       tester,
@@ -360,13 +352,15 @@ void main() {
       ),
     );
 
-    expect(find.textContaining('暂不支持的组件：totally_unknown_widget'), findsOneWidget);
+    expect(
+      find.textContaining('暂不支持的组件：totally_unknown_widget'),
+      findsOneWidget,
+    );
     expect(find.textContaining('暂不支持的组件：bad_node'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('五套 PlatformStyle（含 Linux Adwaitter）渲染零布局溢出',
-      (tester) async {
+  testWidgets('五套 PlatformStyle（含 Linux Adwaitter）渲染零布局溢出', (tester) async {
     for (final style in PlatformStyle.values) {
       await _pumpThemed(
         tester,
@@ -460,18 +454,19 @@ class _FakeBackend extends SynapBackend {
 
   @override
   Future<Map<String, dynamic>> schemaInfo(String id) async => <String, dynamic>{
-        'id': id,
-        'construct': <String, dynamic>{
-          'args': <dynamic>[
-            <String, dynamic>{'name': 'ratio'},
-            <String, dynamic>{'name': 'bean'},
-          ],
-        },
-      };
+    'id': id,
+    'construct': <String, dynamic>{
+      'args': <dynamic>[
+        <String, dynamic>{'name': 'ratio'},
+        <String, dynamic>{'name': 'bean'},
+      ],
+    },
+  };
 
   @override
-  Future<Map<String, dynamic>> traitInfo(String id) async =>
-      <String, dynamic>{'id': id};
+  Future<Map<String, dynamic>> traitInfo(String id) async => <String, dynamic>{
+    'id': id,
+  };
 
   @override
   Future<Map<String, dynamic>> projectionInfo(String id) async =>
@@ -479,18 +474,20 @@ class _FakeBackend extends SynapBackend {
 
   @override
   Future<Map<String, dynamic>> getEntity(String id) async => <String, dynamic>{
-        'id': id,
-        'schema': 'coffee/brew@1',
-        'heads': 1,
-        'traits': _brewData().traits,
-      };
+    'id': id,
+    'schema': 'coffee/brew@1',
+    'heads': 1,
+    'traits': _brewData().traits,
+  };
 
   @override
   Future<Map<String, dynamic>> catalog() async => _catalog();
 
   @override
-  Future<Map<String, dynamic>> status() async =>
-      <String, dynamic>{'server_name': 'fake', 'root': 'abcdef1234567890'};
+  Future<Map<String, dynamic>> status() async => <String, dynamic>{
+    'server_name': 'fake',
+    'root': 'abcdef1234567890',
+  };
 
   @override
   Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async =>

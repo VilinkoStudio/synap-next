@@ -10,14 +10,13 @@ import 'backend/backend_factory.dart';
 import 'backend/live_session.dart';
 import 'design/platform_style.dart';
 import 'design/synap_tokens.dart';
-import 'scene/scene_model.dart';
 import 'shell/app_shell.dart';
 import 'shell/workspace_history.dart';
 
 /// synap-client：单包多端统一入口。
 ///
 /// - 原生端（Android/iOS/Linux/macOS/Windows）：随构建内置 `synap-bridge`（FFI），
-///   默认直连本地内置库（`~/.local/share/synap/client-vault`），可在设置里切远端节点或离线演示；
+///   默认直连本地内置库（`~/.local/share/synap/client-vault`），可在设置里切远端节点；
 /// - Web（`dart.library.js_interop`）：纯 Dart 薄客户端，无 Rust/FRB，默认走 HTTP 远端节点。
 ///
 /// 启动时可选预览参数：
@@ -30,7 +29,7 @@ Future<void> main() async {
   try {
     await initBundledBackend();
   } catch (e) {
-    // 缺少动态库或初始化异常时不阻塞 UI 启动，自动降级到远端/演示模式。
+    // 缺少动态库或初始化异常时不阻塞 UI 启动，自动降级到远端节点。
     bundledInitError = '$e';
   }
 
@@ -75,7 +74,6 @@ class SynapClientApp extends StatefulWidget {
 
 class _SynapClientAppState extends State<SynapClientApp> {
   late final StyleController _styleController;
-  late final WorkspaceState _workspaceState;
   late final LiveSessionController _liveSession;
   late final AiController _aiController;
   late final WorkspaceRouter _router;
@@ -91,12 +89,6 @@ class _SynapClientAppState extends State<SynapClientApp> {
           ThemeAppearance.system,
     );
     _styleController.addListener(_saveAppearance);
-    _workspaceState = WorkspaceState(
-      settings: settings,
-      bundledBackendAvailable: kBundledBackend,
-      bundledInitError: widget.bundledInitError,
-      initialNodeUrl: widget.nodeUrl,
-    );
     final preferredMode =
         widget.initialBackendMode ??
         BackendMode.values.asNameMap()[settings?.connection?.mode];
@@ -113,15 +105,15 @@ class _SynapClientAppState extends State<SynapClientApp> {
       settings: settings,
       initialLocalVaultDir: settings?.connection?.vault,
       initialMode: resolvedMode,
-      autoConnect: resolvedMode != BackendMode.demo,
     );
     _aiController = AiController();
     _router = WorkspaceRouter(
       SynapAppShell(
-        state: _workspaceState,
         liveSession: _liveSession,
         aiController: _aiController,
         styleController: _styleController,
+        bundledBackendAvailable: kBundledBackend,
+        bundledInitError: widget.bundledInitError,
       ),
     );
     _liveSession.addListener(_bindAi);
@@ -145,7 +137,6 @@ class _SynapClientAppState extends State<SynapClientApp> {
     _aiController.dispose();
     _liveSession.dispose();
     _styleController.dispose();
-    _workspaceState.dispose();
     super.dispose();
   }
 

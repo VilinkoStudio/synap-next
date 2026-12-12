@@ -14,7 +14,7 @@ import '../views/generic_trait_view.dart'
     show fieldLabel, formatTime, isHlc, isTypedRef, prettify, refIdOf, shortId;
 import 'declarative_view.dart';
 import 'host_containers.dart';
-import 'scene_model.dart';
+import 'view_types.dart';
 import 'synap_frame.dart';
 import 'view_matcher.dart';
 
@@ -37,14 +37,14 @@ class LiveHostStage extends StatelessWidget {
     this.onEntityTitle,
     required this.session,
     required this.onOpenSettings,
-    required this.onSwitchToDemo,
+    required this.onSeedDemo,
   });
 
   final bool showProjectionHeading;
   final ValueChanged<String>? onEntityTitle;
   final LiveSessionController session;
   final VoidCallback onOpenSettings;
-  final VoidCallback onSwitchToDemo;
+  final Future<void> Function() onSeedDemo;
 
   @override
   Widget build(BuildContext context) {
@@ -84,14 +84,17 @@ class LiveHostStage extends StatelessWidget {
                     children: [
                       Icon(Icons.cloud_off_rounded, size: 20, color: t.warn),
                       const SizedBox(width: 8),
-                      Text('暂未连接到 Synap 后端',
-                          style: t.textStyle(SynapTextRole.title)),
+                      Text(
+                        '暂未连接到 Synap 后端',
+                        style: t.textStyle(SynapTextRole.title),
+                      ),
                     ],
                   ),
                   const SizedBox(height: 10),
                   Text(
                     session.error ?? '尚未初始化后端连接。',
-                    style: t.textStyle(SynapTextRole.caption)
+                    style: t
+                        .textStyle(SynapTextRole.caption)
                         .copyWith(height: 1.55),
                   ),
                   const SizedBox(height: 16),
@@ -112,12 +115,6 @@ class LiveHostStage extends StatelessWidget {
                         kind: SynapButtonKind.secondary,
                         compact: true,
                         onPressed: onOpenSettings,
-                      ),
-                      SynapButton(
-                        label: '切到离线演示模式',
-                        kind: SynapButtonKind.ghost,
-                        compact: true,
-                        onPressed: onSwitchToDemo,
                       ),
                     ],
                   ),
@@ -149,7 +146,7 @@ class LiveHostStage extends StatelessWidget {
       return _LiveEmptyWelcome(
         session: session,
         onOpenSettings: onOpenSettings,
-        onSwitchToDemo: onSwitchToDemo,
+        onSeedDemo: onSeedDemo,
       );
     }
 
@@ -171,12 +168,12 @@ class _LiveEmptyWelcome extends StatelessWidget {
   const _LiveEmptyWelcome({
     required this.session,
     required this.onOpenSettings,
-    required this.onSwitchToDemo,
+    required this.onSeedDemo,
   });
 
   final LiveSessionController session;
   final VoidCallback onOpenSettings;
-  final VoidCallback onSwitchToDemo;
+  final Future<void> Function() onSeedDemo;
 
   @override
   Widget build(BuildContext context) {
@@ -197,7 +194,8 @@ class _LiveEmptyWelcome extends StatelessWidget {
                 '当前库（${session.serverName}）还没有任何投影页面。'
                 '待内核内置时间流（sys/timeline）或装入插件后，这里会自动直接进入你的记录流。',
                 textAlign: TextAlign.center,
-                style: t.textStyle(SynapTextRole.subtitle)
+                style: t
+                    .textStyle(SynapTextRole.subtitle)
                     .copyWith(height: 1.55),
               ),
               const SizedBox(height: 24),
@@ -212,23 +210,30 @@ class _LiveEmptyWelcome extends StatelessWidget {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('连接已有远端节点',
-                              style: t.textStyle(SynapTextRole.title)),
+                          Text(
+                            '连接已有远端节点',
+                            style: t.textStyle(SynapTextRole.title),
+                          ),
                           const SizedBox(height: 2),
-                          Text('指向正在运行的 synap-node（如 http://127.0.0.1:8790）直接浏览真实数据',
-                              style: t.textStyle(SynapTextRole.caption)),
+                          Text(
+                            '指向正在运行的 synap-node（如 http://127.0.0.1:8790）直接浏览真实数据',
+                            style: t.textStyle(SynapTextRole.caption),
+                          ),
                         ],
                       ),
                     ),
-                    Icon(Icons.chevron_right_rounded,
-                        size: 18, color: t.textMuted),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 18,
+                      color: t.textMuted,
+                    ),
                   ],
                 ),
               ),
               const SizedBox(height: 10),
               SynapSurface(
                 padding: const EdgeInsets.all(14),
-                onTap: onSwitchToDemo,
+                onTap: () => onSeedDemo(),
                 child: Row(
                   children: [
                     Icon(Icons.auto_awesome_outlined, size: 20, color: t.ok),
@@ -237,16 +242,23 @@ class _LiveEmptyWelcome extends StatelessWidget {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('先体验离线示例工作区',
-                              style: t.textStyle(SynapTextRole.title)),
+                          Text(
+                            '载入演示工作区',
+                            style: t.textStyle(SynapTextRole.title),
+                          ),
                           const SizedBox(height: 2),
-                          Text('预览今日、待办、情景文档、每周账单与底部场景终端的完整交互',
-                              style: t.textStyle(SynapTextRole.caption)),
+                          Text(
+                            '往当前库写入两个情景与几条随手记：时间线、情景目录与终端全走真实链路，可随时删除',
+                            style: t.textStyle(SynapTextRole.caption),
+                          ),
                         ],
                       ),
                     ),
-                    Icon(Icons.chevron_right_rounded,
-                        size: 18, color: t.textMuted),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 18,
+                      color: t.textMuted,
+                    ),
                   ],
                 ),
               ),
@@ -309,10 +321,13 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
 
   void _bindChoice() => _choice.bind(
     widget.previewBackend == null &&
-            widget.session.projections.contains('synap.settings/view_preferences')
+            widget.session.projections.contains(
+              'synap.settings/view_preferences',
+            )
         ? widget.session.backend
         : null,
-    'projection/${widget.page?.id ?? widget.projection}');
+    'projection/${widget.page?.id ?? widget.projection}',
+  );
 
   @override
   void didUpdateWidget(LiveProjectionView oldWidget) {
@@ -388,8 +403,11 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                if (widget.showHeading) Text(widget.page?.title ?? widget.projection,
-                                    style: t.pageTitleStyle),
+                                if (widget.showHeading)
+                                  Text(
+                                    widget.page?.title ?? widget.projection,
+                                    style: t.pageTitleStyle,
+                                  ),
                                 const SizedBox(height: 4),
                                 Text(
                                   '已加载 ${rows.length} 条',
@@ -441,35 +459,38 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
               child: store == null || (store.loading && rows.isEmpty)
                   ? Center(
                       child: CircularProgressIndicator(
-                          strokeWidth: 2.5, color: t.accent),
+                        strokeWidth: 2.5,
+                        color: t.accent,
+                      ),
                     )
                   : rows.isEmpty && lens != HostLens.kanban
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(24),
-                            child: Text(
-                              '该投影当前没有记录',
-                              style: t.textStyle(SynapTextRole.subtitle),
-                            ),
-                          ),
-                        )
-                      : Center(
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(maxWidth: maxWidth),
-                            child: HostContainer(
-                              key: ObjectKey(store),
-                              lens: lens,
-                              rows: rows,
-                              controller: _scroll,
-                              onLoadMore: store.hasMore ? store.loadMore : null,
-                              onLensChanged: (lens) => (widget.onLensChanged ??
-                                  widget.session.setProjectionLens)(lens.name),
-                              rowAction: renderer.action,
-                              buildRow: (row, density) =>
-                                  renderer._buildRowFrame(row, density, matcher),
-                            ),
-                          ),
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          '该投影当前没有记录',
+                          style: t.textStyle(SynapTextRole.subtitle),
                         ),
+                      ),
+                    )
+                  : Center(
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: maxWidth),
+                        child: HostContainer(
+                          key: ObjectKey(store),
+                          lens: lens,
+                          rows: rows,
+                          controller: _scroll,
+                          onLoadMore: store.hasMore ? store.loadMore : null,
+                          onLensChanged: (lens) =>
+                              (widget.onLensChanged ??
+                              widget.session.setProjectionLens)(lens.name),
+                          rowAction: renderer.action,
+                          buildRow: (row, density) =>
+                              renderer._buildRowFrame(row, density, matcher),
+                        ),
+                      ),
+                    ),
             ),
           ],
         );
@@ -559,19 +580,15 @@ class _ProjectionRowRenderer {
     final data = ViewData(entityId: id, row: map);
 
     Widget embedded(String ref, Density embedDensity) => _LiveEmbeddedEntity(
-          backend: backend!,
-          matcher: matcher,
-          ref: ref,
-          density: embedDensity,
-          catalog: catalog,
-          onOpenEntity: onOpenEntity,
-          depth: depth + 1,
-        );
-    Widget container(
-      String projection,
-      String? lens,
-      Density itemDensity,
-    ) =>
+      backend: backend!,
+      matcher: matcher,
+      ref: ref,
+      density: embedDensity,
+      catalog: catalog,
+      onOpenEntity: onOpenEntity,
+      depth: depth + 1,
+    );
+    Widget container(String projection, String? lens, Density itemDensity) =>
         _LiveContainerSlot(
           backend: backend!,
           matcher: matcher,
@@ -657,7 +674,7 @@ class _DefaultRowFrame extends StatelessWidget {
   final Map<String, dynamic>? catalog;
   final Widget Function(String ref, Density density)? onEmbed;
   final Widget Function(String projection, String? lens, Density itemDensity)?
-      onContainer;
+  onContainer;
   final SynapBackend? backendForSlots;
   final int depth;
 
@@ -710,15 +727,19 @@ class _DefaultRowFrame extends StatelessWidget {
     final meta = <Widget>[];
     final atMs = coveredTimestampMs(map);
     if (atMs != null) {
-      meta.add(Text(formatTime(atMs), style: t.textStyle(SynapTextRole.caption)));
+      meta.add(
+        Text(formatTime(atMs), style: t.textStyle(SynapTextRole.caption)),
+      );
     }
     for (final k in const ['kind', 'subject', 'status']) {
       final val = map[k];
       if (val is String && val.trim().isNotEmpty) {
-        meta.add(SynapBadge(
-          label: val,
-          tone: k == 'kind' ? SynapTone.accent : SynapTone.neutral,
-        ));
+        meta.add(
+          SynapBadge(
+            label: val,
+            tone: k == 'kind' ? SynapTone.accent : SynapTone.neutral,
+          ),
+        );
       }
     }
     final tags = map['tags'];
@@ -760,13 +781,13 @@ class _DefaultRowFrame extends StatelessWidget {
 
     Widget? bodyWidget =
         density == Density.card && excerpt != null && excerpt != title
-            ? Text(
-                excerpt,
-                maxLines: 4,
-                overflow: TextOverflow.ellipsis,
-                style: t.textStyle(SynapTextRole.body),
-              )
-            : null;
+        ? Text(
+            excerpt,
+            maxLines: 4,
+            overflow: TextOverflow.ellipsis,
+            style: t.textStyle(SynapTextRole.body),
+          )
+        : null;
     Widget? trailWidget = openId == null
         ? null
         : Icon(Icons.chevron_right_rounded, size: 17, color: t.textMuted);
@@ -774,35 +795,38 @@ class _DefaultRowFrame extends StatelessWidget {
     final matcher = this.matcher;
     final target = this.target;
     final viewData = data;
-    if (backendForSlots != null && matcher != null && target != null && viewData != null) {
+    if (backendForSlots != null &&
+        matcher != null &&
+        target != null &&
+        viewData != null) {
       bool hasSlot(String slot) =>
           pinnedViewId != kDefaultFrameLens &&
           matcher
-          .match(
-            slot: slot,
-            density: density,
-            schema: target.schema,
-            projection: target.projection,
-            traits: target.traits,
-            pinnedViewId: pinnedViewId,
-          )
-          .isNotEmpty;
+              .match(
+                slot: slot,
+                density: density,
+                schema: target.schema,
+                projection: target.projection,
+                traits: target.traits,
+                pinnedViewId: pinnedViewId,
+              )
+              .isNotEmpty;
 
       Widget slotWidget(String slot, Widget? fallback) => DeclarativeViewSlot(
-            backend: backendForSlots!,
-            depth: depth,
-            matcher: matcher,
-            slot: slot,
-            density: density,
-            target: target,
-            data: viewData,
-            fallback: fallback ?? const SizedBox.shrink(),
-            pinnedViewId: pinnedViewId,
-            catalog: catalog,
-            onOpenEntity: onOpenEntity,
-            onEmbed: onEmbed,
-            onContainer: onContainer,
-          );
+        backend: backendForSlots!,
+        depth: depth,
+        matcher: matcher,
+        slot: slot,
+        density: density,
+        target: target,
+        data: viewData,
+        fallback: fallback ?? const SizedBox.shrink(),
+        pinnedViewId: pinnedViewId,
+        catalog: catalog,
+        onOpenEntity: onOpenEntity,
+        onEmbed: onEmbed,
+        onContainer: onContainer,
+      );
 
       if (hasSlot('body')) bodyWidget = slotWidget('body', bodyWidget);
       if (hasSlot('trail')) trailWidget = slotWidget('trail', trailWidget);
@@ -876,8 +900,13 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
 
   void _bindChoice() {
     final projections = widget.catalog?['projections'] as List? ?? [];
-    final supported = projections.any((p) => p is Map && p['name'] == 'synap.settings/view_preferences');
-    _choice.bind(supported ? widget.backend : null, 'entity/${widget.entityId}');
+    final supported = projections.any(
+      (p) => p is Map && p['name'] == 'synap.settings/view_preferences',
+    );
+    _choice.bind(
+      supported ? widget.backend : null,
+      'entity/${widget.entityId}',
+    );
   }
 
   @override
@@ -916,7 +945,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       if (!mounted) return;
       final titled = traits is Map ? traits['std/Titled@1'] : null;
       final title = titled is Map ? titled['title'] : null;
-      if(title is String && title.isNotEmpty) widget.onTitle?.call(title);
+      if (title is String && title.isNotEmpty) widget.onTitle?.call(title);
       setState(() {
         _entity = entity;
         _schema = schema;
@@ -944,10 +973,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          content: Text('写入失败：$e'),
-        ),
+        SnackBar(behavior: SnackBarBehavior.floating, content: Text('写入失败：$e')),
       );
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -1000,8 +1026,10 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         children: [
           SynapSurface(
             subtle: true,
-            child: Text('这条记录已删除（墓碑仍保留以防断链）。',
-                style: t.textStyle(SynapTextRole.body)),
+            child: Text(
+              '这条记录已删除（墓碑仍保留以防断链）。',
+              style: t.textStyle(SynapTextRole.body),
+            ),
           ),
           const SizedBox(height: 16),
           _buildHostCheckPanel(entity),
@@ -1015,8 +1043,10 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         children: [
           SynapSurface(
             subtle: true,
-            child: Text('所属插件未加载，仅显示宿主原始证据：${entity['error']}',
-                style: t.textStyle(SynapTextRole.body)),
+            child: Text(
+              '所属插件未加载，仅显示宿主原始证据：${entity['error']}',
+              style: t.textStyle(SynapTextRole.body),
+            ),
           ),
           const SizedBox(height: 16),
           _buildHostCheckPanel(entity),
@@ -1024,28 +1054,32 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       );
     }
 
-    final traits =
-        (entity['traits'] as Map? ?? {}).map((k, v) => MapEntry('$k', v));
+    final traits = (entity['traits'] as Map? ?? {}).map(
+      (k, v) => MapEntry('$k', v),
+    );
     final titled = traits['std/Titled@1'];
     final hasText = traits['std/HasText@1'];
     final checkable = traits['std/Checkable@1'];
     final tagged = traits['std/Tagged@1'];
     final temporal = traits['std/Temporal@1'];
 
-    final titleStr = (titled is Map &&
+    final titleStr =
+        (titled is Map &&
             titled['title'] is String &&
             (titled['title'] as String).trim().isNotEmpty)
         ? (titled['title'] as String).trim()
         : (hasText is Map &&
-                hasText['body'] is String &&
-                (hasText['body'] as String).trim().isNotEmpty)
-            ? (hasText['body'] as String).trim().split('\n').first
-            : '记录 ${shortId(widget.entityId)}…';
+              hasText['body'] is String &&
+              (hasText['body'] as String).trim().isNotEmpty)
+        ? (hasText['body'] as String).trim().split('\n').first
+        : '记录 ${shortId(widget.entityId)}…';
 
-    final bodyStr =
-        hasText is Map && hasText['body'] is String ? hasText['body'] as String : null;
-    final done =
-        checkable is Map && checkable['done'] is bool ? checkable['done'] as bool : null;
+    final bodyStr = hasText is Map && hasText['body'] is String
+        ? hasText['body'] as String
+        : null;
+    final done = checkable is Map && checkable['done'] is bool
+        ? checkable['done'] as bool
+        : null;
     final tags = tagged is Map && tagged['tags'] is List
         ? (tagged['tags'] as List).whereType<String>().toList()
         : const <String>[];
@@ -1071,7 +1105,8 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         const SynapBadge(label: '多 Head 分叉 · 只读', tone: SynapTone.warn),
       if (unknownPlugin)
         const SynapBadge(label: '定义未加载 · 只读', tone: SynapTone.warn),
-      for (final tag in tags) SynapBadge(label: '#$tag', tone: SynapTone.neutral),
+      for (final tag in tags)
+        SynapBadge(label: '#$tag', tone: SynapTone.neutral),
       if (_writable && !_saving && tagged is Map)
         SynapBadge(
           label: '编辑标签',
@@ -1081,23 +1116,20 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
             '编辑标签（逗号分隔）',
             tags.join('，'),
             maxLines: 2,
-            onSave: (v) => _call(
-              'std/Tagged@1',
-              'set_tags',
-              {
-                'tags': v
-                    .split(RegExp(r'[,，]'))
-                    .map((e) => e.trim())
-                    .where((e) => e.isNotEmpty)
-                    .toList(),
-              },
-              '标签已更新',
-            ),
+            onSave: (v) => _call('std/Tagged@1', 'set_tags', {
+              'tags': v
+                  .split(RegExp(r'[,，]'))
+                  .map((e) => e.trim())
+                  .where((e) => e.isNotEmpty)
+                  .toList(),
+            }, '标签已更新'),
           ),
         ),
     ];
 
-    final schemaId = entity['schema'] is String ? entity['schema'] as String : null;
+    final schemaId = entity['schema'] is String
+        ? entity['schema'] as String
+        : null;
     final target = ViewTarget(
       id: widget.entityId,
       schema: schemaId,
@@ -1124,12 +1156,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
                       onPressed: () => _editDialog(
                         '编辑正文',
                         bodyStr,
-                        onSave: (v) => _call(
-                          'std/HasText@1',
-                          'set_body',
-                          {'body': v},
-                          '正文已更新',
-                        ),
+                        onSave: (v) => _call('std/HasText@1', 'set_body', {
+                          'body': v,
+                        }, '正文已更新'),
                       ),
                     ),
                 ],
@@ -1150,58 +1179,56 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
               '编辑标题',
               titleStr,
               maxLines: 2,
-              onSave: (v) => _call(
-                'std/Titled@1',
-                'set_title',
-                {'title': v.trim()},
-                '标题已更新',
-              ),
+              onSave: (v) => _call('std/Titled@1', 'set_title', {
+                'title': v.trim(),
+              }, '标题已更新'),
             ),
           )
         : null;
 
     bool hasSlot(String slot) =>
         _pinnedViewId != kDefaultFrameLens &&
-        matcher.match(
-          slot: slot,
-          density: Density.page,
-          schema: schemaId,
-          traits: target.traits,
-          pinnedViewId: _pinnedViewId,
-        )
-        .isNotEmpty;
+        matcher
+            .match(
+              slot: slot,
+              density: Density.page,
+              schema: schemaId,
+              traits: target.traits,
+              pinnedViewId: _pinnedViewId,
+            )
+            .isNotEmpty;
 
     Widget slotWidget(String slot, Widget? fallback) => DeclarativeViewSlot(
-          backend: widget.backend,
-          matcher: matcher,
-          slot: slot,
-          density: Density.page,
-          target: target,
-          data: data,
-          fallback: fallback ?? const SizedBox.shrink(),
-          pinnedViewId: _pinnedViewId,
-          catalog: widget.catalog,
-          onOpenEntity: widget.onOpenEntity,
-          onEmbed: (ref, density) => _LiveEmbeddedEntity(
-            backend: widget.backend,
-            matcher: matcher,
-            ref: ref,
-            density: density,
-            catalog: widget.catalog,
-            onOpenEntity: widget.onOpenEntity,
-            depth: 1,
-          ),
-          onContainer: (projection, lens, itemDensity) => _LiveContainerSlot(
-            backend: widget.backend,
-            matcher: matcher,
-            projection: projection,
-            lens: lens,
-            itemDensity: itemDensity,
-            catalog: widget.catalog,
-            onOpenEntity: widget.onOpenEntity,
-            depth: 1,
-          ),
-        );
+      backend: widget.backend,
+      matcher: matcher,
+      slot: slot,
+      density: Density.page,
+      target: target,
+      data: data,
+      fallback: fallback ?? const SizedBox.shrink(),
+      pinnedViewId: _pinnedViewId,
+      catalog: widget.catalog,
+      onOpenEntity: widget.onOpenEntity,
+      onEmbed: (ref, density) => _LiveEmbeddedEntity(
+        backend: widget.backend,
+        matcher: matcher,
+        ref: ref,
+        density: density,
+        catalog: widget.catalog,
+        onOpenEntity: widget.onOpenEntity,
+        depth: 1,
+      ),
+      onContainer: (projection, lens, itemDensity) => _LiveContainerSlot(
+        backend: widget.backend,
+        matcher: matcher,
+        projection: projection,
+        lens: lens,
+        itemDensity: itemDensity,
+        catalog: widget.catalog,
+        onOpenEntity: widget.onOpenEntity,
+        depth: 1,
+      ),
+    );
 
     // 同槽多候选 + 「默认八槽卡框」进入 Lens 菜单（012 §三.1）。
     final lensMatches = <ViewMatch>[];
@@ -1226,16 +1253,15 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
               value: done,
               onChanged: !_writable || _saving
                   ? null
-                  : (next) => _call(
-                        'std/Checkable@1',
-                        'set_done',
-                        {'done': next},
-                        next ? '已标记完成' : '已重新打开',
-                      ),
+                  : (next) => _call('std/Checkable@1', 'set_done', {
+                      'done': next,
+                    }, next ? '已标记完成' : '已重新打开'),
             ),
       title: titleStr,
       titleStrikethrough: done == true,
-      trail: hasSlot('trail') ? slotWidget('trail', defaultTrail) : defaultTrail,
+      trail: hasSlot('trail')
+          ? slotWidget('trail', defaultTrail)
+          : defaultTrail,
       meta: meta,
       body: hasSlot('body') ? slotWidget('body', defaultBody) : defaultBody,
       children: Column(
@@ -1312,8 +1338,10 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
                     color: t.textMuted,
                   ),
                   const SizedBox(width: 6),
-                  Text('宿主原始证据检查区（fields / history / JSON）',
-                      style: t.textStyle(SynapTextRole.subtitle)),
+                  Text(
+                    '宿主原始证据检查区（fields / history / JSON）',
+                    style: t.textStyle(SynapTextRole.subtitle),
+                  ),
                 ],
               ),
             ),
@@ -1333,7 +1361,8 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
                         width: 112,
                         child: Text(
                           k,
-                          style: t.textStyle(SynapTextRole.code)
+                          style: t
+                              .textStyle(SynapTextRole.code)
                               .copyWith(color: t.textMuted),
                         ),
                       ),
@@ -1358,7 +1387,8 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
                     '${'${h['block']}'.substring(0, '${h['block']}'.length.clamp(0, 12))} · '
                     '${h['at_ms'] is int ? formatTime(h['at_ms'] as int) : ''}'
                     '${h['deleted'] == true ? ' · 已删除' : ''}',
-                    style: t.textStyle(SynapTextRole.code)
+                    style: t
+                        .textStyle(SynapTextRole.code)
                         .copyWith(fontSize: 11.5, color: t.textSecondary),
                   ),
                 ),
@@ -1412,9 +1442,12 @@ class _LiveTraitCard extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           if (value is Map && value.containsKey('error'))
-            Text('抽取失败：${value['error']}',
-                style: t.textStyle(SynapTextRole.caption)
-                    .copyWith(color: t.danger))
+            Text(
+              '抽取失败：${value['error']}',
+              style: t
+                  .textStyle(SynapTextRole.caption)
+                  .copyWith(color: t.danger),
+            )
           else if (value is Map)
             for (final k in value.keys.map((e) => '$e').toList()..sort())
               Padding(
@@ -1448,10 +1481,7 @@ class _LiveTraitCard extends StatelessWidget {
 
 /// 011 规范值渲染：支持 `$ref` 胶囊跳转、`$hlc` 时间格式化、标量、列表与嵌套 Map。
 class _SynapValueWidget extends StatelessWidget {
-  const _SynapValueWidget({
-    required this.value,
-    required this.onOpenEntity,
-  });
+  const _SynapValueWidget({required this.value, required this.onOpenEntity});
 
   final dynamic value;
   final ValueChanged<String> onOpenEntity;
@@ -1470,9 +1500,9 @@ class _SynapValueWidget extends StatelessWidget {
     if (v is num) {
       return Text(
         '$v',
-        style: t.textStyle(SynapTextRole.body).copyWith(
-          fontFeatures: const [FontFeature.tabularFigures()],
-        ),
+        style: t
+            .textStyle(SynapTextRole.body)
+            .copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
       );
     }
     if (v is String) {
@@ -1526,8 +1556,10 @@ class _SynapValueWidget extends StatelessWidget {
               child: _SynapValueWidget(value: item, onOpenEntity: onOpenEntity),
             ),
           if (v.length > 6)
-            Text('…还有 ${v.length - 6} 项',
-                style: t.textStyle(SynapTextRole.caption)),
+            Text(
+              '…还有 ${v.length - 6} 项',
+              style: t.textStyle(SynapTextRole.caption),
+            ),
         ],
       );
     }
@@ -1553,8 +1585,9 @@ class _LiveTextEditDialog extends StatefulWidget {
 }
 
 class _LiveTextEditDialogState extends State<_LiveTextEditDialog> {
-  late final TextEditingController _ctrl =
-      TextEditingController(text: widget.initial);
+  late final TextEditingController _ctrl = TextEditingController(
+    text: widget.initial,
+  );
   String? _err;
 
   @override
@@ -1757,14 +1790,14 @@ class _LiveEmbeddedEntityState extends State<_LiveEmbeddedEntity> {
   }
 
   Widget _embedded(String ref, Density density) => _LiveEmbeddedEntity(
-        backend: widget.backend,
-        matcher: widget.matcher,
-        ref: ref,
-        density: density,
-        catalog: widget.catalog,
-        onOpenEntity: widget.onOpenEntity,
-        depth: widget.depth + 1,
-      );
+    backend: widget.backend,
+    matcher: widget.matcher,
+    ref: ref,
+    density: density,
+    catalog: widget.catalog,
+    onOpenEntity: widget.onOpenEntity,
+    depth: widget.depth + 1,
+  );
 
   Widget _container(String projection, String? lens, Density itemDensity) =>
       _LiveContainerSlot(
@@ -1782,8 +1815,9 @@ class _LiveEmbeddedEntityState extends State<_LiveEmbeddedEntity> {
   Widget build(BuildContext context) {
     final entity = _entity;
     if (entity == null) return _fallbackFrame();
-    final traits =
-        (entity['traits'] as Map? ?? const {}).map((k, v) => MapEntry('$k', v));
+    final traits = (entity['traits'] as Map? ?? const {}).map(
+      (k, v) => MapEntry('$k', v),
+    );
     final target = ViewTarget(
       id: widget.ref,
       schema: entity['schema'] is String ? entity['schema'] as String : null,
@@ -1845,15 +1879,16 @@ class _LiveContainerSlotState extends State<_LiveContainerSlot> {
   }
 
   void _start() {
-    _store = RangeStore(
-      backend: widget.backend,
-      projection: widget.projection,
-      pageSize: 20,
-      maxRows: 40,
-      trimTo: 20,
-    )
-      ..addListener(_onChanged)
-      ..start();
+    _store =
+        RangeStore(
+            backend: widget.backend,
+            projection: widget.projection,
+            pageSize: 20,
+            maxRows: 40,
+            trimTo: 20,
+          )
+          ..addListener(_onChanged)
+          ..start();
   }
 
   @override

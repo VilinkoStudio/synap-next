@@ -4,7 +4,7 @@ import '../design/synap_kit.dart';
 import '../design/synap_tokens.dart';
 import '../store/range_store.dart';
 import '../views/generic_trait_view.dart' show isHlc;
-import 'scene_model.dart';
+import 'view_types.dart';
 
 enum HostLens {
   row('列表', Icons.view_agenda_outlined, Density.row),

@@ -1,22 +1,20 @@
 import 'package:flutter/material.dart';
 import '../backend/live_session.dart';
 import '../backend/synap_backend.dart';
-import '../scene/scene_model.dart';
 import '../views/create_form.dart';
 import 'workspace_directory.dart';
 
+/// 移动端统一录入：直写当前真实库，可选挂载到指定情景。
 class MobileCaptureSheet extends StatefulWidget {
   const MobileCaptureSheet({
     super.key,
     required this.controller,
     required this.session,
-    required this.demo,
     required this.contexts,
     required this.initialContext,
   });
   final TextEditingController controller;
   final LiveSessionController session;
-  final WorkspaceState demo;
   final Map<String, String> contexts;
   final String initialContext;
   @override
@@ -28,6 +26,7 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
   bool saving = false;
   String? error;
   bool get supportsNote =>
+      widget.session.catalog == null ||
       widget.session.schemas.any((s) => s['id'] == noteSchema);
   Future<String> create(String schema, Map<String, dynamic> args) async {
     final backend = widget.session.backend!;
@@ -38,23 +37,15 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
 
   Future<void> submit({bool form = false}) async {
     final raw = widget.controller.text.trim();
-    if (saving || (!form && raw.isEmpty)) return;
+    if (saving || (!form && raw.isEmpty) || widget.session.backend == null) {
+      return;
+    }
     setState(() {
       saving = true;
       error = null;
     });
     try {
-      if (!widget.session.isLive) {
-        final command = RegExp(
-          r'^/(todo|expense|coffee|note)\s+',
-        ).firstMatch(raw);
-        widget.demo.quickCapture(
-          rawText: raw.substring(command?.end ?? 0),
-          kind: command?.group(1) ?? 'note',
-          attachActiveContext: false,
-          explicitContextId: target.isEmpty ? null : target,
-        );
-      } else if (form) {
+      if (form) {
         final id = await openCreateForm(
           context,
           widget.session.backend!,
@@ -76,7 +67,6 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final canWrite = !widget.session.isLive || supportsNote;
     return PopScope(
       canPop: !saving,
       child: SafeArea(
@@ -122,7 +112,7 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
                       ? null
                       : (id) => setState(() => target = id ?? ''),
                 ),
-              if (canWrite) ...[
+              if (supportsNote) ...[
                 const SizedBox(height: 12),
                 TextField(
                   controller: widget.controller,
@@ -138,13 +128,12 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
                   child: Text(saving ? '保存中…' : '保存'),
                 ),
               ],
-              if (widget.session.isLive)
-                TextButton(
-                  onPressed: saving || widget.session.backend == null
-                      ? null
-                      : () => submit(form: true),
-                  child: const Text('按类型新建'),
-                ),
+              TextButton(
+                onPressed: saving || widget.session.backend == null
+                    ? null
+                    : () => submit(form: true),
+                child: const Text('按类型新建'),
+              ),
               if (widget.session.mode == BackendMode.localFfi &&
                   widget.session.backend != null)
                 TextButton.icon(

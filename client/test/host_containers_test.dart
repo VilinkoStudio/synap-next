@@ -9,7 +9,7 @@ import 'package:synap_client/design/platform_style.dart';
 import 'package:synap_client/design/synap_tokens.dart';
 import 'package:synap_client/scene/host_containers.dart';
 import 'package:synap_client/scene/live_host_views.dart';
-import 'package:synap_client/scene/scene_model.dart';
+import 'package:synap_client/scene/view_types.dart';
 import 'package:synap_client/scene/synap_frame.dart';
 import 'package:synap_client/store/range_store.dart';
 
@@ -43,10 +43,14 @@ Future<void> _pump(
 void main() {
   testWidgets('窄屏切换菜单提供四种 Lens 并回传持久化用的键', (tester) async {
     final selected = <String>[];
-    await _pump(tester, Align(
-      alignment: Alignment.topRight,
-      child: HostLensMenu(value: 'row', onChanged: selected.add),
-    ), width: 320);
+    await _pump(
+      tester,
+      Align(
+        alignment: Alignment.topRight,
+        child: HostLensMenu(value: 'row', onChanged: selected.add),
+      ),
+      width: 320,
+    );
     await tester.tap(find.byTooltip('切换视角'));
     await tester.pumpAndSettle();
     for (final label in ['列表', '卡片', '时间线', '看板']) {
@@ -222,7 +226,7 @@ void main() {
     final backend = _PagedBackend();
     final session = LiveSessionController(
       initialNodeUrl: '',
-      initialMode: BackendMode.demo,
+      initialMode: BackendMode.localFfi,
       autoConnect: false,
     );
     final store = RangeStore(backend: backend, projection: 'cards')..start();
@@ -263,7 +267,7 @@ void main() {
       final backend = _Backend(lens);
       final session = LiveSessionController(
         initialNodeUrl: '',
-        initialMode: BackendMode.demo,
+        initialMode: BackendMode.localFfi,
         autoConnect: false,
       );
       final store = RangeStore(backend: backend, projection: 'parent')..start();

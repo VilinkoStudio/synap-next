@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../design/synap_kit.dart';
 import '../design/synap_tokens.dart';
-import 'scene_model.dart';
+import 'view_types.dart';
 
 /// 012 §二.2 宿主唯一默认八槽卡框（Frame）× 四档密度（chip / row / card / page）。
 ///

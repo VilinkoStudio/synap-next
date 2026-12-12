@@ -117,8 +117,7 @@ class AiController extends ChangeNotifier {
 
   void bind(LiveSessionController session) {
     _session = session;
-    final backend =
-        session.connecting || session.error != null || !session.isLive
+    final backend = session.connecting || session.error != null
         ? null
         : session.backend;
     if (identical(backend, _backend)) return;

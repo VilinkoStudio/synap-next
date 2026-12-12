@@ -1,5 +1,5 @@
 import '../backend/synap_backend.dart';
-import 'scene_model.dart';
+import 'view_types.dart';
 
 /// 012 §三.1 五级特异性阶梯（第 5 级「通用证据兜底」由调用方的默认卡框承担）。
 ///

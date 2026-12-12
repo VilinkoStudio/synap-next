@@ -30,7 +30,7 @@ void main() {
       await maintainVault(first, 'create', argument: 'First');
       final session = LiveSessionController(
         initialNodeUrl: '',
-        initialMode: BackendMode.demo,
+        initialMode: BackendMode.localFfi,
         initialLocalVaultDir: first,
         settings: preferences,
         autoConnect: false,

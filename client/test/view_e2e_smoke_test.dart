@@ -291,7 +291,7 @@ class _FakeSession extends LiveSessionController {
   _FakeSession(this.fake)
     : super(
         initialNodeUrl: 'http://fake',
-        initialMode: BackendMode.demo,
+        initialMode: BackendMode.localFfi,
         autoConnect: false,
       ) {
     _store = RangeStore(backend: fake, projection: 'coffee/recent')..start();
@@ -372,7 +372,7 @@ Future<void> _pumpHost(WidgetTester tester, _FakeSession session) async {
           builder: (context, _) => LiveHostStage(
             session: session,
             onOpenSettings: () {},
-            onSwitchToDemo: () {},
+            onSeedDemo: () async {},
           ),
         ),
       ),

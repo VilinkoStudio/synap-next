@@ -127,9 +127,7 @@ class _VaultSecurityPaneState extends State<VaultSecurityPane> {
           Text('当前库保护', style: t.sectionLabelStyle),
           const SizedBox(height: 8),
           Text(
-            session.mode == BackendMode.demo
-                ? '演示数据保存在内存中。'
-                : custody == 'embedded'
+            custody == 'embedded'
                 ? '节点的密钥随库保存。'
                 : custody == 'external'
                 ? '节点的密钥由库文件外部保管。'

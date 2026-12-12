@@ -9,11 +9,13 @@ import 'http_backend.dart';
 import 'synap_backend.dart';
 import 'workspace_pages.dart';
 
-/// 客户端当前数据源模式：
+/// 客户端数据源模式：
 /// - `localFfi`：原生端内置 Rust 内核（`synap-bridge`）；
-/// - `remoteHttp`：远端 `synap-node`（Web 端默认；原生端可随时切换）；
-/// - `demo`：离线内存演示模式（供无节点/UI 布局测试使用）。
-enum BackendMode { localFfi, remoteHttp, demo }
+/// - `remoteHttp`：远端 `synap-node`（Web 端默认；原生端可随时切换）。
+///
+/// 演示不再是独立模式：空库引导页提供「载入演示工作区」，
+/// 把预设包（`DemoPreset`）写进当前真实库，之后全走同一链路。
+enum BackendMode { localFfi, remoteHttp }
 
 /// 真实后端会话控制器：用同一套 `SynapBackend` + `RangeStore` 驱动无插件默认宿主视图。
 class LiveSessionController extends ChangeNotifier {
@@ -29,7 +31,7 @@ class LiveSessionController extends ChangeNotifier {
            initialMode ??
            (kBundledBackend ? BackendMode.localFfi : BackendMode.remoteHttp) {
     _projectionLens.addListener(notifyListeners);
-    if (autoConnect && _mode != BackendMode.demo) {
+    if (autoConnect) {
       connect();
     }
   }
@@ -82,7 +84,6 @@ class LiveSessionController extends ChangeNotifier {
   int _connectGen = 0;
 
   BackendMode get mode => _mode;
-  bool get isLive => _mode != BackendMode.demo;
   String get nodeUrl => _nodeUrl;
   String get _viewPreferenceKey => _mode == BackendMode.localFfi
       ? 'activeView.local.$_localVaultDir'
@@ -158,17 +159,6 @@ class LiveSessionController extends ChangeNotifier {
     _mode = next;
     _nodeUrl = nextUrl;
     _localVaultDir = nextDir;
-    if (_mode == BackendMode.demo) {
-      _connectGen++;
-      await _teardownBackend();
-      _connecting = false;
-      _error = null;
-      _status = null;
-      _catalog = null;
-      await settings?.saveConnection(next.name, nextUrl, nextDir);
-      notifyListeners();
-      return;
-    }
     await connect();
     if (_error != null) {
       final failure = _error!;
@@ -176,25 +166,20 @@ class LiveSessionController extends ChangeNotifier {
       _nodeUrl = previous.url;
       _localVaultDir = previous.directory;
       await _teardownBackend();
-      if (_mode != BackendMode.demo) {
-        await connect();
-      } else {
-        _error = null;
-        _status = null;
-        _catalog = null;
-        _projections = const [];
-      }
+      await connect();
       notifyListeners();
-      throw StateError(_error == null
-          ? '切换失败，已返回原连接。$failure'
-          : '切换失败。$failure\n原连接重试也失败了。$_error');
+      throw StateError(
+        _error == null
+            ? '切换失败，已返回原连接。$failure'
+            : '切换失败。$failure\n原连接重试也失败了。$_error',
+      );
     }
     await settings?.saveConnection(next.name, nextUrl, nextDir);
-    if (_mode == BackendMode.localFfi) await settings?.rememberVault(_localVaultDir);
+    if (_mode == BackendMode.localFfi)
+      await settings?.rememberVault(_localVaultDir);
   }
 
   Future<void> connect() async {
-    if (_mode == BackendMode.demo) return;
     final gen = ++_connectGen;
     _connecting = true;
     _error = null;
@@ -237,7 +222,8 @@ class LiveSessionController extends ChangeNotifier {
         _resolvePage();
         _directory = watchWorkspacePages(backend).listen(
           (pages) {
-            if (!identical(backend, _backend) || listEquals(pages, _registered)) {
+            if (!identical(backend, _backend) ||
+                listEquals(pages, _registered)) {
               return;
             }
             _registered = pages;

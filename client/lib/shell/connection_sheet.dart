@@ -6,7 +6,6 @@ import '../design/platform_style.dart';
 import '../design/synap_kit.dart';
 import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
-import '../scene/scene_model.dart';
 import 'live_node_page.dart';
 import 'plugin_catalog_pane.dart';
 import 'vault_security_pane.dart';
@@ -19,14 +18,15 @@ enum SettingsTab { appearance, connection, data, security, ai, catalog, about }
 
 /// 规范的桌面端多页分页设置框（左分类栏 + 右侧设置面板）：
 /// - 外观：平台设计规范、明暗模式；
-/// - 连接与库：本地 FFI / 远端 HTTP / 离线演示、库路径与节点 URL；
+/// - 连接与库：本地 FFI / 远端 HTTP、库路径与节点 URL；
 /// - AI 终端：场景终端整理助手的 OpenAI-compatible 端点配置（配好即自动整理）；
 /// - 插件与定义：实时目录元数据；
 /// - 关于与调试：Synap 标志、协议检查器入口。
 Future<void> showWorkspaceSettingsDialog(
   BuildContext context, {
   required StyleController styleController,
-  required WorkspaceState state,
+  required bool bundledBackendAvailable,
+  String? bundledInitError,
   required LiveSessionController liveSession,
   required AiController aiController,
   SettingsTab initialTab = SettingsTab.appearance,
@@ -36,7 +36,8 @@ Future<void> showWorkspaceSettingsDialog(
     barrierColor: Colors.black.withValues(alpha: 0.34),
     builder: (_) => _WorkspaceSettingsDialog(
       styleController: styleController,
-      state: state,
+      bundledBackendAvailable: bundledBackendAvailable,
+      bundledInitError: bundledInitError,
       liveSession: liveSession,
       aiController: aiController,
       initialTab: initialTab,
@@ -47,14 +48,16 @@ Future<void> showWorkspaceSettingsDialog(
 class _WorkspaceSettingsDialog extends StatefulWidget {
   const _WorkspaceSettingsDialog({
     required this.styleController,
-    required this.state,
+    required this.bundledBackendAvailable,
+    this.bundledInitError,
     required this.liveSession,
     required this.aiController,
     required this.initialTab,
   });
 
   final StyleController styleController;
-  final WorkspaceState state;
+  final bool bundledBackendAvailable;
+  final String? bundledInitError;
   final LiveSessionController liveSession;
   final AiController aiController;
   final SettingsTab initialTab;
@@ -125,7 +128,6 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
     return ListenableBuilder(
       listenable: Listenable.merge([
         styleCtrl,
-        widget.state,
         widget.liveSession,
         widget.aiController,
       ]),
@@ -401,10 +403,10 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
     );
   }
 
-  /// 分页 2：连接与库（本地 FFI / 远端 HTTP / 离线演示）
+  /// 分页 2：连接与库（本地 FFI / 远端 HTTP）
   Widget _buildConnectionPane(SynapTokens t) {
     final modeItems = <({BackendMode value, String label, IconData? icon})>[
-      if (widget.state.bundledBackendAvailable)
+      if (widget.bundledBackendAvailable)
         (
           value: BackendMode.localFfi,
           label: '本地内核 (FFI)',
@@ -414,11 +416,6 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
         value: BackendMode.remoteHttp,
         label: '远端节点 (HTTP)',
         icon: Icons.dns_outlined,
-      ),
-      const (
-        value: BackendMode.demo,
-        label: '离线演示',
-        icon: Icons.palette_outlined,
       ),
     ];
 
@@ -435,7 +432,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
         const SizedBox(height: 16),
         if (_selectedMode == BackendMode.localFfi) ...[
           VaultLibraryPane(session: widget.liveSession),
-        ] else if (_selectedMode == BackendMode.remoteHttp) ...[
+        ] else ...[
           Text('远端 synap-node 地址', style: t.sectionLabelStyle),
           const SizedBox(height: 6),
           SynapTextField(
@@ -448,22 +445,14 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
             '通过 HTTP 读取与 WebSocket watch 订阅同步投影窗口。',
             style: t.textStyle(SynapTextRole.caption),
           ),
-        ] else
-          SynapSurface(
-            subtle: true,
-            padding: const EdgeInsets.all(12),
-            child: Text(
-              '离线演示模式使用内置内存场景数据，可随时查看排版效果与 013 场景终端草稿审阅交互。',
-              style: t.textStyle(SynapTextRole.caption).copyWith(height: 1.55),
-            ),
-          ),
-        if (widget.state.bundledInitError != null) ...[
+        ],
+        if (widget.bundledInitError != null) ...[
           const SizedBox(height: 12),
           SynapSurface(
             subtle: true,
             padding: const EdgeInsets.all(10),
             child: Text(
-              '本地 FFI 初始化提示：${widget.state.bundledInitError}',
+              '本地 FFI 初始化提示：${widget.bundledInitError}',
               style: t.textStyle(SynapTextRole.caption).copyWith(color: t.warn),
             ),
           ),
@@ -485,10 +474,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
     final ai = widget.aiController;
     if (!ai.ready) {
       _loadedAi = false;
-      return Text(
-        ai.lastError ??
-            (widget.liveSession.isLive ? '正在加载当前库的模型配置…' : '请先连接要配置的库。'),
-      );
+      return Text(ai.lastError ?? '正在加载当前库的模型配置…');
     }
     if (!_loadedAi) {
       _loadedAi = true;
@@ -700,7 +686,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                 ),
               ),
               SynapBadge(
-                label: widget.state.bundledBackendAvailable ? 'Native' : 'Web',
+                label: widget.bundledBackendAvailable ? 'Native' : 'Web',
                 tone: SynapTone.accent,
               ),
             ],

@@ -1,18 +1,13 @@
 import 'package:flutter/material.dart';
 import '../backend/live_session.dart';
-import '../scene/scene_model.dart';
 
 const contextProjection = 'synap.workspace/contexts';
 const attentionProjection = 'synap.workspace/attention';
 const noteSchema = 'synap.workspace/note@1';
 typedef DirectoryItem = ({String id, String title, IconData icon});
 
-List<DirectoryItem> workspaceDirectory(
-  WorkspaceState demo,
-  LiveSessionController live,
-) => live.isLive
-    ? [
-        for (final p in live.pages)
-          (id: p.id, title: p.title, icon: Icons.view_stream_outlined),
-      ]
-    : [for (final s in demo.scenes) (id: s.id, title: s.title, icon: s.icon)];
+/// 桌面侧栏 / 搜索 / 移动浏览共用的工作区目录：直接平铺当前库的页面。
+List<DirectoryItem> workspaceDirectory(LiveSessionController live) => [
+  for (final p in live.pages)
+    (id: p.id, title: p.title, icon: Icons.view_stream_outlined),
+];

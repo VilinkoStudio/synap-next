@@ -117,10 +117,7 @@ class _VaultDiagnosticsPaneState extends State<VaultDiagnosticsPane> {
             ),
             SynapButton(
               label: '重新连接',
-              onPressed:
-                  _busy ||
-                      session.connecting ||
-                      session.mode == BackendMode.demo
+              onPressed: _busy || session.connecting
                   ? null
                   : () async {
                       await session.connect();

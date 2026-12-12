@@ -8,7 +8,7 @@ import '../design/synap_tokens.dart';
 import '../views/create_form.dart';
 import '../views/generic_trait_view.dart'
     show formatTime, isHlc, isTypedRef, refIdOf;
-import 'scene_model.dart';
+import 'view_types.dart';
 import 'host_containers.dart';
 import 'view_matcher.dart';
 

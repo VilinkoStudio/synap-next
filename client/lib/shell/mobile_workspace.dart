@@ -4,12 +4,11 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../backend/ai_controller.dart';
+import '../backend/demo_preset.dart';
 import '../backend/live_session.dart';
 import 'mobile_capture_sheet.dart';
-import '../scene/demo_scenes.dart';
 import '../scene/live_host_views.dart';
 import '../scene/host_containers.dart';
-import '../scene/scene_model.dart';
 import '../store/range_store.dart';
 import '../store/ui_settings.dart';
 import '../views/generic_trait_view.dart';
@@ -38,14 +37,12 @@ class _Destination {
 class MobileWorkspace extends StatefulWidget {
   const MobileWorkspace({
     super.key,
-    required this.state,
     required this.session,
     required this.ai,
     required this.apple,
     required this.onSettings,
     required this.onAiSettings,
   });
-  final WorkspaceState state;
   final LiveSessionController session;
   final AiController ai;
   final bool apple;
@@ -70,7 +67,6 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
   Timer? midnight;
 
   LiveSessionController get live => widget.session;
-  WorkspaceState get demo => widget.state;
   UiSettings? get prefs => live.settings;
   String get scope =>
       'mobile.${live.mode.name}.${live.mode == BackendMode.localFfi ? live.localVaultDir : live.nodeUrl}';
@@ -155,17 +151,15 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     super.dispose();
   }
 
-  List<DirectoryItem> get directory => workspaceDirectory(demo, live);
+  List<DirectoryItem> get directory => workspaceDirectory(live);
   List<Map> _rows(String name) => [
     for (final r in feeds[name]?.rows ?? <WindowRow>[])
       if (r.value is Map) r.value as Map,
   ];
-  Map<String, String> get contexts => live.isLive
-      ? {
-          for (final row in _rows(contextProjection))
-            if (refIdOf(row['id']) case final id?) id: _title(row, id),
-        }
-      : {for (final s in demo.scenes.where((s) => s.isContext)) s.id: s.title};
+  Map<String, String> get contexts => {
+    for (final row in _rows(contextProjection))
+      if (refIdOf(row['id']) case final id?) id: _title(row, id),
+  };
 
   String _title(Map row, String id) {
     for (final value in [row['title'], row['excerpt']]) {
@@ -174,13 +168,9 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     return '记录 ${shortId(id)}';
   }
 
-  String get activeId => live.isLive ? active : demo.activeContextId ?? '';
+  String get activeId => active;
   String get activeLabel => contexts[activeId] ?? activeTitle;
   void _activate(String id, String title) {
-    if (!live.isLive) {
-      demo.toggleActiveContext(id);
-      return;
-    }
     setState(() {
       active = active == id ? '' : id;
       activeTitle = active.isEmpty ? '' : title;
@@ -195,16 +185,8 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     setState(() => paths[tab]!.add(page));
   }
 
-  void _entity(String id, [String? label]) => _push(
-    _Destination(
-      _PageKind.entity,
-      id,
-      label ??
-          (live.isLive
-              ? '记录 ${shortId(id)}'
-              : demo.entityById(id)?.title ?? id),
-    ),
-  );
+  void _entity(String id, [String? label]) =>
+      _push(_Destination(_PageKind.entity, id, label ?? '记录 ${shortId(id)}'));
   void _tool(String id) {
     final item = directory.where((e) => e.id == id).firstOrNull;
     if (item == null) return;
@@ -214,11 +196,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
 
   void _context(String id, String label) {
     _remember('contexts', id, recentContexts);
-    if (live.isLive) {
-      _entity(id, label);
-    } else {
-      _tool(id);
-    }
+    _entity(id, label);
   }
 
   Widget _section(String text) => Padding(
@@ -260,24 +238,6 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       ListView(padding: const EdgeInsets.only(bottom: 96), children: children);
 
   List<Widget> _attentionItems() {
-    if (!live.isLive) {
-      return [
-        for (final e in demo.allEntities.where(
-          (e) => e.attentionReason != null && e.done != true,
-        ))
-          _row(
-            e.title,
-            () => _entity(e.id, e.title),
-            detail: e.attentionReason,
-          ),
-        for (final e in demo.attentionTerminalEntries)
-          _row(
-            e.body,
-            () => _push(_Destination(_PageKind.tool, 'attention', '待处理')),
-            detail: '草稿待审阅',
-          ),
-      ];
-    }
     return [
       for (final row in _rows(attentionProjection))
         if (refIdOf(row['id']) case final id?)
@@ -303,50 +263,30 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     final now = DateTime.now();
     final attention = _attentionItems();
     final records = <Widget>[];
-    if (live.isLive) {
-      for (final row in _rows('sys/timeline')) {
-        final ms = row['at_ms'];
-        final id = refIdOf(row['id']);
-        final schema = row['schema'];
-        if (id == null ||
-            ms is! int ||
-            !DateUtils.isSameDay(
-              now,
-              DateTime.fromMillisecondsSinceEpoch(ms),
-            )) {
-          continue;
-        }
-        if (schema is String &&
-            (schema.startsWith('synap.settings/') ||
-                schema.startsWith('synap.terminal/') ||
-                schema == 'synap.workspace/page')) {
-          continue;
-        }
-        records.add(
-          _row(
-            _title(row, id),
-            () => _entity(id, _title(row, id)),
-            detail: TimeOfDay.fromDateTime(
-              DateTime.fromMillisecondsSinceEpoch(ms),
-            ).format(context),
-          ),
-        );
+    for (final row in _rows('sys/timeline')) {
+      final ms = row['at_ms'];
+      final id = refIdOf(row['id']);
+      final schema = row['schema'];
+      if (id == null ||
+          ms is! int ||
+          !DateUtils.isSameDay(now, DateTime.fromMillisecondsSinceEpoch(ms))) {
+        continue;
       }
-    } else {
-      final items =
-          demo.allEntities
-              .where((e) => DateUtils.isSameDay(e.at, now) && e.stage == null)
-              .toList()
-            ..sort((a, b) => b.at.compareTo(a.at));
-      for (final e in items) {
-        records.add(
-          _row(
-            e.title,
-            () => _entity(e.id, e.title),
-            detail: TimeOfDay.fromDateTime(e.at).format(context),
-          ),
-        );
+      if (schema is String &&
+          (schema.startsWith('synap.settings/') ||
+              schema.startsWith('synap.terminal/') ||
+              schema == 'synap.workspace/page')) {
+        continue;
       }
+      records.add(
+        _row(
+          _title(row, id),
+          () => _entity(id, _title(row, id)),
+          detail: TimeOfDay.fromDateTime(
+            DateTime.fromMillisecondsSinceEpoch(ms),
+          ).format(context),
+        ),
+      );
     }
     final status = _feedStatus('sys/timeline');
     return _list([
@@ -386,9 +326,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       ...all.keys,
     }.where((id) => archived.contains(id) == archive);
     return _list([
-      if (!archive &&
-          live.isLive &&
-          live.schemas.any((s) => s['id'] == 'std/context@1'))
+      if (!archive && live.schemas.any((s) => s['id'] == 'std/context@1'))
         _row('新建情景', _newContext, icon: Icons.create_new_folder_outlined),
       ..._feedStatus(contextProjection),
       for (final id in ids)
@@ -436,7 +374,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       if (all.isEmpty && _feedStatus(contextProjection).isEmpty)
         ListTile(
           title: Text(
-            live.isLive && !live.projections.contains(contextProjection)
+            !live.projections.contains(contextProjection)
                 ? '当前库尚未提供情景目录'
                 : '还没有情景',
           ),
@@ -558,7 +496,6 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       builder: (ctx) => MobileCaptureSheet(
         controller: captureDraft,
         session: live,
-        demo: demo,
         contexts: {if (activeId.isNotEmpty) activeId: activeLabel, ...contexts},
         initialContext: contextId ?? activeId,
       ),
@@ -570,20 +507,32 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     }
   }
 
+  Future<void> _seedDemo() async {
+    final backend = live.backend;
+    if (backend == null) return;
+    try {
+      await DemoPreset.seed(backend);
+      await live.refreshCatalog();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('载入演示失败：$e')));
+      }
+    }
+  }
+
   Page<void> _page(Object key, Widget child) => widget.apple
       ? CupertinoPage(key: ValueKey(key), child: child)
       : MaterialPage(key: ValueKey(key), child: child);
   Widget _screen(_Tab owner, [_Destination? p]) {
     Widget body;
-    Widget? action;
     if (p == null) {
-      body =
-          live.isLive &&
-              (live.connecting || live.error != null || live.backend == null)
+      body = (live.connecting || live.error != null || live.backend == null)
           ? LiveHostStage(
               session: live,
               onOpenSettings: widget.onSettings,
-              onSwitchToDemo: () => live.switchMode(BackendMode.demo),
+              onSeedDemo: _seedDemo,
             )
           : switch (owner) {
               _Tab.today => _today(),
@@ -606,29 +555,6 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
         onOpenEntity: _entity,
         ai: widget.ai,
         onSettings: widget.onAiSettings,
-      );
-    } else if (!live.isLive) {
-      final scene = demo.scenes.where((s) => s.id == p.id).firstOrNull;
-      if (scene != null && scene.lenses.length > 1) {
-        action = PopupMenuButton<String>(
-          tooltip: '切换视角',
-          onSelected: (id) => demo.setLens(scene.id, id),
-          itemBuilder: (_) => [
-            for (final l in scene.lenses)
-              PopupMenuItem(value: l.id, child: Text(l.label)),
-          ],
-        );
-      }
-      body = DemoPageNavigation(
-        openScene: _tool,
-        openEntity: _entity,
-        child: SceneStage(
-          state: demo,
-          sceneId: scene?.id ?? 'home',
-          entityId: p.kind == _PageKind.entity ? p.id : null,
-          onQuickCapture: () =>
-              _capture(scene?.isContext == true ? scene!.id : null),
-        ),
       );
     } else if (p.kind == _PageKind.entity) {
       body = LiveEntityPageView(
@@ -659,7 +585,6 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
         : null;
     void compose() => _capture(captureContext);
     final actions = <Widget>[
-      ?action,
       if (widget.apple && p?.kind != _PageKind.terminal)
         IconButton(
           tooltip: '记一条',

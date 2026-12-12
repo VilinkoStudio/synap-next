@@ -150,7 +150,6 @@ class _PluginCatalogPaneState extends State<PluginCatalogPane> {
     final management = backend is PluginManagement
         ? backend as PluginManagement
         : null;
-    if (!session.isLive) return const Text('连接本地库或远端节点后，可以查看、导出和安装插件。');
     if (catalog == null || backend == null) {
       if (session.connecting) return const LinearProgressIndicator();
       return Column(
