@@ -82,7 +82,7 @@ impl LibraryToolHost {
 }
 
 fn from_library_error(err: LibraryError) -> ToolError {
-    ToolError::status(err.status, err.message)
+    ToolError::from_library(err)
 }
 
 #[async_trait]
@@ -90,14 +90,8 @@ impl ToolHost for LibraryToolHost {
     async fn status(&self) -> Result<Value, ToolError> {
         let server_name = self.server_name.clone();
         self.run(move |lib| {
-            let root = lib.root().map_err(|message| LibraryError {
-                status: 500,
-                message,
-            })?;
-            let custody = lib.custody().map_err(|message| LibraryError {
-                status: 500,
-                message,
-            })?;
+            let root = lib.root().map_err(LibraryError::internal)?;
+            let custody = lib.custody().map_err(LibraryError::internal)?;
             Ok(json!({
                 "server": server_name,
                 "vault_open": true,
@@ -302,7 +296,7 @@ mod tests {
             Ok(())
         }
 
-        fn read_group(&self, _queries: Value) -> Result<Value, LibraryError> {
+        fn read_group_in(&self, _queries: Value, _: Option<&str>) -> Result<Value, LibraryError> {
             Ok(json!({}))
         }
 

@@ -728,7 +728,11 @@ api.text = function(value, opts)
     role = want_token(picked.role, ROLE, "ui.text: role"),
   }
   if picked.max_lines ~= nil then
-    fields.max_lines = want_int(picked.max_lines, "ui.text: max_lines")
+    local max_lines = want_int(picked.max_lines, "ui.text: max_lines")
+    if max_lines < 1 then
+      fail("ui.text: max_lines must be >= 1, got " .. tostring(max_lines))
+    end
+    fields.max_lines = max_lines
   end
   return node("text", fields)
 end
@@ -854,13 +858,10 @@ api.construct = function(schema, prefill)
   })
 end
 
+-- 打开动作只交引用；页面密度由实体页决定，别收下一个宿主无处接收的字段。
 api.open = function(ref, opts)
-  local picked = options("ui.open", opts, { density = true })
-  local fields = { ref = want_node(ref, "ui.open: ref") }
-  if picked.density ~= nil then
-    fields.density = want_token(picked.density, DENSITY, "ui.open: density")
-  end
-  return node("open", fields)
+  options("ui.open", opts, {})
+  return node("open", { ref = want_node(ref, "ui.open: ref") })
 end
 
 api.embed = function(opts)
@@ -876,9 +877,11 @@ api.container = function(opts)
   local picked = options("ui.container", opts, {
     projection = true, key_prefix = true, lens = true, item_density = true,
   })
-  local fields = {
-    projection = want_string(picked.projection, "ui.container: projection"),
-  }
+  local projection = want_string(picked.projection, "ui.container: projection")
+  if projection == "" then
+    fail("ui.container: projection must not be empty")
+  end
+  local fields = { projection = projection }
   if picked.key_prefix ~= nil then
     fields.key_prefix = want_node(picked.key_prefix, "ui.container: key_prefix")
   end

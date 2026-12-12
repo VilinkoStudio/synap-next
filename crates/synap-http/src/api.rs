@@ -10,7 +10,15 @@ use axum::{
 };
 use serde::Deserialize;
 
-use synap_surface::{DraftCommand, LibraryError, MetadataQuery, NodeState};
+use synap_surface::{
+    capabilities, draft_target, page_limit, required_draft_id, DraftAction, DraftCommand,
+    ErrorCode, LibraryError, MetadataQuery, NodeState, DEFAULT_CHANGESET_LIMIT,
+    DEFAULT_ROWS_LIMIT, DEFAULT_SEARCH_LIMIT,
+};
+
+/// One failed App call: the HTTP status plus the same JSON error envelope the
+/// WS and FFI surfaces send.
+type ApiError = (StatusCode, Json<serde_json::Value>);
 
 pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
     Router::new()
@@ -35,6 +43,7 @@ pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
         .route("/v1/drafts/{id}/undo", post(undo_draft))
         .route("/v1/drafts/{id}/apply", post(apply_draft))
         .route("/v1/drafts/{id}/batch", post(draft_batch))
+        .route("/v1/capabilities", get(capabilities_route))
 }
 
 /// 单项元数据查询：`?id=ns/name@major`（投影用名字）。
@@ -72,6 +81,9 @@ struct RowsQuery {
 #[derive(Debug, Deserialize)]
 struct ReadBody {
     queries: serde_json::Value,
+    /// Read the same group at one explicit draft root. Missing means main;
+    /// an empty or blank id is rejected by the shared target rule.
+    draft: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,8 +111,10 @@ struct UndoBody {
 
 #[derive(Debug, Deserialize)]
 struct ApplyBody {
+    /// The draft root returned by the review that this apply confirms.
     expected_root: Option<String>,
-    #[serde(default = "yes")]
+    /// Only reviewers that saw `main_moved` may ask for a replay.
+    #[serde(default)]
     rebase: bool,
 }
 
@@ -109,25 +123,22 @@ struct BatchBody {
     ops: serde_json::Value,
 }
 
-fn yes() -> bool {
-    true
-}
-
-/// `?draft=` is an explicit (invalid) target, not a request for main: the
-/// empty string reaches the library, which answers 400. Only a missing
-/// parameter means main.
-fn draft_of(query: &DraftQuery) -> Option<&str> {
-    query.draft.as_deref()
+/// Only a missing parameter means main. `?draft=` and `?draft=%20` are
+/// explicit (invalid) targets: the shared surface rule answers 400 instead of
+/// quietly reading or writing main. A valid id is passed through unmodified.
+fn draft_of(query: &DraftQuery) -> Result<Option<&str>, LibraryError> {
+    draft_target(query.draft.as_deref())
 }
 
 async fn create_entity(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<DraftQuery>,
     Json(body): Json<CreateBody>,
-) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let draft = draft_of(&query).map_err(fail)?;
     let library = state.library.as_ref().ok_or_else(closed)?;
     let id = library
-        .create_in(&body.schema, body.args, draft_of(&query))
+        .create_in(&body.schema, body.args, draft)
         .map_err(fail)?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
 }
@@ -136,9 +147,10 @@ async fn delete_entity(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<DraftQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let draft = draft_of(&query).map_err(fail)?;
     let library = state.library.as_ref().ok_or_else(closed)?;
-    library.delete_in(&id, draft_of(&query)).map_err(fail)?;
+    library.delete_in(&id, draft).map_err(fail)?;
     Ok(Json(serde_json::json!({ "id": id, "deleted": true })))
 }
 
@@ -147,16 +159,11 @@ async fn call_entity(
     Path(id): Path<String>,
     Query(query): Query<DraftQuery>,
     Json(body): Json<CallBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let draft = draft_of(&query).map_err(fail)?;
     let library = state.library.as_ref().ok_or_else(closed)?;
     library
-        .call_in(
-            &id,
-            &body.trait_name,
-            &body.method,
-            body.args,
-            draft_of(&query),
-        )
+        .call_in(&id, &body.trait_name, &body.method, body.args, draft)
         .map_err(fail)?;
     Ok(Json(serde_json::json!({ "id": id })))
 }
@@ -172,12 +179,15 @@ struct SearchQuery {
 async fn search(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<SearchQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let draft = draft_target(query.draft.as_deref()).map_err(fail)?;
+    // 缺省 20；0 与 >1000 都是调用错误，不悄悄截断。
+    let limit = page_limit(query.limit, DEFAULT_SEARCH_LIMIT).map_err(fail)?;
     let results = state
         .library
         .as_ref()
         .ok_or_else(closed)?
-        .search(&query.q, query.limit.unwrap_or(20), query.draft.as_deref())
+        .search(&query.q, limit, draft)
         .map_err(fail)?;
     Ok(Json(serde_json::json!({ "results": results })))
 }
@@ -185,28 +195,26 @@ async fn search(
 async fn rows(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<RowsQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     // 兼容形状 `{ "rows": [值…] }` 不变；分页逻辑走同一套 `read_group`，不另维护一套。
-    let limit = query.limit.unwrap_or(50);
-    if limit > 1000 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "limit must be at most 1000".to_owned(),
-        ));
-    }
-    // 兼容旧语义：`limit=0` 返回空页，不进新的窗口校验（新接口要求 limit>=1）。
+    // 目标先校验：空串/纯空白不是 main，也换不来一个空页。
+    let draft = draft_target(query.draft.as_deref()).map_err(fail)?;
+    // `limit=0` 是唯一的兼容空页；其它值走 surface 的同一张上限表。
+    let limit = match query.limit {
+        Some(0) => 0,
+        other => page_limit(other, DEFAULT_ROWS_LIMIT).map_err(fail)?,
+    };
     // 显式草稿仍要走库：未知/空 id 是错误，不是一个空页。
-    if limit == 0 && query.draft.is_none() {
+    if limit == 0 && draft.is_none() {
         return Ok(Json(serde_json::json!({ "rows": [] })));
     }
     let prefix = match query.key {
         Some(text) if !text.trim().is_empty() => serde_json::from_str(&text)
-            .map_err(|err| (StatusCode::BAD_REQUEST, format!("key is not JSON: {err}")))?,
+            .map_err(|err| fail(LibraryError::invalid(format!("key is not JSON: {err}"))))?,
         _ => serde_json::Value::Null,
     };
     // 草稿读仍走旧的 `rows_in`；main 读走新的整组快照读，保证同一套窗口语义。
-    // `?draft=` 是显式写错的目标，交给库报 400，不在这里悄悄当 main。
-    let draft = query.draft.as_deref();
+    // `?draft=` 已在上面被目标规则拒绝，不会悄悄当 main。
     if draft.is_some() {
         let key = if prefix.is_null() { None } else { Some(prefix) };
         let rows = state
@@ -240,41 +248,35 @@ async fn rows(
     Ok(Json(serde_json::json!({ "rows": rows })))
 }
 
-/// 一次性整组快照读。组内所有查询来自同一个 `View`，`snapshot` 标明该状态。
-/// 错误形状统一为 `{"error":{"code","message"}}`。
+/// 一次性整组快照读。组内所有查询来自同一个 `View`，`snapshot` 标明该状态，
+/// 与 `WS /v1/watch` 首帧同形；`draft` 缺省才是 main。
 async fn read_group(
     State(state): State<Arc<NodeState>>,
     Json(body): Json<ReadBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // 目标先解析：空串/纯空白是调用错误，不是更小的请求。
+    let draft = draft_target(body.draft.as_deref()).map_err(fail)?;
     let request_bytes = serde_json::to_vec(&body.queries)
         .map(|b| b.len())
         .unwrap_or(usize::MAX);
     if request_bytes > 64 * 1024 {
-        return Err(group_fail(413, "request exceeds 64 KiB"));
+        return Err(fail(LibraryError::coded(
+            413,
+            ErrorCode::QueryTooLarge,
+            "request exceeds 64 KiB",
+        )));
     }
-    let library = state
-        .library
-        .as_ref()
-        .ok_or_else(|| group_fail(503, "library is not open"))?;
+    let library = state.library.as_ref().ok_or_else(closed)?;
     library
-        .read_group(body.queries)
+        .read_group_in(body.queries, draft)
         .map(Json)
-        .map_err(|err| group_fail(err.status, err.message))
-}
-
-fn group_fail(status: u16, message: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
-    let code = crate::watch::code_of(status);
-    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (
-        status,
-        Json(serde_json::json!({ "error": { "code": code, "message": message.into() } })),
-    )
+        .map_err(fail)
 }
 
 async fn describe(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<DraftQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     metadata(&state, MetadataQuery::Describe, query.draft.as_deref())
 }
 
@@ -282,14 +284,14 @@ async fn describe(
 async fn catalog(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<DraftQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     metadata(&state, MetadataQuery::Catalog, query.draft.as_deref())
 }
 
 async fn schema_info(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<InfoQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     metadata(
         &state,
         MetadataQuery::Schema(query.id),
@@ -300,7 +302,7 @@ async fn schema_info(
 async fn trait_info(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<InfoQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     metadata(
         &state,
         MetadataQuery::Trait(query.id),
@@ -311,7 +313,7 @@ async fn trait_info(
 async fn projection_info(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<InfoQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     metadata(
         &state,
         MetadataQuery::Projection(query.id),
@@ -323,7 +325,7 @@ async fn projection_info(
 async fn view_info(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<InfoQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     metadata(
         &state,
         MetadataQuery::View(query.id),
@@ -335,7 +337,8 @@ fn metadata(
     state: &NodeState,
     query: MetadataQuery,
     draft: Option<&str>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let draft = draft_target(draft).map_err(fail)?;
     let library = state.library.as_ref().ok_or_else(closed)?;
     library.metadata(query, draft).map(Json).map_err(fail)
 }
@@ -344,18 +347,16 @@ async fn get_entity(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<DraftQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let draft = draft_of(&query).map_err(fail)?;
     let library = state.library.as_ref().ok_or_else(closed)?;
-    library
-        .get_in(&id, draft_of(&query))
-        .map(Json)
-        .map_err(fail)
+    library.get_in(&id, draft).map(Json).map_err(fail)
 }
 
 async fn component_info(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<InfoQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     metadata(
         &state,
         MetadataQuery::Component(query.id),
@@ -366,7 +367,7 @@ async fn component_info(
 async fn plugin_source(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<InfoQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     metadata(
         &state,
         MetadataQuery::PluginSource(query.id),
@@ -378,10 +379,11 @@ async fn remove_view(
     State(state): State<Arc<NodeState>>,
     Path(draft): Path<String>,
     Query(query): Query<ViewToRemove>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let draft = required_draft_id(Some(&draft)).map_err(fail)?;
     let library = state.library.as_ref().ok_or_else(closed)?;
     library
-        .stage_remove_view(&draft, &query.id)
+        .stage_remove_view(draft, &query.id)
         .map(Json)
         .map_err(fail)
 }
@@ -395,23 +397,24 @@ async fn plugin(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<DraftQuery>,
     Json(body): Json<PluginBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let draft = draft_of(&query).map_err(fail)?;
     let library = state.library.as_ref().ok_or_else(closed)?;
     library
-        .plugin(&body.source, body.install, draft_of(&query))
+        .plugin(&body.source, body.install, draft)
         .map(Json)
         .map_err(fail)
 }
 
 async fn list_drafts(
     State(state): State<Arc<NodeState>>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     draft(&state, DraftCommand::List).map(Json).map_err(fail)
 }
 
 async fn open_draft(
     State(state): State<Arc<NodeState>>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     draft(&state, DraftCommand::Open).map(Json).map_err(fail)
 }
 
@@ -419,12 +422,13 @@ async fn changeset(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<LimitQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = required_draft_id(Some(&id)).map_err(fail)?;
     draft(
         &state,
         DraftCommand::Changeset {
-            id,
-            limit: query.limit.unwrap_or(20),
+            id: id.to_owned(),
+            limit: query.limit.unwrap_or(DEFAULT_CHANGESET_LIMIT),
         },
     )
     .map(Json)
@@ -434,71 +438,91 @@ async fn changeset(
 async fn discard_draft(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    draft(&state, DraftCommand::Discard { id })
-        .map(Json)
-        .map_err(fail)
-}
-
-async fn undo_draft(
-    State(state): State<Arc<NodeState>>,
-    Path(id): Path<String>,
-    Json(body): Json<UndoBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    draft(&state, DraftCommand::Undo { id, n: body.n })
-        .map(Json)
-        .map_err(fail)
-}
-
-async fn apply_draft(
-    State(state): State<Arc<NodeState>>,
-    Path(id): Path<String>,
-    Json(body): Json<ApplyBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = required_draft_id(Some(&id)).map_err(fail)?;
     draft(
         &state,
-        match body.expected_root {
-            Some(root) => DraftCommand::ApplyIfCurrent {
-                id,
-                rebase: body.rebase,
-                root,
-            },
-            None => DraftCommand::Apply {
-                id,
-                rebase: body.rebase,
-            },
+        DraftCommand::Discard {
+            id: id.to_owned(),
         },
     )
     .map(Json)
     .map_err(fail)
 }
 
+async fn undo_draft(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(body): Json<UndoBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = required_draft_id(Some(&id)).map_err(fail)?;
+    draft(
+        &state,
+        DraftCommand::Undo {
+            id: id.to_owned(),
+            n: body.n,
+        },
+    )
+    .map(Json)
+    .map_err(fail)
+}
+
+async fn apply_draft(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ApplyBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = required_draft_id(Some(&id)).map_err(fail)?;
+    // Publishing always confirms a review. Without the reviewed root there is
+    // nothing to compare, so an old caller is rejected instead of silently
+    // publishing whatever the draft contains now. The rule lives in the
+    // shared command builder, not in this handler.
+    let command = DraftCommand::from_parts(
+        DraftAction::Apply,
+        Some(id),
+        None,
+        body.rebase,
+        DEFAULT_CHANGESET_LIMIT,
+        body.expected_root.as_deref(),
+        None,
+    )
+    .map_err(fail)?;
+    draft(&state, command).map(Json).map_err(fail)
+}
+
 async fn draft_batch(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Json(body): Json<BatchBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    draft(&state, DraftCommand::Batch { id, ops: body.ops })
-        .map(Json)
-        .map_err(fail)
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = required_draft_id(Some(&id)).map_err(fail)?;
+    draft(
+        &state,
+        DraftCommand::Batch {
+            id: id.to_owned(),
+            ops: body.ops,
+        },
+    )
+    .map(Json)
+    .map_err(fail)
 }
 
 fn draft(state: &NodeState, command: DraftCommand) -> Result<serde_json::Value, LibraryError> {
-    let library = state.library.as_ref().ok_or_else(|| LibraryError {
-        status: 503,
-        message: "library is not open".to_owned(),
-    })?;
+    let library = state.library.as_ref().ok_or_else(LibraryError::not_open)?;
     library.draft(command)
 }
 
-fn closed() -> (StatusCode, String) {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        "library is not open".to_owned(),
-    )
+async fn capabilities_route() -> Json<serde_json::Value> {
+    Json(capabilities())
 }
 
-fn fail(err: LibraryError) -> (StatusCode, String) {
+fn closed() -> ApiError {
+    fail(LibraryError::not_open())
+}
+
+/// One failure, one envelope: the code and flags come from the error itself,
+/// never from the status.
+fn fail(err: LibraryError) -> ApiError {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, err.message)
+    (status, Json(err.to_json()))
 }

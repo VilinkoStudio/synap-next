@@ -870,7 +870,7 @@ mod tests {
             match command {
                 DraftCommand::Open => Ok(json!({ "id": "d-auto" })),
                 DraftCommand::Changeset { .. } => Ok(self.changeset.clone()),
-                DraftCommand::Apply { .. } | DraftCommand::ApplyIfCurrent { .. } => Ok(json!({ "applied": true })),
+                DraftCommand::ApplyIfCurrent { .. } => Ok(json!({ "applied": true })),
                 _ => Ok(json!({ "ok": true })),
             }
         }
@@ -953,7 +953,12 @@ mod tests {
                     ModelToolCall {
                         id: "3".to_owned(),
                         name: "draft".to_owned(),
-                        arguments: json!({ "action": "apply", "id": "d-auto" }),
+                        arguments: json!({
+                            "action": "apply",
+                            "id": "d-auto",
+                            // The model reviewed the changeset and applies its root.
+                            "expected_root": "inspected-root"
+                        }),
                     },
                 ],
                 usage: Usage::default(),

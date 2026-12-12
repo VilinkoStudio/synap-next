@@ -95,13 +95,41 @@ fn check_match(id: &str, spec: &ViewMatch, env: &ViewEnv) -> Result<(), PluginEr
         }
     }
     if let Some(projection) = &spec.projection {
-        if projection != crate::SYS_TIMELINE && projection != crate::SYS_BACKLINKS && !env.projections.contains(projection) {
+        if !known_projection(projection, env) {
             return Err(view_error(
                 id,
                 "match.projection",
                 format!("no loaded projection `{projection}`"),
             ));
         }
+    }
+    Ok(())
+}
+
+/// 系统投影不随插件装载登记，但任何视图/容器都可以直接引用。
+fn known_projection(projection: &str, env: &ViewEnv) -> bool {
+    projection == crate::SYS_TIMELINE
+        || projection == crate::SYS_BACKLINKS
+        || env.projections.contains(projection)
+}
+
+/// `ui.container` 的 `projection` 直接变成查询目标：安装期就确认它存在，
+/// 而不是等宿主订阅时才收到 `unknown_projection`。
+fn check_container_projection(
+    id: &str,
+    path: &str,
+    map: &BTreeMap<String, CanonicalValue>,
+    env: &ViewEnv,
+) -> Result<(), PluginError> {
+    let Some(CanonicalValue::String(projection)) = map.get("projection") else {
+        return Ok(());
+    };
+    if projection.is_empty() || !known_projection(projection, env) {
+        return Err(view_error(
+            id,
+            path,
+            format!("`ui.container` refers to no loaded projection `{projection}`"),
+        ));
     }
     Ok(())
 }
@@ -149,6 +177,7 @@ fn walk_node(
                 }
                 "call" => check_call(id, path, map, spec, env)?,
                 "construct" => check_construct(id, path, map, env)?,
+                "container" => check_container_projection(id, path, map, env)?,
                 _ => {}
             }
             for (key, item) in map {
@@ -479,6 +508,11 @@ fn opt_int_field(
     match map.get(key) {
         None | Some(CanonicalValue::Null) => Ok(()),
         Some(CanonicalValue::Int(value)) if *value >= 1 => Ok(()),
+        Some(CanonicalValue::Int(value)) => Err(render_error(
+            id,
+            path,
+            format!("`{key}` must be >= 1, got {value}"),
+        )),
         Some(other) => Err(render_error(
             id,
             path,
@@ -876,9 +910,10 @@ fn check_node(id: &str, value: &CanonicalValue, path: &str) -> Result<(), Plugin
             }
         }
         "open" => {
-            check_fields(id, path, map, &["$node", "ref", "density"])?;
+            // 动作只把引用交给宿主打开；页面密度由实体页自己决定，不接受
+            // 一个宿主无处接收的 `density`（避免“后端收下、前端静默忽略”）。
+            check_fields(id, path, map, &["$node", "ref"])?;
             require_node(id, path, map, "ref")?;
-            opt_token(id, path, map, "density", DENSITY_TOKENS)?;
         }
         "embed" => {
             check_fields(id, path, map, &["$node", "ref", "density"])?;
@@ -892,7 +927,10 @@ fn check_node(id: &str, value: &CanonicalValue, path: &str) -> Result<(), Plugin
                 map,
                 &["$node", "projection", "key_prefix", "lens", "item_density"],
             )?;
-            require_string(id, path, map, "projection")?;
+            let projection = require_string(id, path, map, "projection")?;
+            if projection.is_empty() {
+                return Err(render_error(id, path, "`projection` must not be empty"));
+            }
             opt_node(id, path, map, "key_prefix")?;
             opt_string_field(id, path, map, "lens")?;
             opt_token(id, path, map, "item_density", DENSITY_TOKENS)?;

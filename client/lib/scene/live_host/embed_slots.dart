@@ -85,17 +85,22 @@ class _LiveEmbeddedEntityState extends State<_LiveEmbeddedEntity> {
     depth: widget.depth + 1,
   );
 
-  Widget _container(String projection, String? lens, Density itemDensity) =>
-      _LiveContainerSlot(
-        backend: widget.backend,
-        matcher: widget.matcher,
-        projection: projection,
-        lens: lens,
-        itemDensity: itemDensity,
-        catalog: widget.catalog,
-        onOpenEntity: widget.onOpenEntity,
-        depth: widget.depth + 1,
-      );
+  Widget _container(
+    String projection,
+    String? lens,
+    Density itemDensity,
+    List<Object?>? prefix,
+  ) => _LiveContainerSlot(
+    backend: widget.backend,
+    matcher: widget.matcher,
+    projection: projection,
+    lens: lens,
+    prefix: prefix,
+    itemDensity: itemDensity,
+    catalog: widget.catalog,
+    onOpenEntity: widget.onOpenEntity,
+    depth: widget.depth + 1,
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -126,6 +131,16 @@ class _LiveEmbeddedEntityState extends State<_LiveEmbeddedEntity> {
   }
 }
 
+/// 前缀窗口是查询身份的一部分：分量不同就必须重建 RangeStore。
+bool _samePrefix(List<Object?>? a, List<Object?>? b) {
+  if (identical(a, b)) return true;
+  if (a == null || b == null || a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
 /// ============================================================================
 /// `ui.container` 的宿主入口：RangeStore 实时窗口 + 下一档密度递归渲染。
 /// ============================================================================
@@ -137,6 +152,7 @@ class _LiveContainerSlot extends StatefulWidget {
     required this.itemDensity,
     required this.onOpenEntity,
     this.lens,
+    this.prefix,
     this.catalog,
     this.depth = 1,
   });
@@ -145,6 +161,9 @@ class _LiveContainerSlot extends StatefulWidget {
   final ViewMatcher matcher;
   final String projection;
   final String? lens;
+
+  /// `ui.container.key_prefix` 求值后的查询前缀；`null`/空表示整条投影。
+  final List<Object?>? prefix;
   final Density itemDensity;
   final ValueChanged<String> onOpenEntity;
   final Map<String, dynamic>? catalog;
@@ -169,6 +188,7 @@ class _LiveContainerSlotState extends State<_LiveContainerSlot> {
         RangeStore(
             backend: widget.backend,
             projection: widget.projection,
+            prefix: widget.prefix,
             pageSize: 20,
             maxRows: 40,
             trimTo: 20,
@@ -181,7 +201,8 @@ class _LiveContainerSlotState extends State<_LiveContainerSlot> {
   void didUpdateWidget(_LiveContainerSlot oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.backend != widget.backend ||
-        oldWidget.projection != widget.projection) {
+        oldWidget.projection != widget.projection ||
+        !_samePrefix(oldWidget.prefix, widget.prefix)) {
       _store.dispose();
       _start();
       _override = null;

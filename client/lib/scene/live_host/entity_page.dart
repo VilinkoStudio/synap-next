@@ -367,16 +367,18 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         onOpenEntity: widget.onOpenEntity,
         depth: 1,
       ),
-      onContainer: (projection, lens, itemDensity) => _LiveContainerSlot(
-        backend: widget.backend,
-        matcher: matcher,
-        projection: projection,
-        lens: lens,
-        itemDensity: itemDensity,
-        catalog: widget.catalog,
-        onOpenEntity: widget.onOpenEntity,
-        depth: 1,
-      ),
+      onContainer: (projection, lens, itemDensity, prefix) =>
+          _LiveContainerSlot(
+            backend: widget.backend,
+            matcher: matcher,
+            projection: projection,
+            lens: lens,
+            prefix: prefix,
+            itemDensity: itemDensity,
+            catalog: widget.catalog,
+            onOpenEntity: widget.onOpenEntity,
+            depth: 1,
+          ),
     );
 
     // 同槽多候选 + 「默认八槽卡框」进入 Lens 菜单（012 §三.1）。

@@ -432,3 +432,144 @@ view "bad/chip@1" {
     assert!(message.contains("unknown ui node `raw_box`"), "{message}");
     assert!(message.contains("bad/chip@1"), "{message}");
 }
+
+/// Flutter 端 `client/test/declarative_view_test.dart` 与
+/// `client/test/view_e2e_smoke_test.dart` 解释的同一棵树：Rust 校验通过的就是
+/// 前端实际执行的 AST，避免“后端收下、前端静默忽略”。
+const CONTAINER_PREFIX_FIXTURE: &str = include_str!("fixtures/declarative/container_prefix.json");
+
+fn lua_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn lua_literal(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "nil".to_owned(),
+        serde_json::Value::Bool(value) => value.to_string(),
+        serde_json::Value::Number(value) => value.to_string(),
+        serde_json::Value::String(text) => lua_string(text),
+        serde_json::Value::Array(items) => format!(
+            "{{ {} }}",
+            items.iter().map(lua_literal).collect::<Vec<_>>().join(", ")
+        ),
+        serde_json::Value::Object(map) => format!(
+            "{{ {} }}",
+            map.iter()
+                .map(|(key, item)| format!("[{}] = {}", lua_string(key), lua_literal(item)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// 共享夹具的 `ui.container.key_prefix` 必须真的被安装期校验接受。
+#[test]
+fn accepts_the_shared_container_prefix_fixture() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(CONTAINER_PREFIX_FIXTURE).expect("fixture is JSON");
+    let id = fixture["view"].as_str().expect("fixture view id");
+    let source = format!(
+        "{READING}\n\nview \"{id}\" {{\n  match = {{ projection = \"reading/shelf\" }},\n  slot = \"children\",\n  density = {{ \"page\" }},\n  label = \"共享夹具\",\n  render = {},\n}}\n",
+        lua_literal(&fixture["render"])
+    );
+    let registry = load(&[&source]).expect("fixture view installs");
+    let views: usize = registry
+        .definitions()
+        .plugins()
+        .iter()
+        .flat_map(|plugin| plugin.views())
+        .filter(|view| view.id.to_string() == id)
+        .count();
+    assert_eq!(views, 1, "fixture view is kept after validation");
+}
+
+/// `ui.container` 的投影是查询目标，安装期就给出确定诊断。
+#[test]
+fn rejects_container_with_unknown_projection() {
+    let source = format!(
+        "{READING}\n\nview \"reading/shelf_missing@1\" {{\n  match = {{ projection = \"reading/shelf\" }},\n  slot = \"children\",\n  density = {{ \"page\" }},\n  render = ui.container({{ projection = \"reading/missing\" }}),\n}}\n"
+    );
+    let message = reject(&[&source]);
+    assert!(
+        message.contains("no loaded projection `reading/missing`"),
+        "{message}"
+    );
+    assert!(message.contains("reading/shelf_missing@1"), "{message}");
+}
+
+/// 容器里拼错的字段不许悄悄变成没人读的键。
+#[test]
+fn rejects_container_unknown_field() {
+    let source = format!(
+        "{READING}\n\nview \"reading/shelf_badfield@1\" {{\n  match = {{ projection = \"reading/shelf\" }},\n  slot = \"children\",\n  density = {{ \"page\" }},\n  render = {{ [\"$node\"] = \"container\", projection = \"reading/shelf\", sort = \"title\" }},\n}}\n"
+    );
+    let message = reject(&[&source]);
+    assert!(message.contains("unknown field `sort`"), "{message}");
+    assert!(message.contains("reading/shelf_badfield@1"), "{message}");
+}
+
+/// `ui.open` 不再收下一个宿主无处接收的 `density`。
+#[test]
+fn rejects_open_density() {
+    let source = r#"
+plugin "bad" { api = 1 }
+
+view "bad/open@1" {
+  match = { traits = { "bad/T@1" } },
+  slot = "root",
+  density = { "row" },
+  render = ui.button({
+    label = "打开",
+    on_tap = ui.open(ui.get("id"), { density = "card" }),
+  }),
+}
+"#;
+    let message = reject(&[source]);
+    assert!(message.contains("unknown option"), "{message}");
+    assert!(message.contains("density"), "{message}");
+}
+
+/// `ui.each` 没有 `gap`：手写 AST 也必须在该字段上报错，而不是渲染期静默忽略。
+#[test]
+fn rejects_each_gap_and_out_of_range_max_lines() {
+    let gap = r#"
+plugin "bad" { api = 1 }
+
+view "bad/each@1" {
+  match = { traits = { "bad/T@1" } },
+  slot = "root",
+  density = { "row" },
+  render = { ["$node"] = "each", list = { ["$node"] = "get", path = "id" }, var = "x", item = { ["$node"] = "text", value = { ["$node"] = "get", path = "x" }, role = "body" }, gap = "sm" },
+}
+"#;
+    let message = reject(&[gap]);
+    assert!(message.contains("unknown field `gap`"), "{message}");
+    assert!(message.contains("bad/each@1"), "{message}");
+
+    let lines = r#"
+plugin "bad" { api = 1 }
+
+view "bad/lines@1" {
+  match = { traits = { "bad/T@1" } },
+  slot = "root",
+  density = { "row" },
+  render = ui.text(ui.get("id"), { role = "body", max_lines = 0 }),
+}
+"#;
+    let message = reject(&[lines]);
+    assert!(message.contains("must be >= 1"), "{message}");
+    assert!(message.contains("0"), "{message}");
+}

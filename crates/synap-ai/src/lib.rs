@@ -25,6 +25,9 @@ pub mod session;
 pub mod trace;
 pub mod worker;
 
+#[cfg(test)]
+mod redaction_tests;
+
 pub use agent::{Agent, AgentConfig, AgentEvent, AgentOutcome, AgentRun};
 pub use error::AiError;
 pub use harness::{summarize_describe, HarnessProfile, SceneContext};

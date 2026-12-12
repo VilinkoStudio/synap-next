@@ -108,16 +108,67 @@ class _DraftBackend extends SynapBackend {
   Future<Map<String, dynamic>> status() => _map(bridge.bridgeStatus());
   @override
   Future<Map<String, dynamic>> read(Map<String, dynamic> queries) =>
-      _map(bridge.bridgeRead(queriesJson: jsonEncode([id, queries])));
+      _map(bridge.bridgeRead(
+        bodyJson: jsonEncode({'queries': queries, 'draft': id}),
+      ));
 
+  /// 草稿没有远端 watch。本地写入只触发“重新读一遍当前窗口”，发 `local`
+  /// 帧：它带这一窗口的最新结果，但**不是**根快照，不能被当成远端订阅的
+  /// 首帧/推送。连续写入合并成一次重读，晚到的结果不会覆盖新状态。
   @override
-  Stream<WatchFrame> watch(Map<String, dynamic> queries) => Stream<void>.multi((
-    events,
-  ) {
-    final sub = _writes.stream.listen(events.addSync, onDone: events.closeSync);
-    events.onCancel = sub.cancel;
-    events.add(null);
-  }).asyncMap((_) async => {'type': 'snapshot', ...await read(queries)});
+  Stream<WatchFrame> watch(Map<String, dynamic> queries) {
+    late final StreamController<WatchFrame> out;
+    StreamSubscription<void>? writes;
+    var closed = false;
+    var reading = false;
+    var dirty = false;
+
+    Future<void> refresh() async {
+      if (reading) {
+        dirty = true;
+        return;
+      }
+      reading = true;
+      try {
+        do {
+          dirty = false;
+          final result = await read(queries);
+          if (closed) return;
+          out.add(<String, dynamic>{
+            'type': 'local',
+            'results': result['results'],
+          });
+        } while (dirty && !closed);
+      } catch (error, stack) {
+        if (!closed) out.addError(error, stack);
+      } finally {
+        reading = false;
+      }
+    }
+
+    out = StreamController<WatchFrame>(
+      onListen: () {
+        writes = _writes.stream.listen(
+          (_) => unawaited(refresh()),
+          onError: (Object error, StackTrace stack) {
+            if (!closed) out.addError(error, stack);
+          },
+          onDone: () {
+            if (!closed) {
+              closed = true;
+              out.close();
+            }
+          },
+        );
+        unawaited(refresh());
+      },
+      onCancel: () async {
+        closed = true;
+        await writes?.cancel();
+      },
+    );
+    return out.stream;
+  }
 
   @override
   Future<void> close() => _writes.close();

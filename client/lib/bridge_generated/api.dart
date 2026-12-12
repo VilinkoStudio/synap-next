@@ -4,10 +4,12 @@
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
 import 'frb_generated.dart';
+
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `ai`, `json_error_frame`, `json_error`, `lib_error`, `library_server_name`, `non_empty`, `open_bridge_vault`, `opened`, `parse_json`, `required_id`, `snapshot_frame`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Bridge`
+// These functions are ignored because they are not marked as `pub`: `ai`, `bridge_state`, `init_bridge`, `json_error_frame`, `json_error`, `json_library_error_frame`, `lib_error`, `library_server_name`, `open_bridge_vault`, `opened`, `parse_json`, `read_blocking`, `required_id`, `snapshot_frame`, `target`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Bridge`, `ReadRequest`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `fmt`
 
 Future<String> bridgePing() => RustLib.instance.api.crateApiBridgePing();
 
@@ -78,11 +80,13 @@ Future<String> bridgeVaultMaintenance({
   required String action,
   String? argument,
   String? destination,
+  String? expectedRoot,
 }) => RustLib.instance.api.crateApiBridgeVaultMaintenance(
   dataDir: dataDir,
   action: action,
   argument: argument,
   destination: destination,
+  expectedRoot: expectedRoot,
 );
 
 /// 关库:取消全部订阅,放掉引擎(库线程随之退出).
@@ -91,6 +95,10 @@ Future<void> bridgeCloseVault() =>
 
 /// `GET /v1/status` 的镜像.
 Future<String> bridgeStatus() => RustLib.instance.api.crateApiBridgeStatus();
+
+/// `GET /v1/capabilities` 的镜像:与 HTTP 共用同一张声明表.
+Future<String> bridgeCapabilities() =>
+    RustLib.instance.api.crateApiBridgeCapabilities();
 
 /// `GET /v1/rows` 的镜像:同 limit/key/draft 语义,main 读走 `read_group`.
 Future<String> bridgeRows({
@@ -106,8 +114,19 @@ Future<String> bridgeRows({
 );
 
 /// `POST /v1/read` 的镜像:整组快照读,原样返回.
-Future<String> bridgeRead({required String queriesJson}) =>
-    RustLib.instance.api.crateApiBridgeRead(queriesJson: queriesJson);
+Future<String> bridgeRead({required String bodyJson}) =>
+    RustLib.instance.api.crateApiBridgeRead(bodyJson: bodyJson);
+
+/// `GET /v1/search` 的镜像:同一 `limit`/`draft` 规则.
+Future<String> bridgeSearch({
+  required String query,
+  BigInt? limit,
+  String? draft,
+}) => RustLib.instance.api.crateApiBridgeSearch(
+  query: query,
+  limit: limit,
+  draft: draft,
+);
 
 /// `GET /v1/entities/{id}` 的镜像.
 Future<String> bridgeGetEntity({required String id, String? draft}) =>
@@ -185,6 +204,7 @@ Future<String> bridgeDraft({
   required bool rebase,
   required BigInt limit,
   String? opsJson,
+  String? expectedRoot,
 }) => RustLib.instance.api.crateApiBridgeDraft(
   action: action,
   id: id,
@@ -192,6 +212,7 @@ Future<String> bridgeDraft({
   rebase: rebase,
   limit: limit,
   opsJson: opsJson,
+  expectedRoot: expectedRoot,
 );
 
 /// `WS /v1/watch` 的镜像:同一订阅模型的单订阅版.

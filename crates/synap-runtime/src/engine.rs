@@ -130,6 +130,9 @@ pub enum EngineError {
     /// 读写明文导出目录失败。
     #[error("io: {0}")]
     Io(String),
+    /// 破坏性导入被拒绝：输入不完整，或者空集清库没有确认。
+    #[error("import refused: {0}")]
+    ImportRefused(String),
     /// 草稿重放遇到日志里没有的工具，或参数对不上。
     #[error("draft: {0}")]
     Draft(String),

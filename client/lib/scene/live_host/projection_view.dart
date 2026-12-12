@@ -328,17 +328,22 @@ class _ProjectionRowRenderer {
       onOpenEntity: onOpenEntity,
       depth: depth + 1,
     );
-    Widget container(String projection, String? lens, Density itemDensity) =>
-        _LiveContainerSlot(
-          backend: backend!,
-          matcher: matcher,
-          projection: projection,
-          lens: lens,
-          itemDensity: itemDensity,
-          catalog: catalog,
-          onOpenEntity: onOpenEntity,
-          depth: depth + 1,
-        );
+    Widget container(
+      String projection,
+      String? lens,
+      Density itemDensity,
+      List<Object?>? prefix,
+    ) => _LiveContainerSlot(
+      backend: backend!,
+      matcher: matcher,
+      projection: projection,
+      lens: lens,
+      prefix: prefix,
+      itemDensity: itemDensity,
+      catalog: catalog,
+      onOpenEntity: onOpenEntity,
+      depth: depth + 1,
+    );
 
     final fallback = _DefaultRowFrame(
       key: ValueKey(row.key),
@@ -413,7 +418,12 @@ class _DefaultRowFrame extends StatelessWidget {
   final String? pinnedViewId;
   final Map<String, dynamic>? catalog;
   final Widget Function(String ref, Density density)? onEmbed;
-  final Widget Function(String projection, String? lens, Density itemDensity)?
+  final Widget Function(
+    String projection,
+    String? lens,
+    Density itemDensity,
+    List<Object?>? prefix,
+  )?
   onContainer;
   final SynapBackend? backendForSlots;
   final int depth;

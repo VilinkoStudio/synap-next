@@ -247,7 +247,7 @@ view "reading/shelf_row@1" {
 | **文本与标签** | `ui.text(expr, { role, max_lines? })` · `ui.markdown(expr)` · `ui.badge(expr, { tone? })` · `ui.tag_list(list_expr)` | `role` 取 `"title" \| "subtitle" \| "body" \| "caption" \| "code"`；`tone` 取 `"neutral" \| "accent" \| "ok" \| "warn" \| "danger"` |
 | **量化与媒体** | `ui.metric({ label, value, unit? })` · `ui.progress({ value, max })` · `ui.bar_chart({ items, label, value })` · `ui.sparkline({ points })` · `ui.media({ blob })` | 统一走宿主主题色板与明暗适配 |
 | **交互控件** | `ui.button({ label, icon?, kind?, on_tap })` · `ui.toggle({ value, label?, on_change })` · `ui.stars({ value, max?, on_change })` · `ui.select({ value, options, on_change })` | 写入提交、禁用防重与错误回显由宿主统一承接（[011 §7](011-default-view.md#七编辑)） |
-| **窄腰动作** | `ui.call(trait_id, method, args)` · `ui.construct(schema_id, prefill_args)` · `ui.open(ref_expr, { density? })` | 仅允许这三类动作描述；`construct` 若有未填必填项则弹出预填好的新建表单 |
+| **窄腰动作** | `ui.call(trait_id, method, args)` · `ui.construct(schema_id, prefill_args)` · `ui.open(ref_expr)` | 仅允许这三类动作描述；`construct` 若有未填必填项则弹出预填好的新建表单 |
 | **递归组合** | `ui.embed({ ref, density })` · `ui.container({ projection, key_prefix?, lens?, item_density? })` | 嵌入另一个实体（走同一匹配器与卡框）或嵌入一个宿主标准容器 |
 
 ### 5. 安装期四重静态校验

@@ -319,7 +319,9 @@ extension _RendererNodes on _DeclarativeViewRendererState {
       children.add(_buildNode(body, scope.withVars({varName: item})));
     }
     final t = SynapTokens.of(context);
-    return _column(children, _gapOf(map['gap']), CrossAxisAlignment.start, t);
+    // `ui.each` 没有 `gap` 选项（见 012 §六.4 词表），固定用小间距，
+    // 不再读一个校验期必被拒绝的字段。
+    return _column(children, SynapGap.sm, CrossAxisAlignment.start, t);
   }
 
   Widget _embed(Map<String, dynamic> map, _Scope scope) {
@@ -347,8 +349,38 @@ extension _RendererNodes on _DeclarativeViewRendererState {
         : _textOf(_eval(map['lens'], scope));
     final itemDensity =
         _densityOf(map['item_density']) ?? HostLens.parse(lens).density;
-    return builder(projection, lens, itemDensity);
+    // `key_prefix` 决定这条容器订阅的排序键窗口：必须一路传到查询，
+    // 不能只在校验期承认它。`null`/空列表 = 整条投影（原语义）。
+    final rawPrefix = map['key_prefix'] == null
+        ? null
+        : _eval(map['key_prefix'], scope);
+    final prefix = _keyPrefixOf(rawPrefix);
+    if (rawPrefix != null && prefix == null) {
+      return _hint('容器前缀只支持标量或标量列表');
+    }
+    return builder(projection, lens, itemDensity, prefix);
   }
+
+  /// `key_prefix` 的值 → 查询前缀分量；不支持的形状返回 `null`（由调用方提示）。
+  List<Object?>? _keyPrefixOf(Object? raw) {
+    if (raw == null) return null;
+    final items = raw is List ? raw : <Object?>[raw];
+    if (items.isEmpty) return null;
+    final parts = <Object?>[];
+    for (final item in items) {
+      if (!_isPrefixPart(item)) return null;
+      parts.add(item);
+    }
+    return parts;
+  }
+
+  /// 服务端只接受标量或 `{"$ref": "<uuid>"}` 作为键分量。
+  bool _isPrefixPart(Object? value) =>
+      value == null ||
+      value is String ||
+      value is bool ||
+      value is int ||
+      isTypedRef(value);
 
   // ---------------------------------------------------------------------------
   // 小工具

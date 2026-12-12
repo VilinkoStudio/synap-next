@@ -113,14 +113,19 @@ class AiController extends ChangeNotifier {
   StreamSubscription<void>? _profiles;
   Future<void> _pendingRefresh = Future.value();
   bool _ready = false;
+  bool _supported = false;
+  int _generation = -1;
   bool get ready => _ready;
 
   void bind(LiveSessionController session) {
     _session = session;
-    final backend = session.connecting || session.error != null
-        ? null
-        : session.backend;
-    if (identical(backend, _backend)) return;
+    // 取实际存在的 backend：连接中暂时没有，连接失败时会话已销毁 backend，
+    // 不需要再从 `error` 字符串反推。
+    final backend = session.connecting ? null : session.backend;
+    final generation = session.generation;
+    // backend 身份仍是主要判据；同一对象跨代次（测试替身）也要重新绑定。
+    if (identical(backend, _backend) && generation == _generation) return;
+    _generation = generation;
     _backend = backend;
     _profiles?.cancel();
     _sub?.cancel();
@@ -131,6 +136,7 @@ class AiController extends ChangeNotifier {
         ? session.localVaultDir
         : null;
     _ready = false;
+    _supported = false;
     _enabled = false;
     _hasApiKey = false;
     _entries = const [];
@@ -141,8 +147,10 @@ class AiController extends ChangeNotifier {
     _sessionApiKey = '';
     notifyListeners();
     if (backend == null) return;
+    bool current() =>
+        identical(backend, _backend) && _session?.generation == generation;
     void failed(Object e) {
-      if (!identical(backend, _backend)) return;
+      if (!current()) return;
       _lastError = '$e';
       _ready = false;
       notifyListeners();
@@ -150,18 +158,20 @@ class AiController extends ChangeNotifier {
 
     _profiles = UiSettings.serviceChanges(backend).listen(
       (_) {
-        _refresh(backend).catchError(failed);
+        _refresh(backend, generation).catchError(failed);
       },
       onError: failed,
       onDone: () => failed('配置订阅已断开，请重新连接'),
     );
   }
 
-  Future<void> _refresh(SynapBackend backend) {
+  Future<void> _refresh(SynapBackend backend, int generation) {
+    bool current() =>
+        identical(backend, _backend) && _session?.generation == generation;
     final update = _pendingRefresh.then((_) async {
-      if (!identical(backend, _backend)) return;
+      if (!current()) return;
       final profile = await UiSettings.readService(backend);
-      if (!identical(backend, _backend)) return;
+      if (!current()) return;
       final vault = _localVault;
       // 没有独立开关：本机直连库且配好 key + model 即自动整理。
       final enabled =
@@ -174,24 +184,51 @@ class AiController extends ChangeNotifier {
           _baseUrl != profile.url ||
           _model != profile.model ||
           _sessionApiKey != profile.key;
-      if (changed && vault != null) {
-        await aiConfigure(
-          dataDir: vault,
-          enabled: enabled,
-          baseUrl: profile.url,
-          apiKey: profile.key,
-          model: profile.model,
-        );
-        if (!identical(backend, _backend)) return;
-        startWatching();
+      if (vault != null) {
+        if (changed) {
+          await aiConfigure(
+            dataDir: vault,
+            enabled: enabled,
+            baseUrl: profile.url,
+            apiKey: profile.key,
+            model: profile.model,
+          );
+          if (!current()) return;
+        }
+        // 能力与开关取自宿主实际状态（`bridge_ai_status`），不是从模式猜：
+        // 运行时没起来就是 unsupported，配好 key+model 才算 configured。
+        try {
+          final status = await aiStatus();
+          if (!current()) return;
+          final actual = jsonDecode(status);
+          if (actual is Map<String, dynamic>) {
+            final config = actual['config'];
+            _supported = true;
+            _enabled = config is Map && config['enabled'] == true;
+            _hasApiKey = config is Map && config['has_api_key'] == true;
+            _lastError = null;
+            applySnapshot(actual);
+          } else {
+            _supported = false;
+            _enabled = false;
+          }
+        } catch (error) {
+          if (!current()) return;
+          _supported = false;
+          _enabled = false;
+          _lastError = '$error';
+        }
+        if (_supported && _enabled) startWatching();
+      } else {
+        // 远端/Web 宿主没有进程内 Worker：能力为 false，但设置仍可保存。
+        _supported = false;
+        _enabled = false;
+        _hasApiKey = profile.key.isNotEmpty;
       }
       _baseUrl = profile.url;
       _model = profile.model;
       _sessionApiKey = profile.key;
-      _hasApiKey = profile.key.isNotEmpty;
-      _enabled = enabled;
       _ready = true;
-      _lastError = null;
       notifyListeners();
     });
     _pendingRefresh = update.catchError((Object _) {});
@@ -210,8 +247,9 @@ class AiController extends ChangeNotifier {
   StreamSubscription<String>? _sub;
   int? _subId;
 
-  bool get supported => _localVault != null;
-  bool get isConfigured => _enabled;
+  /// 当前宿主真的能跑进程内 AI Worker（取自运行时状态）。
+  bool get supported => _supported;
+  bool get isConfigured => _supported && _enabled;
   String get baseUrl => _baseUrl;
   String get model => _model;
   bool get hasApiKey => _hasApiKey;
@@ -304,7 +342,7 @@ class AiController extends ChangeNotifier {
           apiKey.trim(),
         );
       }
-      await _refresh(backend);
+      await _refresh(backend, _session?.generation ?? 0);
     } catch (e) {
       if (identical(backend, _backend)) {
         _lastError = '$e';

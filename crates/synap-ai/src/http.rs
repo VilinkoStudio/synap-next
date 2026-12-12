@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use reqwest::Url;
 use serde_json::Value;
-use synap_surface::DraftCommand;
+use synap_surface::{DraftCommand, ErrorCode};
 use synap_tools::{CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost};
 
 /// A node reachable over HTTP.
@@ -96,6 +96,21 @@ impl HttpToolHost {
             .await
             .map_err(|error| ToolError::new(format!("cannot read node response: {error}")))?;
         if !status.is_success() {
+            // The node's error envelope carries the reason; keep its code and
+            // committed flag instead of deriving them from the status.
+            if let Ok(body) = serde_json::from_str::<Value>(&text) {
+                if let Some(error) = body.get("error") {
+                    return Err(ToolError {
+                        status: Some(status.as_u16()),
+                        code: error["code"].as_str().and_then(ErrorCode::parse),
+                        committed: error["committed"].as_bool().unwrap_or(false),
+                        message: error["message"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or(text),
+                    });
+                }
+            }
             return Err(ToolError::status(status.as_u16(), text));
         }
         serde_json::from_str(&text)
@@ -228,13 +243,6 @@ impl ToolHost for HttpToolHost {
             DraftCommand::ApplyIfCurrent { id, rebase, root } => {
                 self.post_json(&format!("/v1/drafts/{id}/apply"),
                     &serde_json::json!({ "rebase": rebase, "expected_root": root })).await
-            }
-            DraftCommand::Apply { id, rebase } => {
-                self.post_json(
-                    &format!("/v1/drafts/{id}/apply"),
-                    &serde_json::json!({ "rebase": rebase }),
-                )
-                .await
             }
             DraftCommand::Discard { id } => {
                 let url = self.url(&format!("/v1/drafts/{id}"), None)?;

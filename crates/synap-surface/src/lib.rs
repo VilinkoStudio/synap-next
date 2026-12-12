@@ -109,9 +109,10 @@ pub enum DraftCommand {
     Changeset { id: String, limit: usize },
     /// Step one draft back by `n` steps (`None` means one).
     Undo { id: String, n: Option<u32> },
-    /// Publish one draft, replaying the log when main moved if `rebase`.
-    Apply { id: String, rebase: bool },
     /// Publish only the draft root inspected by the caller.
+    ///
+    /// This is the only publish path: a review token is mandatory, so no
+    /// surface can publish whatever the draft happens to contain now.
     ApplyIfCurrent {
         id: String,
         rebase: bool,
@@ -127,22 +128,23 @@ impl DraftCommand {
     /// Validate surface arguments into one command.
     ///
     /// `id` is required by every action except `open` and `list`; an explicitly
-    /// empty id is an error, never a silent switch to main. `ops` is required
-    /// by `batch` and ignored by the others.
+    /// empty (or blank) id is an error, never a silent switch to main. `ops` is
+    /// required by `batch`; `root` by `apply` (the reviewed draft root) and
+    /// ignored by the others.
+    ///
+    /// Target resolution goes through [`required_draft_id`], the same entry the
+    /// read/write surfaces use, so `drafts` and the entity routes cannot drift.
     pub fn from_parts(
         action: DraftAction,
         id: Option<&str>,
         n: Option<u32>,
         rebase: bool,
         limit: usize,
+        root: Option<&str>,
         ops: Option<serde_json::Value>,
     ) -> Result<Self, LibraryError> {
         fn required_id(id: Option<&str>) -> Result<String, LibraryError> {
-            match id {
-                None => Err(invalid("draft id is required")),
-                Some("") => Err(invalid("draft id must not be empty")),
-                Some(id) => Ok(id.to_owned()),
-            }
+            required_draft_id(id).map(str::to_owned)
         }
         Ok(match action {
             DraftAction::Open => DraftCommand::Open,
@@ -155,9 +157,15 @@ impl DraftCommand {
                 id: required_id(id)?,
                 n,
             },
-            DraftAction::Apply => DraftCommand::Apply {
+            DraftAction::Apply => DraftCommand::ApplyIfCurrent {
                 id: required_id(id)?,
                 rebase,
+                root: root
+                    .filter(|root| !root.trim().is_empty())
+                    .ok_or_else(|| {
+                        invalid("expected_root is required to publish a reviewed draft")
+                    })?
+                    .to_owned(),
             },
             DraftAction::Discard => DraftCommand::Discard {
                 id: required_id(id)?,
@@ -176,18 +184,207 @@ impl DraftCommand {
             DraftCommand::List => DraftAction::List,
             DraftCommand::Changeset { .. } => DraftAction::Changeset,
             DraftCommand::Undo { .. } => DraftAction::Undo,
-            DraftCommand::Apply { .. } | DraftCommand::ApplyIfCurrent { .. } => DraftAction::Apply,
+            DraftCommand::ApplyIfCurrent { .. } => DraftAction::Apply,
             DraftCommand::Discard { .. } => DraftAction::Discard,
             DraftCommand::Batch { .. } => DraftAction::Batch,
         }
     }
 }
 
-fn invalid(message: &str) -> LibraryError {
-    LibraryError {
-        status: 400,
-        message: message.to_owned(),
+/// Resolve the draft target of one surface call.
+///
+/// This is the only rule every surface applies before touching the library:
+/// a **missing** argument (`None`) means main; an explicitly empty **or
+/// whitespace-only** string is a caller error and never a request for main.
+/// A valid id is returned exactly as given — it is never trimmed, so
+/// `" d1 "` cannot alias the draft named `d1`.
+///
+/// ```
+/// use synap_surface::draft_target;
+///
+/// assert_eq!(draft_target(None).unwrap(), None);
+/// assert_eq!(draft_target(Some("d1")).unwrap(), Some("d1"));
+/// assert_eq!(draft_target(Some(" d1 ")).unwrap(), Some(" d1 "));
+///
+/// for blank in ["", "   "] {
+///     let err = draft_target(Some(blank)).unwrap_err();
+///     assert_eq!(err.status, 400);
+///     assert_eq!(err.message, "draft id must not be empty");
+/// }
+/// ```
+pub fn draft_target(draft: Option<&str>) -> Result<Option<&str>, LibraryError> {
+    match draft {
+        None => Ok(None),
+        Some(id) if id.trim().is_empty() => Err(invalid("draft id must not be empty")),
+        Some(id) => Ok(Some(id)),
     }
+}
+
+/// Resolve a draft id the caller must name, e.g. `drafts/<id>` path segments.
+///
+/// `None` is "you forgot the id" (`400`); a blank string is an empty target
+/// (`400`); anything else is the exact id. See [`draft_target`].
+pub fn required_draft_id(id: Option<&str>) -> Result<&str, LibraryError> {
+    match draft_target(id)? {
+        Some(id) => Ok(id),
+        None => Err(invalid("draft id is required")),
+    }
+}
+
+fn invalid(message: impl Into<String>) -> LibraryError {
+    LibraryError::invalid(message)
+}
+
+/// Query window limits: one table for every surface.
+///
+/// `limit` is a row count, not a byte budget. An omitted limit uses the
+/// operation default; more than [`MAX_PAGE_LIMIT`] is an `invalid_query`
+/// error, never a silent clamp. `0` is only the legacy "empty page" request
+/// that HTTP/FFI still accept on main; the library itself rejects it so no
+/// new surface grows another empty-page dialect.
+pub const DEFAULT_ROWS_LIMIT: usize = 50;
+/// Default `search` result count.
+pub const DEFAULT_SEARCH_LIMIT: usize = 20;
+/// Default number of entity samples in a draft changeset.
+pub const DEFAULT_CHANGESET_LIMIT: usize = 20;
+/// Upper bound for one query window (same value the runtime enforces).
+pub const MAX_PAGE_LIMIT: usize = 1000;
+
+/// Resolve one `limit` argument with the shared default and upper bound.
+///
+/// A missing limit becomes `default`. Zero and anything above
+/// [`MAX_PAGE_LIMIT`] are rejected: the only zero-limit page is the explicit
+/// HTTP/FFI main compatibility branch, which never reaches the library.
+pub fn page_limit(limit: Option<usize>, default: usize) -> Result<usize, LibraryError> {
+    let limit = limit.unwrap_or(default);
+    if limit == 0 {
+        return Err(invalid("limit must be at least 1"));
+    }
+    if limit > MAX_PAGE_LIMIT {
+        return Err(invalid(format!("limit must be at most {MAX_PAGE_LIMIT}")));
+    }
+    Ok(limit)
+}
+
+/// One surface operation and where it is really available.
+///
+/// The table is the single declaration behind `GET /v1/capabilities`,
+/// `bridge_capabilities` and the client's `capabilities()`. `main`/`draft`
+/// say which targets the operation accepts; the host flags say which surface
+/// implements it today. A `false` is a promise: that host rejects the
+/// operation instead of quietly narrowing it (for example an AI tool never
+/// deletes an entity directly, only through a reviewed draft batch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Capability {
+    /// Stable operation name (`rows`, `search`, `draft.apply`, …).
+    pub operation: &'static str,
+    /// Accepts main as its target.
+    pub main: bool,
+    /// Accepts one explicit draft as its target.
+    pub draft: bool,
+    /// Implemented by the App REST surface (`synap-http`).
+    pub http: bool,
+    /// Implemented by the FFI bridge (`synap-bridge`).
+    pub ffi: bool,
+    /// Implemented by the `synap-node` CLI.
+    pub node: bool,
+    /// Implemented as a tool for agents (`synap-tools`).
+    pub ai: bool,
+}
+
+impl Capability {
+    /// The targets this operation accepts, in the shared order.
+    pub fn targets(&self) -> Vec<&'static str> {
+        let mut targets = Vec::new();
+        if self.main {
+            targets.push("main");
+        }
+        if self.draft {
+            targets.push("draft");
+        }
+        targets
+    }
+
+    /// The hosts that implement this operation, in the shared order.
+    pub fn hosts(&self) -> Vec<&'static str> {
+        let mut hosts = Vec::new();
+        for (enabled, name) in [
+            (self.http, "http"),
+            (self.ffi, "ffi"),
+            (self.node, "node"),
+            (self.ai, "ai"),
+        ] {
+            if enabled {
+                hosts.push(name);
+            }
+        }
+        hosts
+    }
+}
+
+const fn capability(
+    operation: &'static str,
+    main: bool,
+    draft: bool,
+    hosts: [bool; 4],
+) -> Capability {
+    Capability {
+        operation,
+        main,
+        draft,
+        http: hosts[0],
+        ffi: hosts[1],
+        node: hosts[2],
+        ai: hosts[3],
+    }
+}
+
+/// Every operation the application contract exposes, with its real targets
+/// and hosts. Keep this table and the call sites in sync; the surfaces test
+/// the rows they own against actual calls.
+pub const CAPABILITIES: [Capability; 21] = [
+    capability("status", true, false, [true, true, true, true]),
+    capability("read", true, true, [true, true, false, false]),
+    capability("watch", true, false, [true, true, false, false]),
+    capability("search", true, true, [true, true, false, true]),
+    capability("rows", true, true, [true, true, true, true]),
+    capability("get", true, true, [true, true, true, true]),
+    capability("create", true, true, [true, true, true, true]),
+    capability("call", true, true, [true, true, true, true]),
+    // The AI tools delete only through a reviewed `draft.batch`.
+    capability("delete", true, true, [true, true, true, false]),
+    capability("describe", true, true, [true, true, true, true]),
+    capability("catalog", true, true, [true, true, false, false]),
+    capability("definition", true, true, [true, true, false, false]),
+    capability("plugin", true, true, [true, true, true, true]),
+    capability("draft.open", false, false, [true, true, true, true]),
+    capability("draft.list", false, false, [true, true, true, true]),
+    capability("draft.changeset", false, false, [true, true, true, true]),
+    capability("draft.undo", false, false, [true, true, true, true]),
+    capability("draft.apply", false, true, [true, true, true, true]),
+    capability("draft.discard", false, false, [true, true, true, true]),
+    capability("draft.batch", false, false, [true, true, true, true]),
+    capability("vault.maintenance", true, false, [false, true, true, false]),
+];
+
+/// The capability table on the shared wire shape.
+///
+/// ```json
+/// {"operations":[{"operation":"rows","targets":["main","draft"],
+///                 "hosts":["http","ffi","node","ai"]}, …]}
+/// ```
+pub fn capabilities() -> serde_json::Value {
+    let operations: Vec<serde_json::Value> = CAPABILITIES
+        .iter()
+        .map(|cap| {
+            serde_json::json!({
+                "operation": cap.operation,
+                "targets": cap.targets(),
+                "hosts": cap.hosts(),
+            })
+        })
+        .collect();
+    serde_json::json!({ "operations": operations })
 }
 
 /// 节点进程里那把库。各 surface 不关心它是不是 `Engine`。
@@ -273,7 +470,19 @@ pub trait Library: VaultFacts {
     ) -> Result<(), LibraryError>;
     /// 一份查询、整组快照读（`POST /v1/read` 与 `WS /v1/watch` 共用）。
     /// `queries` 是请求体里的 `queries` 对象；返回含 `snapshot` 与 `results` 的整组结果。
-    fn read_group(&self, queries: serde_json::Value) -> Result<serde_json::Value, LibraryError>;
+    fn read_group(&self, queries: serde_json::Value) -> Result<serde_json::Value, LibraryError> {
+        self.read_group_in(queries, None)
+    }
+
+    /// 同一整组快照读，但落在 `draft` 指向的根上（`None` 是 main）。
+    ///
+    /// HTTP 的 `POST /v1/read`、FFI 的 `bridge_read` 与各自的 `rows`
+    /// 共用这一入口，草稿窗口不会再走另一套实现。
+    fn read_group_in(
+        &self,
+        queries: serde_json::Value,
+        draft: Option<&str>,
+    ) -> Result<serde_json::Value, LibraryError>;
     /// 读投影。`draft` 指向那份草稿的根。
     fn rows_in(
         &self,
@@ -293,25 +502,258 @@ pub trait Library: VaultFacts {
     fn draft(&self, command: DraftCommand) -> Result<serde_json::Value, LibraryError>;
 }
 
-/// 库拒绝了这次调用。`status` 是 surface 要回给客户端的 HTTP 状态码。
-#[derive(Debug)]
+/// The closed set of error codes every surface puts on its wire.
+///
+/// HTTP, WS, FFI and MCP read the same code. A code comes from the failure
+/// itself (the library knows whether a draft moved or a projection is stale);
+/// no surface derives a reason from an HTTP status after the fact. New codes
+/// are additive: a client that does not know one treats it like `internal`,
+/// never like an empty result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// The caller's arguments are incomplete or malformed.
+    InvalidQuery,
+    /// No projection by that name on the selected root.
+    UnknownProjection,
+    /// The row cursor belongs to an older projection revision.
+    StaleCursor,
+    /// The query group exceeds a row or byte budget.
+    QueryTooLarge,
+    /// The draft changed after the caller reviewed its root.
+    DraftChanged,
+    /// Main moved after the review; a plain apply refuses to replay.
+    MainMoved,
+    /// No open draft by that id.
+    DraftMissing,
+    /// The addressed entity or definition does not exist.
+    NotFound,
+    /// The selected root does not allow this definition or write.
+    Forbidden,
+    /// No vault is open on this node.
+    NotOpen,
+    /// The draft was applied to main, but reloading the new main failed.
+    /// The write is committed: do not retry it as a write.
+    AppliedReload,
+    /// Anything the library could not classify.
+    Internal,
+}
+
+impl ErrorCode {
+    /// The stable wire string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::InvalidQuery => "invalid_query",
+            ErrorCode::UnknownProjection => "unknown_projection",
+            ErrorCode::StaleCursor => "stale_cursor",
+            ErrorCode::QueryTooLarge => "query_too_large",
+            ErrorCode::DraftChanged => "draft_changed",
+            ErrorCode::MainMoved => "main_moved",
+            ErrorCode::DraftMissing => "draft_missing",
+            ErrorCode::NotFound => "not_found",
+            ErrorCode::Forbidden => "forbidden",
+            ErrorCode::NotOpen => "not_open",
+            ErrorCode::AppliedReload => "applied_reload",
+            ErrorCode::Internal => "internal",
+        }
+    }
+
+    /// Parse a wire string. Unknown spellings are `None`; callers that only
+    /// forward a code from another layer fall back to `Internal`.
+    pub fn parse(text: &str) -> Option<Self> {
+        [
+            ErrorCode::InvalidQuery,
+            ErrorCode::UnknownProjection,
+            ErrorCode::StaleCursor,
+            ErrorCode::QueryTooLarge,
+            ErrorCode::DraftChanged,
+            ErrorCode::MainMoved,
+            ErrorCode::DraftMissing,
+            ErrorCode::NotFound,
+            ErrorCode::Forbidden,
+            ErrorCode::NotOpen,
+            ErrorCode::AppliedReload,
+            ErrorCode::Internal,
+        ]
+        .into_iter()
+        .find(|code| code.as_str() == text)
+    }
+
+    /// The default code for a status when the producer has nothing better.
+    pub fn from_status(status: u16) -> Self {
+        match status {
+            400 => ErrorCode::InvalidQuery,
+            403 => ErrorCode::Forbidden,
+            404 => ErrorCode::NotFound,
+            409 => ErrorCode::StaleCursor,
+            413 => ErrorCode::QueryTooLarge,
+            503 => ErrorCode::NotOpen,
+            _ => ErrorCode::Internal,
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 库拒绝了这次调用。`status` 是 surface 要回给客户端的 HTTP 状态码，
+/// `code` 是同一个失败在 HTTP / WS / FFI 上的稳定原因。
+#[derive(Debug, Clone)]
 pub struct LibraryError {
     /// HTTP 状态码，例如 400、404、409、500。
     pub status: u16,
+    /// 稳定的错误码；不从 `status` 反推原因。
+    pub code: ErrorCode,
     /// 给人看的原因。
     pub message: String,
+    /// 结构化上下文，例如草稿 id 或投影名。
+    pub details: Option<serde_json::Value>,
+    /// 不改参数、稍后重试可能成功（瞬时失败）。
+    pub retryable: bool,
+    /// 调用报错但写入已经提交，不能把它当作“没发生”再写一次。
+    pub committed: bool,
 }
 
-/// 状态码到 `{"error":{"code"}}` 的唯一映射。HTTP 与 WS 共用这一张表，
-/// 不在各 surface 里各写一套；未列出的状态一律为 `internal`。
-pub fn error_code(status: u16) -> &'static str {
-    match status {
-        400 => "invalid_query",
-        404 => "unknown_projection",
-        409 => "stale_cursor",
-        413 => "query_too_large",
-        _ => "internal",
+impl LibraryError {
+    /// Build one failure from a status and message, using the status default
+    /// code. Prefer the named constructors below where the reason is known.
+    pub fn new(status: u16, message: impl Into<String>) -> Self {
+        let code = ErrorCode::from_status(status);
+        Self {
+            status,
+            code,
+            message: message.into(),
+            details: None,
+            retryable: has_default_retry(status, code),
+            committed: false,
+        }
     }
+
+    /// Build one failure with an explicit code.
+    pub fn coded(status: u16, code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            details: None,
+            retryable: has_default_retry(status, code),
+            committed: false,
+        }
+    }
+
+    /// Attach structured context (draft id, projection name, …).
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    /// A caller-side argument error (`400`).
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::coded(400, ErrorCode::InvalidQuery, message)
+    }
+
+    /// No projection by that name on the selected root (`404`).
+    pub fn unknown_projection(projection: &str) -> Self {
+        Self::coded(
+            404,
+            ErrorCode::UnknownProjection,
+            format!("projection `{projection}` is unknown"),
+        )
+        .with_details(serde_json::json!({ "projection": projection }))
+    }
+
+    /// One draft id that is not open (`404`).
+    pub fn draft_missing(draft: &str) -> Self {
+        Self::coded(
+            404,
+            ErrorCode::DraftMissing,
+            format!("draft `{draft}` does not exist"),
+        )
+        .with_details(serde_json::json!({ "draft": draft }))
+    }
+
+    /// The reviewed root is no longer the draft's root (`409`).
+    pub fn draft_changed(draft: &str) -> Self {
+        Self::coded(
+            409,
+            ErrorCode::DraftChanged,
+            "draft changed after review; review it again",
+        )
+        .with_details(serde_json::json!({ "draft": draft }))
+    }
+
+    /// Main moved after the review and the caller did not confirm a replay
+    /// (`409`).
+    pub fn main_moved(draft: &str) -> Self {
+        Self::coded(
+            409,
+            ErrorCode::MainMoved,
+            "main moved after review; review it again or confirm a rebase",
+        )
+        .with_details(serde_json::json!({ "draft": draft }))
+    }
+
+    /// A stale projection cursor (`409`).
+    pub fn stale_cursor(message: impl Into<String>) -> Self {
+        Self::coded(409, ErrorCode::StaleCursor, message)
+    }
+
+    /// A missing entity or definition (`404`).
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::coded(404, ErrorCode::NotFound, message)
+    }
+
+    /// The selected root refuses this call (`403`).
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::coded(403, ErrorCode::Forbidden, message)
+    }
+
+    /// No vault is open (`503`).
+    pub fn not_open() -> Self {
+        Self::coded(503, ErrorCode::NotOpen, "library is not open")
+    }
+
+    /// Unclassified failure (`500`), retryable by default.
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::coded(500, ErrorCode::Internal, message)
+    }
+
+    /// The draft reached main but reloading it failed (`500`). The write is
+    /// committed and must not be retried as a write.
+    pub fn applied_reload(message: impl Into<String>) -> Self {
+        let mut err = Self::coded(500, ErrorCode::AppliedReload, message);
+        err.committed = true;
+        err.retryable = false;
+        err
+    }
+
+    /// The wire shape shared by HTTP bodies, WS error frames and FFI errors:
+    /// `{"error":{"code","message","retryable","committed"[,"details"]}}`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut error = serde_json::json!({
+            "code": self.code.as_str(),
+            "message": self.message,
+            "retryable": self.retryable,
+            "committed": self.committed,
+        });
+        if let Some(details) = &self.details {
+            error["details"] = details.clone();
+        }
+        serde_json::json!({ "error": error })
+    }
+}
+
+fn has_default_retry(status: u16, code: ErrorCode) -> bool {
+    status >= 500 && code == ErrorCode::Internal
+}
+
+/// 状态码到默认错误码的映射。只有没有领域原因的生产者（例如 WS 帧参数错误）
+/// 才用它；`LibraryError` 自带 `code`，不从状态反推。
+pub fn error_code(status: u16) -> &'static str {
+    ErrorCode::from_status(status).as_str()
 }
 
 /// 节点运行态。库在 `serve` 里打开，挂到这里给 App HTTP 和 MCP 共用。

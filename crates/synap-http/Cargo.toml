@@ -16,3 +16,5 @@ tower-http = { version = "0.6", features = ["cors"] }
 synap-engine = { path = "../synap-engine" }
 tower = { version = "0.5", features = ["util"] }
 tokio-util = "0.7"
+tokio-tungstenite = "0.28"
+futures-util = "0.3"

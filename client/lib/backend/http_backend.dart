@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -18,6 +19,11 @@ class HttpBackend extends SynapBackend with ContextCapture implements PluginMana
   final String baseUrl;
   final http.Client _client;
 
+  /// 每条 `watch` 独立开一条 WebSocket；`close()` 必须把它们全关掉，
+  /// 否则会话销毁后服务端仍留着订阅（连接泄漏）。
+  final Set<WebSocketChannel> _sockets = <WebSocketChannel>{};
+  bool _closed = false;
+
   String get _base =>
       baseUrl.endsWith('/') ? baseUrl.substring(0, baseUrl.length - 1) : baseUrl;
 
@@ -31,11 +37,26 @@ class HttpBackend extends SynapBackend with ContextCapture implements PluginMana
   /// 一次性整组快照读：`{"queries": {...}}` → `{"snapshot":…, "results":…}`。
   /// 与 `WS /v1/watch` 的首帧/后续帧是同一形状，翻译层不另搞一套语义。
   @override
-  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async {
+  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) =>
+      _readGroup(queries, null);
+
+  @override
+  Future<Map<String, dynamic>> readIn(
+    Map<String, dynamic> queries,
+    String draft,
+  ) => _readGroup(queries, draft);
+
+  Future<Map<String, dynamic>> _readGroup(
+    Map<String, dynamic> queries,
+    String? draft,
+  ) async {
     final res = await _client.post(
       Uri.parse('$_base/v1/read'),
       headers: {'content-type': 'application/json'},
-      body: jsonEncode({'queries': queries}),
+      body: jsonEncode({
+        'queries': queries,
+        if (draft != null) 'draft': draft,
+      }),
     );
     _check(res);
     return jsonDecode(res.body) as Map<String, dynamic>;
@@ -44,38 +65,63 @@ class HttpBackend extends SynapBackend with ContextCapture implements PluginMana
   /// 单订阅流：连上即订阅，首帧整窗快照，后续帧同形。
   /// 取消订阅时发 `unsubscribe` 并关 socket，即释放 GC Root。
   @override
-  Stream<WatchFrame> watch(Map<String, dynamic> queries) => Stream.multi((frames) {
-    final ch = WebSocketChannel.connect(Uri.parse(watchUrl));
-    const subId = 's1';
-    var cancelled = false;
-    var subscribed = false;
-    final subscription = ch.stream.listen((event) {
-      try {
-        final frame = jsonDecode(event.toString());
-        if (frame is Map) frames.add(frame.cast<String, dynamic>());
-      } on FormatException {
-        // Ignore malformed transport frames.
+  Stream<WatchFrame> watch(Map<String, dynamic> queries) {
+    if (_closed) {
+      return Stream<WatchFrame>.error(StateError('连接已关闭，请重新连接'));
+    }
+    return Stream.multi((frames) {
+      final ch = WebSocketChannel.connect(Uri.parse(watchUrl));
+      _sockets.add(ch);
+      const subId = 's1';
+      var cancelled = false;
+      var finished = false;
+      void finish() {
+        if (finished) return;
+        finished = true;
+        _sockets.remove(ch);
+        frames.close();
       }
-    }, onError: frames.addError, onDone: frames.close);
-    ch.ready.then((_) {
-      if (cancelled) return;
-      ch.sink.add(jsonEncode({'type': 'subscribe', 'id': subId, 'queries': queries}));
-      subscribed = true;
-    }, onError: (Object error) {
-      // Connection errors also arrive on ch.stream.
-    });
-    frames.onCancel = () async {
-      cancelled = true;
-      try {
-        if (subscribed) {
-          ch.sink.add(jsonEncode({'type': 'unsubscribe', 'id': subId}));
+
+      final subscription = ch.stream.listen((event) {
+        try {
+          final frame = jsonDecode(event.toString());
+          if (frame is Map) frames.add(frame.cast<String, dynamic>());
+        } on FormatException {
+          // Ignore malformed transport frames.
         }
-      } finally {
-        await ch.sink.close();
-        await subscription.cancel();
-      }
-    };
-  });
+      }, onError: (Object error, StackTrace stack) {
+        // 传输错误是终止性的：结束这条订阅，重连由消费层发起。
+        frames.addError(error, stack);
+        finish();
+        unawaited(ch.sink.close().catchError((Object _) {}));
+      }, onDone: finish);
+      var subscribed = false;
+      ch.ready.then((_) {
+        if (cancelled || finished) return;
+        ch.sink.add(jsonEncode({'type': 'subscribe', 'id': subId, 'queries': queries}));
+        subscribed = true;
+      }, onError: (Object error) {
+        // Connection errors also arrive on ch.stream and end the subscription.
+      });
+      frames.onCancel = () async {
+        cancelled = true;
+        try {
+          if (subscribed && !finished) {
+            ch.sink.add(jsonEncode({'type': 'unsubscribe', 'id': subId}));
+          }
+        } catch (_) {
+          // The socket may already be gone; cancelling is best-effort.
+        } finally {
+          _sockets.remove(ch);
+          finished = true;
+          try {
+            await ch.sink.close();
+          } catch (_) {}
+          await subscription.cancel();
+        }
+      };
+    });
+  }
 
   @override
   Future<Map<String, dynamic>> getEntity(String id) async {
@@ -94,6 +140,37 @@ class HttpBackend extends SynapBackend with ContextCapture implements PluginMana
       body: jsonEncode({'trait': trait, 'method': method, 'args': args}),
     );
     _check(res);
+  }
+
+  @override
+  Future<List<dynamic>> search(String query, {int? limit, String? draft}) async {
+    final uri = Uri.parse('$_base/v1/search').replace(queryParameters: {
+      'q': query,
+      if (limit != null) 'limit': '$limit',
+      if (draft != null) 'draft': draft,
+    });
+    final res = await _client.get(uri);
+    _check(res);
+    final body = jsonDecode(res.body);
+    if (body is Map && body['results'] is List) {
+      return body['results'] as List;
+    }
+    throw StateError('server returned no results array: ${res.body}');
+  }
+
+  @override
+  Future<void> deleteEntity(String id, {String? draft}) async {
+    final uri = Uri.parse('$_base/v1/entities/${Uri.encodeComponent(id)}')
+        .replace(queryParameters: draft == null ? null : {'draft': draft});
+    final res = await _client.delete(uri);
+    _check(res);
+  }
+
+  @override
+  Future<Map<String, dynamic>> capabilities() async {
+    final res = await _client.get(Uri.parse('$_base/v1/capabilities'));
+    _check(res);
+    return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
   @override
@@ -116,8 +193,12 @@ class HttpBackend extends SynapBackend with ContextCapture implements PluginMana
     final resource = Uri.parse('$uri/${Uri.encodeComponent(id ?? '')}');
     final response = switch (action) {
       'open' => await _client.post(uri),
-      'apply' => await _client.post(Uri.parse('$resource/apply'), headers: {'content-type': 'application/json'}, body: '{}'),
+      'changeset' => await _client.get(
+        Uri.parse('$resource?limit=20'),
+      ),
       'discard' => await _client.delete(resource),
+      // Publishing needs the root from the review, not just the draft id.
+      'apply' => throw ArgumentError.value(action, 'action', 'use applyReviewedDraft'),
       _ => throw ArgumentError.value(action),
     };
     _check(response);
@@ -159,10 +240,13 @@ class HttpBackend extends SynapBackend with ContextCapture implements PluginMana
   }
 
   @override
-  Future<Map<String, dynamic>> applyReviewedDraft(String draft) async {
+  Future<Map<String, dynamic>> applyReviewedDraft(String draft, String root) async {
     final uri = Uri.parse('$_base/v1/drafts/${Uri.encodeComponent(draft)}/apply');
-    final response = await _client.post(uri,
-      headers: {'content-type': 'application/json'}, body: '{"rebase":false}');
+    final response = await _client.post(
+      uri,
+      headers: {'content-type': 'application/json'},
+      body: jsonEncode({'expected_root': root, 'rebase': false}),
+    );
     _check(response);
     return jsonDecode(response.body) as Map<String, dynamic>;
   }
@@ -214,6 +298,19 @@ class HttpBackend extends SynapBackend with ContextCapture implements PluginMana
     }
   }
 
+  /// 关掉全部独立连接（HTTP 客户端 + 所有 watch WebSocket），可重复调用。
+  /// 关后新 `watch` 直接报错，不会悄悄建一条没人回收的连接。
   @override
-  Future<void> close() async => _client.close();
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    final sockets = _sockets.toList(growable: false);
+    _sockets.clear();
+    for (final ch in sockets) {
+      try {
+        await ch.sink.close();
+      } catch (_) {}
+    }
+    _client.close();
+  }
 }

@@ -29,6 +29,7 @@ class RangeStore extends ChangeNotifier {
   RangeStore({
     required this.backend,
     required this.projection,
+    this.prefix,
     this.pageSize = 40,
     this.maxRows = 200,
     this.trimTo = 120,
@@ -36,6 +37,11 @@ class RangeStore extends ChangeNotifier {
 
   final SynapBackend backend;
   String projection;
+
+  /// 排序键前缀（`ui.container.key_prefix` 求值结果）。`null` 或空列表表示
+  /// 整条投影，语义与未声明前缀完全相同；`start / 翻页 / 重订阅` 都带同一个
+  /// 前缀，订阅和缓存窗口因此不会混入前缀之外的行。
+  final List<Object?>? prefix;
   final int pageSize;
   final int maxRows;
   final int trimTo;
@@ -72,6 +78,7 @@ class RangeStore extends ChangeNotifier {
     return {
       'main': {
         'projection': projection,
+        ..._prefixOf(),
         'direction': direction,
         'window': {
           'kind': 'page',
@@ -86,6 +93,7 @@ class RangeStore extends ChangeNotifier {
     return {
       'main': {
         'projection': projection,
+        ..._prefixOf(),
         'direction': 'forward',
         'window': {
           'kind': 'span',
@@ -94,6 +102,13 @@ class RangeStore extends ChangeNotifier {
         },
       },
     };
+  }
+
+  /// 空前缀不发字段：服务端把“缺前缀”和“空前缀”都读成整条投影。
+  Map<String, dynamic> _prefixOf() {
+    final parts = prefix;
+    if (parts == null || parts.isEmpty) return const <String, dynamic>{};
+    return {'prefix': parts};
   }
 
   /// 打开订阅并取首屏。重连也走这里：首帧替换旧缓存。
@@ -162,10 +177,13 @@ class RangeStore extends ChangeNotifier {
       final err = msg['error'];
       final code = err is Map ? err['code'] as String? : null;
       final message = err is Map ? '${err['message']}' : 'watch error';
-      _onSubError(gen, code ?? 'internal', message);
+      final retryable = err is Map && err['retryable'] == true;
+      _onSubError(gen, code ?? 'internal', message, retryable: retryable);
       return;
     }
-    if (type != 'snapshot') return; // 未知类型直接丢。
+    // `snapshot` = 远端根快照，`local` = 草稿本地重读。两者都描述当前窗口，
+    // 但只有 `snapshot` 代表远端订阅状态；行替换逻辑相同。
+    if (type != 'snapshot' && type != 'local') return; // 未知类型直接丢。
     final rows = _rowsOf(msg);
     // 新订阅首帧成功：一次替换旧画面（旧订阅在 _subscribe 入口已取消，
     // 远端随取消关 socket、本地 Drop 流发送端，GC Root 同步释放）。
@@ -200,7 +218,19 @@ class RangeStore extends ChangeNotifier {
     return next is String ? next : null;
   }
 
-  void _onSubError(int gen, String code, String message) {
+  void _onSubError(
+    int gen,
+    String code,
+    String message, {
+    bool retryable = false,
+  }) {
+    if (retryable) {
+      // 瞬时失败：订阅还在，保留已加载画面，等下一次根变化重算。
+      loading = false;
+      loadingMore = false;
+      notifyListeners();
+      return;
+    }
     if (code == 'stale_cursor') {
       // 定义换了旧键失效：从新首屏重来。
       refresh();
@@ -208,10 +238,21 @@ class RangeStore extends ChangeNotifier {
     }
     if (code == 'query_too_large' && _rows.isNotEmpty) {
       // 后台流量把区间撑爆：缩小窗口重订阅，不接受截断结果。
-      final keep = _rows.length > trimTo ? _rows.sublist(_rows.length - trimTo) : _rows;
+      // 缩不动时（同样的界、同样的行数）立刻终止，绝不无限重试。
+      final keep = _rows.length > trimTo
+          ? _rows.sublist(_rows.length - trimTo)
+          : _rows;
       final lower = keep.first.key;
+      final shrunk = keep.length < _rows.length || lower != _lower;
+      if (!shrunk) {
+        loading = false;
+        loadingMore = false;
+        error = message;
+        notifyListeners();
+        return;
+      }
       _rows = keep;
-      _lower = keep.first.key;
+      _lower = lower;
       _next = null;
       _spanMode = true;
       loadingMore = false;
@@ -279,13 +320,9 @@ class RangeStore extends ChangeNotifier {
     loadingMore = true;
     notifyListeners();
     try {
-      final out = await backend.read({
-        'main': {
-          'projection': projection,
-          'direction': 'backward',
-          'window': {'kind': 'page', 'limit': pageSize, 'after': _rows.first.key},
-        },
-      });
+      final out = await backend.read(
+        _pageQuery(after: _rows.first.key, direction: 'backward'),
+      );
       if (gen != _gen) return;
       final rows = _rowsOf({'results': out['results']}).reversed.toList();
       if (rows.isEmpty) {

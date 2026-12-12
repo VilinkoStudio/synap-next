@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:adwaitter/adwaitter.dart' as adw;
 import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:flutter/material.dart';
@@ -9,6 +12,7 @@ import 'package:synap_client/scene/declarative_view.dart';
 import 'package:synap_client/scene/view_types.dart';
 import 'package:synap_client/scene/synap_frame.dart';
 import 'package:synap_client/scene/view_matcher.dart';
+import 'package:synap_client/store/range_store.dart';
 
 /// 012 冻结契约 §二 的 JSON 夹具（不依赖 Rust 侧 task 01–04 的实现）。
 Map<String, dynamic> _node(String kind) => <String, dynamic>{r'$node': kind};
@@ -181,6 +185,22 @@ Map<String, dynamic> _catalog() => <String, dynamic>{
     },
   ],
 };
+
+/// 与 `crates/synap-runtime/tests/view_validation.rs` 共用的可执行夹具：
+/// Rust 安装期校验过的 `render` 就是这里实际解释的树。
+Map<String, dynamic> _sharedFixture() {
+  const candidates = <String>[
+    '../crates/synap-runtime/tests/fixtures/declarative/container_prefix.json',
+    'crates/synap-runtime/tests/fixtures/declarative/container_prefix.json',
+  ];
+  final file = candidates
+      .map(File.new)
+      .where((f) => f.existsSync())
+      .firstOrNull;
+  expect(file, isNotNull, reason: '缺少共享夹具 ${candidates.first}');
+  final json = jsonDecode(file!.readAsStringSync()) as Map<String, dynamic>;
+  return json['render'] as Map<String, dynamic>;
+}
 
 void main() {
   test('五级特异性排序：Pinned > Schema/Projection > 多 Trait > 单 Trait', () {
@@ -385,6 +405,171 @@ void main() {
       expect(find.text('16.5'), findsOneWidget);
     }
   });
+
+  testWidgets('共享夹具：key_prefix 求值后原样交给容器宿主（实体页/投影页同一语义）', (tester) async {
+    final containers = <_ContainerCall>[];
+    final embeds = <String>[];
+    Widget renderer(ViewData data) => DeclarativeViewRenderer(
+      backend: _FakeBackend(),
+      ast: _sharedFixture(),
+      data: data,
+      density: Density.page,
+      onContainer: (projection, lens, density, prefix) {
+        containers.add(_ContainerCall(projection, lens, density, prefix));
+        return const SizedBox.shrink();
+      },
+      onEmbed: (ref, density) {
+        embeds.add(ref);
+        return const SizedBox.shrink();
+      },
+    );
+
+    // 投影页：row 提供 row.* 前缀；id 前缀来自当前实体。
+    await _pumpThemed(
+      tester,
+      renderer(
+        const ViewData(
+          entityId: 'e1',
+          row: <String, dynamic>{
+            'id': 'e1',
+            'author': '村上春树',
+            'tags': <dynamic>['coffee', 'tea'],
+          },
+        ),
+      ),
+    );
+    expect(containers.map((c) => c.projection).toSet(), <String>{
+      'reading/shelf',
+    });
+    expect(containers.take(3).map((c) => c.prefix).toList(), <List<Object?>?>[
+      <Object?>['e1'],
+      <Object?>['村上春树'],
+      null,
+    ]);
+    // each 里的容器用循环变量作前缀：嵌套作用域必须一路传到查询参数。
+    expect(containers.skip(3).map((c) => c.prefix).toList(), <List<Object?>?>[
+      <Object?>['coffee'],
+      <Object?>['tea'],
+    ]);
+    // 递归组合里的 embed 与容器共用同一棵树，引用不丢。
+    expect(embeds, <String>['e1']);
+    expect(tester.takeException(), isNull);
+
+    // 实体页没有 row：id 前缀相同，row.* 前缀求值为空 = 整条投影。
+    containers.clear();
+    await _pumpThemed(tester, renderer(const ViewData(entityId: 'e1')));
+    expect(containers.take(3).map((c) => c.prefix).toList(), <List<Object?>?>[
+      <Object?>['e1'],
+      null,
+      null,
+    ]);
+  });
+
+  testWidgets('非法 key_prefix 给出确定提示，不静默退化成整条投影', (tester) async {
+    var built = 0;
+    await _pumpThemed(
+      tester,
+      DeclarativeViewRenderer(
+        backend: _FakeBackend(),
+        ast: <String, dynamic>{
+          r'$node': 'container',
+          'projection': 'reading/shelf',
+          'key_prefix': 1.5,
+        },
+        data: const ViewData(entityId: 'e1'),
+        density: Density.page,
+        onContainer: (projection, lens, density, prefix) {
+          built++;
+          return const SizedBox.shrink();
+        },
+      ),
+    );
+    expect(built, 0);
+    expect(find.text('容器前缀只支持标量或标量列表'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('RangeStore 首屏/翻页/刷新/重订阅都带同一 key_prefix，越界行不进窗口', () async {
+    final backend = _PrefixBackend();
+    final store = RangeStore(
+      backend: backend,
+      projection: 'reading/shelf',
+      prefix: const <Object?>['e1'],
+      pageSize: 2,
+    );
+    store.start();
+    await pumpEventQueue();
+    expect(store.rows.map((row) => row.key).toList(), <String>['e1-1', 'e1-2']);
+    expect(
+      store.rows.every((row) => row.value['bucket'] == 'e1'),
+      isTrue,
+      reason: '首屏订阅不能混入其它前缀',
+    );
+
+    await store.loadMore();
+    await pumpEventQueue();
+    expect(
+      store.rows.every((row) => row.value['bucket'] == 'e1'),
+      isTrue,
+      reason: '翻页预读不能混入其它前缀',
+    );
+    expect(store.rows.length, greaterThan(2));
+    final span = backend.lastQuery('span');
+    expect(span['prefix'], <Object?>['e1']);
+
+    store.refresh();
+    await pumpEventQueue();
+    expect(store.rows.map((row) => row.key).toList(), <String>['e1-1', 'e1-2']);
+    expect(backend.lastQuery('page')['prefix'], <Object?>['e1']);
+
+    await store.loadMore();
+    await pumpEventQueue();
+    store.reconnect();
+    await pumpEventQueue();
+    expect(store.rows.every((row) => row.value['bucket'] == 'e1'), isTrue);
+    expect(backend.lastQuery('span')['prefix'], <Object?>['e1']);
+
+    await store.loadBefore();
+    await pumpEventQueue();
+    expect(backend.queries.last['direction'], 'backward');
+    expect(backend.queries.last['prefix'], <Object?>['e1']);
+    expect(store.rows.every((row) => row.value['bucket'] == 'e1'), isTrue);
+    expect(backend.queries.every((query) => query['prefix'] != null), isTrue);
+    store.dispose();
+  });
+
+  test('空前缀与不写前缀完全等价（整条投影的原语义）', () async {
+    final absent = _PrefixBackend();
+    final omitted = RangeStore(
+      backend: absent,
+      projection: 'reading/shelf',
+      pageSize: 2,
+    )..start();
+    await pumpEventQueue();
+    final empty = _PrefixBackend();
+    final explicit = RangeStore(
+      backend: empty,
+      projection: 'reading/shelf',
+      prefix: const <Object?>[],
+      pageSize: 2,
+    )..start();
+    await pumpEventQueue();
+
+    expect(absent.queries.single.containsKey('prefix'), isFalse);
+    expect(empty.queries.single.containsKey('prefix'), isFalse);
+    // 缺省前缀 = 空前缀：同一页、同一窗口，谁都没有被过滤掉。
+    expect(omitted.rows.map((row) => row.key).toList(), <String>[
+      'e1-1',
+      'e1-2',
+    ]);
+    expect(
+      explicit.rows.map((row) => row.key).toList(),
+      omitted.rows.map((row) => row.key).toList(),
+    );
+    expect(absent.queries.single['window'], empty.queries.single['window']);
+    omitted.dispose();
+    explicit.dispose();
+  });
 }
 
 Future<void> _pumpThemed(
@@ -508,4 +693,155 @@ class _RecordedCall {
   final String trait;
   final String method;
   final Map<String, dynamic> args;
+}
+
+class _ContainerCall {
+  _ContainerCall(this.projection, this.lens, this.density, this.prefix);
+
+  final String projection;
+  final String? lens;
+  final Density density;
+  final List<Object?>? prefix;
+}
+
+/// 只按查询里的 `prefix` 过滤；缺省前缀 = 整条投影。任何阶段漏传前缀，
+/// 就越界行直接出现在窗口里，测试立刻失败。
+class _PrefixBackend extends SynapBackend {
+  final List<Map<String, dynamic>> queries = <Map<String, dynamic>>[];
+
+  final List<Map<String, dynamic>> _dataset = <Map<String, dynamic>>[
+    for (var i = 1; i <= 5; i++)
+      <String, dynamic>{
+        'key': 'e1-$i',
+        'value': <String, dynamic>{'bucket': 'e1', 'id': 'e1-$i'},
+      },
+    for (var i = 1; i <= 5; i++)
+      <String, dynamic>{
+        'key': 'e2-$i',
+        'value': <String, dynamic>{'bucket': 'e2', 'id': 'e2-$i'},
+      },
+  ];
+
+  Map<String, dynamic> lastQuery(String windowKind) => queries.lastWhere(
+    (query) => (query['window'] as Map)['kind'] == windowKind,
+  );
+
+  Map<String, dynamic> _result(Map<String, dynamic> main) {
+    final prefix = main['prefix'] as List?;
+    final window = (main['window'] as Map).cast<String, dynamic>();
+    final direction = main['direction'] as String? ?? 'forward';
+    var rows = prefix == null
+        ? List<Map<String, dynamic>>.of(_dataset)
+        : _dataset
+              .where((row) => (row['value'] as Map)['bucket'] == prefix.first)
+              .toList();
+    String? next;
+    if (window['kind'] == 'page') {
+      final limit = window['limit'] as int? ?? 40;
+      final after = window['after'] as String?;
+      if (direction == 'backward') {
+        final idx = after == null
+            ? rows.length
+            : rows.indexWhere((row) => row['key'] == after);
+        final end = idx < 0 ? rows.length : idx;
+        rows = rows.sublist(end > limit ? end - limit : 0, end);
+      } else {
+        final start = after == null
+            ? 0
+            : rows.indexWhere((row) => row['key'] == after) + 1;
+        final slice = rows.skip(start).take(limit).toList();
+        next = rows.length > start + slice.length
+            ? slice.last['key'] as String
+            : null;
+        rows = slice;
+      }
+    } else {
+      final lower = window['lower'] as String?;
+      final upper = window['upper'] as String?;
+      final lo = lower == null
+          ? 0
+          : rows.indexWhere((row) => row['key'] == lower);
+      final hi = upper == null
+          ? rows.length - 1
+          : rows.indexWhere((row) => row['key'] == upper);
+      if (lo >= 0 && hi >= lo) rows = rows.sublist(lo, hi + 1);
+    }
+    return <String, dynamic>{'rows': rows, 'next': next};
+  }
+
+  Map<String, dynamic> _snapshot(Map<String, dynamic> body) {
+    final main = (body['main'] as Map).cast<String, dynamic>();
+    queries.add(<String, dynamic>{
+      'projection': main['projection'],
+      if (main['prefix'] != null) 'prefix': main['prefix'],
+      'direction': main['direction'],
+      'window': Map<String, dynamic>.from(main['window'] as Map),
+    });
+    return <String, dynamic>{
+      'snapshot': 's1',
+      'results': <String, dynamic>{'main': _result(main)},
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> read(Map<String, dynamic> body) async =>
+      _snapshot(body);
+
+  @override
+  Stream<WatchFrame> watch(Map<String, dynamic> body) async* {
+    yield <String, dynamic>{'type': 'snapshot', ..._snapshot(body)};
+  }
+
+  @override
+  Future<Map<String, dynamic>> status() async => <String, dynamic>{
+    'server_name': 'fake',
+    'root': 'abcdef1234567890',
+  };
+
+  @override
+  Future<Map<String, dynamic>> catalog() async => _catalog();
+
+  @override
+  Future<Map<String, dynamic>> getEntity(String id) async => <String, dynamic>{
+    'id': id,
+    'schema': 'reading/book@1',
+    'traits': <String, dynamic>{},
+  };
+
+  @override
+  Future<void> callEntity(
+    String id,
+    String trait,
+    String method,
+    Map<String, dynamic> args,
+  ) async {}
+
+  @override
+  Future<String> createEntity(String schema, Map<String, dynamic> args) async =>
+      'created';
+
+  @override
+  Future<Map<String, dynamic>> schemaInfo(String id) async => <String, dynamic>{
+    'id': id,
+  };
+
+  @override
+  Future<Map<String, dynamic>> traitInfo(String id) async => <String, dynamic>{
+    'id': id,
+  };
+
+  @override
+  Future<Map<String, dynamic>> projectionInfo(String id) async =>
+      <String, dynamic>{'name': id};
+
+  @override
+  Future<Map<String, dynamic>> viewInfo(String id, {String? draft}) async =>
+      <String, dynamic>{
+        'id': id,
+        'revision': 'fake',
+        'render': <String, dynamic>{},
+      };
+
+  @override
+  Future<void> close() async {}
 }

@@ -6,6 +6,7 @@ Future<Map<String, dynamic>> maintainVault(
   String action, {
   String? argument,
   String? destination,
+  String? expectedRoot,
 }) => Future.error(UnsupportedError('请在原生客户端管理本地库文件'));
 Future<void> revealVaultDirectory(String directory) =>
     Future.error(UnsupportedError('浏览器无法打开本地库目录'));

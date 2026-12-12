@@ -341,13 +341,16 @@ impl PolicyToolHost {
         max_created: usize,
         rebase: bool,
     ) -> Result<Value, ToolError> {
-        let changeset = self
+        let mut changeset = self
             .inner
             .draft(DraftCommand::Changeset {
                 id: draft_id.to_owned(),
                 limit: max_created,
             })
             .await?;
+        // The observation is persisted and shown for review, so project secret
+        // fields here too; the counts the gate reads are unchanged.
+        synap_tools::redact::redact_result(names::DRAFT, &mut changeset);
         let reason = assess_low_risk(&changeset, max_created);
         let root = changeset["root"].as_str().map(str::to_owned);
         self.state.lock().expect("policy state lock poisoned").changes = Some(changeset);
@@ -547,11 +550,7 @@ impl ToolHost for PolicyToolHost {
                     }
                     self.run_draft(command).await
                 }
-                DraftCommand::ApplyIfCurrent { .. } => Err(ToolError::status(
-                    403,
-                    "conditional apply is reserved for the host",
-                )),
-                DraftCommand::Apply { id, rebase } => {
+                DraftCommand::ApplyIfCurrent { id, rebase, .. } => {
                     if let Some(pinned) = pinned_draft.as_ref().or(held.as_ref()) {
                         if id != pinned {
                             return Err(ToolError::status(
@@ -604,9 +603,7 @@ impl PolicyToolHost {
             state.draft_id = Some(id.to_owned());
         }
         match command {
-            DraftCommand::Apply { .. } | DraftCommand::ApplyIfCurrent { .. }
-                if out["applied"] == true =>
-            {
+            DraftCommand::ApplyIfCurrent { .. } if out["applied"] == true => {
                 state.applied = true;
                 state.held_for_review = false;
             }
@@ -659,7 +656,6 @@ fn command_draft_id(command: &DraftCommand) -> Option<&str> {
         DraftCommand::Open | DraftCommand::List => None,
         DraftCommand::Changeset { id, .. }
         | DraftCommand::Undo { id, .. }
-        | DraftCommand::Apply { id, .. }
         | DraftCommand::ApplyIfCurrent { id, .. }
         | DraftCommand::Discard { id }
         | DraftCommand::Batch { id, .. } => Some(id.as_str()),
@@ -713,7 +709,7 @@ mod tests {
                 DraftCommand::Changeset { .. } => {
                     Ok(self.changeset.lock().expect("lock poisoned").clone())
                 }
-                DraftCommand::Apply { id, .. } | DraftCommand::ApplyIfCurrent { id, .. } => {
+                DraftCommand::ApplyIfCurrent { id, .. } => {
                     self.applied.lock().expect("lock poisoned").push(id);
                     Ok(json!({ "applied": true }))
                 }
@@ -738,6 +734,49 @@ mod tests {
         assert!(host.draft(DraftCommand::Batch {
             id: "d1".into(), ops: json!([{"op":"construct","schema":"synap.workspace/page@1","args":{}}]),
         }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_reviewed_changeset_keeps_the_settings_key_out() {
+        const SENTINEL: &str = "sentinel-2f6d1c8a-not-a-real-key";
+        let inner = Arc::new(FakeHost::with_changeset(json!({
+            "definitions": [],
+            "root": "inspected-root",
+            "steps": [],
+            "migration": { "migrated": 0, "failed": [] },
+            "entities": {
+                "created": 1,
+                "changed": 0,
+                "deleted": 0,
+                "sample": [{
+                    "id": "0193a000-0000-7000-8000-000000000001",
+                    "kind": "created",
+                    "before": null,
+                    "after": { "$self": {
+                        "base_url": "https://a.example",
+                        "model": "first",
+                        "api_key": SENTINEL,
+                        "revision": 1
+                    }}
+                }]
+            }
+        })));
+        let host = PolicyToolHost::new(inner, ToolPolicy::ingest(2));
+        host.draft(DraftCommand::Open).await.expect("open");
+        let applied = host
+            .draft(DraftCommand::ApplyIfCurrent {
+                id: "d1".to_owned(),
+                rebase: true,
+                root: "inspected-root".to_owned(),
+            })
+            .await
+            .expect("low risk apply");
+        assert_eq!(applied["applied"], true);
+        let observed = host.observation();
+        let changes = observed.changes.expect("changeset was observed");
+        assert!(!changes.to_string().contains(SENTINEL), "{changes}");
+        assert_eq!(changes["root"], "inspected-root");
+        assert_eq!(changes["entities"]["created"], 1);
     }
 
     #[tokio::test]
@@ -781,9 +820,10 @@ mod tests {
         .await
         .expect("draft construct");
         let applied = host
-            .draft(DraftCommand::Apply {
+            .draft(DraftCommand::ApplyIfCurrent {
                 id: "d1".to_owned(),
                 rebase: true,
+                root: "inspected-root".to_owned(),
             })
             .await
             .expect("low risk apply");
@@ -800,13 +840,31 @@ mod tests {
             "root": "reviewed", "entities": { "created": 0, "changed": 0, "deleted": 1 }
         })));
         let host = PolicyToolHost::new(inner.clone(), ToolPolicy::ingest(2));
-        let reply = host.draft(DraftCommand::Batch {
-            id: "d1".into(), ops: json!([{"op": "delete", "entity": "ent-batch"}]),
-        }).await.unwrap();
+        let reply = host
+            .draft(DraftCommand::Batch {
+                id: "d1".into(),
+                ops: json!([{"op": "delete", "entity": "ent-batch"}]),
+            })
+            .await
+            .unwrap();
         assert_eq!(reply["held_for_review"], true);
         assert!(host.draft(DraftCommand::Open).await.is_err());
-        assert!(host.draft(DraftCommand::Apply { id: "other".into(), rebase: true }).await.is_err());
-        let reply = host.draft(DraftCommand::Apply { id: "d1".into(), rebase: true }).await.unwrap();
+        assert!(host
+            .draft(DraftCommand::ApplyIfCurrent {
+                id: "other".into(),
+                rebase: true,
+                root: "reviewed".into(),
+            })
+            .await
+            .is_err());
+        let reply = host
+            .draft(DraftCommand::ApplyIfCurrent {
+                id: "d1".into(),
+                rebase: true,
+                root: "reviewed".into(),
+            })
+            .await
+            .unwrap();
         assert_eq!(reply["applied"], false);
         assert!(inner.applied.lock().unwrap().is_empty());
         let observed = host.observation();
@@ -824,9 +882,10 @@ mod tests {
         })));
         let host = PolicyToolHost::new(inner.clone(), ToolPolicy::ingest(2));
         let out = host
-            .draft(DraftCommand::Apply {
+            .draft(DraftCommand::ApplyIfCurrent {
                 id: "d1".to_owned(),
                 rebase: true,
+                root: "reviewed".to_owned(),
             })
             .await
             .expect("intercepted apply returns guidance");
@@ -873,9 +932,10 @@ mod tests {
             .is_err());
 
         let held = host
-            .draft(DraftCommand::Apply {
+            .draft(DraftCommand::ApplyIfCurrent {
                 id: "d-sticky".to_owned(),
                 rebase: true,
+                root: "reviewed".to_owned(),
             })
             .await
             .expect("host-only hold");
