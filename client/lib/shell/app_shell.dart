@@ -62,9 +62,10 @@ class _SynapAppShellState extends State<SynapAppShell> {
   @override
   void initState() {
     super.initState();
+    // Linux 走自绘顶栏，不接原生 header（见 linux/runner/my_application.cc）；
+    // 窗口通道只在 macOS / Windows 上注册。
     if (!kIsWeb &&
         {
-          TargetPlatform.linux,
           TargetPlatform.macOS,
           TargetPlatform.windows,
         }.contains(defaultTargetPlatform)) {
