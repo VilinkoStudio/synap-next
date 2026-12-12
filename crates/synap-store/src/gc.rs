@@ -348,6 +348,30 @@ mod tests {
     }
 
     #[test]
+    fn a_reclaimed_replay_root_gives_its_blocks_back() {
+        let file = TempFile::new();
+        let volume = Volume::create(&file.path, MasterCustody::Embedded)
+            .unwrap()
+            .volume;
+        volume
+            .commit(MAIN_ROOT, None, CommitBatch::of_blocks(vec![block(1)]))
+            .unwrap();
+        let before = counts(&volume);
+        let name = volume.fork_replay_root("crashed-draft").unwrap();
+        volume
+            .commit(&name, None, CommitBatch::of_blocks(vec![block(2)]))
+            .unwrap();
+        assert!(counts(&volume).1 > before.1);
+        // 崩溃后的重启：卷是独占打开的，遗留的重放根归这次打开回收。
+        assert_eq!(volume.reclaim_replay_roots().unwrap(), vec![name.clone()]);
+        assert!(volume.root(&name).unwrap().is_none());
+        let report = volume.collect_garbage(MAIN_HISTORY).unwrap();
+        assert!(report.blocks_removed > 0, "{report:?}");
+        assert_eq!(counts(&volume), before);
+        assert_eq!(volume.view(MAIN_ROOT).unwrap().entities().unwrap().len(), 1);
+    }
+
+    #[test]
     fn reusing_unreachable_content_during_collection_keeps_it() {
         let file = TempFile::new();
         let volume = Volume::create(&file.path, MasterCustody::Embedded)

@@ -272,9 +272,15 @@ impl Agent {
                 text = reply_text.clone();
                 emit(&events, AgentEvent::Text { text: text.clone() }).await;
             }
+            // The conversation keeps the projected arguments. The host below
+            // still receives the originals from `reply.tool_calls`.
+            let mut history_calls = reply.tool_calls.clone();
+            for call in &mut history_calls {
+                synap_tools::redact::redact_arguments(&call.name, &mut call.arguments);
+            }
             messages.push(ChatMessage::Assistant {
                 content: reply.text.clone(),
-                tool_calls: reply.tool_calls.clone(),
+                tool_calls: history_calls,
             });
 
             if reply.tool_calls.is_empty() {
@@ -319,12 +325,16 @@ impl Agent {
                     )
                     .await;
                 }
+                // The trace and the model's own view of the call keep the
+                // projected arguments; the host still receives the originals.
+                let mut echoed = call.arguments.clone();
+                synap_tools::redact::redact_arguments(&call.name, &mut echoed);
                 emit(
                     &events,
                     AgentEvent::ToolCall {
                         id: call.id.clone(),
                         name: call.name.clone(),
-                        arguments: call.arguments.clone(),
+                        arguments: echoed,
                     },
                 )
                 .await;
@@ -663,7 +673,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_json_arguments_are_reported_verbatim() {
+    async fn invalid_json_arguments_are_reported_without_echoing_them() {
         let model = Arc::new(Scripted::new(vec![
             reply(
                 None,
@@ -689,7 +699,9 @@ mod tests {
             }) => {
                 assert!(is_error);
                 assert!(content.contains("not valid JSON"), "{content}");
-                assert!(content.contains("{bad"), "{content}");
+                // The raw text is caller data; it must not come back through
+                // the tool message or the trace.
+                assert!(!content.contains("{bad"), "{content}");
             }
             other => panic!("unexpected message: {other:?}"),
         }

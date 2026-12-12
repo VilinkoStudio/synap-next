@@ -356,3 +356,179 @@ fn export_and_import_carry_flat_map_and_multi_from_definitions() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `from` 只写了 `Item`，算子却读得到辅助的 `Stamp`。辅助实现换了，行就换了，
+/// 命名空间的修订也必须跟着换：否则索引留旧行、旧游标也还能继续用。
+const AUX_V1: &str = r#"
+plugin "test.aux" { api = 1 }
+
+trait "test.aux/Item@1" { read = { label = "text" } }
+trait "test.aux/Stamp@1" { read = { stamp = "text" } }
+
+schema "test.aux/item" {
+  fields = { label = "text", stamp = "text" },
+  args = { label = "text", stamp = "text" },
+  construct = function(a) return { label = a.label, stamp = a.stamp } end,
+}
+
+schema "test.aux/stamp_only" {
+  fields = { stamp = "text" },
+  args = { stamp = "text" },
+  construct = function(a) return { stamp = a.stamp } end,
+}
+
+impl "test.aux/Item@1" {
+  schema = "test.aux/item@1",
+  extract = function(r) return { label = r.label } end,
+}
+
+impl "test.aux/Stamp@1" {
+  schema = "test.aux/item@1",
+  extract = function(r) return { stamp = r.stamp } end,
+}
+
+impl "test.aux/Stamp@1" {
+  schema = "test.aux/stamp_only@1",
+  extract = function(r) return { stamp = r.stamp } end,
+}
+
+projection "test.aux/by_stamp" {
+  from = "test.aux/Item@1",
+  map = function(t)
+    local stamp = t.Stamp and t.Stamp.stamp or "?"
+    return { stamp, t.id }, { id = t.id, label = t.Item.label, stamp = stamp }
+  end,
+  index = true,
+}
+"#;
+
+/// 只改辅助 Trait 的实现体：`from`、投影体和 Schema 都没动。
+const AUX_V2: &str = r#"
+plugin "test.aux" { api = 1 }
+
+trait "test.aux/Item@1" { read = { label = "text" } }
+trait "test.aux/Stamp@1" { read = { stamp = "text" } }
+
+schema "test.aux/item" {
+  fields = { label = "text", stamp = "text" },
+  args = { label = "text", stamp = "text" },
+  construct = function(a) return { label = a.label, stamp = a.stamp } end,
+}
+
+schema "test.aux/stamp_only" {
+  fields = { stamp = "text" },
+  args = { stamp = "text" },
+  construct = function(a) return { stamp = a.stamp } end,
+}
+
+impl "test.aux/Item@1" {
+  schema = "test.aux/item@1",
+  extract = function(r) return { label = r.label } end,
+}
+
+impl "test.aux/Stamp@1" {
+  schema = "test.aux/item@1",
+  extract = function(r) return { stamp = r.stamp .. "-v2" } end,
+}
+
+impl "test.aux/Stamp@1" {
+  schema = "test.aux/stamp_only@1",
+  extract = function(r) return { stamp = r.stamp } end,
+}
+
+projection "test.aux/by_stamp" {
+  from = "test.aux/Item@1",
+  map = function(t)
+    local stamp = t.Stamp and t.Stamp.stamp or "?"
+    return { stamp, t.id }, { id = t.id, label = t.Item.label, stamp = stamp }
+  end,
+  index = true,
+}
+"#;
+
+const AUX_PROJ: &str = "test.aux/by_stamp";
+
+fn aux_read(e: &Engine, window: Value) -> Result<Value, synap_runtime::QueryError> {
+    let body = json!({ "queries": { "q": { "projection": AUX_PROJ, "window": window } } });
+    read_group(e, &body)
+}
+
+#[test]
+fn an_auxiliary_trait_impl_change_rebuilds_the_index_and_retires_the_cursor() {
+    let torrent = Torrent::new("aux");
+    let mut e = torrent.open(&[AUX_V1.as_bytes()]);
+    let item = e
+        .create(
+            &name("test.aux/item@1"),
+            &from_json(&json!({ "label": "标签", "stamp": "old" })).unwrap(),
+        )
+        .expect("create item");
+    let later = e
+        .create(
+            &name("test.aux/item@1"),
+            &from_json(&json!({ "label": "另一个", "stamp": "later" })).unwrap(),
+        )
+        .expect("create second item");
+    e.create(
+        &name("test.aux/stamp_only@1"),
+        &from_json(&json!({ "stamp": "only" })).unwrap(),
+    )
+    .expect("create stamp-only entity");
+
+    let page = json!({ "kind": "page", "limit": 1 });
+    let first = aux_read(&e, page.clone()).expect("first page");
+    let def1 = first["results"]["q"]["definition"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cursor = first["results"]["q"]["next"].as_str().unwrap().to_owned();
+    let all = json!({ "kind": "page", "limit": 10 });
+    let before = aux_read(&e, all.clone()).expect("rows before");
+    let rows_before = before["results"]["q"]["rows"].as_array().cloned().unwrap();
+    // `from` 只有 Item：只有辅助 Trait 的实体本来就不在索引里。
+    let stamps = |rows: &[Value]| -> Vec<String> {
+        rows.iter()
+            .map(|row| row["value"]["stamp"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        stamps(&rows_before),
+        vec!["later", "old"],
+        "{rows_before:?}"
+    );
+
+    e.plugin_via_draft(AUX_V2.as_bytes(), true)
+        .expect("reinstall with the new auxiliary impl");
+
+    let second = aux_read(&e, page).expect("page after redefinition");
+    let def2 = second["results"]["q"]["definition"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        def1, def2,
+        "an auxiliary impl change must change the fingerprint"
+    );
+
+    // 旧游标属于旧命名空间，重建后明确失效。
+    let stale = aux_read(&e, json!({ "kind": "page", "limit": 1, "after": cursor }))
+        .expect_err("the old cursor must be rejected");
+    assert_eq!((stale.status, stale.code), (409, "stale_cursor"), "{stale}");
+
+    // 行按新实现重算：旧值不残留。
+    let after = aux_read(&e, all).expect("rows after");
+    let rows_after = after["results"]["q"]["rows"].as_array().cloned().unwrap();
+    assert_eq!(
+        stamps(&rows_after),
+        vec!["later-v2", "old-v2"],
+        "{rows_after:?}"
+    );
+    let mut ids = rows_after
+        .iter()
+        .map(|row| row["value"]["id"]["$ref"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    ids.sort();
+    let mut expected = vec![item.to_string(), later.to_string()];
+    expected.sort();
+    assert_eq!(ids, expected, "`from` is unchanged: still one row per Item");
+}

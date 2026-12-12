@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
-use synap_core::{CanonicalValue, EntityId, Hlc, TraitId};
+use synap_core::{CanonicalValue, EntityId, Hlc, KeyScalar, TraitId};
 use synap_runtime::{Engine, VersionedName, STDLIB};
 use synap_store::{MasterCustody, Volume};
 
@@ -418,6 +418,100 @@ fn stale_cursor_after_redefinition() {
     assert_ne!(def1, def2, "revision must bump");
     let err = read_err(&engine, json!({ "main": page_query(2, Some(&cursor), "forward") }));
     assert_eq!((err.status, err.code), (409, "stale_cursor"), "{err}");
+}
+
+#[test]
+fn a_group_read_is_a_replay_dependency_scoped_to_its_window() {
+    let file = TempFile::new("group-dep");
+    let mut engine = open_engine(&file.path);
+    create(&mut engine, "先来的", 100, "open");
+    let draft = engine.open_draft().expect("draft");
+    let draft_root = Volume::draft_root_name(&draft);
+    let queries = json!({ "g": page_query(50, None, "forward") });
+    let body = json!({ "queries": queries });
+    let before =
+        synap_runtime::read_group_at(&engine, &body, &draft_root).expect("draft group read");
+    assert_eq!(
+        before["results"]["g"]["rows"].as_array().map(Vec::len),
+        Some(1),
+        "{before}"
+    );
+    engine
+        .note_group(&draft, &queries, &before)
+        .expect("record the group read");
+
+    // main 在同一窗口里新增一条：草稿看过的这一页变了，重放要拒绝。
+    create(&mut engine, "后来的", 200, "open");
+    match engine.apply_draft(&draft, true).expect("apply") {
+        synap_runtime::DraftApply::Warning { entities } => {
+            assert_eq!(entities, vec![format!("projection:{PROJ}")]);
+        }
+        synap_runtime::DraftApply::Applied => {
+            panic!("a new row in the group window must refuse the replay")
+        }
+    }
+    assert_eq!(engine.list_drafts().expect("drafts"), vec![draft.clone()]);
+    // 草稿仍按它自己的快照回答同一组查询。
+    let again = synap_runtime::read_group_at(&engine, &body, &draft_root).expect("draft read");
+    assert_eq!(again["results"], before["results"]);
+}
+
+#[test]
+fn a_group_read_lets_a_change_outside_its_window_replay() {
+    let file = TempFile::new("group-dep-ok");
+    let mut engine = open_engine(&file.path);
+    create(&mut engine, "先来的", 100, "open");
+    let draft = engine.open_draft().expect("draft");
+    let draft_root = Volume::draft_root_name(&draft);
+    let queries = json!({ "g": page_query(50, None, "forward") });
+    let body = json!({ "queries": queries });
+    let before =
+        synap_runtime::read_group_at(&engine, &body, &draft_root).expect("draft group read");
+    engine
+        .note_group(&draft, &queries, &before)
+        .expect("record the group read");
+
+    // 改的是另一条投影（不在这一组查询里）：不算相关，重放照常。
+    engine
+        .create(
+            &name("std/context@1"),
+            &CanonicalValue::Map(
+                [("title".to_owned(), text("旁边的"))]
+                    .into_iter()
+                    .collect(),
+            ),
+        )
+        .expect("unrelated main write");
+    assert!(matches!(
+        engine.apply_draft(&draft, true).expect("apply"),
+        synap_runtime::DraftApply::Applied
+    ));
+}
+
+#[test]
+fn a_rows_prefix_read_ignores_changes_outside_its_prefix() {
+    let file = TempFile::new("rows-prefix");
+    let mut engine = open_engine(&file.path);
+    create(&mut engine, "窗口内", 100, "open");
+    let outside = create(&mut engine, "窗口外", 200, "open");
+    let draft = engine.open_draft().expect("draft");
+    let draft_root = Volume::draft_root_name(&draft);
+    let key = [KeyScalar::Int(100)];
+    let rows = engine
+        .rows_at(&draft_root, PROJ, Some(&key), 10)
+        .expect("draft rows");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "窗口内");
+    engine
+        .note_rows(&draft, PROJ, Some(&key), 10, &rows)
+        .expect("record the read");
+
+    // 前缀窗口外的记录消失：这一页没变，重放照常干净。
+    finish(&mut engine, outside);
+    assert!(matches!(
+        engine.apply_draft(&draft, true).expect("apply"),
+        synap_runtime::DraftApply::Applied
+    ));
 }
 
 /// 1005 次全栈写入（Lua + 加密提交 + 投影），debug 下约 80s。

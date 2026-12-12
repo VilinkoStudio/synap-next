@@ -6,7 +6,9 @@
 //! |---|---|
 //! | `GET /v1/status` | `bridge_status` |
 //! | `GET /v1/rows` | `bridge_rows` (同 limit/key/draft 语义,含 `limit=0` 空页) |
-//! | `POST /v1/read` | `bridge_read` |
+//! | `GET /v1/search` | `bridge_search` |
+//! | `POST /v1/read` | `bridge_read` (同一 `{"queries","draft"?}` 请求体) |
+//! | `GET /v1/capabilities` | `bridge_capabilities` |
 //! | `GET /v1/entities/{id}` | `bridge_get_entity` |
 //! | `POST /v1/entities` | `bridge_create_entity` (201 形状 `{"id"}`) |
 //! | `DELETE /v1/entities/{id}` | `bridge_delete_entity` |
@@ -32,7 +34,10 @@ use crate::ai::{AiConfigState, AiRuntime};
 use crate::frb_generated::StreamSink;
 use synap_ai::IntentHint;
 use synap_engine::{EngineLibrary, MainWatcher};
-use synap_surface::{DraftAction, DraftCommand, Library, LibraryError, MetadataQuery, VaultFacts};
+use synap_surface::{
+    capabilities, draft_target, page_limit, required_draft_id, DraftAction, DraftCommand, Library,
+    LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT, DEFAULT_SEARCH_LIMIT,
+};
 
 /// FRB codegen 入口:普通 pub fn 即可被扫到,不需要手写 extern C.
 /// 所有载荷都是 JSON 字符串:进出与 HTTP body 同形,Dart 侧同一个解析器.
@@ -56,39 +61,68 @@ impl Bridge {
     }
 
     fn opened(&self) -> Result<std::sync::Arc<EngineLibrary>, String> {
-        self.library.clone().ok_or_else(|| {
-            json_error(
-                "internal",
-                "vault is not open; call bridge_open_vault first",
-            )
-        })
+        self.library
+            .clone()
+            .ok_or_else(|| json_error("not_open", "vault is not open; call bridge_open_vault first"))
     }
 }
 
-static BRIDGE: LazyLock<Mutex<Bridge>> = LazyLock::new(|| {
-    Mutex::new(Bridge {
+/// The bridge state, or the one error that explains why it could not start.
+///
+/// Building the shared tokio runtime is the only fallible part of process
+/// initialization; it is reported to Dart through the same JSON error
+/// envelope instead of aborting the process.
+static BRIDGE: LazyLock<Result<Mutex<Bridge>, String>> = LazyLock::new(init_bridge);
+
+fn init_bridge() -> Result<Mutex<Bridge>, String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("synap-bridge-rt")
+        .enable_all()
+        .build()
+        .map_err(|err| {
+            json_error(
+                "internal",
+                format!("bridge runtime unavailable: {err}"),
+            )
+        })?;
+    Ok(Mutex::new(Bridge {
         ai_by_vault: HashMap::new(),
-        rt: tokio::runtime::Builder::new_multi_thread()
-            .thread_name("synap-bridge-rt")
-            .enable_all()
-            .build()
-            .expect("synap-bridge: tokio runtime"),
+        rt,
         opened_at: None,
         server_name: String::new(),
         data_dir: String::new(),
         library: None,
         subs: HashMap::new(),
-    })
-});
+    }))
+}
 
-/// 错误统一形状,与 WS error 帧同形:`{"error":{"code","message"}}`.
-/// `code` 走 `synap_surface::error_code`,与 HTTP/WS 共用一张表.
+fn bridge_state() -> Result<std::sync::MutexGuard<'static, Bridge>, String> {
+    let mutex = BRIDGE.as_ref().map_err(|err| err.clone())?;
+    mutex
+        .lock()
+        .map_err(|_| json_error("internal", "bridge lock"))
+}
+
+/// 错误统一形状,与 WS error 帧同形:`{"error":{"code","message","retryable","committed"}}`.
+/// `code` 与 HTTP/WS 共用一张表;领域错误从 `LibraryError` 原样带出.
 fn json_error(code: &str, message: impl Into<String>) -> String {
-    serde_json::json!({"error": {"code": code, "message": message.into()}}).to_string()
+    serde_json::json!({"error": {
+        "code": code,
+        "message": message.into(),
+        "retryable": false,
+        "committed": false,
+    }})
+    .to_string()
 }
 
 fn lib_error(err: LibraryError) -> String {
-    json_error(synap_surface::error_code(err.status), err.message)
+    err.to_json().to_string()
+}
+
+/// FFI 侧不做第二套目标规则：`None` 才是 main，空串/纯空白交给
+/// `synap_surface::draft_target` 报 400，有效 id 原样（不 trim）传给库。
+fn target(draft: &Option<String>) -> Result<Option<&str>, String> {
+    draft_target(draft.as_deref()).map_err(lib_error)
 }
 
 fn parse_json(text: &str) -> Result<serde_json::Value, String> {
@@ -129,9 +163,7 @@ fn open_bridge_vault(
     server_name: String,
     master: Option<synap_store::MasterKey>,
 ) -> Result<String, String> {
-    let mut bridge = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?;
+    let mut bridge = bridge_state()?;
     if bridge.library.is_some() {
         return Err(json_error(
             "conflict",
@@ -233,9 +265,7 @@ pub fn bridge_vault_security(
         },
         _ => return Err(json_error("invalid_query", "unknown protection action")),
     };
-    let bridge = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?;
+    let bridge = bridge_state()?;
     if bridge.data_dir != data_dir {
         return Err(json_error("conflict", "vault changed"));
     }
@@ -252,6 +282,7 @@ pub fn bridge_vault_maintenance(
     action: String,
     argument: Option<String>,
     destination: Option<String>,
+    expected_root: Option<String>,
 ) -> Result<String, String> {
     use synap_engine::maintenance::{self, MaintenanceCommand};
     let dir = PathBuf::from(&data_dir);
@@ -270,9 +301,7 @@ pub fn bridge_vault_maintenance(
             .map(|value| value.to_string())
             .map_err(|e| json_error("maintenance", e));
     }
-    let bridge = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?;
+    let bridge = bridge_state()?;
     if bridge.data_dir != data_dir {
         return Err(json_error("conflict", "vault changed"));
     }
@@ -282,11 +311,26 @@ pub fn bridge_vault_maintenance(
         "import" => library.maintenance(MaintenanceCommand::PreviewImport(PathBuf::from(argument))),
         "backup" => library.maintenance(MaintenanceCommand::Backup(PathBuf::from(argument))),
         "diagnostics" => library.maintenance(MaintenanceCommand::Diagnostics),
-        "apply" => library.draft(DraftCommand::Apply {
-            id: argument,
-            rebase: false,
+        "apply" => {
+            let root = expected_root
+                .filter(|root| !root.trim().is_empty())
+                .ok_or_else(|| {
+                    json_error(
+                        "invalid_query",
+                        "expected_root is required to apply an import preview",
+                    )
+                })?;
+            library.draft(DraftCommand::ApplyIfCurrent {
+                id: required_draft_id(Some(&argument)).map_err(lib_error)?.to_owned(),
+                rebase: false,
+                root,
+            })
+        }
+        "discard" => library.draft(DraftCommand::Discard {
+            id: required_draft_id(Some(&argument))
+                .map_err(lib_error)?
+                .to_owned(),
         }),
-        "discard" => library.draft(DraftCommand::Discard { id: argument }),
         _ => return Err(json_error("invalid_query", "unknown maintenance action")),
     };
     result.map(|value| value.to_string()).map_err(lib_error)
@@ -294,7 +338,7 @@ pub fn bridge_vault_maintenance(
 
 /// 关库:取消全部订阅,放掉引擎(库线程随之退出).
 pub fn bridge_close_vault() {
-    let mut bridge = match BRIDGE.lock() {
+    let mut bridge = match bridge_state() {
         Ok(guard) => guard,
         Err(_) => return,
     };
@@ -316,9 +360,7 @@ pub fn bridge_close_vault() {
 
 /// `GET /v1/status` 的镜像.
 pub fn bridge_status() -> Result<String, String> {
-    let bridge = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?;
+    let bridge = bridge_state()?;
     let library = bridge.opened()?;
     let root = library.root().map_err(|err| json_error("internal", err))?;
     let custody = library
@@ -340,10 +382,14 @@ pub fn bridge_status() -> Result<String, String> {
 }
 
 fn library_server_name() -> String {
-    BRIDGE
-        .lock()
+    bridge_state()
         .map(|bridge| bridge.server_name.clone())
         .unwrap_or_default()
+}
+
+/// `GET /v1/capabilities` 的镜像:与 HTTP 共用同一张声明表.
+pub fn bridge_capabilities() -> Result<String, String> {
+    Ok(capabilities().to_string())
 }
 
 /// `GET /v1/rows` 的镜像:同 limit/key/draft 语义,main 读走 `read_group`.
@@ -353,10 +399,20 @@ pub fn bridge_rows(
     limit: u64,
     draft: Option<String>,
 ) -> Result<String, String> {
-    if limit > 1000 {
-        return Err(json_error("invalid_query", "limit must be at most 1000"));
-    }
-    let draft = non_empty(draft);
+    // 先校验目标：空串/纯空白不是 main，也不能换成一个空页。
+    let draft = target(&draft)?;
+    let limit = match limit {
+        // `limit=0` is the one compatibility empty page; every other value
+        // goes through the shared default/upper-bound table.
+        0 => 0,
+        other => page_limit(
+            Some(usize::try_from(other).map_err(|_| {
+                json_error("invalid_query", "limit is too large")
+            })?),
+            DEFAULT_ROWS_LIMIT,
+        )
+        .map_err(lib_error)?,
+    };
     if limit == 0 && draft.is_none() {
         return Ok(serde_json::json!({"rows": []}).to_string());
     }
@@ -367,13 +423,10 @@ pub fn bridge_rows(
         ),
         _ => None,
     };
-    let library = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?
-        .opened()?;
+    let library = bridge_state()?.opened()?;
     if draft.is_some() {
         let rows = library
-            .rows_in(&projection, prefix, limit as usize, draft.as_deref())
+            .rows_in(&projection, prefix, limit, draft.as_deref())
             .map_err(lib_error)?;
         return Ok(serde_json::json!({"rows": rows}).to_string());
     }
@@ -399,33 +452,56 @@ pub fn bridge_rows(
     Ok(serde_json::json!({"rows": rows}).to_string())
 }
 
+/// One `POST /v1/read` body: the same `{"queries","draft"?}` object the App
+/// REST surface accepts. `queries` is the map of named queries.
+#[derive(Debug, serde::Deserialize)]
+struct ReadRequest {
+    queries: serde_json::Value,
+    #[serde(default)]
+    draft: Option<String>,
+}
+
 /// `POST /v1/read` 的镜像:整组快照读,原样返回.
-pub fn bridge_read(queries_json: String) -> Result<String, String> {
-    let queries = parse_json(&queries_json)?;
-    let library = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?
-        .opened()?;
-    // Existing callers send a map of named queries. A draft snapshot carries
-    // its root alongside that map without reserving any user query names.
-    let out = if queries.is_array() {
-        let (draft, group): (String, serde_json::Value) = serde_json::from_value(queries)
-            .map_err(|err| json_error("invalid_query", format!("invalid draft query: {err}")))?;
-        library.read_group_in(&group, Some(&draft))
-    } else {
-        library.read_group(&queries)
-    }.map_err(lib_error)?;
+pub fn bridge_read(body_json: String) -> Result<String, String> {
+    let body: ReadRequest = serde_json::from_str(&body_json).map_err(|err| {
+        json_error(
+            "invalid_query",
+            format!("read body must be {{\"queries\": …, \"draft\": …}}: {err}"),
+        )
+    })?;
+    let draft = target(&body.draft)?;
+    let library = bridge_state()?.opened()?;
+    let out = library
+        .read_group_in(&body.queries, draft)
+        .map_err(lib_error)?;
     Ok(out.to_string())
+}
+
+/// `GET /v1/search` 的镜像:同一 `limit`/`draft` 规则.
+pub fn bridge_search(
+    query: String,
+    limit: Option<u64>,
+    draft: Option<String>,
+) -> Result<String, String> {
+    let draft = target(&draft)?;
+    let limit = page_limit(
+        limit
+            .map(usize::try_from)
+            .transpose()
+            .map_err(|_| json_error("invalid_query", "limit is too large"))?,
+        DEFAULT_SEARCH_LIMIT,
+    )
+    .map_err(lib_error)?;
+    let library = bridge_state()?.opened()?;
+    let results = library.search(&query, limit, draft).map_err(lib_error)?;
+    Ok(serde_json::json!({ "results": results }).to_string())
 }
 
 /// `GET /v1/entities/{id}` 的镜像.
 pub fn bridge_get_entity(id: String, draft: Option<String>) -> Result<String, String> {
-    let library = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?
-        .opened()?;
-    let out = match non_empty(draft) {
-        Some(draft) => library.get_in(&id, Some(&draft)).map_err(lib_error)?,
+    let library = bridge_state()?.opened()?;
+    let out = match target(&draft)? {
+        Some(draft) => library.get_in(&id, Some(draft)).map_err(lib_error)?,
         None => library.get_entity(&id).map_err(lib_error)?,
     };
     Ok(out.to_string())
@@ -438,13 +514,10 @@ pub fn bridge_create_entity(
     draft: Option<String>,
 ) -> Result<String, String> {
     let args = parse_json(&args_json)?;
-    let library = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?
-        .opened()?;
-    let id = match non_empty(draft) {
+    let library = bridge_state()?.opened()?;
+    let id = match target(&draft)? {
         Some(draft) => library
-            .create_in(&schema, args, Some(&draft))
+            .create_in(&schema, args, Some(draft))
             .map_err(lib_error)?,
         None => library.create_entity(&schema, args).map_err(lib_error)?,
     };
@@ -453,13 +526,9 @@ pub fn bridge_create_entity(
 
 /// Append a tombstone on the selected root, mirroring HTTP DELETE.
 pub fn bridge_delete_entity(id: String, draft: Option<String>) -> Result<String, String> {
-    let library = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?
-        .opened()?;
-    library
-        .delete_in(&id, draft.as_deref())
-        .map_err(lib_error)?;
+    let library = bridge_state()?.opened()?;
+    let draft = target(&draft)?;
+    library.delete_in(&id, draft).map_err(lib_error)?;
     Ok(serde_json::json!({"id": id, "deleted": true}).to_string())
 }
 
@@ -472,13 +541,10 @@ pub fn bridge_call_entity(
     draft: Option<String>,
 ) -> Result<String, String> {
     let args = parse_json(&args_json)?;
-    let library = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?
-        .opened()?;
-    match non_empty(draft) {
+    let library = bridge_state()?.opened()?;
+    match target(&draft)? {
         Some(draft) => library
-            .call_in(&id, &trait_name, &method, args, Some(&draft))
+            .call_in(&id, &trait_name, &method, args, Some(draft))
             .map_err(lib_error)?,
         None => library
             .call_entity(&id, &trait_name, &method, args)
@@ -510,13 +576,9 @@ pub fn bridge_metadata(
             ))
         }
     };
-    let library = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?
-        .opened()?;
-    let out = library
-        .metadata(query, non_empty(draft).as_deref())
-        .map_err(lib_error)?;
+    let library = bridge_state()?.opened()?;
+    let draft = target(&draft)?;
+    let out = library.metadata(query, draft).map_err(lib_error)?;
     Ok(out.to_string())
 }
 
@@ -527,21 +589,12 @@ fn required_id(id: Option<String>, what: &str) -> Result<String, String> {
     }
 }
 
-fn non_empty(text: Option<String>) -> Option<String> {
-    text.and_then(|text| {
-        let text = text.trim().to_owned();
-        (!text.is_empty()).then_some(text)
-    })
-}
-
 /// Stage removal in an explicit draft, returning its reviewable changeset.
 pub fn bridge_stage_remove_view(draft: String, view: String) -> Result<String, String> {
-    let library = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?
-        .opened()?;
+    let draft = required_draft_id(Some(&draft)).map_err(lib_error)?;
+    let library = bridge_state()?.opened()?;
     Ok(library
-        .stage_remove_view(&draft, &view)
+        .stage_remove_view(draft, &view)
         .map_err(lib_error)?
         .to_string())
 }
@@ -552,12 +605,10 @@ pub fn bridge_plugin(
     install: bool,
     draft: Option<String>,
 ) -> Result<String, String> {
-    let library = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?
-        .opened()?;
+    let library = bridge_state()?.opened()?;
+    let draft = target(&draft)?;
     let out = library
-        .plugin(&source, install, non_empty(draft).as_deref())
+        .plugin(&source, install, draft)
         .map_err(lib_error)?;
     Ok(out.to_string())
 }
@@ -573,6 +624,7 @@ pub fn bridge_draft(
     rebase: bool,
     limit: u64,
     ops_json: Option<String>,
+    expected_root: Option<String>,
 ) -> Result<String, String> {
     let action = DraftAction::parse(action.trim())
         .ok_or_else(|| json_error("invalid_query", "unknown draft action"))?;
@@ -580,13 +632,21 @@ pub fn bridge_draft(
         Some(text) if !text.trim().is_empty() => Some(parse_json(&text)?),
         _ => None,
     };
-    let id = non_empty(id);
-    let command = DraftCommand::from_parts(action, id.as_deref(), n, rebase, limit as usize, ops)
-        .map_err(lib_error)?;
-    let library = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?
-        .opened()?;
+    // 目标与发布规则都只在 `DraftCommand::from_parts` 一处：空串/纯空白是
+    // 400，`apply` 没有审核根也是 400，不做 trim 后别名、也不退回无条件发布。
+    let limit = usize::try_from(limit)
+        .map_err(|_| json_error("invalid_query", "limit is too large"))?;
+    let command = DraftCommand::from_parts(
+        action,
+        id.as_deref(),
+        n,
+        rebase,
+        limit,
+        expected_root.as_deref(),
+        ops,
+    )
+    .map_err(lib_error)?;
+    let library = bridge_state()?.opened()?;
     let out = library.draft(command).map_err(lib_error)?;
     Ok(out.to_string())
 }
@@ -615,21 +675,17 @@ pub fn bridge_watch_start(sink: StreamSink<String>, sub_id: u64, queries_json: S
             return;
         }
     };
-    let library = match BRIDGE
-        .lock()
-        .map(|bridge| bridge.opened())
-        .unwrap_or_else(|_| Err(json_error("internal", "bridge lock")))
-    {
+    let library = match bridge_state().and_then(|bridge| bridge.opened()) {
         Ok(library) => library,
         Err(err) => {
             let _ = sink.add(err);
             return;
         }
     };
-    let mut bridge = match BRIDGE.lock() {
+    let mut bridge = match bridge_state() {
         Ok(guard) => guard,
-        Err(_) => {
-            let _ = sink.add(json_error_frame(sub_id, "internal", "bridge lock"));
+        Err(err) => {
+            let _ = sink.add(json_error_frame(sub_id, "internal", err));
             return;
         }
     };
@@ -641,16 +697,15 @@ pub fn bridge_watch_start(sink: StreamSink<String>, sub_id: u64, queries_json: S
     let mut roots = library.subscribe_main();
     bridge.rt.spawn(async move {
         // 首帧:直接读,不等唤醒(与 WS 订阅后首帧同语义).
-        let first = match library.read_group(&queries) {
-            Ok(out) => out,
-            Err(err) => {
-                let _ = sink.add(json_error_frame(
-                    sub_id,
-                    synap_surface::error_code(err.status),
-                    err.message,
-                ));
+        // The library call blocks on its engine thread, so it runs on the
+        // blocking pool; the async worker stays free for other requests.
+        let first = match read_blocking(library.clone(), queries.clone()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(err)) => {
+                let _ = sink.add(json_library_error_frame(sub_id, &err));
                 return;
             }
+            Err(_) => return,
         };
         if sink.add(snapshot_frame(sub_id, &first)).is_err() {
             return;
@@ -665,8 +720,8 @@ pub fn bridge_watch_start(sink: StreamSink<String>, sub_id: u64, queries_json: S
                         break; // 库关了,订阅随之结束.
                     }
                     roots.borrow_and_update();
-                    match library.read_group(&queries) {
-                        Ok(out) => {
+                    match read_blocking(library.clone(), queries.clone()).await {
+                        Ok(Ok(out)) => {
                             if last.as_ref() != Some(&out) {
                                 last = Some(out.clone());
                                 if sink.add(snapshot_frame(sub_id, &out)).is_err() {
@@ -674,16 +729,13 @@ pub fn bridge_watch_start(sink: StreamSink<String>, sub_id: u64, queries_json: S
                                 }
                             }
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             // 更新失败只报本帧,保留旧画面等下一次根变化(与 WS 语义一致).
-                            if sink.add(json_error_frame(
-                                sub_id,
-                                synap_surface::error_code(err.status),
-                                err.message,
-                            )).is_err() {
+                            if sink.add(json_library_error_frame(sub_id, &err)).is_err() {
                                 break;
                             }
                         }
+                        Err(_) => break,
                     }
                 }
             }
@@ -694,7 +746,7 @@ pub fn bridge_watch_start(sink: StreamSink<String>, sub_id: u64, queries_json: S
 /// 取消 `bridge_watch_start` 建的订阅.与 WS `unsubscribe` 对应;
 /// 取消即释放该区间的 GC Root(007 §一末).
 pub fn bridge_watch_cancel(sub_id: u64) {
-    let cancel = BRIDGE.lock().map(|mut bridge| bridge.subs.remove(&sub_id));
+    let cancel = bridge_state().map(|mut bridge| bridge.subs.remove(&sub_id));
     if let Ok(Some(cancel)) = cancel {
         let _ = cancel.send(());
     }
@@ -705,9 +757,32 @@ fn json_error_frame(sub_id: u64, code: &str, message: impl Into<String>) -> Stri
     serde_json::json!({
         "type": "error",
         "id": sub_id,
-        "error": {"code": code, "message": message},
+        "error": {
+            "code": code,
+            "message": message,
+            "retryable": false,
+            "committed": false,
+        },
     })
     .to_string()
+}
+
+/// A frame for a library failure: same code/flag envelope as HTTP and WS.
+fn json_library_error_frame(sub_id: u64, err: &LibraryError) -> String {
+    serde_json::json!({
+        "type": "error",
+        "id": sub_id,
+        "error": err.to_json()["error"].clone(),
+    })
+    .to_string()
+}
+
+/// Run one blocking library read off the async worker.
+async fn read_blocking(
+    library: std::sync::Arc<EngineLibrary>,
+    queries: serde_json::Value,
+) -> Result<Result<serde_json::Value, LibraryError>, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || library.read_group(&queries)).await
 }
 
 /// 配置并启停进程内 AI 队列 Worker（013）。
@@ -718,9 +793,7 @@ pub fn bridge_ai_configure(
     api_key: String,
     model: String,
 ) -> Result<String, String> {
-    let bridge = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?;
+    let bridge = bridge_state()?;
     if bridge.data_dir != data_dir {
         return Err(json_error(
             "stale_session",
@@ -754,9 +827,7 @@ pub fn bridge_ai_configure(
 
 /// 读当前 AI 配置与队列快照。
 pub fn bridge_ai_status() -> Result<String, String> {
-    let bridge = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?;
+    let bridge = bridge_state()?;
     let ai = bridge.ai()?;
     let cfg = ai
         .config
@@ -779,9 +850,7 @@ pub fn bridge_ai_enqueue(
         "migrate" => IntentHint::Migrate,
         _ => IntentHint::Auto,
     };
-    let bridge = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?;
+    let bridge = bridge_state()?;
     let ai = bridge.ai()?;
     let entry = ai
         .enqueue(scene_id, scene_title, text, hint)
@@ -791,7 +860,7 @@ pub fn bridge_ai_enqueue(
 
 /// 订阅 AI 队列与实时工具调用轨迹。
 pub fn bridge_ai_watch_start(sink: StreamSink<String>, sub_id: u64) {
-    let Ok(bridge) = BRIDGE.lock() else { return };
+    let Ok(bridge) = bridge_state() else { return };
     let Ok(ai) = bridge.ai() else { return };
     let cfg = match ai.config.lock() {
         Ok(g) => g.clone(),
@@ -802,7 +871,7 @@ pub fn bridge_ai_watch_start(sink: StreamSink<String>, sub_id: u64) {
 
 /// 取消 AI 队列订阅。
 pub fn bridge_ai_watch_cancel(sub_id: u64) {
-    if let Ok(bridge) = BRIDGE.lock() {
+    if let Ok(bridge) = bridge_state() {
         for ai in bridge.ai_by_vault.values() {
             ai.store.remove_watcher(sub_id);
         }
@@ -815,9 +884,7 @@ pub fn bridge_ai_draft_action(
     action: String,
     follow_up: Option<String>,
 ) -> Result<String, String> {
-    let bridge = BRIDGE
-        .lock()
-        .map_err(|_| json_error("internal", "bridge lock"))?;
+    let bridge = bridge_state()?;
     let ai = bridge.ai()?;
     let library = bridge.opened()?;
     ai.draft_action(&library, &item_id, &action, follow_up)
@@ -834,12 +901,10 @@ mod tests {
     /// 错误帧的 `code` 走同一张表,快照帧的键与 WS 逐字节同形.
     #[test]
     fn error_and_snapshot_frames_match_wire() {
-        let err = lib_error(LibraryError {
-            status: 409,
-            message: "stale".to_owned(),
-        });
+        let err = lib_error(LibraryError::stale_cursor("stale"));
         let parsed: serde_json::Value = serde_json::from_str(&err).unwrap();
         assert_eq!(parsed["error"]["code"], "stale_cursor");
+        assert_eq!(parsed["error"]["committed"], false);
 
         let snapshot = snapshot_frame(
             7,
@@ -932,7 +997,7 @@ view "test.coffee/brew_card@1" {
         let _session = SESSION_TEST.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("synap-bridge-delete-{}", synap_core::EntityId::new()));
         bridge_open_vault(dir.display().to_string(), "test".into()).unwrap();
-        let library = BRIDGE.lock().unwrap().opened().unwrap();
+        let library = bridge_state().unwrap().opened().unwrap();
         library
             .plugin(
                 r#"plugin "notes" { api = 1 }
@@ -1000,8 +1065,575 @@ view "test.coffee/brew_card@1" {
     fn draft_action_vocabulary_matches_http() {
         assert!(DraftAction::parse("batch").is_some());
         assert!(DraftAction::parse("BATCH").is_none());
-        let command =
-            DraftCommand::from_parts(DraftAction::Batch, Some("d1"), None, false, 20, None);
+        let command = DraftCommand::from_parts(
+            DraftAction::Batch,
+            Some("d1"),
+            None,
+            false,
+            20,
+            None,
+            None,
+        );
         assert!(command.is_err());
+        let apply =
+            DraftCommand::from_parts(DraftAction::Apply, Some("d1"), None, false, 20, None, None);
+        assert!(apply.is_err(), "apply without a review root never publishes");
+    }
+
+    const TARGET_PLUGIN: &str = r#"
+plugin "test.targets" { api = 1 }
+trait "test.targets/Note@1" {
+  read = { text = "text" },
+  write = { retitle = { args = { text = "text" } } },
+}
+schema "test.targets/note" { fields = { text = "text" } }
+impl "test.targets/Note@1" {
+  schema = "test.targets/note@1",
+  extract = function(r) return { text = r.text } end,
+  retitle = function(r, a) r.text = a.text; return r end,
+}
+projection "test.targets/notes" {
+  from = "test.targets/Note@1",
+  map = function(t) return { t.Note.text }, { id = t.id, text = t.Note.text } end,
+  index = true,
+}
+"#;
+
+    const STAGED_PLUGIN: &str = r#"
+plugin "test.staged" { api = 1 }
+schema "test.staged/thing" { fields = { text = "text" } }
+"#;
+
+    fn decoded(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).unwrap_or_else(|err| panic!("not JSON ({err}): {text}"))
+    }
+
+    fn assert_blank_target(err: String, what: &str) {
+        let err = decoded(&err);
+        assert_eq!(err["error"]["code"], "invalid_query", "{what}: {err}");
+        assert_eq!(
+            err["error"]["message"], "draft id must not be empty",
+            "{what}: {err}"
+        );
+    }
+
+    fn catalog(install: Option<&str>) -> serde_json::Value {
+        decoded(
+            &bridge_metadata("catalog".to_owned(), None, install.map(str::to_owned)).unwrap(),
+        )
+    }
+
+    fn has_schema(catalog: &serde_json::Value, id: &str) -> bool {
+        catalog["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|schema| schema["id"] == id)
+    }
+
+    fn row_count(draft: Option<&str>) -> usize {
+        let out = bridge_rows(
+            "test.targets/notes".to_owned(),
+            None,
+            100,
+            draft.map(str::to_owned),
+        )
+        .unwrap();
+        decoded(&out)["rows"].as_array().unwrap().len()
+    }
+
+    /// P0-03（FFI）：`None` 才是 main。空串、纯空白和未知 id 在每条目标路由上
+    /// 都明确失败，main、已有草稿和插件定义都不变；有效写入只影响指定草稿。
+    #[test]
+    fn ffi_targets_match_http_and_never_fall_back_to_main() {
+        let _session = SESSION_TEST.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "synap-bridge-targets-{}",
+            synap_core::EntityId::new()
+        ));
+        bridge_open_vault(dir.display().to_string(), "test".into()).unwrap();
+        bridge_plugin(TARGET_PLUGIN.to_owned(), true, None).unwrap();
+        let main_id = decoded(
+            &bridge_create_entity(
+                "test.targets/note@1".to_owned(),
+                r#"{"text":"main"}"#.to_owned(),
+                None,
+            )
+            .unwrap(),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let draft = decoded(
+            &bridge_draft("open".into(), None, None, false, 20, None, None).unwrap(),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let draft_id = decoded(
+            &bridge_create_entity(
+                "test.targets/note@1".to_owned(),
+                r#"{"text":"draft"}"#.to_owned(),
+                Some(draft.clone()),
+            )
+            .unwrap(),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let main_rows_before = row_count(None);
+        let draft_rows_before = row_count(Some(&draft));
+
+        // get
+        for blank in ["", "   "] {
+            assert_blank_target(
+                bridge_get_entity(main_id.clone(), Some(blank.into())).unwrap_err(),
+                "get",
+            );
+        }
+        assert!(bridge_get_entity(main_id.clone(), Some("missing".into())).is_err());
+        assert_eq!(
+            decoded(&bridge_get_entity(draft_id.clone(), Some(draft.clone())).unwrap())["fields"]
+                ["text"],
+            "draft"
+        );
+        assert_eq!(
+            decoded(&bridge_get_entity(main_id.clone(), None).unwrap())["fields"]["text"],
+            "main"
+        );
+
+        // create: an explicit bad target is not main and creates nothing.
+        for blank in ["", "   "] {
+            assert_blank_target(
+                bridge_create_entity(
+                    "test.targets/note@1".to_owned(),
+                    r#"{"text":"bad"}"#.to_owned(),
+                    Some(blank.into()),
+                )
+                .unwrap_err(),
+                "create",
+            );
+        }
+        assert!(bridge_create_entity(
+            "test.targets/note@1".to_owned(),
+            r#"{"text":"bad"}"#.to_owned(),
+            Some("missing".into()),
+        )
+        .is_err());
+        assert_eq!(row_count(None), main_rows_before);
+        let created_in_draft = decoded(
+            &bridge_create_entity(
+                "test.targets/note@1".to_owned(),
+                r#"{"text":"in-draft"}"#.to_owned(),
+                Some(draft.clone()),
+            )
+            .unwrap(),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(row_count(None), main_rows_before, "draft create stays out of main");
+        assert_eq!(row_count(Some(&draft)), draft_rows_before + 1);
+        assert!(bridge_get_entity(created_in_draft.clone(), None).is_err());
+
+        // call
+        for blank in ["", "   "] {
+            assert_blank_target(
+                bridge_call_entity(
+                    draft_id.clone(),
+                    "test.targets/Note@1".to_owned(),
+                    "retitle".to_owned(),
+                    r#"{"text":"bad"}"#.to_owned(),
+                    Some(blank.into()),
+                )
+                .unwrap_err(),
+                "call",
+            );
+        }
+        assert!(bridge_call_entity(
+            draft_id.clone(),
+            "test.targets/Note@1".to_owned(),
+            "retitle".to_owned(),
+            r#"{"text":"bad"}"#.to_owned(),
+            Some("missing".into()),
+        )
+        .is_err());
+        bridge_call_entity(
+            draft_id.clone(),
+            "test.targets/Note@1".to_owned(),
+            "retitle".to_owned(),
+            r#"{"text":"called"}"#.to_owned(),
+            Some(draft.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            decoded(&bridge_get_entity(draft_id.clone(), Some(draft.clone())).unwrap())["fields"]
+                ["text"],
+            "called"
+        );
+        assert!(bridge_get_entity(draft_id.clone(), None).is_err());
+        bridge_call_entity(
+            main_id.clone(),
+            "test.targets/Note@1".to_owned(),
+            "retitle".to_owned(),
+            r#"{"text":"called"}"#.to_owned(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded(&bridge_get_entity(main_id.clone(), None).unwrap())["fields"]["text"],
+            "called"
+        );
+        assert_eq!(
+            decoded(&bridge_get_entity(main_id.clone(), Some(draft.clone())).unwrap())["fields"]
+                ["text"],
+            "main"
+        );
+
+        // rows: blank target is neither main nor an empty page.
+        for blank in ["", "   "] {
+            assert_blank_target(
+                bridge_rows("test.targets/notes".to_owned(), None, 10, Some(blank.into()))
+                    .unwrap_err(),
+                "rows",
+            );
+            assert_blank_target(
+                bridge_rows("test.targets/notes".to_owned(), None, 0, Some(blank.into()))
+                    .unwrap_err(),
+                "rows limit=0",
+            );
+        }
+        assert!(bridge_rows(
+            "test.targets/notes".to_owned(),
+            None,
+            10,
+            Some("missing".into())
+        )
+        .is_err());
+        assert_eq!(row_count(Some(&draft)), draft_rows_before + 1);
+        assert_eq!(row_count(None), main_rows_before);
+
+        // metadata
+        for blank in ["", "   "] {
+            assert_blank_target(
+                bridge_metadata("catalog".to_owned(), None, Some(blank.into())).unwrap_err(),
+                "metadata",
+            );
+        }
+        assert!(bridge_metadata("catalog".to_owned(), None, Some("missing".into())).is_err());
+        assert!(has_schema(&catalog(Some(&draft)), "test.targets/note@1"));
+        assert!(has_schema(&catalog(None), "test.targets/note@1"));
+
+        // search: FFI now has the same call as `GET /v1/search`. Only the
+        // searchable std traits are indexed, so use titled contexts here.
+        bridge_create_entity(
+            "std/context@1".to_owned(),
+            r#"{"title":"main searchable"}"#.to_owned(),
+            None,
+        )
+        .unwrap();
+        bridge_create_entity(
+            "std/context@1".to_owned(),
+            r#"{"title":"draft searchable"}"#.to_owned(),
+            Some(draft.clone()),
+        )
+        .unwrap();
+        let main_hits = decoded(&bridge_search("searchable".into(), None, None).unwrap());
+        assert!(
+            main_hits["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["title"] == "main searchable"),
+            "{main_hits}"
+        );
+        let draft_hits = decoded(
+            &bridge_search("searchable".into(), Some(10), Some(draft.clone())).unwrap(),
+        );
+        assert!(
+            draft_hits["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["title"] == "draft searchable"),
+            "{draft_hits}"
+        );
+        for blank in ["", "   "] {
+            assert_blank_target(
+                bridge_search("x".into(), None, Some(blank.into())).unwrap_err(),
+                "search",
+            );
+        }
+        let missing_search = decoded(&bridge_search("x".into(), None, Some("missing".into())).unwrap_err());
+        assert_eq!(missing_search["error"]["code"], "draft_missing", "{missing_search}");
+        let too_big = decoded(&bridge_search("x".into(), Some(1001), None).unwrap_err());
+        assert_eq!(too_big["error"]["code"], "invalid_query", "{too_big}");
+        assert_eq!(too_big["error"]["message"], "limit must be at most 1000");
+
+        // The declared capability table is the same one HTTP serves.
+        let caps = decoded(&bridge_capabilities().unwrap());
+        let row = |operation: &str| {
+            caps["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["operation"] == operation)
+                .unwrap_or_else(|| panic!("missing capability {operation}: {caps}"))
+                .clone()
+        };
+        assert_eq!(row("search")["hosts"], serde_json::json!(["http", "ffi", "ai"]));
+        assert_eq!(row("delete")["hosts"], serde_json::json!(["http", "ffi", "node"]));
+
+        // read group: same `{"queries","draft"}` body as `POST /v1/read`.
+        let group = serde_json::json!({
+            "q": {
+                "projection": "test.targets/notes",
+                "prefix": null,
+                "direction": "forward",
+                "window": { "kind": "page", "limit": 10 },
+            }
+        });
+        for blank in ["", "   "] {
+            assert_blank_target(
+                bridge_read(serde_json::json!({"queries": group, "draft": blank}).to_string())
+                    .unwrap_err(),
+                "read group",
+            );
+        }
+        let missing = decoded(
+            &bridge_read(serde_json::json!({"queries": group, "draft": "missing"}).to_string())
+                .unwrap_err(),
+        );
+        assert_eq!(missing["error"]["code"], "draft_missing", "{missing}");
+        let out = decoded(
+            &bridge_read(serde_json::json!({"queries": group, "draft": draft}).to_string())
+                .unwrap(),
+        );
+        assert_eq!(
+            out["results"]["q"]["rows"].as_array().unwrap().len(),
+            draft_rows_before + 1
+        );
+
+        // plugin: a rejected target must not authorize an install or a trial.
+        for blank in ["", "   "] {
+            assert_blank_target(
+                bridge_plugin(STAGED_PLUGIN.to_owned(), true, Some(blank.into())).unwrap_err(),
+                "plugin install",
+            );
+            assert_blank_target(
+                bridge_plugin(STAGED_PLUGIN.to_owned(), false, Some(blank.into())).unwrap_err(),
+                "plugin trial",
+            );
+        }
+        assert!(bridge_plugin(STAGED_PLUGIN.to_owned(), true, Some("missing".into())).is_err());
+        assert!(
+            !has_schema(&catalog(None), "test.staged/thing@1"),
+            "a rejected target must leave main untouched"
+        );
+        bridge_plugin(STAGED_PLUGIN.to_owned(), true, None).unwrap();
+        assert!(has_schema(&catalog(None), "test.staged/thing@1"));
+
+        let staged = r#"
+plugin "test.staged2" { api = 1 }
+schema "test.staged2/thing" { fields = { text = "text" } }
+"#;
+        let report = decoded(
+            &bridge_plugin(staged.to_owned(), true, Some(draft.clone())).unwrap(),
+        );
+        assert_eq!(report["draft"], serde_json::json!(draft));
+        assert!(!has_schema(&catalog(None), "test.staged2/thing@1"));
+        assert!(has_schema(&catalog(Some(&draft)), "test.staged2/thing@1"));
+
+        // delete
+        for blank in ["", "   "] {
+            assert_blank_target(
+                bridge_delete_entity(draft_id.clone(), Some(blank.into())).unwrap_err(),
+                "delete",
+            );
+        }
+        assert!(
+            bridge_delete_entity(draft_id.clone(), Some("missing".into())).is_err()
+        );
+        assert_eq!(
+            decoded(&bridge_get_entity(draft_id.clone(), Some(draft.clone())).unwrap())["deleted"],
+            false,
+            "a rejected delete must not touch the draft"
+        );
+        bridge_delete_entity(draft_id.clone(), Some(draft.clone())).unwrap();
+        assert_eq!(
+            decoded(&bridge_get_entity(draft_id.clone(), Some(draft.clone())).unwrap())["deleted"],
+            true
+        );
+        bridge_delete_entity(created_in_draft.clone(), Some(draft.clone())).unwrap();
+        assert_eq!(
+            row_count(Some(&draft)),
+            draft_rows_before.saturating_sub(1),
+            "valid draft deletes only affect that draft"
+        );
+        bridge_delete_entity(main_id.clone(), None).unwrap();
+        assert_eq!(
+            decoded(&bridge_get_entity(main_id.clone(), None).unwrap())["deleted"],
+            true
+        );
+
+        // drafts: empty/blank ids are errors, and a padded id is not an alias.
+        for blank in ["", "   "] {
+            assert_blank_target(
+                bridge_draft("changeset".into(), Some(blank.into()), None, false, 20, None, None)
+                    .unwrap_err(),
+                "draft changeset",
+            );
+        }
+        assert!(
+            bridge_draft("changeset".into(), None, None, false, 20, None, None).is_err(),
+            "a missing id is required"
+        );
+        assert!(bridge_draft(
+            "changeset".into(),
+            Some(format!(" {draft} ")),
+            None,
+            false,
+            20,
+            None,
+            None
+        )
+        .is_err());
+        assert!(
+            bridge_draft("changeset".into(), Some(draft.clone()), None, false, 20, None, None)
+                .is_ok()
+        );
+        let padded = decoded(
+            &bridge_create_entity(
+                "test.targets/note@1".to_owned(),
+                r#"{"text":"padded"}"#.to_owned(),
+                Some(format!(" {draft} ")),
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(
+            padded["error"]["code"], "draft_missing",
+            "a padded id must reach the library as a missing draft, never alias it: {padded}"
+        );
+        assert_eq!(
+            padded["error"]["message"],
+            format!("draft ` {draft} ` does not exist"),
+            "the id is passed through with its padding: {padded}"
+        );
+        assert_blank_target(
+            bridge_stage_remove_view("  ".into(), "test.targets/card@1".into()).unwrap_err(),
+            "stage remove view",
+        );
+
+        bridge_close_vault();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// P0-04（FFI）：审核根贯穿预览与发布。缺令牌、预览后草稿变化、预览后
+    /// main 前进都拒绝发布；草稿保留、main 不变，未变化时只发布一次。
+    #[test]
+    fn ffi_apply_binds_the_reviewed_root() {
+        let _session = SESSION_TEST.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "synap-bridge-review-{}",
+            synap_core::EntityId::new()
+        ));
+        bridge_open_vault(dir.display().to_string(), "test".into()).unwrap();
+        bridge_plugin(TARGET_PLUGIN.to_owned(), true, None).unwrap();
+
+        let open_draft = || {
+            decoded(&bridge_draft("open".into(), None, None, false, 20, None, None).unwrap())
+                ["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let review = |id: &str| {
+            decoded(
+                &bridge_draft(
+                    "changeset".into(),
+                    Some(id.to_owned()),
+                    None,
+                    false,
+                    20,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            )["root"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let note = |text: &str, draft: Option<String>| {
+            bridge_create_entity(
+                "test.targets/note@1".to_owned(),
+                format!(r#"{{"text":"{text}"}}"#),
+                draft,
+            )
+            .unwrap();
+        };
+        let apply = |id: &str, root: Option<String>| {
+            bridge_draft(
+                "apply".into(),
+                Some(id.to_owned()),
+                None,
+                false,
+                20,
+                None,
+                root,
+            )
+        };
+
+        // A missing token never falls back to an unconditional publish.
+        let draft = open_draft();
+        note("A", Some(draft.clone()));
+        let missing = decoded(&apply(&draft, None).unwrap_err());
+        assert_eq!(missing["error"]["code"], "invalid_query", "{missing}");
+        assert_eq!(row_count(None), 0, "missing token must not publish");
+
+        // A preview followed by another draft write invalidates the token.
+        let root = review(&draft);
+        note("B", Some(draft.clone()));
+        let changed = decoded(&apply(&draft, Some(root)).unwrap_err());
+        assert_eq!(
+            changed["error"]["code"], "draft_changed",
+            "the draft moved after the review: {changed}"
+        );
+        assert_eq!(row_count(None), 0, "stale token must not publish");
+        assert_eq!(row_count(Some(&draft)), 2, "the reviewed draft is retained");
+        assert!(bridge_draft(
+            "changeset".into(),
+            Some(draft.clone()),
+            None,
+            false,
+            20,
+            None,
+            None
+        )
+        .is_ok());
+
+        // A preview followed by a main write also requires re-confirmation.
+        let fresh = review(&draft);
+        note("main", None);
+        let moved = decoded(&apply(&draft, Some(fresh)).unwrap_err());
+        assert_eq!(
+            moved["error"]["code"], "main_moved",
+            "main moved after the review: {moved}"
+        );
+        assert_eq!(row_count(None), 1, "main moved but did not adopt the draft");
+        assert_eq!(row_count(Some(&draft)), 2);
+
+        // Unchanged review publishes exactly once; the draft is gone afterwards.
+        let draft = open_draft();
+        note("C", Some(draft.clone()));
+        let root = review(&draft);
+        let out = decoded(&apply(&draft, Some(root.clone())).unwrap());
+        assert_eq!(out["applied"], true, "{out}");
+        assert_eq!(row_count(None), 2);
+        assert!(apply(&draft, Some(root)).is_err(), "a published token cannot replay");
+        assert_eq!(row_count(None), 2, "the replay must not publish again");
+
+        bridge_close_vault();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

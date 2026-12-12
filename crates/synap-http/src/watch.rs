@@ -226,7 +226,13 @@ async fn handle_client_msg(
                     true
                 }
                 Err(err) => {
-                    let frame = error_frame(&id, err.status, err.message);
+                    // The library knows the reason; keep its code and flags
+                    // instead of deriving one from the status again.
+                    let frame = json!({
+                        "type": "error",
+                        "id": id,
+                        "error": err.to_json()["error"].clone(),
+                    });
                     send_json(socket, &frame).await.is_ok()
                 }
             }
@@ -287,7 +293,11 @@ async fn push_updates(
             }
             Err(err) => {
                 // 定义换了而用了旧键（`stale_cursor`）等：按终止该订阅处理。
-                let frame = error_frame(&id, err.status, err.message);
+                let frame = json!({
+                    "type": "error",
+                    "id": id,
+                    "error": err.to_json()["error"].clone(),
+                });
                 if send_json(socket, &frame).await.is_err() {
                     return false;
                 }

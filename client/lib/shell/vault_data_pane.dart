@@ -166,10 +166,18 @@ class _VaultDataPaneState extends State<VaultDataPane> {
                   onPressed: !ready
                       ? null
                       : () => _run(() async {
+                          final changeset = _preview?['changeset'];
+                          final root = changeset is Map
+                              ? changeset['root']
+                              : null;
+                          if (root is! String || root.isEmpty) {
+                            return '预览缺少草稿根，请重新预览导入。';
+                          }
                           final result = await maintainVault(
                             _directory,
                             'apply',
                             argument: _draft,
+                            expectedRoot: root,
                           );
                           if (result['applied'] != true) {
                             return '库内容已变化，请丢弃草稿并重新预览。';

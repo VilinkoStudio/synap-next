@@ -1,22 +1,19 @@
 //! In-process [`ToolHost`] backed directly by [`synap_surface::Library`].
 //!
 //! Native hosts (FFI) and `synap-node`'s embedded queue worker run in the same
-//! process as the opened vault. Going through [`Library`] keeps the exact same
-//! narrow-waist semantics and JSON shapes as [`crate::HttpToolHost`] without
-//! taking an HTTP loopback hop.
+//! process as the opened vault. This type is only the blocking-pool transport:
+//! argument decoding, the `Library` call and the success/error envelope all
+//! come from [`synap_tools::execute`], the same mapping MCP and HTTP expose, so
+//! the three surfaces cannot drift.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use synap_surface::{DraftCommand, Library, LibraryError, MetadataQuery};
-use synap_tools::{CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost};
-
-/// Default row cap when `query` omits `limit`, matching `synap-http`.
-const DEFAULT_QUERY_LIMIT: usize = 50;
-
-/// Maximum row cap allowed by `synap-http` and `synap-mcp`.
-const MAX_QUERY_LIMIT: usize = 1000;
+use synap_tools::{
+    execute::ToolCall, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost,
+};
 
 /// A [`ToolHost`] that dispatches directly to an in-process [`Library`].
 ///
@@ -77,12 +74,16 @@ impl LibraryToolHost {
         tokio::task::spawn_blocking(move || work(library.as_ref()))
             .await
             .map_err(|err| ToolError::new(format!("library task aborted: {err}")))?
-            .map_err(from_library_error)
+            .map_err(ToolError::from_library)
     }
-}
 
-fn from_library_error(err: LibraryError) -> ToolError {
-    ToolError::status(err.status, err.message)
+    /// Run one decoded call through the shared execution mapping.
+    async fn execute(&self, call: ToolCall) -> Result<Value, ToolError> {
+        let library = Arc::clone(&self.library);
+        tokio::task::spawn_blocking(move || synap_tools::execute::run(library.as_ref(), call))
+            .await
+            .map_err(|err| ToolError::new(format!("library task aborted: {err}")))?
+    }
 }
 
 #[async_trait]
@@ -90,14 +91,8 @@ impl ToolHost for LibraryToolHost {
     async fn status(&self) -> Result<Value, ToolError> {
         let server_name = self.server_name.clone();
         self.run(move |lib| {
-            let root = lib.root().map_err(|message| LibraryError {
-                status: 500,
-                message,
-            })?;
-            let custody = lib.custody().map_err(|message| LibraryError {
-                status: 500,
-                message,
-            })?;
+            let root = lib.root().map_err(LibraryError::internal)?;
+            let custody = lib.custody().map_err(LibraryError::internal)?;
             Ok(json!({
                 "server": server_name,
                 "vault_open": true,
@@ -119,65 +114,31 @@ impl ToolHost for LibraryToolHost {
     }
 
     async fn search(&self, args: synap_tools::SearchArgs) -> Result<Value, ToolError> {
-        self.run(move |lib| {
-            lib.search(&args.query, args.limit.unwrap_or(20), args.draft.as_deref())
-                .map(Value::Array)
-        })
-        .await
+        self.execute(ToolCall::Search(args)).await
     }
 
     async fn query(&self, args: QueryArgs) -> Result<Value, ToolError> {
-        let limit = args.limit.unwrap_or(DEFAULT_QUERY_LIMIT);
-        if limit > MAX_QUERY_LIMIT {
-            return Err(ToolError::status(
-                400,
-                format!("limit must be at most {MAX_QUERY_LIMIT}"),
-            ));
-        }
-        self.run(move |lib| {
-            if limit == 0 && args.draft.is_none() {
-                return Ok(Value::Array(Vec::new()));
-            }
-            let rows = lib.rows_in(&args.projection, args.key, limit, args.draft.as_deref())?;
-            Ok(Value::Array(rows))
-        })
-        .await
+        self.execute(ToolCall::Query(args)).await
     }
 
     async fn get(&self, args: GetArgs) -> Result<Value, ToolError> {
-        self.run(move |lib| lib.get_in(&args.entity, args.draft.as_deref()))
-            .await
+        self.execute(ToolCall::Get(args)).await
     }
 
     async fn construct(&self, args: ConstructArgs) -> Result<Value, ToolError> {
-        self.run(move |lib| {
-            let id = lib.create_in(&args.schema, args.args, args.draft.as_deref())?;
-            Ok(json!({ "id": id }))
-        })
-        .await
+        self.execute(ToolCall::Construct(args)).await
     }
 
     async fn call(&self, args: CallArgs) -> Result<Value, ToolError> {
-        self.run(move |lib| {
-            lib.call_in(
-                &args.entity,
-                &args.trait_id,
-                &args.method,
-                args.args,
-                args.draft.as_deref(),
-            )?;
-            Ok(json!({ "id": args.entity }))
-        })
-        .await
+        self.execute(ToolCall::Call(args)).await
     }
 
     async fn plugin(&self, args: PluginArgs) -> Result<Value, ToolError> {
-        self.run(move |lib| lib.plugin(&args.source, args.install, args.draft.as_deref()))
-            .await
+        self.execute(ToolCall::Plugin(args)).await
     }
 
     async fn draft(&self, command: DraftCommand) -> Result<Value, ToolError> {
-        self.run(move |lib| lib.draft(command)).await
+        self.execute(ToolCall::Draft(command)).await
     }
 }
 
@@ -302,7 +263,7 @@ mod tests {
             Ok(())
         }
 
-        fn read_group(&self, _queries: Value) -> Result<Value, LibraryError> {
+        fn read_group_in(&self, _queries: Value, _: Option<&str>) -> Result<Value, LibraryError> {
             Ok(json!({}))
         }
 
@@ -380,7 +341,10 @@ mod tests {
             .expect("query");
         assert_eq!(rows.as_array().expect("array").len(), 1);
 
-        let found = host.dispatch("search", json!({"query":"旅行","draft":"d1"})).await.unwrap();
+        let found = host
+            .dispatch("search", json!({"query":"旅行","draft":"d1"}))
+            .await
+            .unwrap();
         assert_eq!(found, json!([{"query":"旅行","limit":20,"draft":"d1"}]));
 
         let cat = host.catalog_in(Some("d1")).await.expect("catalog");

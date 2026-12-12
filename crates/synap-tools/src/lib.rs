@@ -12,7 +12,10 @@ use async_trait::async_trait;
 use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use synap_surface::{DraftAction, DraftCommand};
+use synap_surface::{DraftAction, DraftCommand, ErrorCode, LibraryError, DEFAULT_CHANGESET_LIMIT};
+
+pub mod execute;
+pub mod redact;
 
 /// Tool names. Keep in sync with `specs()`.
 pub mod names {
@@ -47,7 +50,7 @@ pub mod descriptions {
     /// `plugin`.
     pub const PLUGIN: &str = "Check or install one plugin. Without install, check it in a throwaway draft and return the changeset; the draft you name is untouched. With install and a draft id, stage the definitions in that draft only, returning its changeset so you can apply later. With install and no draft, check, install and apply; main is unchanged if anything fails.";
     /// `draft`.
-    pub const DRAFT: &str = "Draft lifecycle. `open` returns an id; `list` lists open ids. `changeset`, `undo`, `apply`, `discard` and `batch` act only on the `id` you name, never on a session current draft. `apply` fast-forwards, or replays when main moved; an `applied: false` warning is not a publish. `batch` writes an ordered `construct`/`call`/`delete` list atomically as one step, and a delete op is {\"op\":\"delete\",\"entity\":\"<id>\"}. Later steps bind earlier results with `{\"$batch\": name}`.";
+    pub const DRAFT: &str = "Draft lifecycle. `open` returns an id; `list` lists open ids. `changeset`, `undo`, `apply`, `discard` and `batch` act only on the `id` you name, never on a session current draft. `apply` always confirms a review: pass the `expected_root` returned by `changeset`; set `rebase` only when that changeset reported `main_moved`. An `applied: false` warning is not a publish. `batch` writes an ordered `construct`/`call`/`delete` list atomically as one step, and a delete op is {\"op\":\"delete\",\"entity\":\"<id>\"}. Later steps bind earlier results with `{\"$batch\": name}`.";
     /// `status`.
     pub const STATUS: &str = "Node status: server name, version, data dir, uptime, open vault.";
 }
@@ -58,6 +61,10 @@ pub mod descriptions {
 pub struct ToolError {
     /// HTTP-like status, when the failure came from a transport.
     pub status: Option<u16>,
+    /// The stable code the library reported, when it had one.
+    pub code: Option<ErrorCode>,
+    /// The write reached the vault even though the call reports an error.
+    pub committed: bool,
     /// What went wrong, in the caller's terms.
     pub message: String,
 }
@@ -67,15 +74,29 @@ impl ToolError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             status: None,
+            code: None,
+            committed: false,
             message: message.into(),
         }
     }
 
-    /// A failure with an HTTP status.
+    /// A failure with an HTTP status and its default code.
     pub fn status(status: u16, message: impl Into<String>) -> Self {
         Self {
             status: Some(status),
+            code: Some(ErrorCode::from_status(status)),
+            committed: false,
             message: message.into(),
+        }
+    }
+
+    /// A failure produced by the library: keep its code and committed flag.
+    pub fn from_library(err: LibraryError) -> Self {
+        Self {
+            status: Some(err.status),
+            code: Some(err.code),
+            committed: err.committed,
+            message: err.message,
         }
     }
 }
@@ -105,7 +126,7 @@ pub struct SearchArgs {
 pub struct QueryArgs {
     /// Projection name, as listed by `describe`.
     pub projection: String,
-    /// Max rows. The node caps this at 1000.
+    /// Max rows. Defaults to 50; values above 1000 are an error, not a clamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// Optional sort-key prefix: a JSON array of scalars, e.g. `["fact"]`.
@@ -188,9 +209,13 @@ pub struct DraftArgs {
     /// Steps to undo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n: Option<u32>,
-    /// When main moved, replay if true. False refuses.
+    /// When main moved, replay if true. False refuses. Only a caller that saw
+    /// `main_moved` in the reviewed changeset may set this.
     #[serde(default = "default_rebase")]
     pub rebase: bool,
+    /// The draft root returned by the review. Required by `apply`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_root: Option<String>,
     /// How many entity samples the changeset includes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
@@ -225,10 +250,11 @@ impl DraftArgs {
             self.id.as_deref(),
             self.n,
             self.rebase,
-            self.limit.unwrap_or(20),
+            self.limit.unwrap_or(DEFAULT_CHANGESET_LIMIT),
+            self.expected_root.as_deref(),
             self.ops.clone(),
         )
-        .map_err(|err| ToolError::status(err.status, err.message))
+        .map_err(ToolError::from_library)
     }
 }
 
@@ -307,55 +333,39 @@ pub trait ToolHost: Send + Sync {
 
     /// Parse `args` for `name` and run it. Unknown names and bad arguments are
     /// reported as tool errors so the model can correct itself.
+    ///
+    /// Argument decoding lives in [`execute::ToolCall::decode`], the same entry
+    /// the in-process and MCP hosts use. This method only routes a decoded call
+    /// to the overridable per-tool hooks (which is where policy decorators
+    /// hook in).
     async fn dispatch(&self, name: &str, args: Value) -> Result<Value, ToolError> {
-        // Every tool takes a JSON object (or nothing). A string here means the
-        // provider could not parse the model's arguments; say so with the raw
-        // text instead of letting serde report an opaque type error.
-        if let Value::String(raw) = &args {
-            return Err(ToolError::new(format!(
-                "arguments for `{name}` are not valid JSON: {raw}"
-            )));
-        }
-        if !args.is_object() && !args.is_null() {
-            return Err(ToolError::new(format!(
-                "arguments for `{name}` must be a JSON object"
-            )));
-        }
-        fn parse<T: serde::de::DeserializeOwned>(args: Value, name: &str) -> Result<T, ToolError> {
-            serde_json::from_value(args)
-                .map_err(|error| ToolError::new(format!("bad arguments for `{name}`: {error}")))
-        }
         fn no_args(args: &Value, name: &str) -> Result<(), ToolError> {
             if args.as_object().is_some_and(|map| !map.is_empty()) {
                 return Err(ToolError::new(format!("`{name}` takes no arguments")));
             }
             Ok(())
         }
-        match name {
+        let result = match name {
             names::STATUS => {
                 no_args(&args, name)?;
                 self.status().await
             }
-            names::DESCRIBE => {
-                let parsed: DescribeArgs = if args.is_null() {
-                    DescribeArgs { draft: None }
-                } else {
-                    parse(args, name)?
-                };
-                self.describe_in(parsed.draft.as_deref()).await
-            }
-            names::SEARCH => self.search(parse(args, name)?).await,
-            names::QUERY => self.query(parse(args, name)?).await,
-            names::GET => self.get(parse(args, name)?).await,
-            names::CONSTRUCT => self.construct(parse(args, name)?).await,
-            names::CALL => self.call(parse(args, name)?).await,
-            names::PLUGIN => self.plugin(parse(args, name)?).await,
-            names::DRAFT => {
-                let parsed: DraftArgs = parse(args, name)?;
-                self.draft(parsed.command()?).await
-            }
-            other => Err(ToolError::new(format!("unknown tool `{other}`"))),
-        }
+            other => match execute::ToolCall::decode(other, args)? {
+                execute::ToolCall::Describe { draft } => self.describe_in(draft.as_deref()).await,
+                execute::ToolCall::Search(parsed) => self.search(parsed).await,
+                execute::ToolCall::Query(parsed) => self.query(parsed).await,
+                execute::ToolCall::Get(parsed) => self.get(parsed).await,
+                execute::ToolCall::Construct(parsed) => self.construct(parsed).await,
+                execute::ToolCall::Call(parsed) => self.call(parsed).await,
+                execute::ToolCall::Plugin(parsed) => self.plugin(parsed).await,
+                execute::ToolCall::Draft(command) => self.draft(command).await,
+            },
+        };
+        // One gate for every transport: project the value while it is still
+        // structured, before any host serializes, previews or truncates it.
+        let mut value = result?;
+        redact::redact_result(name, &mut value);
+        Ok(value)
     }
 }
 
@@ -462,6 +472,7 @@ mod tests {
             id: Some("d1".to_owned()),
             n: None,
             rebase: false,
+            expected_root: None,
             limit: None,
             ops: None,
         };
@@ -470,6 +481,34 @@ mod tests {
         assert_eq!(wire["id"], "d1");
         assert_eq!(wire["rebase"], false);
         assert_eq!(wire.get("ops"), None, "absent options stay absent");
+        assert_eq!(
+            wire.get("expected_root"),
+            None,
+            "a missing review token stays absent"
+        );
+
+        // Apply without the reviewed root is rejected by the shared rule.
+        let error = args.command().expect_err("apply needs the review root");
+        assert_eq!(error.status, Some(400));
+        assert_eq!(error.code, Some(ErrorCode::InvalidQuery));
+        let args = DraftArgs {
+            action: DraftAction::Apply,
+            id: Some("d1".to_owned()),
+            n: None,
+            rebase: false,
+            expected_root: Some("abc123".to_owned()),
+            limit: None,
+            ops: None,
+        };
+        let command = args.command().expect("reviewed apply");
+        assert_eq!(
+            command,
+            DraftCommand::ApplyIfCurrent {
+                id: "d1".to_owned(),
+                rebase: false,
+                root: "abc123".to_owned(),
+            }
+        );
         assert_eq!(
             serde_json::from_value::<DraftAction>(json!("discard")).unwrap(),
             DraftAction::Discard

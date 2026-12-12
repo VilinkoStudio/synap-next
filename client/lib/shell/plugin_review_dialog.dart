@@ -81,13 +81,22 @@ class _PluginReviewDialogState extends State<PluginReviewDialog> {
     if (!mounted) return;
     final result = await widget.stage(id);
     if (result['draft'] != id) throw StateError('节点返回的草稿与本次预览不一致');
+    // The root is the review token: it must come from this same response.
+    if (result['root'] is! String) {
+      throw StateError('节点返回的预览缺少草稿根，无法安全应用');
+    }
     _report = result;
     _needsPreview = result['main_moved'] == true;
   });
 
   Future<void> _apply() => _run(() async {
+    final root = _report?['root'];
+    if (root is! String) {
+      _needsPreview = true;
+      throw StateError('预览缺少草稿根，请重新预览');
+    }
     try {
-      final result = await _management.applyReviewedDraft(_draft!);
+      final result = await _management.applyReviewedDraft(_draft!, root);
       if (result['applied'] != true) {
         _needsPreview = true;
         return;
@@ -95,13 +104,10 @@ class _PluginReviewDialogState extends State<PluginReviewDialog> {
       _draft = null;
       if (mounted) Navigator.of(context).pop(true);
     } catch (error) {
-      // A retry must show the current base and effects again.
+      // A conflict means the review is stale. Keep the draft, show the fresh
+      // base on the next preview, and never publish the current contents.
       _needsPreview = true;
-      if (!error.toString().contains(
-        'main moved since this draft was opened',
-      )) {
-        rethrow;
-      }
+      if (mounted) setState(() => _error = error.toString());
     }
   });
 

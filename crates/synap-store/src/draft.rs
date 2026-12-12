@@ -32,6 +32,11 @@ pub struct ProjectionDelta {
 pub const DRAFT_LIMIT: usize = 16;
 /// 多久不碰就过期。
 pub const DRAFT_TTL_MS: u64 = 72 * 60 * 60 * 1000;
+/// 重放临时根的名字前缀。
+///
+/// 这些根只在一次 `apply` 的重放期间存在；卷是独占打开的，所以下次打开卷时
+/// 还带着这个前缀的根一定是上一个进程没来得及删的，可以直接回收。
+pub const REPLAY_ROOT_PREFIX: &str = "replay/";
 
 /// 日志里的一步。报错的一步 `root_after` 为空，根不动。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,6 +59,41 @@ pub struct DraftStep {
     pub queries: Vec<String>,
     /// 成功时，这一步之后的根记录（`RootRecord::encode` 的十六进制）。
     pub root_after: Option<String>,
+    /// 这一步读过的外部状态。旧日志没有这个字段；缺省为空**不代表**没有依赖，
+    /// 重放时要按 `reads`/`queries` 与快照保守核对。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps: Vec<DraftDep>,
+}
+
+/// 一步重放要重新核对的状态。
+///
+/// 记录的是这一步**执行时**看到的值；重放时在同一位置对着当时的根再核一次。
+/// 变了就说明重放会得到不一样的语义，不能当成“干净的重放”。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DraftDep {
+    /// 这一步读到的定义集合：根上 `defs` 树的哈希（空定义是 `None`）。
+    ///
+    /// 定义决定构造结果、迁移路径和投影行；主库后来换了任何定义，
+    /// 这一步都不能证明还会算出同样的东西。
+    Definitions {
+        /// `defs` 树根哈希的十六进制。
+        defs: Option<String>,
+    },
+    /// 一次 rows / group / search 读：怎么查、用哪份定义算、看到什么。
+    Query {
+        /// `rows`、`group` 或 `search`。
+        surface: String,
+        /// 读的投影；`search` 里是搜索投影的名字，读不到时为空。
+        projection: String,
+        /// 投影定义修订（十六进制）。
+        definition: String,
+        /// 原样保存的查询参数：`rows` 是 `{projection,key,limit}`，`group`
+        /// 是那一条查询对象，`search` 是 `{query,limit}`。
+        spec: serde_json::Value,
+        /// 返回的行与游标的摘要；重放复跑同一查询后必须一致。
+        digest: String,
+    },
 }
 
 /// 一步成功的操作，和它的新根写进同一个事务。
@@ -91,6 +131,15 @@ struct DraftMeta {
     steps: Vec<DraftStep>,
 }
 
+/// 草稿日志落盘的字节。
+///
+/// `DraftMeta` 只装 JSON 原生值（字符串、整数、布尔、数组、对象），`serde_json`
+/// 序列化一个 `Value`/原生结构不会失败；这条不变量只在这里成立一次。新增字段
+/// 只能用同样的类型，否则先改这里——不要退回 `unwrap`/`expect` 散落各处。
+fn encode_meta(meta: &DraftMeta) -> Vec<u8> {
+    serde_json::to_vec(meta).expect("draft meta is JSON-native and always serializes")
+}
+
 impl Volume {
     /// 开一份草稿，返回 id。什么都不复制。
     pub fn open_draft(&self, now_ms: u64) -> Result<String, StoreError> {
@@ -118,7 +167,7 @@ impl Volume {
             touched_ms: now_ms,
             steps: Vec::new(),
         };
-        drafts.insert(id.as_bytes(), serde_json::to_vec(&meta).unwrap().as_slice())?;
+        drafts.insert(id.as_bytes(), encode_meta(&meta).as_slice())?;
         drop(drafts);
         txn.commit()?;
         Ok(id)
@@ -170,7 +219,7 @@ impl Volume {
         let txn = self.database().begin_write()?;
         store_root(&txn, &draft_root_name(id), &record)?;
         txn.open_table(DRAFTS)?
-            .insert(id.as_bytes(), serde_json::to_vec(&meta).unwrap().as_slice())?;
+            .insert(id.as_bytes(), encode_meta(&meta).as_slice())?;
         txn.commit()?;
         Ok(())
     }
@@ -272,6 +321,46 @@ impl Volume {
         store_root(&txn, name, &record)?;
         txn.commit()?;
         Ok(())
+    }
+
+    /// 一次重放的临时根：main 的副本，名字里带本进程 id，说明归谁所有。
+    ///
+    /// 同名根已经存在时由 `fork_root` 覆盖成当前 main，不会叠出第二份。
+    pub fn fork_replay_root(&self, draft: &str) -> Result<String, StoreError> {
+        let name = format!("{REPLAY_ROOT_PREFIX}{}/{draft}", std::process::id());
+        self.fork_root(&name)?;
+        Ok(name)
+    }
+
+    /// 删掉一次重放的临时根。只接受带 [`REPLAY_ROOT_PREFIX`] 的名字。
+    pub fn drop_replay_root(&self, name: &str) -> Result<(), StoreError> {
+        if !name.starts_with(REPLAY_ROOT_PREFIX) || name.len() == REPLAY_ROOT_PREFIX.len() {
+            return Err(StoreError::NotReplayRoot(name.to_owned()));
+        }
+        self.drop_root_name(name)
+    }
+
+    /// 独占打开卷之后回收上一次进程留下的重放临时根，返回被删掉的名字。
+    ///
+    /// 卷是独占打开的（打开时拿不到锁就失败），所以这些根不可能还被别的进程用着。
+    pub fn reclaim_replay_roots(&self) -> Result<Vec<String>, StoreError> {
+        let txn = self.database().begin_write()?;
+        let mut roots = txn.open_table(ROOTS)?;
+        let mut stale = Vec::new();
+        for item in roots.iter()? {
+            let (key, _) = item?;
+            let name = std::str::from_utf8(key.value()).map_err(|_| StoreError::CorruptValue)?;
+            if name.starts_with(REPLAY_ROOT_PREFIX) {
+                stale.push(name.to_owned());
+            }
+        }
+        for name in &stale {
+            roots.remove(name.as_bytes())?;
+        }
+        drop(roots);
+        txn.commit()?;
+        stale.sort();
+        Ok(stale)
     }
 
     /// 两棵加密树的差异，按键升序。`defs` 和投影映射都用它。
@@ -537,7 +626,7 @@ impl Volume {
             serde_json::from_slice(guard.value()).map_err(|_| StoreError::CorruptValue)?;
         drop(guard);
         edit(&mut meta);
-        drafts.insert(id.as_bytes(), serde_json::to_vec(&meta).unwrap().as_slice())?;
+        drafts.insert(id.as_bytes(), encode_meta(&meta).as_slice())?;
         drop(drafts);
         txn.commit()?;
         Ok(())
@@ -572,7 +661,7 @@ pub(crate) fn append_step_in_txn(
     meta.steps.push(step);
     drafts.insert(
         draft.as_bytes(),
-        serde_json::to_vec(&meta).unwrap().as_slice(),
+        encode_meta(&meta).as_slice(),
     )?;
     Ok(())
 }
@@ -681,6 +770,7 @@ mod tests {
                     writes: vec!["e".into()],
                     queries: vec![],
                     root_after: Some(hex(&record.encode())),
+                    deps: Vec::new(),
                 },
                 2,
             )
@@ -738,6 +828,7 @@ mod tests {
                     writes: vec![],
                     queries: vec![],
                     root_after: Some(hex(&after.encode())),
+                    deps: Vec::new(),
                 },
                 2,
             )
@@ -794,7 +885,68 @@ mod tests {
             writes: Vec::new(),
             queries: Vec::new(),
             root_after: None,
+            deps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn replay_roots_belong_to_one_process_and_restart_reclaims_them() {
+        let dir = TempDir::new("replay-root");
+        let volume = dir.volume();
+        let id = volume.open_draft(1).unwrap();
+        let name = volume.fork_replay_root("crashed").unwrap();
+        assert!(name.starts_with(REPLAY_ROOT_PREFIX), "{name}");
+        assert!(name.contains(&std::process::id().to_string()), "{name}");
+        assert!(volume.root(&name).unwrap().is_some());
+        // 别的根不许从这个入口删。
+        assert!(matches!(
+            volume.drop_replay_root(MAIN_ROOT),
+            Err(StoreError::NotReplayRoot(_))
+        ));
+        assert!(matches!(
+            volume.drop_replay_root(&Volume::draft_root_name(&id)),
+            Err(StoreError::NotReplayRoot(_))
+        ));
+        // 重启：遗留的重放根被回收，main 与用户草稿都还在。
+        let main = volume.root(MAIN_ROOT).unwrap();
+        assert_eq!(volume.reclaim_replay_roots().unwrap(), vec![name.clone()]);
+        assert!(volume.root(&name).unwrap().is_none());
+        assert_eq!(volume.root(MAIN_ROOT).unwrap(), main);
+        assert_eq!(volume.list_drafts(2).unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn a_logged_step_without_dependency_fields_reads_as_no_dependencies() {
+        let legacy: DraftStep = serde_json::from_value(serde_json::json!({
+            "tool": "get",
+            "args": {"entity": "x"},
+            "ok": true,
+            "error": null,
+            "created": [],
+            "reads": ["x"],
+            "writes": [],
+            "queries": ["p"],
+            "root_after": null
+        }))
+        .expect("legacy step");
+        assert!(
+            legacy.deps.is_empty(),
+            "a missing field is an empty list, never a dependency"
+        );
+        // 空依赖不写进日志：旧读端也能解码新写下的空步骤。
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(!String::from_utf8(bytes).unwrap().contains("deps"));
+        // 新字段能原样往返，重放核对用的是记录时的值。
+        let dep = DraftDep::Definitions {
+            defs: Some("ab".to_owned()),
+        };
+        let step = DraftStep {
+            deps: vec![dep.clone()],
+            ..legacy
+        };
+        let round: DraftStep =
+            serde_json::from_slice(&serde_json::to_vec(&step).unwrap()).unwrap();
+        assert_eq!(round.deps, vec![dep]);
     }
 
     #[test]

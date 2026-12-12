@@ -60,7 +60,8 @@ void main() {
       preview.dispose();
     }
 
-    await main.captureDraft('apply', id);
+    final review = await main.captureDraft('changeset', id);
+    await main.applyReviewedDraft(id, review['root'] as String);
     expect(
       await directoryUpdates.moveNext().timeout(const Duration(seconds: 5)),
       isTrue,

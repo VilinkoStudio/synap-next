@@ -142,38 +142,47 @@ fn preview_import(engine: &mut Engine, source: &Path) -> Result<Value, String> {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
             paths.sort();
-            let mut pending = paths
+            let pending = paths
                 .into_iter()
                 .filter(|path| path.extension().is_some_and(|ext| ext == "lua"))
                 .map(|path| std::fs::read(&path).map(|bytes| (path, bytes)))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
-            // Export filenames need not follow cross-plugin dependency order.
-            while !pending.is_empty() {
-                let previous_count = pending.len();
-                let mut failed = Vec::new();
-                let mut errors = Vec::new();
-                for (path, bytes) in pending {
-                    if let Err(error) = engine.stage_plugin(&id, &bytes) {
-                        engine.undo_draft(&id, 1).map_err(|e| e.to_string())?;
-                        errors.push(format!("{}: {error}", path.display()));
-                        failed.push((path, bytes));
-                    }
-                }
-                if failed.len() == previous_count {
-                    return Err(errors.join("\n"));
-                }
-                pending = failed;
+            // 导出文件名顺序不是依赖顺序：一次性交给运行时按候选集解析后安装。
+            let sources: Vec<&[u8]> = pending.iter().map(|(_, bytes)| bytes.as_slice()).collect();
+            let staged = engine
+                .stage_plugins(&id, &sources)
+                .map_err(|e| e.to_string())?;
+            let errors: Vec<String> = staged["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|error| {
+                    let index = error["index"].as_u64().unwrap_or_default() as usize;
+                    let path = pending
+                        .get(index)
+                        .map(|(path, _)| path.display().to_string())
+                        .unwrap_or_else(|| index.to_string());
+                    format!("{path}: {}", error["message"].as_str().unwrap_or_default())
+                })
+                .collect();
+            if !errors.is_empty() {
+                return Err(errors.join("\n"));
             }
         }
-        let report = engine
-            .import_text(
+        // 扫描、校验一次，提交同一份计划：预览看到的就是发布时写下的。
+        let plan = engine
+            .plan_import(
                 source,
-                ImportOptions {
+                &ImportOptions {
                     root: Some(Volume::draft_root_name(&id)),
                     delete_missing: false,
+                    allow_empty: false,
                 },
             )
+            .map_err(|e| e.to_string())?;
+        let report = engine
+            .apply_import_plan(plan)
             .map_err(|e| e.to_string())?;
         let errors: Vec<_> = report.errors.iter().map(|(path, reason)| json!({"file": path.strip_prefix(source).unwrap_or(path), "reason": reason})).collect();
         let changeset = engine.changeset(&id, 100).map_err(|e| e.to_string())?;
@@ -182,11 +191,18 @@ fn preview_import(engine: &mut Engine, source: &Path) -> Result<Value, String> {
             "unchanged": report.unchanged, "errors": errors, "changeset": changeset}),
         )
     })();
-    if match &result {
+    let failed = match &result {
         Err(_) => true,
         Ok(value) => !value["errors"].as_array().is_some_and(Vec::is_empty),
-    } {
-        engine.discard_draft(&id).map_err(|e| e.to_string())?;
+    };
+    if failed {
+        // 只丢这次预演新建的草稿；用户已有的草稿留在库里。
+        if let Err(discard) = engine.discard_draft(&id) {
+            return Err(match &result {
+                Err(error) => format!("{error}; 预演草稿 {id} 也没能丢弃: {discard}"),
+                Ok(_) => format!("预演草稿 {id} 没能丢弃: {discard}"),
+            });
+        }
     }
     result.map(|mut value| {
         if !value["errors"].as_array().is_some_and(Vec::is_empty) {

@@ -10,14 +10,10 @@ plugin "synap.search" { api = 1 }
 projection "synap.search/terms" {
   from = { "std/Searchable@1", "std/Titled@1", "std/HasText@1", "std/Tagged@1" },
   filter = function(t)
-    -- 运行时维护的实体（终端、设置、工作区页面）没有正文语义，不进搜索。
-    local schema = t.schema or ""
-    if string.sub(schema, 1, 15) == "synap.terminal/"
-      or string.sub(schema, 1, 15) == "synap.settings/"
-      or string.sub(schema, 1, 20) == "synap.workspace/page" then
-      return false
-    end
-    -- 显式写了 Searchable 却三个字段全空：作者声明了“不参与搜索”。
+    -- 可检索性只由 Schema 的声明决定，不认命名空间前缀：作者写了 `std/Searchable`
+    -- 就只认它，没写才回落到 `Titled` / `HasText` / `Tagged`。系统对象由各自的
+    -- Schema 声明空的 `Searchable` 退出搜索，改名不会让它们漏进语料，业务对象
+    -- 也不会因为叫了 `synap.*` 就被藏起来。
     local searchable = t.Searchable
     if searchable ~= nil then
       local function text_of(value)
@@ -150,7 +146,6 @@ projection "synap.search/terms" {
           schema = t.schema,
           title = text_of(title),
           excerpt = excerpt,
-          at_ms = 0,
           in_title = item.in_title,
         },
       }

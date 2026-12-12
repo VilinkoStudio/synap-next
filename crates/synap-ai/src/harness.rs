@@ -43,9 +43,8 @@ impl HarnessProfile {
                 }
                 policy
             }
-            Self::Answer | Self::Create | Self::Migrate => {
-                ToolPolicy::review_required(pinned_draft)
-            }
+            Self::Answer => ToolPolicy::answer(),
+            Self::Create | Self::Migrate => ToolPolicy::review_required(pinned_draft),
         }
     }
 
