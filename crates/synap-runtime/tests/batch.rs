@@ -372,3 +372,103 @@ fn batch_rejects_bad_shapes() {
     let err = engine.batch_in_draft(&draft, many).unwrap_err();
     assert!(err.to_string().contains("limit"), "{err}");
 }
+
+// ---- 旧版本实体的可写检查（T12） ------------------------------------------
+
+const LEGACY_V1: &str = r#"
+plugin "test.batchlegacy" { api = 1 }
+trait "test.batchlegacy/Mark@1" {
+  read = { note = "text" },
+  write = { set_note = { args = { note = "text" } } },
+}
+schema "test.batchlegacy/note" {
+  fields = { note = "text" },
+  args = { note = "text" },
+  construct = function(args) return { note = args.note } end,
+}
+impl "test.batchlegacy/Mark@1" {
+  schema = "test.batchlegacy/note@1",
+  extract = function(r) return { note = r.note } end,
+  set_note = function(r, a) r.note = a.note; return r end,
+}
+"#;
+
+/// 字段与 v1 兼容，但 `upgrade` 拒绝 `note == "skip"`。
+const LEGACY_V2: &str = r#"
+plugin "test.batchlegacy" { api = 1 }
+trait "test.batchlegacy/Mark@1" {
+  read = { note = "text" },
+  write = { set_note = { args = { note = "text" } } },
+}
+schema "test.batchlegacy/note@2" {
+  fields = { note = "text", extra = "text?" },
+  upgrade = function(r)
+    if r.note == "skip" then return nil end
+    return { note = r.note, extra = "upgraded" }
+  end,
+}
+impl "test.batchlegacy/Mark@1" {
+  schema = "test.batchlegacy/note@2",
+  extract = function(r) return { note = r.note } end,
+  set_note = function(r, a) r.note = a.note; return r end,
+}
+"#;
+
+fn head_hash(engine: &Engine, entity: synap_core::EntityId) -> synap_core::BlockHash {
+    let view = engine.volume().view(MAIN_ROOT).expect("view");
+    let heads = view.heads(&entity).expect("heads");
+    assert_eq!(heads.len(), 1, "{heads:?}");
+    heads[0]
+}
+
+#[test]
+fn batch_cannot_write_a_record_its_upgrade_rejects() {
+    let file = TempFile::new();
+    let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
+    let mut v1 = Engine::open_with_workers(
+        created.volume,
+        &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()],
+        7,
+        1,
+    )
+    .expect("open v1");
+    let note = synap_runtime::VersionedName::parse("test.batchlegacy/note@1").unwrap();
+    let bad = v1
+        .create(
+            &note,
+            &synap_runtime::from_json(&json!({ "note": "skip" })).unwrap(),
+        )
+        .expect("bad");
+    let before = head_hash(&v1, bad);
+    drop(v1);
+
+    let volume = Volume::open(&file.path, None).expect("reopen");
+    let mut v2 = Engine::open_with_workers(
+        volume,
+        &[STDLIB.as_bytes(), LEGACY_V2.as_bytes()],
+        7,
+        1,
+    )
+    .expect("open v2");
+    let draft = v2.open_draft().expect("draft");
+    let root_before = v2.volume().draft_record(&draft).expect("record");
+    let error = v2
+        .batch_in_draft(
+            &draft,
+            vec![call(
+                &bad.to_string(),
+                "test.batchlegacy/Mark@1",
+                "set_note",
+                json!({ "note": "changed" }),
+            )],
+        )
+        .expect_err("batch must refuse a stale record");
+    assert!(error.to_string().contains("migration"), "{error}");
+    // 整批拒绝：草稿根与 main 的 head 都没动，只记了一步失败日志。
+    assert_eq!(v2.volume().draft_record(&draft).unwrap(), root_before);
+    assert_eq!(head_hash(&v2, bad), before);
+    let changes = v2.changeset(&draft, 5).expect("changeset");
+    let steps = changes["steps"].as_array().expect("steps");
+    assert_eq!(steps.len(), 1, "{changes}");
+    assert_eq!(steps[0]["ok"], false);
+}

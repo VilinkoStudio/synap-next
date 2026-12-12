@@ -86,7 +86,7 @@ impl Engine {
         query: &str,
         limit: usize,
     ) -> Result<Vec<Value>, EngineError> {
-        self.check_draft_root(root)?;
+        self.check_known_root(root)?;
         let terms = tokenize_pub(query, true);
         if terms.is_empty() {
             return Ok(Vec::new());

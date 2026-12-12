@@ -332,17 +332,23 @@ impl Engine {
             )?);
         }
         if !batch.is_empty() {
+            // 提交绑定这个根的注册表和驱动：草稿里新装的插件在这里就能算出自己的行，
+            // main 的驱动不会被临时换上再换回。
+            let target = if root == MAIN_ROOT {
+                self.main_target()
+            } else {
+                self.commit_target(&root, &registry)?
+            };
             let encoded: Vec<String> = batch
                 .iter()
                 .map(|block| Ok(hex(&block.canonical_bytes()?)))
                 .collect::<Result<_, EngineError>>()?;
-            match root
-                .strip_prefix("draft/")
-                .filter(|id| self.volume().draft_steps(id).is_ok())
-                .map(str::to_owned)
-            {
+            match root.strip_prefix("draft/").map(str::to_owned) {
                 // 草稿导入记成一步可以重放的日志：main 之后动过，apply 重放这批块。
+                // 计划之后草稿可能被丢弃：确认它还开着，别在旧路径上新建一个没人管的根。
                 Some(draft) => {
+                    let _ = self.volume().draft_steps(&draft)?;
+                    let deps = self.draft_definition_dep(&draft)?;
                     let step = DraftStepCommit {
                         draft,
                         step: DraftStep {
@@ -355,14 +361,19 @@ impl Engine {
                             writes,
                             queries: Vec::new(),
                             root_after: None,
+                            deps,
                         },
                         now_ms: crate::engine::now_ms(),
                     };
-                    self.volume()
-                        .commit_draft_step(None, CommitBatch::of_blocks(batch), step)?;
+                    target.commit_step(
+                        self.volume(),
+                        None,
+                        CommitBatch::of_blocks(batch),
+                        step,
+                    )?;
                 }
                 None => {
-                    self.volume().commit(&root, None, CommitBatch::of_blocks(batch))?;
+                    target.commit(self.volume(), None, CommitBatch::of_blocks(batch))?;
                 }
             }
         }

@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar, NodeHash, SyncId, TraitId};
+use synap_core::{CanonicalValue, EntityId, KeyScalar, NodeHash, SyncId, TraitId};
 use synap_runtime::{Engine, EngineError, Issue, VersionedName, SEARCH_PLUGIN, STDLIB};
-use synap_store::{KeyWindow, ScanDir, StoreError, Volume, MAIN_HISTORY};
+use synap_store::{StoreError, Volume, MAIN_HISTORY};
 use synap_surface::{
     draft_target as shared_draft_target, page_limit, DraftAction, DraftCommand, ErrorCode, Library,
     LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT,
@@ -368,7 +368,14 @@ fn engine_thread(
             }
             Job::Search { query, limit, draft, reply } => {
                 let root = root_name(draft.as_deref());
-                let _ = reply.send(engine.search_at(&root, &query, limit).map_err(engine_error));
+                let result = engine.search_at(&root, &query, limit).and_then(|rows| {
+                    // 草稿搜索同样是重放依赖：查询词、上限和结果摘要一起记账。
+                    if let Some(id) = draft.as_deref() {
+                        engine.note_search(id, &query, limit, &rows)?;
+                    }
+                    Ok(rows)
+                });
+                let _ = reply.send(result.map_err(engine_error));
             }
             Job::Rows {
                 projection,
@@ -534,7 +541,7 @@ fn read_group(
             .draft_steps(id)
             .map_err(|err| engine_error(err.into()))?;
     }
-    synap_runtime::read_group_at(
+    let result = synap_runtime::read_group_at(
         engine,
         &serde_json::json!({ "queries": queries }),
         &root_name(draft),
@@ -547,110 +554,13 @@ fn read_group(
             ErrorCode::parse(err.code).unwrap_or(ErrorCode::Internal),
             err.message,
         )
-    })
+    })?;
+    // 草稿的组读数按每个命名查询记一条依赖：定义、窗口、行摘要。
+    if let Some(id) = draft {
+        engine.note_group(id, queries, &result).map_err(engine_error)?;
+    }
+    Ok(result)
 }
-
-/// 旧版（独立 workspace 插件那几版）预种的工作区页。ID 属于预设专用命名空间，
-/// 用户自建页面拿到的是新的 v7 ID，不会撞上。
-struct LegacyPage {
-    id: &'static str,
-    title: &'static str,
-    projection: &'static str,
-    position: i64,
-    /// 旧版默认列出、新版应默认收起的那条。
-    conceal: bool,
-}
-
-const LEGACY_PAGES: [LegacyPage; 2] = [
-    LegacyPage {
-        id: "00000000-0000-7000-8000-000000000101",
-        title: "时间线",
-        projection: "sys/timeline",
-        position: -30,
-        conceal: false,
-    },
-    LegacyPage {
-        id: "00000000-0000-7000-8000-000000000102",
-        title: "待处理",
-        projection: "synap.workspace/attention",
-        position: -20,
-        conceal: true,
-    },
-];
-
-/// 已下线的「全部情景」中转页。只在能证实是旧版创世块时删除。
-const LEGACY_CONTEXTS_PAGE: LegacyPage = LegacyPage {
-    id: "00000000-0000-7000-8000-000000000103",
-    title: "全部情景",
-    projection: "synap.workspace/contexts",
-    position: -10,
-    conceal: false,
-};
-
-/// 旧页面在块链上的可证身份。只有能证明「这是旧版创世预设、还没被用户改过」才允许迁移。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LegacyPresetState {
-    /// 仍是旧版创世块：从头迁移。
-    Untouched,
-    /// 迁移已经写过 `tags`，收尾那一步没落盘（中断恢复）：只补剩下的一步。
-    TagsMigrated,
-    /// 用户改过、不是这条预设、或块链读不出来：不动。
-    Edited,
-}
-
-/// 一条 page payload 的平坦字段。`tags` 为 `None` 表示 payload 里没有标签槽——
-/// 旧版构造器不写它；`Some(vec![])` 是用户显式清空过标签，两者不能混为一谈。
-struct PageShape {
-    title: String,
-    projection: String,
-    position: i64,
-    view_empty: bool,
-    window_empty: bool,
-    listed: bool,
-    tags: Option<Vec<String>>,
-}
-
-fn page_shape(
-    engine: &Engine,
-    schema: &VersionedName,
-    block: &synap_core::Block,
-) -> Result<PageShape, EngineError> {
-    let payload = CanonicalValue::decode(&block.payload)?;
-    let fields = engine.registry().fields(schema, &payload)?;
-    let text = |name: &str| match fields.get(name) {
-        Some(CanonicalValue::String(value)) => value.clone(),
-        _ => String::new(),
-    };
-    let missing = |name: &str| matches!(fields.get(name), None | Some(CanonicalValue::Null));
-    // payload 顶层按组件别名分区；旧版 compose 里没有 `tags`，所以「没有这个分区」
-    // 才是没被迁移过的证据，分区里的空列表是用户自己清空的。
-    let tags = match &payload {
-        CanonicalValue::Map(map) => match map.get("tags") {
-            None => None,
-            Some(CanonicalValue::Map(partition)) => Some(
-                partition
-                    .get("tags")
-                    .and_then(string_list)
-                    .unwrap_or_default(),
-            ),
-            Some(_) => Some(Vec::new()),
-        },
-        _ => None,
-    };
-    Ok(PageShape {
-        title: text("title"),
-        projection: text("projection"),
-        position: match fields.get("position") {
-            Some(CanonicalValue::Int(value)) => *value,
-            _ => 0,
-        },
-        view_empty: missing("view_id"),
-        window_empty: missing("window"),
-        listed: matches!(fields.get("listed"), Some(CanonicalValue::Bool(true))),
-        tags,
-    })
-}
-
 fn string_list(value: &CanonicalValue) -> Option<Vec<String>> {
     let CanonicalValue::List(items) = value else {
         return None;
@@ -1028,7 +938,8 @@ fn read_rows(
             .map_err(|err| engine_error(err.into()))?;
     }
     let root = root_name(draft);
-    let namespace = engine
+    // 目标与投影先校验：不存在的投影不能因为空页变成一个成功结果。
+    engine
         .projection_namespace_at(&root, projection)
         .ok_or_else(|| LibraryError::unknown_projection(projection))?;
     // `limit=0` 是唯一兼容的空页：目标与投影都已校验，错误不会被这个空页盖住。
@@ -1037,32 +948,14 @@ fn read_rows(
     }
     // 窗口上限只有 surface 一张表；库不悄悄截断也不返回空页。
     let limit = page_limit(Some(limit), DEFAULT_ROWS_LIMIT)?;
-    // 前缀是 `range` 的窗口；没有前缀就顺着整条索引走。
-    let window = match key {
-        Some(key) => KeyWindow::Prefix(
-            key.iter()
-                .cloned()
-                .map(KeyComponent::asc)
-                .collect::<Vec<_>>(),
-        ),
-        None => KeyWindow::All,
-    };
-    let page = engine
-        .volume()
-        .view(&root)
-        .and_then(|view| view.projection_range(&namespace, &window, ScanDir::Forward, None, limit))
-        .map_err(|err| LibraryError::internal(err.to_string()))?;
-    let rows = page
-        .rows
-        .into_iter()
-        .map(|row| {
-            CanonicalValue::decode(&row.value)
-                .map(|value| synap_runtime::to_json(&value))
-                .map_err(|err| LibraryError::internal(err.to_string()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let rows = engine
+        .rows_at(&root, projection, key, limit)
+        .map_err(engine_error)?;
+    // 草稿读记下窗口和这一页：重放时只核这个窗口，别的修改不算相关。
     if let Some(id) = draft {
-        engine.note_query(id, projection).map_err(engine_error)?;
+        engine
+            .note_rows(id, projection, key, limit, &rows)
+            .map_err(engine_error)?;
     }
     Ok(rows)
 }
@@ -1527,6 +1420,7 @@ fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
             LibraryError::coded(409, ErrorCode::Internal, message)
         }
         synap_runtime::EngineError::MultipleHeads { .. }
+        | synap_runtime::EngineError::MigrationRequired { .. }
         | synap_runtime::EngineError::PluginConflict(_) => {
             LibraryError::coded(409, ErrorCode::Internal, message)
         }
