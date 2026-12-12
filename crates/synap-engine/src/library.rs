@@ -517,14 +517,23 @@ fn seed_workspace_pages(engine: &mut Engine) -> Result<(), synap_runtime::Engine
     if engine.registry().schema_revision(&schema).is_none() {
         return Ok(());
     }
-    for (id, title, projection, position) in [
-        ("00000000-0000-7000-8000-000000000101", "时间线", "sys/timeline", -30),
-        ("00000000-0000-7000-8000-000000000102", "待处理", "synap.workspace/attention", -20),
-        ("00000000-0000-7000-8000-000000000103", "全部情景", "synap.workspace/contexts", -10),
+    // 所有默认侧栏入口均作为真实页面实体入库，以 `tags = ["日常"]` 归入侧栏首个分组；
+    // 是否在侧栏展示由 `listed` 控制（可在设置中实时开关），不再预种「全部情景」中转页。
+    for (id, title, projection, position, window, listed) in [
+        ("00000000-0000-7000-8000-000000000101", "时间线", "sys/timeline", -40, None, true),
+        ("00000000-0000-7000-8000-000000000104", "今日", "sys/timeline", -30, Some("today"), true),
+        ("00000000-0000-7000-8000-000000000105", "待办", "synap.workspace/todos", -20, None, true),
+        ("00000000-0000-7000-8000-000000000102", "待处理", "synap.workspace/attention", -10, None, false),
     ] {
         let args = synap_runtime::from_json(&serde_json::json!({
-            "title": title, "projection": projection, "position": position
-        })).expect("builtin page arguments");
+            "title": title,
+            "projection": projection,
+            "position": position,
+            "window": window,
+            "listed": listed,
+            "tags": ["日常"],
+        }))
+        .expect("builtin page arguments");
         engine.ensure_preset(id.parse().expect("builtin page id"), &schema, &args)?;
     }
     Ok(())
@@ -1316,7 +1325,29 @@ mod tests {
         })).unwrap();
         assert_eq!(
             result["results"]["contexts"]["rows"][0]["value"],
-            json!({"id":{"$ref":context},"title":"旅行"})
+            json!({
+                "id": {"$ref": context},
+                "title": "旅行",
+                "body": "",
+                "member_count": 0
+            })
+        );
+        library
+            .call_entity(
+                &context,
+                "std/Tagged@1",
+                "set_tags",
+                json!({"tags": ["出行"]}),
+            )
+            .unwrap();
+        let tagged = library
+            .read_group(&json!({
+                "contexts":{"projection":"synap.workspace/contexts","window":{"kind":"page","limit":5}}
+            }))
+            .unwrap();
+        assert_eq!(
+            tagged["results"]["contexts"]["rows"][0]["value"]["tags"],
+            json!(["出行"])
         );
         assert_eq!(result["results"]["attention"]["rows"], json!([]));
         let draft = library.draft(DraftCommand::Open).unwrap()["id"]
@@ -1353,6 +1384,92 @@ mod tests {
             library.get_entity(&context).unwrap()["traits"]["std/Context@1"]["members"][0]["$ref"],
             note
         );
+    }
+
+    #[test]
+    fn daily_pages_todos_and_listed_toggle_live_in_db() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let library = open_session(&dir.0, "desktop").unwrap().library;
+
+        let initial = library
+            .read_group(&json!({
+                "pages": {"projection": "synap.workspace/pages", "window": {"kind": "page", "limit": 20}},
+                "all_pages": {"projection": "synap.workspace/all_pages", "window": {"kind": "page", "limit": 20}}
+            }))
+            .unwrap();
+        let listed = initial["results"]["pages"]["rows"].as_array().unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0]["value"]["title"], "时间线");
+        assert_eq!(listed[0]["value"]["projection"], "sys/timeline");
+        assert_eq!(listed[0]["value"]["tags"], json!(["日常"]));
+        assert_eq!(listed[1]["value"]["title"], "今日");
+        assert_eq!(listed[1]["value"]["projection"], "sys/timeline");
+        assert_eq!(listed[1]["value"]["window"], "today");
+        assert_eq!(listed[1]["value"]["tags"], json!(["日常"]));
+        assert_eq!(listed[2]["value"]["title"], "待办");
+        assert_eq!(listed[2]["value"]["projection"], "synap.workspace/todos");
+        assert_eq!(listed[2]["value"]["tags"], json!(["日常"]));
+
+        let all = initial["results"]["all_pages"]["rows"].as_array().unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[3]["value"]["title"], "待处理");
+        assert_eq!(all[3]["value"]["listed"], false);
+        let attention_id = all[3]["value"]["id"]["$ref"].as_str().unwrap().to_owned();
+
+        library
+            .call_entity(
+                &attention_id,
+                "synap.workspace/Page@1",
+                "set_listed",
+                json!({"listed": true}),
+            )
+            .unwrap();
+        let after_enable = library
+            .read_group(&json!({
+                "pages": {"projection": "synap.workspace/pages", "window": {"kind": "page", "limit": 20}}
+            }))
+            .unwrap();
+        assert_eq!(
+            after_enable["results"]["pages"]["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+
+        let source = r#"
+            plugin "todo_test" { api = 1 }
+            schema "todo_test/item" {
+              compose = { title = "std/Title@1", check = "std/Check@1", tags = "std/Tags@1?" },
+              args = { title = "text", done = "bool", tags = "[string]?" },
+              construct = function(a)
+                return { title = a.title, done = a.done, tags = a.tags or {} }
+              end,
+            }
+        "#;
+        library.plugin(source, true, None).unwrap();
+        library
+            .create_entity(
+                "todo_test/item@1",
+                json!({"title": "买牛奶", "done": false, "tags": ["生活"]}),
+            )
+            .unwrap();
+        library
+            .create_entity(
+                "todo_test/item@1",
+                json!({"title": "已完成事项", "done": true}),
+            )
+            .unwrap();
+        let todos = library
+            .read_group(&json!({
+                "todos": {"projection": "synap.workspace/todos", "window": {"kind": "page", "limit": 10}}
+            }))
+            .unwrap();
+        let rows = todos["results"]["todos"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["value"]["title"], "买牛奶");
+        assert_eq!(rows[0]["value"]["tags"], json!(["生活"]));
     }
 
     #[test]

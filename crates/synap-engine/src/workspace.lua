@@ -11,7 +11,35 @@ projection "synap.workspace/contexts" {
   from = "std/Context@1",
   map = function(t)
     local title = t.Titled and t.Titled.title or ""
-    return { title }, { id = t.id, title = title }
+    local body = t.HasText and t.HasText.body or ""
+    local tags = (t.Tagged and t.Tagged.tags and #t.Tagged.tags > 0) and t.Tagged.tags or nil
+    local member_count = #(t.Context.members or {})
+    return { title, t.id }, {
+      id = t.id,
+      title = title,
+      body = body,
+      tags = tags,
+      member_count = member_count,
+    }
+  end,
+  index = true,
+}
+
+projection "synap.workspace/todos" {
+  from = "std/Checkable@1",
+  filter = function(t) return not t.Checkable.done end,
+  map = function(t)
+    local title = t.Titled and t.Titled.title or ""
+    local tags = (t.Tagged and t.Tagged.tags and #t.Tagged.tags > 0) and t.Tagged.tags or nil
+    local at_ms = (t.Temporal and t.Temporal.at) or 0
+    local sort_key = (at_ms ~= 0) and (-at_ms) or 0
+    return { sort_key, t.id }, {
+      id = t.id,
+      title = title,
+      done = false,
+      tags = tags,
+      at_ms = at_ms,
+    }
   end,
   index = true,
 }
@@ -27,33 +55,56 @@ projection "synap.workspace/attention" {
 
 -- One entity per user-facing page. Its entity ID is also its navigation ID.
 trait "synap.workspace/Page@1" {
-  read = { projection = "text", position = "i64", view_id = "text?", listed = "bool" },
+  read = { projection = "text", position = "i64", view_id = "text?", window = "text?", listed = "bool" },
   write = {
-    configure = { args = { projection = "text", position = "i64", view_id = "text?" } },
+    configure = { args = { projection = "text", position = "i64", view_id = "text?", window = "text?" } },
     set_listed = { args = { listed = "bool" } },
   },
 }
 
 schema "synap.workspace/page" {
-  compose = { title = "std/Title@1" },
-  fields = { projection = "text", position = "i64", view_id = "text?", listed = "bool" },
-  args = { title = "text", projection = "text", position = "i64?", view_id = "text?" },
+  compose = { title = "std/Title@1", tags = "std/Tags@1?" },
+  fields = { projection = "text", position = "i64", view_id = "text?", window = "text?", listed = "bool" },
+  args = {
+    title = "text",
+    projection = "text",
+    position = "i64?",
+    view_id = "text?",
+    window = "text?",
+    tags = "[string]?",
+    listed = "bool?",
+  },
   construct = function(a)
     if a.title == "" or a.projection == "" then error("page requires title and projection") end
-    return { title = a.title, projection = a.projection, position = a.position or 0,
-             view_id = a.view_id, listed = true }
+    local listed = true
+    if a.listed == false then listed = false end
+    return {
+      title = a.title,
+      tags = a.tags or {},
+      projection = a.projection,
+      position = a.position or 0,
+      view_id = a.view_id,
+      window = a.window,
+      listed = listed,
+    }
   end,
-  doc = "用户可打开的工作区页面。projection 是数据源，view_id 是可选的行视图。按实体 ID 修改已有入口。",
+  doc = "用户可打开的工作区页面。projection 是数据源，window 可选时间窗（如 today），tags 决定侧栏分组（如 日常）。",
 }
 
 impl "synap.workspace/Page@1" {
   schema = "synap.workspace/page@1",
   extract = function(r)
-    return { projection = r.projection, position = r.position, view_id = r.view_id, listed = r.listed }
+    return {
+      projection = r.projection,
+      position = r.position,
+      view_id = r.view_id,
+      window = r.window,
+      listed = r.listed,
+    }
   end,
   configure = function(r, a)
     if a.projection == "" then error("page requires projection") end
-    r.projection, r.position, r.view_id = a.projection, a.position, a.view_id
+    r.projection, r.position, r.view_id, r.window = a.projection, a.position, a.view_id, a.window
     return r
   end,
   set_listed = function(r, a) r.listed = a.listed return r end,
@@ -63,8 +114,35 @@ projection "synap.workspace/pages" {
   from = "synap.workspace/Page@1",
   filter = function(t) return t.Page.listed end,
   map = function(t)
-    return { t.Page.position, t.id }, { id = t.id, title = t.Titled.title,
-      projection = t.Page.projection, view_id = t.Page.view_id }
+    local tags = (t.Tagged and t.Tagged.tags and #t.Tagged.tags > 0) and t.Tagged.tags or nil
+    return { t.Page.position, t.id }, {
+      id = t.id,
+      title = t.Titled.title,
+      projection = t.Page.projection,
+      view_id = t.Page.view_id,
+      window = t.Page.window,
+      position = t.Page.position,
+      listed = true,
+      tags = tags,
+    }
+  end,
+  index = true,
+}
+
+projection "synap.workspace/all_pages" {
+  from = "synap.workspace/Page@1",
+  map = function(t)
+    local tags = (t.Tagged and t.Tagged.tags and #t.Tagged.tags > 0) and t.Tagged.tags or nil
+    return { t.Page.position, t.id }, {
+      id = t.id,
+      title = t.Titled.title,
+      projection = t.Page.projection,
+      view_id = t.Page.view_id,
+      window = t.Page.window,
+      position = t.Page.position,
+      listed = t.Page.listed,
+      tags = tags,
+    }
   end,
   index = true,
 }
