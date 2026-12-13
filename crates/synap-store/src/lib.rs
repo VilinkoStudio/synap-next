@@ -44,7 +44,7 @@ pub use draft::{
 };
 pub use error::StoreError;
 pub use export::{export_blocks, import_blocks, ExportStats, ImportStats};
-pub use gc::{GcReport, MAIN_HISTORY};
+pub use gc::{GcCycle, GcReport, Reachability, SpaceUsage, Usage, GC_PRESSURE, MAIN_HISTORY};
 pub use projection::{KeyBound, KeyWindow, ProjChange, ProjPage, ProjRow, ScanDir};
 pub use roots::{RootHash, RootRecord, MAIN_ROOT};
 pub use round::{

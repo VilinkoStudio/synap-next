@@ -2,10 +2,10 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar, TraitId};
 use synap_runtime::{
-    from_json, sys_backlinks_namespace, to_json, Engine, VersionedName, SEARCH_PLUGIN, STDLIB,
-    SYS_BACKLINKS,
+    from_json, sys_backlinks_namespace, to_json, Engine, VersionedName, SEARCH_PLUGIN,
+    SEARCH_PROJECTION, STDLIB, SYS_BACKLINKS,
 };
-use synap_store::{KeyWindow, MasterCustody, ScanDir, Volume, MAIN_ROOT};
+use synap_store::{KeyWindow, MasterCustody, ScanDir, Volume, MAIN_HISTORY, MAIN_ROOT};
 
 struct Vault(PathBuf);
 impl Vault {
@@ -486,4 +486,75 @@ fn an_explicit_searchable_trait_wins_over_the_titled_fallback() {
     );
     // 空 corpus 是作者声明“不参与搜索”，Titled 的标题也不能把它拉回来。
     assert!(e.search("secr", 20).unwrap().is_empty());
+}
+
+fn search_ids(e: &Engine, root: &str, query: &str) -> Vec<String> {
+    e.search_at(root, query, 200)
+        .unwrap()
+        .into_iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// 先有语料、后装搜索。只有未关闭的草稿仍引用旧倒排时，也不能回收它。
+#[test]
+fn search_install_on_existing_corpus_collects_bounded_garbage() {
+    let vault = Vault::new();
+    let mut e = vault.create(&[]);
+    let terms = (0..64).map(|i| format!("coffee{i:02}")).collect::<Vec<_>>();
+    let body = terms.join(" ");
+    let notes: Vec<_> = (0..8)
+        .map(|i| create(&mut e, &format!("note{i:02}"), &body))
+        .collect();
+    assert!(e.search("cof", 20).unwrap().is_empty());
+    e.volume().collect_garbage(MAIN_HISTORY).unwrap();
+    e.plugin_via_draft(SEARCH_PLUGIN.as_bytes(), true).unwrap();
+    e.rebuild_projections(MAIN_ROOT).unwrap();
+    let mut ids: Vec<_> = notes.iter().map(ToString::to_string).collect();
+    ids.sort();
+    assert_eq!(search_ids(&e, MAIN_ROOT, "cof"), ids);
+    assert_eq!(search_ids(&e, MAIN_ROOT, "note03"), [notes[3].to_string()]);
+    // 逐行写 CoW 树会为每条倒排至少废弃一条路径。
+    let first = e.volume().collect_garbage(MAIN_HISTORY).unwrap();
+    assert!(first.nodes_removed < notes.len() * terms.len(), "{first:?}");
+
+    let draft = e.open_draft().unwrap();
+    let root = Volume::draft_root_name(&draft);
+    let draft_note = e
+        .create_in_draft(
+            &draft,
+            &context(),
+            &from_json(&json!({"title":"scratch","body":"draftonly 京都"})).unwrap(),
+        )
+        .unwrap();
+    assert!(e.search("draftonly", 20).unwrap().is_empty());
+    assert_eq!(search_ids(&e, &root, "draftonly"), [draft_note.to_string()]);
+
+    // main 换成仅按标题建索引的修订。裁掉全部旧 main 根，不让它们替草稿保活。
+    let titles_only = br#"
+plugin "synap.search" { api = 1 }
+projection "synap.search/terms" {
+  from = "std/Titled@1",
+  map = function(t)
+    return { t.Titled.title }, { title = t.Titled.title, in_title = true }
+  end,
+  index = true,
+}
+"#;
+    e.plugin_via_draft(titles_only, true).unwrap();
+    assert_ne!(
+        e.projection_namespace_at(&root, SEARCH_PROJECTION),
+        e.projection_namespace(SEARCH_PROJECTION)
+    );
+    e.volume().collect_garbage(1).unwrap();
+    assert!(e.search("cof", 20).unwrap().is_empty());
+    assert_eq!(search_ids(&e, &root, "cof"), ids);
+    assert_eq!(search_ids(&e, &root, "draftonly"), [draft_note.to_string()]);
+    e.discard_draft(&draft).unwrap();
+    let report = e.volume().collect_garbage(1).unwrap();
+    assert!(report.nodes_removed > 0 && report.blocks_removed > 0);
+    drop(e);
+    let e = Engine::open_with_workers(Volume::open(&vault.0, None).unwrap(), &[], 1, 1).unwrap();
+    assert_eq!(search_ids(&e, MAIN_ROOT, "note03"), [notes[3].to_string()]);
+    assert!(e.search("cof", 20).unwrap().is_empty());
 }

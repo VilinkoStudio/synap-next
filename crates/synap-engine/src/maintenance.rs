@@ -90,6 +90,8 @@ pub fn execute(
         MaintenanceCommand::Diagnostics => {
             let mut info = inspect(dir)?;
             info["engine_version"] = json!(env!("CARGO_PKG_VERSION"));
+            info["storage"] = json!(engine.volume().space_usage(synap_store::MAIN_HISTORY)
+                .map_err(|e| e.to_string())?);
             info["issues"] = engine.catalog().map_err(|e| e.to_string())?["issues"].clone();
             Ok(info)
         }

@@ -14,6 +14,7 @@
 //! synap-node version
 //! synap-node export --data-dir <dir> --out <dir>      # 节点停着时用
 //! synap-node import --data-dir <dir> --from <dir> [--draft] [--delete-missing [--allow-empty]]
+//! synap-node gc     --data-dir <dir> [--collect] [--compact]  # 节点停着时用
 //! ```
 //!
 //! `serve` 同时起两个 listener：App HTTP（默认 `127.0.0.1:8790`）与
@@ -73,6 +74,20 @@ enum Commands {
     Export(ExportArgs),
     /// 从明文目录按差异导入：没变的不写，改了的接新版本。节点停着时用。
     Import(ImportArgs),
+    /// 离线查看空间；`--collect` 手动回收，`--compact` 再整理卷文件。节点停着时用。
+    Gc(GcArgs),
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct GcArgs {
+    #[arg(long, env = "SYNAP_NODE_DATA_DIR")]
+    data_dir: PathBuf,
+    /// 手动跑一次回收，报告前后空间。
+    #[arg(long)]
+    collect: bool,
+    /// 先回收，再整理卷文件（隐含 `--collect`）。不会自动触发。
+    #[arg(long)]
+    compact: bool,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -370,6 +385,7 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Commands::Gc(args) => gc_command(args),
         Commands::Draft(args) => draft_command(args),
         Commands::Import(args) => {
             let from = args.from.clone();
@@ -441,6 +457,61 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+fn gc_command(args: GcArgs) -> anyhow::Result<()> {
+    let path = args.data_dir.join(vault::VOLUME_FILE);
+    if !path.is_file() {
+        return Err(format!("no volume at {}", path.display()).into());
+    }
+    // 离线维护是独占的：另一个进程还开着库（或者自己已经握着锁）就立刻失败。
+    let lock = synap_store::VolumeLock::try_acquire(&path)
+        .map_err(|err| format!("volume is locked by another process: {err}"))?;
+    // 先读不涉及页加密的卷头，保护库没有主密钥就不打开。
+    let header = synap_store::Volume::read_header(&path)?;
+    // 主密钥只从环境变量读，不接受 argv（避免进程参数和历史记录泄漏）。
+    let master = if header.custody() == synap_store::MasterCustody::External {
+        let Some(value) = std::env::var_os("SYNAP_NODE_MASTER_KEY") else {
+            return Err(
+                "vault is protected; set SYNAP_NODE_MASTER_KEY to its 64-hex master key".into(),
+            );
+        };
+        let text = value
+            .to_str()
+            .ok_or("SYNAP_NODE_MASTER_KEY is not valid UTF-8")?;
+        Some(synap_store::MasterKey::try_from_bytes(
+            synap_store::recovery::decode_key(text)?,
+        )?)
+    } else {
+        None
+    };
+    // 只打开已有的卷；不补配置、不装插件、不跑预设迁移。
+    let mut volume = synap_store::Volume::open_with_lock(&path, master.as_ref(), lock)?;
+    let before = volume.space_usage(synap_store::MAIN_HISTORY)?;
+    if !args.collect && !args.compact {
+        println!("{}", serde_json::to_string_pretty(&before)?);
+        return Ok(());
+    }
+
+    let report = volume.collect_garbage(synap_store::MAIN_HISTORY)?;
+    let gc = serde_json::to_value(&report)?;
+    if !args.compact {
+        let after = volume.space_usage(synap_store::MAIN_HISTORY)?;
+        let body = serde_json::json!({"before": before, "gc": gc, "after": after});
+        println!("{}", serde_json::to_string_pretty(&body)?);
+        return Ok(());
+    }
+
+    let compacted = volume.compact()?;
+    let after = volume.space_usage(synap_store::MAIN_HISTORY)?;
+    let body = serde_json::json!({
+        "before": before,
+        "gc": gc,
+        "compacted": compacted,
+        "after": after,
+    });
+    println!("{}", serde_json::to_string_pretty(&body)?);
+    Ok(())
 }
 
 fn with_draft(path: &str, draft: &str) -> String {

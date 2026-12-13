@@ -5,7 +5,7 @@
 //! 驱动返回错误时整个提交回滚：根保持原样，下次提交会重试同一批变更。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -146,6 +146,7 @@ pub(crate) struct LoopState {
     watches: Mutex<BTreeMap<u64, WatchReg>>,
     next_watch: AtomicU64,
     committing: AtomicBool,
+    pub(crate) gc_work: AtomicUsize,
 }
 
 impl LoopState {
@@ -155,6 +156,7 @@ impl LoopState {
             watches: Mutex::new(BTreeMap::new()),
             next_watch: AtomicU64::new(1),
             committing: AtomicBool::new(false),
+            gc_work: AtomicUsize::new(0),
         }
     }
 

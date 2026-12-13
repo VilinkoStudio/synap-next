@@ -304,6 +304,7 @@ Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重�
 | [011](docs/011-default-view.md) | 没有定制 UI 时的默认视图规则 |
 | [012](docs/012-ui-composition.md) | UI 组合、匹配与声明式视图（设计稿） |
 | [013](docs/013-scene-terminal.md) | 场景终端与异步 AI 输入队列（设计稿） |
+| [014](docs/014-gc.md) | 回收：根的生命周期、空间诊断与离线压实 |
 
 ---
 

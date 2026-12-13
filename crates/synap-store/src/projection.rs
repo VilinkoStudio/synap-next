@@ -212,35 +212,34 @@ pub(crate) fn namespaces(
     Ok(out)
 }
 
-/// 把一个命名空间的行变更写进它的投影树，再把新树根记回映射。返回新的映射根。
-pub(crate) fn apply(
+/// 把一个命名空间的行变更写进它自己的投影树，返回新树根；不碰 `projections` 映射。
+///
+/// 空树（新命名空间、或重建时）用 [`tree::build`] 一次建好；已有树走批量编辑，
+/// 同键多次出现时后者生效（删除也算一次）。中间节点不落盘，映射由调用方统一改。
+pub(crate) fn apply_rows(
     nodes: &mut impl NodeSink,
-    map: Option<NodeHash>,
+    root: Option<NodeHash>,
     namespace: &ProjNamespace,
     ops: &[ProjChange],
 ) -> Result<Option<NodeHash>, StoreError> {
-    let key = map_key(namespace)?;
-    let mut root = map_root(tree::get(nodes, map, &key)?)?;
-    for op in ops {
-        let encoded = op.key().encode(namespace)?;
-        root = match op {
-            ProjChange::Put { value, .. } => tree::insert(nodes, root, encoded, value.clone())?.root,
-            ProjChange::Delete { .. } => tree::remove(nodes, root, &encoded)?.root,
-        };
+    if ops.is_empty() {
+        return Ok(root);
     }
-    Ok(match root {
-        Some(root) => tree::insert(nodes, map, key, root.as_bytes().to_vec())?.root,
-        None => tree::insert(nodes, map, key, Vec::new())?.root,
-    })
+    let mut batch = Vec::with_capacity(ops.len());
+    for op in ops {
+        let key = op.key().encode(namespace)?;
+        match op {
+            ProjChange::Put { value, .. } => batch.push((key, Some(value.clone()))),
+            ProjChange::Delete { .. } => batch.push((key, None)),
+        }
+    }
+    Ok(tree::edit_batch(nodes, root, batch)?.root)
 }
 
-/// 从映射里摘掉一个命名空间。它的节点没人引用了，留给回收。
-pub(crate) fn detach(
-    nodes: &mut impl NodeSink,
-    map: Option<NodeHash>,
-    namespace: &ProjNamespace,
-) -> Result<Option<NodeHash>, StoreError> {
-    Ok(tree::remove(nodes, map, &map_key(namespace)?)?.root)
+/// 映射里记录一棵投影树的字节。空树也留一个空值，表示这个命名空间仍然挂着。
+pub(crate) fn map_value(root: Option<NodeHash>) -> Vec<u8> {
+    root.map(|root| root.as_bytes().to_vec())
+        .unwrap_or_default()
 }
 
 /// 两份投影映射之间变了的行，按命名空间分组。
@@ -757,5 +756,110 @@ mod tests {
             Some(&b"1"[..])
         );
         assert_eq!(view.projection_get(&namespace, &key(b, 1)).unwrap(), None);
+    }
+
+    /// 同一键在一批里出现多次：后者生效，删除也算；新树和已有树都一样。
+    #[test]
+    fn duplicate_row_ops_use_the_last_one() {
+        struct Dups {
+            namespace: ProjNamespace,
+            incremental: bool,
+        }
+
+        impl ProjectionDriver for Dups {
+            fn namespaces(&self) -> BTreeSet<ProjNamespace> {
+                BTreeSet::from([self.namespace.clone()])
+            }
+
+            fn plan(&self, _: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+                let ops = if self.incremental {
+                    vec![
+                        ProjChange::Put {
+                            key: key(eid(1), 1),
+                            value: b"third".to_vec(),
+                        },
+                        ProjChange::Delete {
+                            key: key(eid(1), 1),
+                        },
+                        ProjChange::Put {
+                            key: key(eid(1), 1),
+                            value: b"fourth".to_vec(),
+                        },
+                    ]
+                } else {
+                    vec![
+                        ProjChange::Put {
+                            key: key(eid(1), 1),
+                            value: b"first".to_vec(),
+                        },
+                        ProjChange::Put {
+                            key: key(eid(1), 1),
+                            value: b"second".to_vec(),
+                        },
+                        ProjChange::Put {
+                            key: key(eid(2), 1),
+                            value: b"gone".to_vec(),
+                        },
+                        ProjChange::Delete {
+                            key: key(eid(2), 1),
+                        },
+                    ]
+                };
+                Ok(vec![NamespaceWrite {
+                    namespace: self.namespace.clone(),
+                    ops,
+                }])
+            }
+        }
+
+        let dir = TempDir::new("proj-dups");
+        let volume = dir.volume();
+        let namespace = ns("notes");
+        volume
+            .set_driver(Some(Arc::new(Dups {
+                namespace: namespace.clone(),
+                incremental: false,
+            })))
+            .unwrap();
+        volume
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch::of_blocks(vec![block(eid(1), vec![], b"x")]),
+            )
+            .unwrap();
+        let view = volume.view(MAIN_ROOT).unwrap();
+        assert_eq!(
+            view.projection_get(&namespace, &key(eid(1), 1))
+                .unwrap()
+                .as_deref(),
+            Some(&b"second"[..])
+        );
+        assert_eq!(
+            view.projection_get(&namespace, &key(eid(2), 1)).unwrap(),
+            None
+        );
+
+        // 已有树上的重复键同样后者生效。
+        volume
+            .set_driver(Some(Arc::new(Dups {
+                namespace: namespace.clone(),
+                incremental: true,
+            })))
+            .unwrap();
+        volume
+            .commit(MAIN_ROOT, None, CommitBatch::default())
+            .unwrap();
+        let view = volume.view(MAIN_ROOT).unwrap();
+        assert_eq!(
+            view.projection_get(&namespace, &key(eid(1), 1))
+                .unwrap()
+                .as_deref(),
+            Some(&b"fourth"[..])
+        );
+        assert_eq!(
+            view.projection_get(&namespace, &key(eid(2), 1)).unwrap(),
+            None
+        );
     }
 }

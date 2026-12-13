@@ -216,6 +216,11 @@ projection "aaa.consumer/titles" {
         .unwrap();
     assert_eq!(diagnostics["name"], "target");
     assert!(diagnostics["volume_bytes"].as_u64().unwrap() > 0);
+    let usage = &diagnostics["storage"]["reachability"];
+    assert!(usage["retained_blocks"]["bytes"].as_u64().unwrap() > 0);
+    assert!(usage["live_nodes"]["count"].as_u64().unwrap() > 0);
+    assert_eq!(diagnostics["storage"]["volume_bytes"], diagnostics["volume_bytes"]);
+    assert!(diagnostics["gc"]["pending_work"].is_number());
     assert!(maintenance::restore(&backup, &restored).is_err());
     #[cfg(unix)]
     {

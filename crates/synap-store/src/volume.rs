@@ -367,6 +367,23 @@ impl Volume {
         &self.db
     }
 
+    /// 卷文件的两个长度：磁盘上实际占用的字节，以及逻辑页字节。
+    /// 只给本 crate 的空间报告用；物理长度可能因已丢弃的尾部槽更大。
+    pub(crate) fn storage_lengths(&self) -> Result<(u64, u64), StoreError> {
+        let state = self.file.lock()?;
+        Ok((state.file.metadata()?.len(), state.logical_len))
+    }
+
+    /// 离线整理：把仍在使用的页挪到文件前部，并截断尾部空闲槽。
+    ///
+    /// 只在独占打开、没有事务进行时调用。返回是否真的改动了文件；
+    /// 没有可整理的空间时为 `false`。
+    pub fn compact(&mut self) -> Result<bool, StoreError> {
+        self.db
+            .compact(redb::CompactionMode::Maximum)
+            .map_err(|err| StoreError::Database(err.into()))
+    }
+
     fn persist_header(&self, header: &CryptoHeader) -> Result<(), StoreError> {
         // Publish a complete replacement: interrupted writes never tear the only header.
         let bytes = zeroize::Zeroizing::new(header.to_bytes()?);

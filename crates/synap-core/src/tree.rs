@@ -1021,12 +1021,19 @@ fn root_level(sink: &impl NodeSink, root: &Option<NodeHash>) -> Result<u8, TreeE
 /// 去重留首个（排序稳定，确定）。
 pub fn build(
     sink: &mut impl NodeSink,
-    mut entries: Vec<(Vec<u8>, Vec<u8>)>,
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
 ) -> Result<Option<NodeHash>, TreeError> {
+    Ok(build_counted(sink, entries)?.0)
+}
+
+fn build_counted(
+    sink: &mut impl NodeSink,
+    mut entries: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<(Option<NodeHash>, usize), TreeError> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries.dedup_by(|later, earlier| later.0 == earlier.0);
     if entries.is_empty() {
-        return Ok(None);
+        return Ok((None, 0));
     }
     let mut stored = 0;
     let mut pieces = cut_leaves(entries);
@@ -1037,10 +1044,241 @@ pub fn build(
             .ok_or_else(|| TreeError::BadNode("tree too deep".to_owned()))?;
         pieces = cut_pieces(sink, pieces, level, &mut stored)?;
     }
-    pieces
+    let root = pieces
         .pop()
         .map(|top| seal_root(sink, top, &mut stored))
-        .transpose()
+        .transpose()?;
+    Ok((root, stored))
+}
+
+/// 一次批量编辑的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchReport {
+    /// 编辑后的根。
+    pub root: Option<NodeHash>,
+    /// 本轮新写的节点数（内容寻址，去重后只计新的）。
+    pub stored: usize,
+}
+
+/// 批量编辑：一次改一批键，只落最终节点。
+///
+/// `ops` 是 `(键, Some(新值) | None(删除))`，顺序有意义：同一个键出现多次时
+/// **后者生效**（含删除）。结果与按同样顺序逐条 [`insert`] / [`remove`] 相同，
+/// 但沿途被后续操作取代的节点不会写进 [`NodeSink`]：整棵受影响的子树只按最终
+/// 内容重建，未改动的子树按哈希原样复用。
+///
+/// 空树直接走 [`build`]；已有树沿编辑路径下行，内存里只留当前层尚未落盘的节点。
+pub fn edit_batch(
+    sink: &mut impl NodeSink,
+    root: Option<NodeHash>,
+    ops: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+) -> Result<BatchReport, TreeError> {
+    let ops = normalize_ops(ops);
+    if ops.is_empty() {
+        return Ok(BatchReport { root, stored: 0 });
+    }
+    match root {
+        None => {
+            let entries = ops
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| (key, value)))
+                .collect();
+            let (root, stored) = build_counted(sink, entries)?;
+            Ok(BatchReport { root, stored })
+        }
+        Some(hash) => {
+            let mut stored = 0;
+            let mut level = load_node(sink, &hash)?.level();
+            let Some(mut pieces) = edit_node(sink, &hash, &ops, &mut stored)? else {
+                return Ok(BatchReport {
+                    root: Some(hash),
+                    stored: 0,
+                });
+            };
+            while pieces.len() > 1 {
+                level = level
+                    .checked_add(1)
+                    .ok_or_else(|| TreeError::BadNode("tree too deep".to_owned()))?;
+                pieces = cut_pieces(sink, pieces, level, &mut stored)?;
+            }
+            let root = match pieces.pop() {
+                None => None,
+                Some(top) => Some(seal_root(sink, top, &mut stored)?),
+            };
+            Ok(BatchReport { root, stored })
+        }
+    }
+}
+
+/// 按键排序；同一个键只留最后一次操作。排序是稳定的，所以“最后”就是输入顺序里的最后。
+fn normalize_ops(mut ops: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    ops.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut keep = 0;
+    for read in 0..ops.len() {
+        if keep > 0 && ops[keep - 1].0 == ops[read].0 {
+            ops.swap(keep - 1, read);
+        } else {
+            ops.swap(keep, read);
+            keep += 1;
+        }
+    }
+    ops.truncate(keep);
+    ops
+}
+
+/// 更新一棵子树；`None` 表示内容没变。返回的段都在同一层，供上层继续收拢。
+fn edit_node(
+    sink: &mut impl NodeSink,
+    hash: &NodeHash,
+    ops: &[(Vec<u8>, Option<Vec<u8>>)],
+    stored: &mut usize,
+) -> Result<Option<Vec<Piece>>, TreeError> {
+    debug_assert!(!ops.is_empty());
+    match load_node(sink, hash)? {
+        Node::Leaf { entries } => Ok(edit_leaf(entries, ops).map(cut_leaves)),
+        Node::Internal { level, children } => {
+            if children.is_empty() {
+                return Err(TreeError::BadNode("empty internal node".to_owned()));
+            }
+            let replacements = distribute(sink, &children, ops, stored)?;
+            let mut items = Vec::with_capacity(children.len() + 1);
+            let mut changed = false;
+            let mut tail_removed = false;
+            for (index, (child, replacement)) in
+                children.iter().zip(replacements.into_iter()).enumerate()
+            {
+                match replacement {
+                    None => items.push(Piece::unchanged((child.0.clone(), child.1))),
+                    Some(pieces) => {
+                        changed = true;
+                        tail_removed = index + 1 == children.len() && pieces.is_empty();
+                        items.extend(pieces);
+                    }
+                }
+            }
+            if !changed {
+                return Ok(None);
+            }
+            if items.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            // 末孩子删空后，本节点的末键换成了前一个的；上层要据此判断是否还与右邻合并。
+            if tail_removed {
+                let tail = items.last_mut().expect("nonempty");
+                tail.last = piece_max(sink, tail)?;
+            }
+            let child_level = level - 1;
+            let mut index = 0;
+            while index + 1 < items.len() {
+                let open = items[index]
+                    .last
+                    .as_deref()
+                    .is_some_and(|last| !is_boundary(last, child_level));
+                if open {
+                    let right = items.remove(index + 1);
+                    let left = items.remove(index);
+                    let merged = merge(sink, left, right, child_level, stored)?;
+                    items.insert(index, merged);
+                } else {
+                    index += 1;
+                }
+            }
+            Ok(Some(cut_pieces(sink, items, level, stored)?))
+        }
+    }
+}
+
+/// 把有序的键分给各孩子：`[first_i, next_first_i)` 里超过第 i 棵子树最大键的
+/// 归右边（成为右孩子的新首键），这样每棵非末尾子树都只在自己原有的键区间内变化。
+fn distribute(
+    sink: &mut impl NodeSink,
+    children: &[(Vec<u8>, NodeHash)],
+    ops: &[(Vec<u8>, Option<Vec<u8>>)],
+    stored: &mut usize,
+) -> Result<Vec<Option<Vec<Piece>>>, TreeError> {
+    let mut out: Vec<Option<Vec<Piece>>> = Vec::with_capacity(children.len());
+    out.resize_with(children.len(), || None);
+    let mut start = 0;
+    for (index, child) in children.iter().enumerate() {
+        let end = if index + 1 == children.len() {
+            ops.len()
+        } else {
+            let next_first = children[index + 1].0.as_slice();
+            let mut end = start;
+            while end < ops.len() && ops[end].0.as_slice() < next_first {
+                end += 1;
+            }
+            if end > start {
+                let max = subtree_max(sink, &child.1)?
+                    .ok_or_else(|| TreeError::BadNode("empty subtree".to_owned()))?;
+                end =
+                    start + ops[start..end].partition_point(|op| op.0.as_slice() <= max.as_slice());
+            }
+            end
+        };
+        if end > start {
+            out[index] = edit_node(sink, &child.1, &ops[start..end], stored)?;
+        }
+        start = end;
+    }
+    debug_assert_eq!(start, ops.len());
+    Ok(out)
+}
+
+/// 叶子合并。没有实际变化时返回 `None`。
+fn edit_leaf(
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    ops: &[(Vec<u8>, Option<Vec<u8>>)],
+) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(entries.len() + ops.len());
+    let mut changed = false;
+    let mut entries = entries.into_iter().peekable();
+    for (key, value) in ops {
+        while entries
+            .peek()
+            .is_some_and(|(existing, _)| existing.as_slice() < key.as_slice())
+        {
+            let (key, value) = entries.next().expect("peeked");
+            out.push((key, value));
+        }
+        let same = entries
+            .peek()
+            .is_some_and(|(existing, _)| existing.as_slice() == key.as_slice());
+        if same {
+            let (_, old) = entries.next().expect("peeked");
+            match value {
+                Some(value) if value == &old => out.push((key.clone(), old)),
+                Some(value) => {
+                    out.push((key.clone(), value.clone()));
+                    changed = true;
+                }
+                None => changed = true,
+            }
+        } else if let Some(value) = value {
+            out.push((key.clone(), value.clone()));
+            changed = true;
+        }
+    }
+    for (key, value) in entries {
+        out.push((key, value));
+    }
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// 一个尚未落盘的段的末键。
+fn piece_max(sink: &impl NodeSource, piece: &Piece) -> Result<Option<Vec<u8>>, TreeError> {
+    match &piece.body {
+        Body::Stored(hash) => subtree_max(sink, hash),
+        Body::Pending(Node::Leaf { entries }) => Ok(entries.last().map(|(key, _)| key.clone())),
+        Body::Pending(Node::Internal { children, .. }) => match children.last() {
+            Some((_, hash)) => subtree_max(sink, hash),
+            None => Err(TreeError::BadNode("empty internal node".to_owned())),
+        },
+    }
 }
 
 fn levels(sink: &impl NodeSink, root: &Option<NodeHash>) -> Result<usize, TreeError> {
@@ -1498,5 +1736,160 @@ mod tests {
         assert_ne!(plain, keyed([1; 32]));
         assert_ne!(keyed([1; 32]), keyed([2; 32]));
         assert_eq!(keyed([1; 32]), keyed([1; 32]));
+    }
+
+    fn seq_edit(
+        store: &mut MemStore,
+        mut root: Option<NodeHash>,
+        ops: &[(Vec<u8>, Option<Vec<u8>>)],
+    ) -> Option<NodeHash> {
+        for (key, value) in ops {
+            root = match value {
+                Some(value) => {
+                    insert(store, root, key.clone(), value.clone())
+                        .unwrap()
+                        .root
+                }
+                None => remove(store, root, key).unwrap().root,
+            };
+        }
+        root
+    }
+
+    fn mark(store: &MemStore, root: Option<NodeHash>, out: &mut BTreeMap<NodeHash, ()>) {
+        let Some(hash) = root else {
+            return;
+        };
+        if out.insert(hash, ()).is_some() {
+            return;
+        }
+        if let Node::Internal { children, .. } = load_node(store, &hash).unwrap() {
+            for (_, child) in children {
+                mark(store, Some(child), out);
+            }
+        }
+    }
+
+    /// 一批混着改值、删键、加键、重复键的操作，结果与逐条执行、与批量构建都一致。
+    #[test]
+    fn batch_edit_matches_sequential_and_build() {
+        for seed in [11u64, 22, 33] {
+            let mut rng = Rng(seed);
+            let entries = sample_entries(&mut rng, 800);
+            let mut store = MemStore::default();
+            let root = build(&mut store, entries.clone()).unwrap();
+            let mut model: BTreeMap<Vec<u8>, Vec<u8>> = entries.into_iter().collect();
+            let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+            let mut ops = Vec::new();
+            for (index, key) in keys.iter().enumerate() {
+                match index % 5 {
+                    0 => {
+                        let value = rng.bytes(20);
+                        ops.push((key.clone(), Some(value.clone())));
+                        model.insert(key.clone(), value);
+                    }
+                    1 => {
+                        ops.push((key.clone(), None));
+                        model.remove(key);
+                    }
+                    _ => {}
+                }
+            }
+            for _ in 0..40 {
+                let key = rng.bytes(12);
+                let value = rng.bytes(10);
+                ops.push((key.clone(), Some(value.clone())));
+                model.insert(key, value);
+            }
+            // 重复键：后者生效，删除也算。
+            let twice = rng.bytes(12);
+            ops.push((twice.clone(), Some(b"first".to_vec())));
+            ops.push((twice.clone(), Some(b"second".to_vec())));
+            model.insert(twice, b"second".to_vec());
+            let removed = rng.bytes(12);
+            ops.push((removed.clone(), Some(b"x".to_vec())));
+            ops.push((removed.clone(), None));
+            model.remove(&removed);
+            let revived = rng.bytes(12);
+            ops.push((revived.clone(), None));
+            ops.push((revived.clone(), Some(b"again".to_vec())));
+            model.insert(revived, b"again".to_vec());
+
+            let report = edit_batch(&mut store, root, ops.clone()).unwrap();
+            assert_eq!(report.root, build_of(&model), "seed {seed}");
+            assert_eq!(dump_all(&store, report.root), model, "seed {seed}");
+            assert_eq!(report.root, seq_edit(&mut store, root, &ops), "seed {seed}");
+        }
+    }
+
+    /// 空批不动树；空树上的批量走构建。
+    #[test]
+    fn batch_edit_handles_empty_input() {
+        let mut store = MemStore::default();
+        let report = edit_batch(&mut store, None, Vec::new()).unwrap();
+        assert_eq!(
+            report,
+            BatchReport {
+                root: None,
+                stored: 0
+            }
+        );
+        let entries = sample_entries(&mut Rng(9), 100);
+        let mut expected = MemStore::default();
+        let expected_root = build(&mut expected, entries.clone()).unwrap();
+        let ops = entries
+            .into_iter()
+            .map(|(key, value)| (key, Some(value)))
+            .collect();
+        let report = edit_batch(&mut store, None, ops).unwrap();
+        assert_eq!(report.root, expected_root);
+        assert_eq!(store.map.len(), expected.map.len());
+        assert_eq!(report.stored, store.map.len());
+    }
+
+    /// 大批量只写最终树上的节点：新写的每个节点都能从新根走到，
+    /// 且与同内容的完整构建节点数相同。插入和改值不触发合并，
+    /// 被后续操作取代的节点一个都不该出现。
+    #[test]
+    fn batch_edit_writes_only_reachable_nodes() {
+        let mut rng = Rng(2024);
+        let entries = sample_entries(&mut rng, 3000);
+        let mut store = MemStore::default();
+        let root = build(&mut store, entries.clone()).unwrap();
+        let base: BTreeMap<Vec<u8>, Vec<u8>> = entries.into_iter().collect();
+        let mut model = base.clone();
+        let mut ops = Vec::new();
+        for key in base.keys().take(300) {
+            let value = rng.bytes(20);
+            ops.push((key.clone(), Some(value.clone())));
+            model.insert(key.clone(), value);
+        }
+        for _ in 0..1000 {
+            let key = rng.bytes(15);
+            let value = rng.bytes(12);
+            ops.push((key.clone(), Some(value.clone())));
+            model.insert(key, value);
+        }
+        let before: BTreeMap<NodeHash, ()> = store.map.keys().map(|hash| (*hash, ())).collect();
+        let report = edit_batch(&mut store, root, ops).unwrap();
+        assert_eq!(report.root, build_of(&model));
+        let mut reachable = BTreeMap::new();
+        mark(&store, report.root, &mut reachable);
+
+        let mut fresh = MemStore::default();
+        let fresh_root = build(&mut fresh, model.into_iter().collect()).unwrap();
+        assert_eq!(fresh_root, report.root);
+        assert_eq!(reachable.len(), fresh.map.len());
+        // 新写的节点数与报告一致，且每个都能从新根走到（没有中间节点落盘）。
+        assert_eq!(report.stored, store.map.len() - before.len());
+        for hash in store.map.keys() {
+            if before.contains_key(hash) {
+                continue;
+            }
+            assert!(
+                reachable.contains_key(hash),
+                "unreachable node written: {hash:?}"
+            );
+        }
     }
 }

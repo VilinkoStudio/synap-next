@@ -5,8 +5,10 @@
 //! 同一份树算法跑在只读的 [`View`](crate::View) 和提交中的写事务上，所以读写各有一个
 //! 具体类型，共用编解码。
 
+use std::collections::{HashMap, HashSet};
+
 use redb::ReadableTable;
-use synap_core::{hash_node, NodeHash, NodeSink, NodeSource, TreeError};
+use synap_core::{hash_node, open_node, NodeHash, NodeSink, NodeSource, OpenedNode, TreeError};
 
 use crate::crypto::{FrameCodec, FrameKind};
 use crate::error::StoreError;
@@ -102,6 +104,17 @@ impl NodeSource for WriteNodes<'_> {
     }
 }
 
+impl WriteNodes<'_> {
+    fn contains(&self, hash: &NodeHash) -> Result<bool, TreeError> {
+        (|| -> Result<bool, StoreError> {
+            let table = self.txn.open_table(NODES)?;
+            let present = table.get(hash.as_bytes())?.is_some();
+            Ok(present)
+        })()
+        .map_err(bad)
+    }
+}
+
 impl NodeSink for WriteNodes<'_> {
     fn hash_key(&self) -> Option<&[u8; 32]> {
         self.sealing.hash_key()
@@ -119,5 +132,83 @@ impl NodeSink for WriteNodes<'_> {
             Ok(true)
         })()
         .map_err(bad)
+    }
+}
+
+/// 一次提交里写一棵树的暂存池：节点先留在内存，最后由 [`PendingNodes::flush`]
+/// 只把从新根走得到的节点写进 `NODES`。
+///
+/// 内容寻址让重复写入天然合并；暂存还挡住了被后续操作取代的中间节点——
+/// 它们从未进过 redb，直接丢掉。内存里只有当前这棵树的待写节点。
+pub(crate) struct PendingNodes<'a> {
+    inner: WriteNodes<'a>,
+    pending: HashMap<NodeHash, Vec<u8>>,
+}
+
+impl<'a> PendingNodes<'a> {
+    pub(crate) fn new(txn: &'a redb::WriteTransaction, sealing: Sealing) -> Self {
+        Self {
+            inner: WriteNodes::new(txn, sealing),
+            pending: HashMap::new(),
+        }
+    }
+
+    /// 只落从 `root` 走得到的待写节点，返回真正新写进表的个数。
+    pub(crate) fn flush(mut self, root: Option<NodeHash>) -> Result<usize, TreeError> {
+        self.prune(root)?;
+        let Self { mut inner, pending } = self;
+        let mut stored = 0;
+        for (hash, node) in pending {
+            if inner.store(&hash, node)? {
+                stored += 1;
+            }
+        }
+        Ok(stored)
+    }
+
+    /// 丢掉从 `root` 走不到的待写节点。遇到不在暂存里的节点就停：它的整棵子树
+    /// 都已经在表里，不可能引用暂存节点（暂存只在 flush 时整棵落盘）。
+    fn prune(&mut self, root: Option<NodeHash>) -> Result<(), TreeError> {
+        let Some(root) = root else {
+            self.pending.clear();
+            return Ok(());
+        };
+        let mut keep = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(hash) = stack.pop() {
+            if !self.pending.contains_key(&hash) || !keep.insert(hash) {
+                continue;
+            }
+            if let OpenedNode::Internal { children } = open_node(&self.pending[&hash])? {
+                for (_, child) in children {
+                    stack.push(child);
+                }
+            }
+        }
+        self.pending.retain(|hash, _| keep.contains(hash));
+        Ok(())
+    }
+}
+
+impl NodeSource for PendingNodes<'_> {
+    fn load(&self, hash: &NodeHash) -> Result<Vec<u8>, TreeError> {
+        match self.pending.get(hash) {
+            Some(node) => Ok(node.clone()),
+            None => self.inner.load(hash),
+        }
+    }
+}
+
+impl NodeSink for PendingNodes<'_> {
+    fn hash_key(&self) -> Option<&[u8; 32]> {
+        self.inner.hash_key()
+    }
+
+    fn store(&mut self, hash: &NodeHash, node: Vec<u8>) -> Result<bool, TreeError> {
+        if self.pending.contains_key(hash) || self.inner.contains(hash)? {
+            return Ok(false);
+        }
+        self.pending.insert(*hash, node);
+        Ok(true)
     }
 }

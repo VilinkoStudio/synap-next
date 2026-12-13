@@ -5,11 +5,11 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::Instant;
 
 use synap_core::{CanonicalValue, EntityId, KeyScalar, NodeHash, SyncId, TraitId};
 use synap_runtime::{Engine, EngineError, Issue, VersionedName, SEARCH_PLUGIN, STDLIB};
-use synap_store::{StoreError, Volume, MAIN_HISTORY};
+use synap_store::{StoreError, Volume};
 use synap_surface::{
     draft_target as shared_draft_target, page_limit, DraftAction, DraftCommand, ErrorCode, Library,
     LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT,
@@ -296,23 +296,35 @@ fn engine_thread(
     watch_tx: tokio::sync::watch::Sender<Option<String>>,
     startup_issues: Arc<Mutex<Vec<Issue>>>,
 ) {
-    // 空闲大约半分钟就回收一次。回收只删标记不到的节点，进过 main 的块留下。
+    let mut gc = crate::gc::Scheduler::new(Instant::now());
+    let mut idle = false;
     loop {
-        let job = match rx.recv_timeout(Duration::from_secs(30)) {
+        let wait = gc.tick(engine.volume(), Instant::now(), idle);
+        let job = match rx.recv_timeout(wait) {
             Ok(job) => job,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = engine.volume().collect_garbage(MAIN_HISTORY);
+                idle = !wait.is_zero();
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        idle = false;
         match job {
             Job::Maintenance { command, reply } => {
-                let result = crate::maintenance::execute(&mut engine, _data_dir, command)
+                let diagnostics = matches!(command, crate::maintenance::MaintenanceCommand::Diagnostics);
+                let mut result = crate::maintenance::execute(&mut engine, _data_dir, command)
                     .map_err(|message| LibraryError::invalid(message));
+                if diagnostics {
+                    if let Ok(value) = &mut result {
+                        value["gc"] = gc.diagnostics(engine.volume());
+                        gc.append_issue(value);
+                    }
+                }
                 let _ = reply.send(result);
             }
             Job::Shutdown(reply) => {
+                // 回收中的只读快照也持有卷锁，必须在通知调用方之前释放。
+                drop(gc);
                 drop(engine);
                 let _ = reply.send(());
                 return;
@@ -421,6 +433,7 @@ fn engine_thread(
                 if wants_issues {
                     if let Ok(value) = &mut result {
                         append_startup_issues(value, &startup_issues);
+                        gc.append_issue(value);
                     }
                 }
                 let _ = reply.send(result.map_err(engine_error));

@@ -221,6 +221,7 @@ impl Volume {
         txn.open_table(DRAFTS)?
             .insert(id.as_bytes(), encode_meta(&meta).as_slice())?;
         txn.commit()?;
+        self.note_gc_work(n as usize);
         Ok(())
     }
 
@@ -359,6 +360,9 @@ impl Volume {
         }
         drop(roots);
         txn.commit()?;
+        if !stale.is_empty() {
+            self.note_gc_work(crate::GC_PRESSURE);
+        }
         stale.sort();
         Ok(stale)
     }
@@ -501,6 +505,7 @@ impl Volume {
         let txn = self.database().begin_write()?;
         txn.open_table(ROOTS)?.remove(name.as_bytes())?;
         txn.commit()?;
+        self.note_gc_work(1);
         Ok(())
     }
 
@@ -570,6 +575,7 @@ impl Volume {
         }
         txn.open_table(DRAFTS)?.remove(id.as_bytes())?;
         txn.commit()?;
+        self.note_gc_work(meta.steps.len() + writes.iter().map(|w| w.ops.len()).sum::<usize>());
         // adopt 只写 main：换根成功之后，和普通 main 提交一样推一次投影行变更。
         crate::round::notify(&self.coord, &writes)?;
         Ok(hash)
@@ -604,6 +610,7 @@ impl Volume {
             .remove(draft_root_name(id).as_bytes())?;
         txn.open_table(DRAFTS)?.remove(id.as_bytes())?;
         txn.commit()?;
+        self.note_gc_work(1);
         Ok(())
     }
 

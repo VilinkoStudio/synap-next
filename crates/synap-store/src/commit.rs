@@ -13,7 +13,7 @@ use crate::crypto::FrameKind;
 use crate::draft::{append_step_in_txn, hex as hex_bytes, DraftStepCommit};
 use crate::error::StoreError;
 use crate::heads::{decode_heads, encode_heads};
-use crate::nodes::{Sealing, WriteNodes};
+use crate::nodes::{PendingNodes, Sealing, WriteNodes};
 use crate::projection;
 use crate::roots::{load_root, store_root, RootHash, RootRecord, MAIN_ROOT};
 use crate::round::{self, EntityState, EntityUnit, ProjectionDriver, World};
@@ -167,8 +167,8 @@ impl Volume {
 
         let codec = self.frame_codec();
         let sync_key = self.sync_key();
-        let mut plain = WriteNodes::new(&txn, Sealing::Plain);
-        let mut sealed = WriteNodes::new(&txn, self.sealing());
+        let plain = WriteNodes::new(&txn, Sealing::Plain);
+        let sealed = WriteNodes::new(&txn, self.sealing());
         let in_root = |plain: &WriteNodes<'_>, hash: &BlockHash| -> Result<bool, StoreError> {
             let id = SyncId::derive(hash, &sync_key);
             Ok(tree::get(plain, old.blockset, id.as_bytes())?.is_some())
@@ -231,61 +231,77 @@ impl Volume {
             heads.sort_unstable();
             heads.dedup();
         }
+        // 整批按键排好、一次改树：被后续块取代的中间节点不落盘。
+        let mut head_ops = Vec::with_capacity(touched.len());
         for (entity, heads) in &touched {
-            let value = encode_heads(heads)?;
-            heads_root =
-                tree::insert(&mut sealed, heads_root, entity.as_bytes().to_vec(), value)?.root;
+            head_ops.push((entity.as_bytes().to_vec(), Some(encode_heads(heads)?)));
         }
+        let mut pending = PendingNodes::new(&txn, self.sealing());
+        heads_root = tree::edit_batch(&mut pending, heads_root, head_ops)?.root;
+        pending.flush(heads_root)?;
 
         // 4. blockset 只含同步身份，和盲中继上的树完全相同。
         //    `sync_ids` 只在 main 上记：进过 main 的块永远不删，草稿里的块不在这张表里。
         let mut blockset_root = old.blockset;
         {
             let mut sync_ids = txn.open_table(SYNC_IDS)?;
+            let mut ids = Vec::with_capacity(fresh.len());
             for (hash, _) in &fresh {
                 let id = SyncId::derive(hash, &sync_key);
-                blockset_root = tree::insert(
-                    &mut plain,
-                    blockset_root,
-                    id.as_bytes().to_vec(),
-                    Vec::new(),
-                )?
-                .root;
+                ids.push((id.as_bytes().to_vec(), Some(Vec::new())));
                 if root_name == MAIN_ROOT {
                     sync_ids.insert(id.as_bytes(), hash.as_bytes())?;
                 }
             }
+            let mut pending = PendingNodes::new(&txn, Sealing::Plain);
+            blockset_root = tree::edit_batch(&mut pending, blockset_root, ids)?.root;
+            pending.flush(blockset_root)?;
         }
 
-        // 5. defs。指向的定义块必须在新的 blockset 里。
-        let mut defs_root = old.defs;
+        // 5. defs。指向的定义块必须在新的 blockset 里。同一键多次出现时后者生效。
+        let defs_touched = batch.defs.len();
+        let mut def_ops = Vec::with_capacity(defs_touched);
         for (key, change) in batch.defs {
-            defs_root = match change {
+            match change {
                 Some(hash) => {
                     let id = SyncId::derive(&hash, &sync_key);
                     if tree::get(&plain, blockset_root, id.as_bytes())?.is_none() {
                         return Err(StoreError::MissingBlock);
                     }
-                    tree::insert(&mut sealed, defs_root, key, hash.as_bytes().to_vec())?.root
+                    def_ops.push((key, Some(hash.as_bytes().to_vec())));
                 }
-                None => tree::remove(&mut sealed, defs_root, &key)?.root,
-            };
+                None => def_ops.push((key, None)),
+            }
         }
+        let mut pending = PendingNodes::new(&txn, self.sealing());
+        let defs_root = tree::edit_batch(&mut pending, old.defs, def_ops)?.root;
+        pending.flush(defs_root)?;
 
         // 6. 投影：驱动看新旧两个 heads 树的差异，算出各命名空间的行；
         //    映射里驱动不再维护的命名空间（定义变了、插件停了）在这次提交里摘掉。
+        //    行树和映射各只写一次：新树走批量构建，已有树走批量编辑。
         let mut projections_root = old.projections;
         let mut writes = Vec::new();
+        let mut invalidated = rebuild;
         if let Some(driver) = driver {
             let mut existing = projection::namespaces(&sealed, old.projections)?;
-            // 重建：先把旧命名空间整棵摘掉，`World::has` 全部为假，
-            // 驱动就会用 `all` 把每一行重新算一遍。
+            // 重建时所有命名空间都会重新算，不需要驱动再报一次清单。
+            let live = if rebuild {
+                BTreeSet::new()
+            } else {
+                driver.namespaces()
+            };
+            let mut map_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
             if rebuild {
                 for namespace in &existing {
-                    projections_root =
-                        projection::detach(&mut sealed, projections_root, namespace)?;
+                    map_ops.push((projection::map_key(namespace)?, None));
                 }
                 existing.clear();
+            } else {
+                for namespace in existing.difference(&live) {
+                    map_ops.push((projection::map_key(namespace)?, None));
+                    invalidated = true;
+                }
             }
             let fetch = |hash: &BlockHash| -> Result<Block, StoreError> {
                 let blocks = txn.open_table(BLOCKS)?;
@@ -301,21 +317,33 @@ impl Volume {
             };
             let world = World::new(changed, &existing, &all, &rows);
             writes = driver.plan(&world)?;
-            if !rebuild {
-                let live = driver.namespaces();
-                for namespace in existing.difference(&live) {
-                    projections_root =
-                        projection::detach(&mut sealed, projections_root, namespace)?;
-                }
-            }
             let mut seen = BTreeSet::new();
             for write in &writes {
                 if !seen.insert(&write.namespace) {
                     return Err(StoreError::DuplicateNamespace);
                 }
-                projections_root =
-                    projection::apply(&mut sealed, projections_root, &write.namespace, &write.ops)?;
+                let map_key = projection::map_key(&write.namespace)?;
+                // 重建或刚摘掉的命名空间没有旧行可复用；否则按旧映射读原位重建。
+                let previous = if rebuild || !live.contains(&write.namespace) {
+                    None
+                } else {
+                    projection::map_root(tree::get(&sealed, old.projections, &map_key)?)?
+                };
+                let mut pending = PendingNodes::new(&txn, self.sealing());
+                let root =
+                    projection::apply_rows(&mut pending, previous, &write.namespace, &write.ops)?;
+                pending.flush(root)?;
+                map_ops.push((map_key, Some(projection::map_value(root))));
             }
+            let mut pending = PendingNodes::new(&txn, self.sealing());
+            projections_root = tree::edit_batch(&mut pending, projections_root, map_ops)?.root;
+            pending.flush(projections_root)?;
+        }
+        // 这次提交写进了多少行/块；重建或摘树会一次丢下整棵旧树，直接按大额记。
+        let mut weight = fresh.len() + defs_touched;
+        weight += writes.iter().map(|write| write.ops.len()).sum::<usize>();
+        if invalidated {
+            weight = weight.max(crate::gc::GC_PRESSURE);
         }
 
         // 7. 新根。内容没变就是空转：根不变，`prev` 链也不断。
@@ -354,6 +382,10 @@ impl Volume {
             append_step_in_txn(&txn, step, hex_bytes(&new.encode()))?;
         }
         txn.commit()?;
+        // 提交真的写了树才记账；空转（根没变）不制造垃圾。
+        if weight > 0 {
+            self.note_gc_work(weight);
+        }
         // 监听者看的是库本身；草稿上的提交不惊动它们。
         if root_name == MAIN_ROOT {
             round::notify(&self.coord, &writes)?;
@@ -578,6 +610,260 @@ mod tests {
             volume.view(MAIN_ROOT).unwrap().heads(&a).unwrap(),
             vec![child_hash]
         );
+    }
+
+    fn node_count(volume: &Volume) -> usize {
+        use redb::{ReadableDatabase, ReadableTableMetadata};
+        let txn = volume.database().begin_read().unwrap();
+        txn.open_table(crate::tables::NODES).unwrap().len().unwrap() as usize
+    }
+
+    fn mark(
+        source: &impl NodeSource,
+        stack: &mut Vec<NodeHash>,
+        seen: &mut std::collections::HashSet<NodeHash>,
+    ) -> usize {
+        let mut added = 0;
+        while let Some(hash) = stack.pop() {
+            if !seen.insert(hash) {
+                continue;
+            }
+            added += 1;
+            let bytes = source.load(&hash).unwrap();
+            if let synap_core::OpenedNode::Internal { children } =
+                synap_core::open_node(&bytes).unwrap()
+            {
+                for (_, child) in children {
+                    stack.push(child);
+                }
+            }
+        }
+        added
+    }
+
+    /// 一个根记录能走到的全部节点。
+    fn reachable_nodes(volume: &Volume, record: &RootRecord) -> usize {
+        use redb::ReadableDatabase;
+        use std::collections::HashSet;
+
+        let txn = volume.database().begin_read().unwrap();
+        let sealed = crate::nodes::ReadNodes::new(&txn, volume.sealing());
+        let plain = crate::nodes::ReadNodes::new(&txn, crate::nodes::Sealing::Plain);
+        let mut seen = HashSet::new();
+        let mut sealed_stack = [record.heads, record.defs, record.projections]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let mut plain_stack = [record.blockset].into_iter().flatten().collect::<Vec<_>>();
+        if let Some(map) = record.projections {
+            for (_, value) in crate::view::everything(&sealed, Some(map)).unwrap() {
+                if let Ok(raw) = <[u8; 32]>::try_from(value.as_slice()) {
+                    sealed_stack.push(NodeHash::from_bytes(raw));
+                }
+            }
+        }
+        let mut total = mark(&sealed, &mut sealed_stack, &mut seen);
+        total += mark(&plain, &mut plain_stack, &mut seen);
+        total
+    }
+
+    #[test]
+    fn a_large_fresh_commit_writes_only_reachable_nodes() {
+        let dir = TempDir::new("commit-fresh-gc");
+        let volume = dir.volume();
+        let a = eid(1);
+        let mut blocks = Vec::new();
+        let mut parents = Vec::new();
+        for n in 0..400u32 {
+            let next = block(a, parents.clone(), &n.to_be_bytes());
+            parents = vec![next.hash().unwrap()];
+            blocks.push(next);
+        }
+        let report = volume.commit(MAIN_ROOT, None, batch(blocks)).unwrap();
+        assert_eq!(report.accepted, 400);
+        let view = volume.view(MAIN_ROOT).unwrap();
+        assert_eq!(node_count(&volume), reachable_nodes(&volume, view.record()));
+        let gc = volume.collect_garbage(crate::gc::MAIN_HISTORY).unwrap();
+        assert_eq!(gc.nodes_removed, 0, "{gc:?}");
+    }
+
+    #[test]
+    fn incremental_batches_leave_no_unreachable_nodes() {
+        let dir = TempDir::new("commit-inc-gc");
+        let volume = dir.volume();
+        for round in 0..4u8 {
+            let mut blocks = Vec::new();
+            for n in 0..50u8 {
+                blocks.push(block(eid(round * 50 + n + 1), Vec::new(), &[round, n]));
+            }
+            volume.commit(MAIN_ROOT, None, batch(blocks)).unwrap();
+            let gc = volume.collect_garbage(crate::gc::MAIN_HISTORY).unwrap();
+            assert_eq!(gc.nodes_removed, 0, "round {round}: {gc:?}");
+        }
+    }
+
+    #[test]
+    fn a_projection_rebuild_writes_only_reachable_rows() {
+        use crate::projection::ProjChange;
+        use crate::round::NamespaceWrite;
+        use crate::testing::{key, ns};
+
+        struct Rows {
+            namespace: synap_core::ProjNamespace,
+            tag: u8,
+        }
+
+        impl Rows {
+            fn value(&self, count: usize) -> Vec<u8> {
+                format!("{}-{count}", self.tag).into_bytes()
+            }
+        }
+
+        impl ProjectionDriver for Rows {
+            fn namespaces(&self) -> BTreeSet<synap_core::ProjNamespace> {
+                BTreeSet::from([self.namespace.clone()])
+            }
+
+            fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+                let ops = if world.has(&self.namespace) {
+                    world
+                        .changed()
+                        .iter()
+                        .map(|unit| ProjChange::Put {
+                            key: key(unit.entity, 1),
+                            value: self.value(unit.after.len()),
+                        })
+                        .collect()
+                } else {
+                    world
+                        .all()?
+                        .into_iter()
+                        .map(|state| ProjChange::Put {
+                            key: key(state.entity, 1),
+                            value: self.value(state.blocks.len()),
+                        })
+                        .collect()
+                };
+                Ok(vec![NamespaceWrite {
+                    namespace: self.namespace.clone(),
+                    ops,
+                }])
+            }
+        }
+
+        let dir = TempDir::new("commit-rebuild-gc");
+        let volume = dir.volume();
+        volume
+            .set_driver(Some(std::sync::Arc::new(Rows {
+                namespace: ns("notes"),
+                tag: 1,
+            })))
+            .unwrap();
+        // 重建用另一份内容，确保真的重写了行（内容没变时内容寻址会空转）。
+        let driver = Rows {
+            namespace: ns("notes"),
+            tag: 2,
+        };
+        let blocks = (1..=200u8)
+            .map(|n| block(eid(n), Vec::new(), &[n]))
+            .collect();
+        volume.commit(MAIN_ROOT, None, batch(blocks)).unwrap();
+        let before = node_count(&volume);
+        volume
+            .rebuild_projections(MAIN_ROOT, None, &driver)
+            .unwrap();
+        assert!(node_count(&volume) > before);
+        let gc = volume.collect_garbage(crate::gc::MAIN_HISTORY).unwrap();
+        assert_eq!(gc.nodes_removed, 0, "{gc:?}");
+
+        // 一次删光 200 行：合并会让路径反复改写，暂存池只落最终走得到的节点。
+        struct Clear {
+            namespace: synap_core::ProjNamespace,
+        }
+
+        impl ProjectionDriver for Clear {
+            fn namespaces(&self) -> BTreeSet<synap_core::ProjNamespace> {
+                BTreeSet::from([self.namespace.clone()])
+            }
+
+            fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+                let ops = world
+                    .rows(&self.namespace)?
+                    .into_iter()
+                    .map(|row| ProjChange::Delete { key: row.key })
+                    .collect();
+                Ok(vec![NamespaceWrite {
+                    namespace: self.namespace.clone(),
+                    ops,
+                }])
+            }
+        }
+        volume
+            .set_driver(Some(std::sync::Arc::new(Clear {
+                namespace: ns("notes"),
+            })))
+            .unwrap();
+        volume.commit(MAIN_ROOT, None, batch(Vec::new())).unwrap();
+        let gc = volume.collect_garbage(crate::gc::MAIN_HISTORY).unwrap();
+        assert_eq!(gc.nodes_removed, 0, "{gc:?}");
+        let view = volume.view(MAIN_ROOT).unwrap();
+        let page = view
+            .projection_range(
+                &ns("notes"),
+                &crate::projection::KeyWindow::All,
+                crate::projection::ScanDir::Forward,
+                None,
+                10,
+            )
+            .unwrap();
+        assert!(page.rows.is_empty());
+    }
+
+    #[test]
+    fn duplicate_def_keys_use_the_last_value() {
+        let dir = TempDir::new("commit-defs-dup");
+        let volume = dir.volume();
+        let first = block(eid(1), vec![], b"def1");
+        let second = block(eid(2), vec![], b"def2");
+        let first_hash = first.hash().unwrap();
+        let second_hash = second.hash().unwrap();
+        let key = b"schema notes/item@1".to_vec();
+        volume
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch {
+                    blocks: vec![first, second],
+                    defs: vec![
+                        (key.clone(), Some(first_hash)),
+                        (key.clone(), Some(second_hash)),
+                    ],
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            volume.view(MAIN_ROOT).unwrap().defs().unwrap(),
+            vec![(key.clone(), second_hash)]
+        );
+
+        // 同一批里先设后撤：留下的是最后一条。
+        volume
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch {
+                    defs: vec![(key.clone(), Some(second_hash)), (key.clone(), None)],
+                    ..CommitBatch::default()
+                },
+            )
+            .unwrap();
+        assert!(volume.view(MAIN_ROOT).unwrap().defs().unwrap().is_empty());
+        // 空转的提交不写根。
+        let before = volume.view(MAIN_ROOT).unwrap().root();
+        volume
+            .commit(MAIN_ROOT, None, CommitBatch::default())
+            .unwrap();
+        assert_eq!(volume.view(MAIN_ROOT).unwrap().root(), before);
     }
 
     #[test]
