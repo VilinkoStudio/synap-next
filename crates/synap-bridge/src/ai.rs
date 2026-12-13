@@ -329,7 +329,7 @@ impl BridgeQueueStore {
                         Some(clip_str(text.trim(), 160)),
                         Some(true),
                     ),
-                    AgentEvent::Text { .. } => {}
+                    AgentEvent::Text { .. } | AgentEvent::TextDelta { .. } => {}
                     AgentEvent::Done {
                         turns, tool_calls, ..
                     } => e.push_step(

@@ -7,12 +7,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use synap_tools::{specs, ToolHost, ToolSpec};
 use tokio::sync::{mpsc, watch};
 
 use crate::error::AiError;
-use crate::model::{ChatMessage, ChatModel, ModelRequest, Usage};
+use crate::model::{ChatMessage, ChatModel, ModelError, ModelRequest, ModelUpdate, Usage};
 
 /// Limits and prompt for one run.
 #[derive(Debug, Clone)]
@@ -55,6 +56,14 @@ pub enum AgentEvent {
     Turn {
         /// One-based turn number.
         turn: usize,
+    },
+    /// A fragment of visible text as the model streams it. Only streamed
+    /// runs emit these, and every fragment precedes the turn's [`Text`].
+    ///
+    /// [`Text`]: AgentEvent::Text
+    TextDelta {
+        /// The fragment, exactly as the provider sent it.
+        text: String,
     },
     /// Visible text from the model.
     Text {
@@ -147,6 +156,7 @@ pub struct Agent {
     host: Arc<dyn ToolHost>,
     config: AgentConfig,
     tools: Vec<ToolSpec>,
+    streaming: bool,
 }
 
 impl Agent {
@@ -157,6 +167,7 @@ impl Agent {
             host,
             config,
             tools: specs(),
+            streaming: false,
         }
     }
 
@@ -170,6 +181,20 @@ impl Agent {
         self
     }
 
+    /// Stream visible text from the model as [`AgentEvent::TextDelta`]
+    /// events instead of waiting for the whole turn. The final [`Text`]
+    /// event still carries the complete reply.
+    ///
+    /// Off by default: a model without an upstream stream falls back to one
+    /// unary request through [`ChatModel::complete_streaming`]'s default.
+    ///
+    /// [`Text`]: AgentEvent::Text
+    #[must_use]
+    pub fn with_streaming(mut self) -> Self {
+        self.streaming = true;
+        self
+    }
+
     /// The tool catalog this agent exposes.
     pub fn tools(&self) -> Vec<ToolSpec> {
         self.tools.clone()
@@ -179,6 +204,27 @@ impl Agent {
     #[must_use]
     pub fn config(&self) -> &AgentConfig {
         &self.config
+    }
+
+    /// Drain one streamed turn, relaying visible fragments as they arrive.
+    ///
+    /// Errors end the turn with no second request; a stream that stops
+    /// without a reply is a provider failure, never a silent success.
+    async fn stream_turn(
+        &self,
+        request: ModelRequest,
+        events: &Option<mpsc::Sender<AgentEvent>>,
+    ) -> Result<crate::model::ModelReply, ModelError> {
+        let mut stream = self.model.complete_streaming(request);
+        while let Some(update) = stream.next().await {
+            match update? {
+                ModelUpdate::Text(text) => {
+                    emit(events, AgentEvent::TextDelta { text }).await;
+                }
+                ModelUpdate::Done(reply) => return Ok(reply),
+            }
+        }
+        Err(ModelError::new("model stream ended without a reply"))
     }
 
     /// Run a prompt to completion, emitting events as they happen.
@@ -225,14 +271,18 @@ impl Agent {
                 .await;
             }
             emit(&events, AgentEvent::Turn { turn }).await;
-            let completion_fut = tokio::time::timeout(
-                self.config.model_timeout,
-                self.model.complete(ModelRequest {
-                    messages: messages.clone(),
-                    tools: self.tools(),
-                    temperature: self.config.temperature,
-                }),
-            );
+            let request = ModelRequest {
+                messages: messages.clone(),
+                tools: self.tools(),
+                temperature: self.config.temperature,
+            };
+            let completion_fut = tokio::time::timeout(self.config.model_timeout, async {
+                if self.streaming {
+                    self.stream_turn(request, &events).await
+                } else {
+                    self.model.complete(request).await
+                }
+            });
             let completion = match race_cancel(completion_fut, &mut cancel).await {
                 Race::Cancelled => {
                     return fail(&events, text, turn, tool_calls, usage, AiError::Cancelled).await;
@@ -505,7 +555,7 @@ fn truncate(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ModelReply;
+    use crate::model::{ModelError, ModelReply, ModelStream, ModelUpdate};
     use async_trait::async_trait;
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -547,6 +597,79 @@ mod tests {
 
         fn name(&self) -> &str {
             "scripted"
+        }
+    }
+
+    struct Streaming {
+        deltas: Vec<String>,
+        reply: ModelReply,
+        requests: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl ChatModel for Streaming {
+        async fn complete(&self, _: ModelRequest) -> Result<ModelReply, ModelError> {
+            panic!("a streamed run must not fall back to a second request");
+        }
+
+        fn complete_streaming<'a>(&'a self, _: ModelRequest) -> ModelStream<'a> {
+            *self.requests.lock().unwrap() += 1;
+            let updates: Vec<Result<ModelUpdate, ModelError>> = self
+                .deltas
+                .clone()
+                .into_iter()
+                .map(|text| Ok(ModelUpdate::Text(text)))
+                .chain(std::iter::once(Ok(ModelUpdate::Done(self.reply.clone()))))
+                .collect();
+            Box::pin(futures::stream::iter(updates))
+        }
+
+        fn name(&self) -> &str {
+            "streaming"
+        }
+    }
+
+    struct BrokenStream {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl ChatModel for BrokenStream {
+        async fn complete(&self, _: ModelRequest) -> Result<ModelReply, ModelError> {
+            panic!("a failed stream must not retry the request");
+        }
+
+        fn complete_streaming<'a>(&'a self, _: ModelRequest) -> ModelStream<'a> {
+            *self.calls.lock().unwrap() += 1;
+            let updates: [Result<ModelUpdate, ModelError>; 2] = [
+                Ok(ModelUpdate::Text("partial".to_owned())),
+                Err(ModelError::new("upstream broke")),
+            ];
+            Box::pin(futures::stream::iter(updates))
+        }
+
+        fn name(&self) -> &str {
+            "broken"
+        }
+    }
+
+    struct SlowStream;
+
+    #[async_trait]
+    impl ChatModel for SlowStream {
+        async fn complete(&self, _: ModelRequest) -> Result<ModelReply, ModelError> {
+            Ok(reply(Some("late"), Vec::new()))
+        }
+
+        fn complete_streaming<'a>(&'a self, _: ModelRequest) -> ModelStream<'a> {
+            Box::pin(futures::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok::<ModelUpdate, ModelError>(ModelUpdate::Done(reply(Some("late"), Vec::new())))
+            }))
+        }
+
+        fn name(&self) -> &str {
+            "slow"
         }
     }
 
@@ -763,6 +886,118 @@ mod tests {
             }
         }
         assert!(saw_error, "failure must be in the trace");
+    }
+
+    #[tokio::test]
+    async fn streaming_emits_fragments_before_the_full_text() {
+        let model = Arc::new(Streaming {
+            deltas: vec!["你".to_owned(), "好".to_owned()],
+            reply: reply(Some("你好"), Vec::new()),
+            requests: Mutex::new(0),
+        });
+        let agent = Agent::new(
+            model.clone(),
+            Arc::new(Host::default()),
+            AgentConfig::default(),
+        )
+        .with_streaming();
+        let (tx, mut rx) = mpsc::channel(32);
+        let report = agent.run_with_events("hello", Some(tx)).await;
+        assert_eq!(report.outcome.text, "你好");
+        assert!(report.error.is_none());
+        assert_eq!(*model.requests.lock().unwrap(), 1);
+
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        let deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["你", "好"]);
+        let first_text = events
+            .iter()
+            .enumerate()
+            .find_map(|(index, event)| matches!(event, AgentEvent::Text { .. }).then_some(index))
+            .expect("full text event");
+        let last_delta = events
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, event)| {
+                matches!(event, AgentEvent::TextDelta { .. }).then_some(index)
+            })
+            .expect("delta events");
+        assert!(last_delta < first_text, "deltas must precede the full text");
+    }
+
+    #[tokio::test]
+    async fn a_failed_stream_does_not_send_a_second_request() {
+        let model = Arc::new(BrokenStream {
+            calls: Mutex::new(0),
+        });
+        let agent = Agent::new(
+            model.clone(),
+            Arc::new(Host::default()),
+            AgentConfig::default(),
+        )
+        .with_streaming();
+        let report = agent.run_with_events("hello", None).await;
+        assert!(report.error.is_some());
+        assert_eq!(report.outcome.text, "");
+        assert_eq!(*model.calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_slow_stream_shares_the_model_timeout() {
+        let agent = Agent::new(
+            Arc::new(SlowStream),
+            Arc::new(Host::default()),
+            AgentConfig {
+                model_timeout: Duration::from_millis(5),
+                ..AgentConfig::default()
+            },
+        )
+        .with_streaming();
+        let report = agent.run_with_events("hello", None).await;
+        assert_eq!(report.outcome.turns, 1);
+        assert!(report.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn plain_runs_emit_no_text_deltas() {
+        let model = Arc::new(Scripted::new(vec![reply(Some("done"), Vec::new())]));
+        let agent = Agent::new(model, Arc::new(Host::default()), AgentConfig::default());
+        let (tx, mut rx) = mpsc::channel(32);
+        let _ = agent.run_with_events("hello", Some(tx)).await;
+        while let Some(event) = rx.recv().await {
+            assert!(!matches!(event, AgentEvent::TextDelta { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_tool_outside_the_catalog_is_never_dispatched() {
+        let model = Arc::new(Scripted::new(vec![reply(
+            None,
+            vec![call("1", "construct", serde_json::json!({}))],
+        )]));
+        let host = Arc::new(Host::default());
+        let agent =
+            Agent::new(model, host.clone(), AgentConfig::default()).with_tools(vec![ToolSpec {
+                name: "query".to_owned(),
+                description: "read one projection".to_owned(),
+                parameters: serde_json::json!({"type": "object", "properties": {}}),
+            }]);
+        let report = agent.run_with_events("hello", None).await;
+        assert!(report.error.is_some());
+        assert!(
+            host.calls.lock().unwrap().is_empty(),
+            "a write call the catalog does not expose must not reach the host"
+        );
     }
 
     #[tokio::test]

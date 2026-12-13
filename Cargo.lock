@@ -2686,6 +2686,7 @@ name = "synap-ai"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "reqwest",
  "rig-core",
  "serde",

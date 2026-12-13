@@ -4,7 +4,10 @@
 //! turn, with the tool catalog attached. Rig is one implementation; a host
 //! with an on-device model can provide another without touching the loop.
 
+use std::pin::Pin;
+
 use async_trait::async_trait;
+use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use synap_tools::ToolSpec;
@@ -115,6 +118,19 @@ pub struct ModelReply {
     pub usage: Usage,
 }
 
+/// One update while a model turn is still in flight.
+#[derive(Debug, Clone)]
+pub enum ModelUpdate {
+    /// A fragment of visible text, exactly as the provider streamed it.
+    Text(String),
+    /// The turn is complete; no further updates follow.
+    Done(ModelReply),
+}
+
+/// A streamed model turn. Errors end the stream; a turn that ends without a
+/// [`ModelUpdate::Done`] is a provider failure.
+pub type ModelStream<'a> = Pin<Box<dyn Stream<Item = Result<ModelUpdate, ModelError>> + Send + 'a>>;
+
 /// A provider failure. Kept as text so provider crates stay behind the trait.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
@@ -132,6 +148,18 @@ impl ModelError {
 pub trait ChatModel: Send + Sync {
     /// Complete the conversation.
     async fn complete(&self, request: ModelRequest) -> Result<ModelReply, ModelError>;
+
+    /// Complete the conversation, streaming visible text as it arrives.
+    ///
+    /// The default has no upstream stream to report, so it makes the same
+    /// single request as [`Self::complete`] and emits only the finished
+    /// reply. Providers that stream override this; they must not send the
+    /// request twice.
+    fn complete_streaming<'a>(&'a self, request: ModelRequest) -> ModelStream<'a> {
+        Box::pin(futures::stream::once(async move {
+            self.complete(request).await.map(ModelUpdate::Done)
+        }))
+    }
 
     /// A stable name for traces: provider and model.
     fn name(&self) -> &str;
