@@ -253,14 +253,14 @@ flutter run -d linux                                                        # �
 Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重新设计。旧版以碎片记录为核心，在扩展到待办、知识库等用途时遇到结构限制，因此从更底层重新开始。
 
 - **已可用**（日常已在用真实记忆库）：加密不可变块存储、插件加载与严格类型校验、增量读投影、能力写方法、草稿完整生命周期（open / changeset / undo / apply / discard / batch）、CLI / HTTP / MCP / FFI 四面对齐、明文 Markdown 导出与导入、盲中继同步、容器评测回路、客户端本地 FFI 与默认兜底渲染。
-- **在建**：场景驱动的客户端壳与真实入库接线、声明式视图解释器、场景终端与后台队列交互打磨、同步触发接入 FFI、写回管线、预设包与情景推断。
+- **在建**：场景驱动的客户端壳与真实入库接线、声明式视图解释器、场景终端与后台队列交互打磨、写回管线、预设包与情景推断。
 - **还没做**：认证与 HTTPS（HTTP 默认只听回环地址）、多用户、单节点多库、物理删除（当前删除为逻辑删除标记）、`format = 1` 兼容承诺。
 
 - [x] 底层存储、类型系统与产品形态设计
 - [x] 无头节点、命令行与 MCP 接口（已用于日常记忆）
 - [x] 明文 Markdown 导出与导入
 - [x] 草稿机制：写入先落草稿，看过变更集再应用
-- [x] 个人节点同步（含盲中继）
+- [x] 个人节点与本地客户端同步（[配置盲中继](client/README.md#同步对端)）
 - [ ] 网页版客户端（由个人节点托管）
 - [ ] 桌面与手机客户端（本地内核已接通，场景壳与入库接线中）
 - [ ] 首批内置工具：随手记、待办，以及记账或读书之一
@@ -275,7 +275,7 @@ Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重�
 | --- | --- |
 | `crates/synap-core` | 块、ID、编解码、时钟、变更增量与冲突原语（零重依赖） |
 | `crates/synap-store` | `redb` 落盘、压缩加密管道、内容寻址状态树、GC 与同步状态机 |
-| `crates/synap-sync` | 块集合对账与交换协议 |
+| `crates/synap-sync` · `synap-net` | 块集合对账与交换协议 · 节点与客户端共用的中继连接 |
 | `crates/synap-runtime` | LuaJIT 沙箱、对象类型系统、增量投影、草稿与明文导入导出 |
 | `crates/synap-engine` · `synap-surface` | 多接入面共享的库会话引擎与中立契约层 |
 | `crates/synap-http` · `synap-mcp` · `synap-bridge` | 同一语义的三个接入面：App REST / AI MCP / Flutter FFI |

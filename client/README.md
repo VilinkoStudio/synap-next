@@ -62,8 +62,19 @@ native assets），Web 产物天然无 Rust。`SYNAP_NODE_URL` 也可在设置�
 - io 本地模式：`open/status/rows/read/get/create/call/metadata/plugin/draft/
   watch` 全通——`synap-bridge` 是 HTTP 路由表的 1:1 镜像（对照表见
   `crates/synap-bridge/src/api.rs` 头注释），进出同 JSON 字节，错误码共用
-  `synap_surface::error_code`。缺口只剩 `sync_trigger`（同步传输进 bridge
-  是下一步）与 `export_trigger`。
+  `synap_surface::error_code`。
+
+## 同步对端
+
+本地库在「设置 → 同步」添加 `synap-relay` 的 WebSocket 地址，例如
+`ws://127.0.0.1:8787/v1/sync/ws`。跨网络使用 `wss://`，否则 API Key 会以明文传输。
+地址和启停状态仅保存在本机，API Key 交给系统密钥库。打开库时自动重连已启用的对端，
+关库时断开。移除对端不会删除中继上已有的数据。
+
+同一个中继存储空间只给一个库使用。另一台设备应先恢复该库的完整备份，再连接同一个中继；
+新建同名库或导入明文不会得到相同的内容密钥。同步覆盖整个主库的加密历史，包含插件和
+保存在库内的模型服务配置。远端 HTTP 模式不在客户端复制库，由 `synap-node serve --relay`
+管理同步；节点的 HTTP 地址不是中继地址。
 
 ## 本地库保护
 
