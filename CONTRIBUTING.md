@@ -28,8 +28,9 @@
 | `relay` | `crates/synap-relay`：中继 |
 | `http` | `crates/synap-http`：HTTP/MCP 网关 |
 | `bridge` | `crates/synap-bridge`：Flutter Rust Bridge 边界 |
-| `ai` | `crates/synap-ai`、`synap-tools`、`synap-agent`：工具契约、模型接口与 agent 运行时 |
-| `app` | `app/`：Flutter 应用 |
+| `ai` | `crates/synap-ai`、`crates/synap-tools`、`evals`：工具契约、模型接口、评测运行器与检查器 |
+| `app` | `client/`：Flutter 应用 |
+| `design` | `design/`：品牌标识、参数化生成脚本与设计产物 |
 | `repo` | 工作区配置、`justfile`、脚本 |
 | `ci` | `.github/` |
 | `deps` | 依赖升级 |
@@ -75,7 +76,8 @@ git push origin dev/alice
 CI 在推到 `main`、开发线和每个到 `main` 的 PR 上跑：
 
 - `cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`（`Cargo.toml` 存在时）；
-- `flutter analyze`、`flutter test`（`app/pubspec.yaml` 存在时）。
+- `flutter analyze`、`flutter test`（`client/pubspec.yaml` 存在时）；
+- `design/source/*.py` 语法校验与 `synap_logo_2d.py --all` 产物一致性检查（`design/source/synap_logo_2d.py` 存在时）。
 
 纯文档改动不跑构建。依赖真实 redis 的 relay 集成测试默认跳过，设了 `SYNAP_RELAY_TEST_REDIS` 才跑。
 
@@ -135,6 +137,23 @@ git cliff --latest --strip header
 ```
 
 已发布的 tag 和 Release 正文不改。发布说明来自提交，手改会在下次生成时丢掉；需要更正就在下一版用一条提交写清楚。
+
+## 设计资产
+
+品牌标识与图标由 `design/source/` 里的参数化脚本生成，产物落在 `design/output/`，仓库以脚本为单一事实来源：
+
+- **不要手改 `design/output/` 里的生成文件**；改几何、配色或变体一律改 `design/source/` 并重跑生成，再一并提交。
+- **2D 矢量**（零依赖，CI 会校验脚本与 `design/output/*.svg` 一致）：
+  ```bash
+  python3 design/source/synap_logo_2d.py --all
+  ```
+- **3D 实体与预览图**（`build123d` 生成 STEP/STL/OBJ，`render_3d_preview.py` 出 PNG）：
+  ```bash
+  uv run --with build123d python3 design/source/synap_logo_3d_build123d.py
+  python3 design/source/render_3d_preview.py --res 1024 --ssaa 2
+  ```
+- **入库边界**：SVG、3D 预览 PNG 与 `synap-logo.step` 进仓，供 README 与各端直接取用；体积较大的网格中间/打印产物（`*.obj`、`*.stl`）已写入 `.gitignore`，按需本地生成。
+- **品牌边界**：仓库代码采用 Apache-2.0；依据 Apache-2.0 第 6 条，许可证不授予商标权，`Synap` 名称与品牌标识仅用于指代或宣传本项目，不得直接用作 fork 产品的独立品牌标识。
 
 ## 文档
 

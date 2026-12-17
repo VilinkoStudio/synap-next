@@ -1,0 +1,43 @@
+# 本地导出稿可保留在仓库内供讨论；忽略编辑器与 OS 垃圾
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Rust
+target/
+**/*.rs.bk
+Cargo.lock.bk
+
+# Flutter
+web/.dart_tool/
+web/.flutter-plugins
+web/.flutter-plugins-dependencies
+web/build/
+client/.dart_tool/
+client/.flutter-plugins
+client/.flutter-plugins-dependencies
+client/build/
+client/android/.gradle/
+client/android/local.properties
+client/ios/Pods/
+client/macos/Pods/
+# flutter_rust_bridge 运行时下载物，不进仓
+client/android/app/src/main/jniLibs/
+
+# 评测运行产物（默认输出到仓库根 runs/，evals/runs/ 留给手动跑）
+/runs/
+/evals/runs/
+
+# 本地节点数据（compose / docker run 默认挂载目录）
+/data/
+
+# 本地密钥（评测用的 provider key 等），绝不进仓
+/evals/.commandcode.key
+
+# FVM Version Cache
+.fvm/
+
+# 品牌与设计重型网格产物（由 design/source/synap_logo_3d_build123d.py 按需生成，不进仓）
+design/output/*.obj
+design/output/*.stl
