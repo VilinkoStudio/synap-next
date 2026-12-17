@@ -6,8 +6,8 @@
 use std::ops::Bound;
 
 use synap_core::{
-    encode_prefix, exclusive_prefix_end, namespace_prefix, tree, CoreError, IndexKey,
-    KeyComponent, NodeHash, ProjNamespace,
+    encode_prefix, exclusive_prefix_end, namespace_prefix, tree, CoreError, IndexKey, KeyComponent,
+    NodeHash, ProjNamespace,
 };
 
 use std::collections::BTreeSet;
@@ -120,8 +120,7 @@ pub(crate) fn map_root(bytes: Option<Vec<u8>>) -> Result<Option<NodeHash>, Store
 impl View {
     /// 这个命名空间的投影树根。没写过是 `None`。
     fn proj_root(&self, namespace: &ProjNamespace) -> Result<Option<NodeHash>, StoreError> {
-        let bytes = tree::get(&self.sealed_nodes(), self.record.projections, &map_key(namespace)?)?;
-        map_root(bytes)
+        namespace_root(&self.sealed_nodes(), self.record.projections, namespace)
     }
 
     /// 取一行。没有则是 `None`。
@@ -130,12 +129,12 @@ impl View {
         namespace: &ProjNamespace,
         key: &IndexKey,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let Some(root) = self.proj_root(namespace)? else {
-            return Ok(None);
-        };
-        let store = self.sealed_nodes();
-        let encoded = key.encode(namespace)?;
-        Ok(tree::get(&store, Some(root), &encoded)?)
+        row(
+            &self.sealed_nodes(),
+            self.record.projections,
+            namespace,
+            key,
+        )
     }
 
     /// 按窗口扫描一页。`limit` 为 0 时返回空页。
@@ -258,25 +257,12 @@ pub(crate) fn changes_between(
         }
         let mut ops = Vec::new();
         for row in tree::diff(nodes, map_root(change.before)?, map_root(change.after)?)? {
-            match (&row.before, &row.after) {
-                (None, None) => {}
-                (Some(_), None) => ops.push(ProjChange::Delete {
-                    key: decode_stored(&row.key, &namespace)?,
-                }),
-                (None, Some(value)) => ops.push(ProjChange::Put {
-                    key: decode_stored(&row.key, &namespace)?,
-                    value: value.clone(),
-                }),
-                (Some(old), Some(value)) if old != value => {
-                    let key = decode_stored(&row.key, &namespace)?;
-                    ops.push(ProjChange::Delete { key: key.clone() });
-                    ops.push(ProjChange::Put {
-                        key,
-                        value: value.clone(),
-                    });
-                }
-                (Some(_), Some(_)) => {}
-            }
+            // 和直接提交一样，同键换覆盖值是一次 Put，不是删除后重新加入。
+            let key = decode_stored(&row.key, &namespace)?;
+            ops.push(match row.after {
+                Some(value) => ProjChange::Put { key, value },
+                None => ProjChange::Delete { key },
+            });
         }
         if !ops.is_empty() {
             out.push(crate::round::NamespaceWrite { namespace, ops });
@@ -285,7 +271,10 @@ pub(crate) fn changes_between(
     Ok(out)
 }
 
-pub(crate) fn decode_stored(bytes: &[u8], namespace: &ProjNamespace) -> Result<IndexKey, StoreError> {
+pub(crate) fn decode_stored(
+    bytes: &[u8],
+    namespace: &ProjNamespace,
+) -> Result<IndexKey, StoreError> {
     let (found, key) = IndexKey::decode(bytes).map_err(|err| match err {
         CoreError::InvalidKey => StoreError::CorruptValue,
         other => StoreError::Core(other),
@@ -314,37 +303,130 @@ pub(crate) fn key_in_window(
     Ok(true)
 }
 
+/// 某一版投影映射上的读接口。[`crate::round::World`] 在 `plan` 期间拿着旧根的这一版。
+pub(crate) trait IndexRead {
+    /// 这个命名空间的全部行。
+    fn rows(&self, namespace: &ProjNamespace) -> Result<Vec<ProjRow>, StoreError>;
+    /// 点查一行。
+    fn row(&self, namespace: &ProjNamespace, key: &IndexKey)
+        -> Result<Option<Vec<u8>>, StoreError>;
+    /// 排序键前缀，最多 `limit` 行。
+    fn prefix(
+        &self,
+        namespace: &ProjNamespace,
+        prefix: &[KeyComponent],
+        limit: usize,
+    ) -> Result<Vec<ProjRow>, StoreError>;
+}
+
+/// `projections` 映射里一棵已经落盘的投影。
+pub(crate) struct IndexSnapshot<'a, S> {
+    /// 节点源。
+    pub(crate) nodes: &'a S,
+    /// 投影映射的根。
+    pub(crate) map: Option<NodeHash>,
+}
+
+impl<S: NodeSource> IndexRead for IndexSnapshot<'_, S> {
+    fn rows(&self, namespace: &ProjNamespace) -> Result<Vec<ProjRow>, StoreError> {
+        crate::projection::rows(self.nodes, self.map, namespace)
+    }
+
+    fn row(
+        &self,
+        namespace: &ProjNamespace,
+        key: &IndexKey,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        crate::projection::row(self.nodes, self.map, namespace, key)
+    }
+
+    fn prefix(
+        &self,
+        namespace: &ProjNamespace,
+        prefix: &[KeyComponent],
+        limit: usize,
+    ) -> Result<Vec<ProjRow>, StoreError> {
+        crate::projection::prefix(self.nodes, self.map, namespace, prefix, limit)
+    }
+}
+
+fn namespace_root(
+    nodes: &impl NodeSource,
+    map: Option<NodeHash>,
+    namespace: &ProjNamespace,
+) -> Result<Option<NodeHash>, StoreError> {
+    map_root(tree::get(nodes, map, &map_key(namespace)?)?)
+}
+
+/// 投影树上的一行。命名空间没有树时是 `None`。
+pub(crate) fn row(
+    nodes: &impl NodeSource,
+    map: Option<NodeHash>,
+    namespace: &ProjNamespace,
+    key: &IndexKey,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let Some(root) = namespace_root(nodes, map, namespace)? else {
+        return Ok(None);
+    };
+    Ok(tree::get(nodes, Some(root), &key.encode(namespace)?)?)
+}
+
+/// 排序键以 `parts` 的完整分量开头的行，最多 `limit` 条，按编码升序。
+///
+/// 扫描停在这段前缀的排他上界，不扫整棵命名空间。分量更短、实体标识的字节
+/// 刚好落进同一字节范围的行，解码后丢掉。`limit` 为 0，或命名空间没有树，返回空。
+pub(crate) fn prefix(
+    nodes: &impl NodeSource,
+    map: Option<NodeHash>,
+    namespace: &ProjNamespace,
+    parts: &[KeyComponent],
+    limit: usize,
+) -> Result<Vec<ProjRow>, StoreError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(root) = namespace_root(nodes, map, namespace)? else {
+        return Ok(Vec::new());
+    };
+    let (start, end) = clip_to_namespace(namespace, encode_prefix(namespace, parts)?)?;
+    let upper = match end {
+        Some(bytes) => Bound::Excluded(bytes),
+        None => Bound::Unbounded,
+    };
+    let mut lower = Bound::Included(start);
+    let mut out = Vec::new();
+    while out.len() < limit {
+        let need = limit - out.len();
+        let batch = tree::range(
+            nodes,
+            Some(root),
+            borrowed(&lower),
+            borrowed(&upper),
+            false,
+            need,
+        )?;
+        let scanned = batch.len();
+        for (encoded, value) in batch {
+            let key = decode_stored(&encoded, namespace)?;
+            if key.parts.starts_with(parts) {
+                out.push(ProjRow { key, value });
+            }
+            lower = Bound::Excluded(encoded);
+        }
+        if scanned < need {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// 命名空间当前落盘的全部行。驱动算不出某个实体的旧行时，靠它撤销残留。
 pub(crate) fn rows(
     nodes: &impl NodeSource,
     map: Option<NodeHash>,
     namespace: &ProjNamespace,
 ) -> Result<Vec<ProjRow>, StoreError> {
-    let Some(root) = map_root(tree::get(nodes, map, &map_key(namespace)?)?)? else {
-        return Ok(Vec::new());
-    };
-    let (lower, upper) = window_edges(namespace, &KeyWindow::All)?;
-    let lower = Bound::Included(lower);
-    let upper = match upper {
-        Some(bytes) => Bound::Excluded(bytes),
-        None => Bound::Unbounded,
-    };
-    let raw = tree::range(
-        nodes,
-        Some(root),
-        borrowed(&lower),
-        borrowed(&upper),
-        false,
-        usize::MAX,
-    )?;
-    let mut out = Vec::with_capacity(raw.len());
-    for (key, value) in raw {
-        out.push(ProjRow {
-            key: decode_stored(&key, namespace)?,
-            value,
-        });
-    }
-    Ok(out)
+    prefix(nodes, map, namespace, &[], usize::MAX)
 }
 
 fn window_edges(
@@ -356,6 +438,13 @@ fn window_edges(
         KeyWindow::All => namespace_prefix(namespace)?,
         KeyWindow::Prefix(parts) => encode_prefix(namespace, parts)?,
     };
+    clip_to_namespace(namespace, prefix)
+}
+
+fn clip_to_namespace(
+    namespace: &ProjNamespace,
+    prefix: Vec<u8>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), CoreError> {
     let namespace_end = exclusive_prefix_end(&namespace_prefix(namespace)?);
     let prefix_end = exclusive_prefix_end(&prefix);
     Ok((prefix, tighter(prefix_end, namespace_end)))
@@ -516,7 +605,14 @@ mod tests {
             .unwrap();
         let blocks = (1..=3).map(|n| block(eid(n), vec![], b"x")).collect();
         volume
-            .commit(MAIN_ROOT, None, CommitBatch { blocks, ..CommitBatch::default() })
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch {
+                    blocks,
+                    ..CommitBatch::default()
+                },
+            )
             .unwrap();
 
         let view = volume.view(MAIN_ROOT).unwrap();
@@ -570,9 +666,14 @@ mod tests {
                 key: key(eid(2), 1),
             })))
             .unwrap();
-        volume.commit(MAIN_ROOT, None, CommitBatch::default()).unwrap();
+        volume
+            .commit(MAIN_ROOT, None, CommitBatch::default())
+            .unwrap();
         let view = volume.view(MAIN_ROOT).unwrap();
-        assert_eq!(view.projection_get(&namespace, &key(eid(2), 1)).unwrap(), None);
+        assert_eq!(
+            view.projection_get(&namespace, &key(eid(2), 1)).unwrap(),
+            None
+        );
         let page = view
             .projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, 10)
             .unwrap();
@@ -585,14 +686,28 @@ mod tests {
         let volume = dir.volume();
         let old = ns("notes-v1");
         volume
-            .set_driver(Some(Arc::new(OneRow { namespace: old.clone() })))
+            .set_driver(Some(Arc::new(OneRow {
+                namespace: old.clone(),
+            })))
             .unwrap();
         let a = eid(1);
         let blocks = vec![block(a, vec![], b"x")];
         volume
-            .commit(MAIN_ROOT, None, CommitBatch { blocks, ..CommitBatch::default() })
+            .commit(
+                MAIN_ROOT,
+                None,
+                CommitBatch {
+                    blocks,
+                    ..CommitBatch::default()
+                },
+            )
             .unwrap();
-        assert!(volume.view(MAIN_ROOT).unwrap().projection_get(&old, &key(a, 1)).unwrap().is_some());
+        assert!(volume
+            .view(MAIN_ROOT)
+            .unwrap()
+            .projection_get(&old, &key(a, 1))
+            .unwrap()
+            .is_some());
 
         // 定义变了：驱动换成新的命名空间。旧树从根上摘掉，新树按全量建。
         struct Rebuild {
@@ -621,9 +736,13 @@ mod tests {
         }
         let new = ns("notes-v2");
         volume
-            .set_driver(Some(Arc::new(Rebuild { namespace: new.clone() })))
+            .set_driver(Some(Arc::new(Rebuild {
+                namespace: new.clone(),
+            })))
             .unwrap();
-        volume.commit(MAIN_ROOT, None, CommitBatch::default()).unwrap();
+        volume
+            .commit(MAIN_ROOT, None, CommitBatch::default())
+            .unwrap();
         let view = volume.view(MAIN_ROOT).unwrap();
         assert_eq!(view.projection_get(&old, &key(a, 1)).unwrap(), None);
         assert!(view.projection_get(&new, &key(a, 2)).unwrap().is_some());
@@ -701,9 +820,13 @@ mod tests {
         );
 
         // 没建过的命名空间读出来是空的，不是错误。
-        assert!(rows(&view.sealed_nodes(), view.record().projections, &ns("other"))
-            .unwrap()
-            .is_empty());
+        assert!(rows(
+            &view.sealed_nodes(),
+            view.record().projections,
+            &ns("other")
+        )
+        .unwrap()
+        .is_empty());
     }
 
     #[test]
@@ -748,7 +871,10 @@ mod tests {
 
         let view = volume.view(MAIN_ROOT).unwrap();
         assert_eq!(view.root(), first.root);
-        assert!(view.heads(&b).unwrap().is_empty(), "the new entity must not land");
+        assert!(
+            view.heads(&b).unwrap().is_empty(),
+            "the new entity must not land"
+        );
         assert_eq!(
             view.projection_get(&namespace, &key(a, 1))
                 .unwrap()
@@ -861,5 +987,259 @@ mod tests {
             view.projection_get(&namespace, &key(eid(2), 1)).unwrap(),
             None
         );
+    }
+
+    fn marked(head: &[u8], mark: u8) -> synap_core::EntityId {
+        let mut bytes = [0u8; 16];
+        bytes[..head.len()].copy_from_slice(head);
+        bytes[6] = 0x70;
+        bytes[8] = 0x80;
+        bytes[15] = mark;
+        synap_core::EntityId::try_from_bytes(bytes).unwrap()
+    }
+
+    fn part(scalar: synap_core::KeyScalar) -> KeyComponent {
+        KeyComponent::asc(scalar)
+    }
+
+    fn values(rows: &[ProjRow]) -> Vec<&[u8]> {
+        rows.iter().map(|row| row.value.as_slice()).collect()
+    }
+
+    /// 点查是整键；前缀只认完整排序分量。实体标识即使接上同一段字节也不算命中。
+    #[test]
+    fn point_and_prefix_skip_entity_suffix_and_rebuild_is_empty() {
+        use synap_core::KeyScalar;
+
+        let namespace = ns("notes");
+        let decoy_null = IndexKey::new(vec![], marked(&[0x01], 1));
+        let null_more = IndexKey::new(
+            vec![part(KeyScalar::Null), part(KeyScalar::Text(String::new()))],
+            marked(&[0x00], 2),
+        );
+        let null_a = IndexKey::new(vec![part(KeyScalar::Null)], marked(&[0xFF], 3));
+        let null_b = IndexKey::new(vec![part(KeyScalar::Null)], marked(&[0xFF], 4));
+        let decoy_text = IndexKey::new(vec![], marked(&[0x04, 0x00, 0x00], 5));
+        let empty_more = IndexKey::new(
+            vec![
+                part(KeyScalar::Text(String::new())),
+                part(KeyScalar::Bytes(vec![0xFF])),
+            ],
+            marked(&[0x10], 6),
+        );
+        let empty_text = IndexKey::new(
+            vec![part(KeyScalar::Text(String::new()))],
+            marked(&[0xFF], 7),
+        );
+        let text_a = IndexKey::new(vec![part(KeyScalar::Text("a".into()))], marked(&[0x20], 8));
+        let text_ab = IndexKey::new(vec![part(KeyScalar::Text("ab".into()))], marked(&[0x20], 9));
+        let text_nul = IndexKey::new(
+            vec![part(KeyScalar::Text("a\0".into()))],
+            marked(&[0x20], 10),
+        );
+        let decoy_bytes = IndexKey::new(vec![], marked(&[0x05, 0x00, 0x00], 11));
+        let bytes_empty = IndexKey::new(vec![part(KeyScalar::Bytes(vec![]))], marked(&[0xFF], 12));
+        let bytes_zero = IndexKey::new(
+            vec![part(KeyScalar::Bytes(vec![0x00]))],
+            marked(&[0x30], 13),
+        );
+        let bytes_long = IndexKey::new(
+            vec![part(KeyScalar::Bytes(vec![0x00, 0xFF, 0x00]))],
+            marked(&[0x30], 14),
+        );
+        let seeded = [
+            (decoy_null.clone(), b"decoy-null".as_slice()),
+            (null_more.clone(), b"null-more".as_slice()),
+            (null_a.clone(), b"null-a".as_slice()),
+            (null_b.clone(), b"null-b".as_slice()),
+            (decoy_text.clone(), b"decoy-text".as_slice()),
+            (empty_more.clone(), b"empty-more".as_slice()),
+            (empty_text.clone(), b"empty".as_slice()),
+            (text_a.clone(), b"a".as_slice()),
+            (text_ab.clone(), b"ab".as_slice()),
+            (text_nul.clone(), b"a-nul".as_slice()),
+            (decoy_bytes.clone(), b"decoy-bytes".as_slice()),
+            (bytes_empty.clone(), b"bempty".as_slice()),
+            (bytes_zero.clone(), b"b0".as_slice()),
+            (bytes_long.clone(), b"b0ff0".as_slice()),
+        ];
+
+        struct Seed {
+            namespace: ProjNamespace,
+            rows: Vec<(IndexKey, Vec<u8>)>,
+        }
+
+        impl ProjectionDriver for Seed {
+            fn namespaces(&self) -> BTreeSet<ProjNamespace> {
+                BTreeSet::from([self.namespace.clone()])
+            }
+
+            fn plan(&self, _: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+                let ops = self
+                    .rows
+                    .iter()
+                    .map(|(key, value)| ProjChange::Put {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect();
+                Ok(vec![NamespaceWrite {
+                    namespace: self.namespace.clone(),
+                    ops,
+                }])
+            }
+        }
+
+        struct Read {
+            namespace: ProjNamespace,
+            null_a: IndexKey,
+            text_ab: IndexKey,
+            decoy_null: IndexKey,
+            count: usize,
+        }
+
+        impl ProjectionDriver for Read {
+            fn namespaces(&self) -> BTreeSet<ProjNamespace> {
+                BTreeSet::from([self.namespace.clone()])
+            }
+
+            fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+                let current = &self.namespace;
+                let nulls = world.prefix(current, &[part(KeyScalar::Null)], 10)?;
+                assert_eq!(
+                    values(&nulls),
+                    [&b"null-more"[..], &b"null-a"[..], &b"null-b"[..]]
+                );
+                assert_eq!(
+                    values(&world.prefix(current, &[part(KeyScalar::Null)], 1)?),
+                    [&b"null-more"[..]]
+                );
+                let text = part(KeyScalar::Text(String::new()));
+                assert_eq!(
+                    values(&world.prefix(current, &[text], 10)?),
+                    [&b"empty-more"[..], &b"empty"[..]]
+                );
+                assert_eq!(
+                    values(&world.prefix(current, &[part(KeyScalar::Text("a".into()))], 10)?),
+                    [&b"a"[..]]
+                );
+                assert_eq!(
+                    values(&world.prefix(current, &[part(KeyScalar::Text("a\0".into()))], 10)?),
+                    [&b"a-nul"[..]]
+                );
+                assert_eq!(
+                    values(&world.prefix(current, &[part(KeyScalar::Text("ab".into()))], 10)?),
+                    [&b"ab"[..]]
+                );
+                assert_eq!(
+                    values(&world.prefix(current, &[part(KeyScalar::Bytes(vec![]))], 10)?),
+                    [&b"bempty"[..]]
+                );
+                assert_eq!(
+                    values(&world.prefix(current, &[part(KeyScalar::Bytes(vec![0x00]))], 10)?),
+                    [&b"b0"[..]]
+                );
+                assert_eq!(
+                    values(&world.prefix(
+                        current,
+                        &[part(KeyScalar::Bytes(vec![0x00, 0xFF, 0x00]))],
+                        10
+                    )?),
+                    [&b"b0ff0"[..]]
+                );
+                assert!(world
+                    .prefix(current, &[part(KeyScalar::Bytes(vec![0x00, 0xFF]))], 10)?
+                    .is_empty());
+                assert!(world
+                    .prefix(current, &[KeyComponent::desc(KeyScalar::Null)], 10)?
+                    .is_empty());
+                let all = world.prefix(current, &[], self.count)?;
+                assert_eq!(all.len(), self.count);
+                let first_two = world.prefix(current, &[], 2)?;
+                assert_eq!(first_two.as_slice(), &all[..2]);
+                assert!(world.prefix(current, &[], 0)?.is_empty());
+                assert_eq!(
+                    world.row(current, &self.decoy_null)?.as_deref(),
+                    Some(&b"decoy-null"[..])
+                );
+                assert_eq!(
+                    world.row(current, &self.null_a)?.as_deref(),
+                    Some(&b"null-a"[..])
+                );
+                assert_eq!(
+                    world.row(current, &self.text_ab)?.as_deref(),
+                    Some(&b"ab"[..])
+                );
+                let missed = IndexKey::new(vec![part(KeyScalar::Null)], marked(&[0xFF], 9));
+                assert_eq!(world.row(current, &missed)?, None);
+                let absent = ns("absent");
+                assert_eq!(world.row(&absent, &self.null_a)?, None);
+                assert!(world.prefix(&absent, &[], 5)?.is_empty());
+                Ok(vec![])
+            }
+        }
+
+        let dir = TempDir::new("proj-prefix");
+        let volume = dir.volume();
+        volume
+            .set_driver(Some(Arc::new(Seed {
+                namespace: namespace.clone(),
+                rows: seeded
+                    .iter()
+                    .map(|(key, value)| ((*key).clone(), value.to_vec()))
+                    .collect(),
+            })))
+            .unwrap();
+        volume
+            .commit(MAIN_ROOT, None, CommitBatch::default())
+            .unwrap();
+
+        volume
+            .set_driver(Some(Arc::new(Read {
+                namespace: namespace.clone(),
+                null_a: null_a.clone(),
+                text_ab,
+                decoy_null,
+                count: seeded.len(),
+            })))
+            .unwrap();
+        volume
+            .commit(MAIN_ROOT, None, CommitBatch::default())
+            .unwrap();
+
+        struct Rebuild {
+            namespace: ProjNamespace,
+            key: IndexKey,
+            count: usize,
+        }
+
+        impl ProjectionDriver for Rebuild {
+            fn namespaces(&self) -> BTreeSet<ProjNamespace> {
+                BTreeSet::from([self.namespace.clone()])
+            }
+
+            fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+                assert!(!world.has(&self.namespace));
+                assert_eq!(world.row(&self.namespace, &self.key)?, None);
+                assert!(world.prefix(&self.namespace, &[], 10)?.is_empty());
+                assert!(world
+                    .prefix(&self.namespace, &[part(KeyScalar::Null)], 10)?
+                    .is_empty());
+                assert_eq!(world.rows(&self.namespace)?.len(), self.count);
+                Ok(vec![])
+            }
+        }
+
+        volume
+            .rebuild_projections(
+                MAIN_ROOT,
+                None,
+                &Rebuild {
+                    namespace,
+                    key: null_a,
+                    count: seeded.len(),
+                },
+            )
+            .unwrap();
     }
 }

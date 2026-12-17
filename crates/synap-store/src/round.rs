@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use synap_core::{Block, EntityId, ProjNamespace};
+use synap_core::{Block, EntityId, IndexKey, KeyComponent, ProjNamespace};
 
 use crate::error::StoreError;
-use crate::projection::{self, KeyWindow, ProjChange};
+use crate::projection::{self, IndexRead, KeyWindow, ProjChange, ProjRow};
 use crate::volume::Volume;
 
 /// 一个实体在新旧两个根之间的头块。`before` 是旧根处的头，`after` 是新根处的头。
@@ -38,11 +38,12 @@ pub struct EntityState {
 /// 交给驱动的世界：一次提交前后两个根之间变了的实体。
 ///
 /// 全量实体只有缺命名空间、要整棵重建时才用得到，所以按需读（[`World::all`]）。
+/// 旧索引按键回读用 [`World::row`] 和 [`World::prefix`]；整表仍是 [`World::rows`]。
 pub struct World<'a> {
     changed: Vec<EntityUnit>,
     existing: &'a BTreeSet<ProjNamespace>,
     all: &'a dyn Fn() -> Result<Vec<EntityState>, StoreError>,
-    rows: &'a dyn Fn(&ProjNamespace) -> Result<Vec<crate::projection::ProjRow>, StoreError>,
+    index: &'a dyn IndexRead,
 }
 
 impl<'a> World<'a> {
@@ -50,13 +51,13 @@ impl<'a> World<'a> {
         changed: Vec<EntityUnit>,
         existing: &'a BTreeSet<ProjNamespace>,
         all: &'a dyn Fn() -> Result<Vec<EntityState>, StoreError>,
-        rows: &'a dyn Fn(&ProjNamespace) -> Result<Vec<crate::projection::ProjRow>, StoreError>,
+        index: &'a dyn IndexRead,
     ) -> Self {
         Self {
             changed,
             existing,
             all,
-            rows,
+            index,
         }
     }
 
@@ -79,11 +80,39 @@ impl<'a> World<'a> {
     /// 用它把这些行撤销掉，别把空集当成“旧状态已知”。
     ///
     /// 读失败说明这棵投影树本身不可读；提交应当整体回滚。
-    pub fn rows(
+    /// 重建时这棵旧树仍能读到；点查和前缀则把命名空间当成还没有。
+    pub fn rows(&self, namespace: &ProjNamespace) -> Result<Vec<ProjRow>, StoreError> {
+        self.index.rows(namespace)
+    }
+
+    /// 旧根上这一行的覆盖值。键不存在是 `None`。
+    ///
+    /// 命名空间不在旧根上时也是 `None`，重建时一律如此。
+    pub fn row(
         &self,
         namespace: &ProjNamespace,
-    ) -> Result<Vec<crate::projection::ProjRow>, StoreError> {
-        (self.rows)(namespace)
+        key: &IndexKey,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if !self.has(namespace) {
+            return Ok(None);
+        }
+        self.index.row(namespace, key)
+    }
+
+    /// 旧根上排序键以这些完整分量开头的行，最多 `limit` 条，按编码升序。
+    ///
+    /// 前缀的每个元素都是一整段排序分量。空前缀覆盖该命名空间的全部行。
+    /// `limit` 为 0，或命名空间不在旧根上（含重建），返回空。
+    pub fn prefix(
+        &self,
+        namespace: &ProjNamespace,
+        prefix: &[KeyComponent],
+        limit: usize,
+    ) -> Result<Vec<ProjRow>, StoreError> {
+        if !self.has(namespace) {
+            return Ok(Vec::new());
+        }
+        self.index.prefix(namespace, prefix, limit)
     }
 }
 

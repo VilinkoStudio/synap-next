@@ -312,10 +312,11 @@ impl Volume {
             };
             let changed = changed_entities(&sealed, old.heads, heads_root, &fetch)?;
             let all = || current_entities(&sealed, heads_root, &fetch);
-            let rows = |namespace: &synap_core::ProjNamespace| {
-                projection::rows(&sealed, old.projections, namespace)
+            let index = projection::IndexSnapshot {
+                nodes: &sealed,
+                map: old.projections,
             };
-            let world = World::new(changed, &existing, &all, &rows);
+            let world = World::new(changed, &existing, &all, &index);
             writes = driver.plan(&world)?;
             let mut seen = BTreeSet::new();
             for write in &writes {
