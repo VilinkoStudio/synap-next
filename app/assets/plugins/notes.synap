@@ -1,0 +1,10 @@
+{
+  "api": 1, "kind": "ui", "id": "synap.ui.notes", "name": "Note List", "version": "1.0.0", "icon": "notes",
+  "bounds": ["std/Titled@1", "std/HasText@1"], "dependencies": ["synap.notes"],
+  "query": {"projection": "synap.notes/all"},
+  "create": {"schema": "synap.notes/note@1", "fields": ["title", "body", "date"]},
+  "layouts": {
+    "compact": {"type": "noteList", "title": {"bind": "item.title"}, "subtitle": {"bind": "item.body"}},
+    "expanded": {"type": "noteList", "title": {"bind": "item.title"}, "subtitle": {"bind": "item.body"}}
+  }
+}

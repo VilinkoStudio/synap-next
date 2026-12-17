@@ -1,0 +1,10 @@
+{
+  "api": 1, "kind": "ui", "id": "synap.ui.calendar", "name": "日历", "version": "1.0.0", "icon": "calendar",
+  "bounds": ["synap.notes/Dated@1"], "dependencies": ["synap.notes"],
+  "query": {"projection": "synap.notes/by_date", "datePrefix": true},
+  "create": {"schema": "synap.notes/note@1", "fields": ["title", "body", "date"]},
+  "layouts": {
+    "compact": {"type": "column", "children": [{"type": "calendar"}, {"type": "divider"}, {"type": "noteList", "title": {"bind": "item.title"}, "subtitle": {"bind": "item.body"}}]},
+    "expanded": {"type": "split", "children": [{"type": "calendar"}, {"type": "noteList", "title": {"bind": "item.title"}, "subtitle": {"bind": "item.body"}}]}
+  }
+}

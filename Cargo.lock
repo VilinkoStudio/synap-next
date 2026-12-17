@@ -2698,6 +2698,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "synap-app-bridge"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "synap-core",
+ "synap-runtime",
+ "synap-store",
+]
+
+[[package]]
 name = "synap-cli"
 version = "0.1.0"
 dependencies = [

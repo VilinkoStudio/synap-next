@@ -302,6 +302,7 @@ Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重�
 | [013](docs/013-scene-terminal.md) | 场景终端与异步 AI 输入队列（设计稿） |
 | [014](docs/014-gc.md) | 回收：根的生命周期、空间诊断与离线压实 |
 | [015](docs/015-records-and-attachments.md) | 开放记录、独立挂载与关系投影（设计决策与待选方案） |
+| [Android 前端插件](app/docs/ui-plugins.md) | [Material 客户端](app/README.md) 的 .synap 文件格式、示例与组件 |
 
 ---
 

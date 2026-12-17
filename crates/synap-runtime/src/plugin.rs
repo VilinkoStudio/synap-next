@@ -349,6 +349,11 @@ impl Plugin {
         self.api
     }
 
+    /// 当前全部定义修订的指纹，与 Engine::plugin_version 使用相同算法。
+    pub fn fingerprint(&self) -> synap_core::BlockHash {
+        revision::fingerprint(&self.records)
+    }
+
     /// 原始源码。
     pub fn source(&self) -> &[u8] {
         &self.source

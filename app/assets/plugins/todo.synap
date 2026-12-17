@@ -1,0 +1,10 @@
+{
+  "api": 1, "kind": "ui", "id": "synap.ui.todo", "name": "To do", "version": "1.0.0", "icon": "checklist",
+  "bounds": ["std/Checkable@1"], "dependencies": ["synap.notes"],
+  "query": {"projection": "synap.notes/tasks"},
+  "create": {"schema": "synap.notes/task@1", "fields": ["title"]},
+  "layouts": {
+    "compact": {"type": "todoList", "title": {"bind": "item.title"}, "checked": {"bind": "item.done"}, "toggle": {"trait": "std/Checkable@1", "method": "set_done", "argument": "done"}},
+    "expanded": {"type": "todoList", "title": {"bind": "item.title"}, "checked": {"bind": "item.done"}, "toggle": {"trait": "std/Checkable@1", "method": "set_done", "argument": "done"}}
+  }
+}
