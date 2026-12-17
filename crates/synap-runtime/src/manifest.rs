@@ -1125,7 +1125,7 @@ fn parse_component_impl(
                     )));
                 };
                 let trait_id = parse_trait(&text.to_str()?)?;
-                ordinary.insert(position, trait_id);
+                ordinary.insert(crate::lua_value::lua_to_i64(position), trait_id);
             }
             Value::String(text) => {
                 let trait_id = parse_trait(&text.to_str()?)?;
