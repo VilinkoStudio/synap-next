@@ -15,8 +15,9 @@ use synap_core::{
 use crate::error::PluginError;
 use crate::fnid::FnId;
 use crate::lua_value;
-use crate::manifest::{ComponentDef, ImplDef, SchemaDef, TraitDef, ViewDef};
+use crate::manifest::{ComponentDef, ImplDef, ProjectionDef, SchemaDef, TraitDef, ViewDef};
 use crate::plugin::{push_args, Interpreter, Invoked, Plugin};
+use crate::projection::{self, Stage};
 use crate::revision::{self, DefKey, DefinitionRecord, PARTITION_REV};
 use crate::task::{Budget, Task, TaskOutcome};
 use crate::types::{TypeSpec, VersionedName};
@@ -56,7 +57,7 @@ pub struct ProjectionMeta {
     pub index: usize,
     /// 投影名。
     pub name: String,
-    /// 数据源 Trait。命中其中任意一个的实体都进这条投影。
+    /// 实体源命中其中任意一个 Trait 就进入投影。组合投影的输入是行，此列表为空。
     ///
     /// 它只决定谁进得来。实体进来之后，算子还能读到 Schema 上别的 Trait，
     /// 那些是影响结果的依赖，由 `Definitions::projection_hash` 一并覆盖。
@@ -137,6 +138,7 @@ pub struct Definitions {
     schemas: BTreeMap<VersionedName, ResolvedSchema>,
     impls: BTreeMap<(TraitId, VersionedName), ImplSite>,
     revisions: Revisions,
+    pub(crate) projections: Vec<Stage>,
 }
 
 impl std::fmt::Debug for Definitions {
@@ -167,12 +169,13 @@ impl Definitions {
             schemas: BTreeMap::new(),
             impls: BTreeMap::new(),
             revisions,
+            projections: Vec::new(),
         };
         definitions.index()?;
         definitions.validate_impls()?;
         definitions.validate_delegation()?;
-        definitions.validate_projections()?;
         definitions.collect_traits()?;
+        definitions.projections = definitions.compile_projections()?;
         for (_, schema) in definitions.schemas() {
             let Some(entry) = &schema.entry else { continue };
             if let Some(required) = &entry.requires {
@@ -243,21 +246,23 @@ impl Definitions {
         })
     }
 
-    /// 所有投影声明。
+    /// 可从外部读取的投影，不含插件内的中间流。
     pub fn projection_metas(&self) -> Vec<ProjectionMeta> {
-        let mut out = Vec::new();
-        for (plugin, owner) in self.plugins.iter().enumerate() {
-            for (index, def) in owner.declarations().projections.iter().enumerate() {
-                out.push(ProjectionMeta {
-                    plugin,
-                    index,
-                    name: def.name.clone(),
-                    traits: def.traits.clone(),
-                    plugin_id: owner.id().to_owned(),
-                });
-            }
-        }
-        out
+        self.projections
+            .iter()
+            .filter(|stage| self.projection_def(&stage.meta).index)
+            .map(|stage| stage.meta.clone())
+            .collect()
+    }
+
+    pub(crate) fn projection_def(&self, meta: &ProjectionMeta) -> &ProjectionDef {
+        &self.plugins[meta.plugin].declarations().projections[meta.index]
+    }
+
+    pub(crate) fn public_projection(&self, name: &str) -> Option<&Stage> {
+        self.projections
+            .iter()
+            .find(|stage| stage.meta.name == name && self.projection_def(&stage.meta).index)
     }
 
     /// 一个 Schema 可能具备的全部 Trait（实现表里有的）。
@@ -288,16 +293,25 @@ impl Definitions {
         self.revisions.records.get(key)
     }
 
-    /// 投影命名空间的定义哈希。
-    ///
-    /// 一行内容只取决于两件事，指纹就覆盖这两件事：
+    /// 投影命名空间的定义哈希，包含传递依赖的上游修订。
+    pub fn projection_hash(&self, meta: &ProjectionMeta) -> [u8; 32] {
+        self.projections
+            .iter()
+            .find(|stage| stage.meta.name == meta.name)
+            .map_or_else(
+                || self.local_projection_hash(meta),
+                |stage| stage.namespace.def_hash,
+            )
+    }
+
+    /// 实体源的一行内容只取决于两件事，指纹就覆盖这两件事：
     /// - 哪些实体进得来：`from` 的数据源 Trait（`meta.traits`，保持作者写的顺序）。
     ///   进不进得来只看它，指纹不会把 `from` 变宽。
     /// - 算子能读到什么：能进入这条投影的 Schema 上**全部**可读 Trait、它们的实现
     ///   和组合进来的组件。辅助 Trait 不在 `from` 里，却同样改变 `t` 的内容，
     ///   换了实现就是换了结果，所以必须进指纹——`synap.workspace/todos` 的 `from`
     ///   只有 `std/Checkable@1`，行却读 `t.Temporal.at`。
-    pub fn projection_hash(&self, meta: &ProjectionMeta) -> [u8; 32] {
+    pub(crate) fn local_projection_hash(&self, meta: &ProjectionMeta) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         // v5: 只有实例实际提取出至少一种来源能力，才会调用投影。
         hasher.update(b"synap-projection-v5");
@@ -622,15 +636,30 @@ impl Definitions {
         Ok(())
     }
 
-    fn validate_projections(&self) -> Result<(), PluginError> {
-        for plugin in &self.plugins {
-            for def in &plugin.declarations().projections {
+    fn compile_projections(&self) -> Result<Vec<Stage>, PluginError> {
+        let mut declarations = BTreeMap::new();
+        for (plugin, owner) in self.plugins.iter().enumerate() {
+            for (index, def) in owner.declarations().projections.iter().enumerate() {
                 for trait_id in &def.traits {
                     self.trait_def(trait_id)?;
                 }
+                let meta = ProjectionMeta {
+                    plugin,
+                    index,
+                    name: def.name.clone(),
+                    traits: def.traits.clone(),
+                    plugin_id: owner.id().to_owned(),
+                };
+                if declarations.insert(def.name.clone(), meta).is_some() {
+                    return Err(PluginError::Duplicate {
+                        plugin: owner.id().to_owned(),
+                        kind: "projection",
+                        name: def.name.clone(),
+                    });
+                }
             }
         }
-        Ok(())
+        projection::compile(self, declarations)
     }
 
     fn collect_traits(&mut self) -> Result<(), PluginError> {
@@ -728,7 +757,12 @@ impl Definitions {
                 },
             );
         }
-        env.projections = self.revisions.projections.keys().cloned().collect();
+        env.projections = self
+            .projections
+            .iter()
+            .filter(|stage| self.projection_def(&stage.meta).index)
+            .map(|stage| stage.meta.name.clone())
+            .collect();
         env
     }
 
@@ -1062,7 +1096,7 @@ impl Registry {
         self.defs.views()
     }
 
-    /// 所有投影声明。
+    /// 可从外部读取的投影。
     pub fn projection_metas(&self) -> Vec<ProjectionMeta> {
         self.defs.projection_metas()
     }
@@ -1861,10 +1895,43 @@ impl Registry {
         if !meta.traits.iter().any(|id| resolved.traits.contains(id)) {
             return Ok(BTreeMap::new());
         }
-        let def = &self.defs.plugins[meta.plugin].declarations().projections[meta.index];
         let Some(table) = self.projection_table(meta, entity, schema, resolved, payload)? else {
             return Ok(BTreeMap::new());
         };
+        self.map_input(meta, entity, table)
+    }
+
+    /// 上游只传逻辑键和覆盖值；物理行的身份不作为实体引用交给 Lua。
+    pub(crate) fn derived_rows(
+        &self,
+        meta: &ProjectionMeta,
+        identity: EntityId,
+        left: &CanonicalValue,
+        right: Option<&CanonicalValue>,
+    ) -> Result<BTreeMap<IndexKey, Vec<u8>>, PluginError> {
+        let lua = self.interpreters[meta.plugin].lua();
+        let push = |row| lua_value::push_typed(lua, row, &TypeSpec::Map);
+        let table = if let Some(right) = right {
+            let pair = lua.create_table_with_capacity(0, 2)?;
+            pair.raw_set("left", push(left)?)?;
+            pair.raw_set("right", push(right)?)?;
+            pair
+        } else {
+            let Value::Table(row) = push(left)? else {
+                unreachable!("upstream records are maps")
+            };
+            row
+        };
+        self.map_input(meta, identity, table)
+    }
+
+    fn map_input(
+        &self,
+        meta: &ProjectionMeta,
+        entity: EntityId,
+        table: mlua::Table,
+    ) -> Result<BTreeMap<IndexKey, Vec<u8>>, PluginError> {
+        let def = self.defs.projection_def(meta);
         if let Some(filter) = &def.filter {
             let verdict = self.invoke(meta.plugin, filter, (table.clone(),), Budget::default())?;
             match verdict {
@@ -2013,6 +2080,9 @@ impl Registry {
         let Value::Table(rows) = rows else {
             return Ok(BTreeMap::new());
         };
+        // 只有旧式公开实体索引按 (逻辑键, 实体) 覆盖；流里的每个展开项都是一份贡献。
+        let def = self.defs.projection_def(meta);
+        let per_slot = def.upstream.is_some() || !def.index || def.distinct;
         let mut out: BTreeMap<IndexKey, Vec<u8>> = BTreeMap::new();
         for (index, pair) in rows.sequence_values::<Value>().enumerate() {
             if index >= MAX_PROJECTION_ROWS {
@@ -2043,7 +2113,12 @@ impl Registry {
             }
             let value = pair.raw_get::<Value>("value")?;
             let value = lua_value::take_any(value, &format!("{} value", meta.name))?;
-            out.insert(IndexKey::new(parts, entity), value.encode());
+            let source = if per_slot {
+                projection::output_slot(entity, index)
+            } else {
+                entity
+            };
+            out.insert(IndexKey::new(parts, source), value.encode());
         }
         Ok(out)
     }

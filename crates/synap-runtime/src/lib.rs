@@ -14,6 +14,7 @@ mod lua_value;
 mod manifest;
 mod plugin;
 mod pool;
+mod projection;
 mod read;
 mod registry;
 mod resolve;

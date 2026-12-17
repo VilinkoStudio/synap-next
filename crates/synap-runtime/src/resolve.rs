@@ -367,7 +367,10 @@ fn attribute_failure(resolution: &Resolution) -> Option<String> {
 }
 
 /// 依赖在前的确定性顺序：`std` 最先，其余按 id。`deps` 里不在 `nodes` 的边忽略。
-fn topological(nodes: &BTreeSet<String>, deps: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+pub(crate) fn topological(
+    nodes: &BTreeSet<String>,
+    deps: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<String> {
     let mut indegree: BTreeMap<String, usize> = BTreeMap::new();
     let mut waiters: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for node in nodes {

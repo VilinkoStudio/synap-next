@@ -18,7 +18,7 @@ use crate::types::{TypeSpec, VersionedName};
 
 /// 写插件的最小说明，随 `describe` 一起给 AI。它本身就是一个能加载的插件（测试保证）。
 pub const AUTHORING_GUIDE: &str = r#"-- A plugin is one Lua file. Every declaration is `keyword "id" { fields }`; ids are nominal.
--- Every function is a pure function of one record.
+-- Functions are pure: projection inputs are an entity, an upstream row or a joined pair, never a database handle.
 -- The only injected value is `ctx.now`: the write's Hlc, passed to construct and write methods.
 plugin "me.course" { api = 1 }                       -- id; names you declare must not use std/ or sys/
 schema "me.course/grade" {                            -- entity type, default major @1
@@ -63,6 +63,10 @@ projection "me.course/failing" {
   map = function(t) return { t.Graded.score }, { id = t.id, title = t.Titled and t.Titled.title } end,
   index = true,                                      -- key tuple (scalars only), covering value
 }
+-- Or use from = { projection = "ns/left" }: t.key (tuple) and t.value (cover).
+-- Add join = { projection = "ns/right", on = 1 } to pair equal first key components;
+-- t.left and t.right each have key/value. distinct = true merges equal mapped (key,value).
+-- index = false declares a plugin-local intermediate, not a query or view source.
 -- A `view` is pure UI data: `render` must be a ui.* tree, never a Lua function.
 -- To publish a workspace page when synap.workspace/page@1 is installed, construct it in the
 -- same draft with { title, projection, position?, view_id? }. Query synap.workspace/pages to
@@ -128,7 +132,7 @@ impl Engine {
             registry
                 .projection_metas()
                 .into_iter()
-                .map(projection_entry),
+                .map(|meta| projection_entry(registry, meta)),
         );
         let views: Vec<Value> = registry
             .definitions()
@@ -199,7 +203,7 @@ impl Engine {
             registry
                 .projection_metas()
                 .into_iter()
-                .map(projection_entry),
+                .map(|meta| projection_entry(registry, meta)),
         );
         let views: Vec<Value> = registry
             .definitions()
@@ -303,7 +307,7 @@ impl Engine {
         Err(crate::error::PluginError::manifest(format!("trait `{name}` is unknown")).into())
     }
 
-    /// 一个投影的静态位置：名字、所属插件、数据源 Trait。
+    /// 一个投影的静态位置：名字、所属插件、实体源或上游投影。
     pub fn projection_info(&self, name: &str) -> Result<Value, EngineError> {
         self.projection_info_at(synap_store::MAIN_ROOT, name)
     }
@@ -320,7 +324,7 @@ impl Engine {
         let registry = draft.as_ref().unwrap_or_else(|| self.registry());
         for meta in registry.projection_metas() {
             if meta.name == name {
-                return Ok(projection_entry(meta));
+                return Ok(projection_entry(registry, meta));
             }
         }
         Err(EngineError::UnknownProjection(name.to_owned()))
@@ -747,9 +751,11 @@ fn sys_backlinks_entry() -> Value {
         "doc":"按目标引用前缀 [{\"$ref\":\"UUID\"}] 反查所有引用者，兼容 UUID 文本。行中 id 是引用者，field 是引用字段；业务挂载查 std/attachments。"})
 }
 
-fn projection_entry(meta: crate::registry::ProjectionMeta) -> Value {
-    // 单个数据源写成字符串，多个写成数组：和声明里的 `from` 同形。
-    let from = if meta.traits.len() == 1 {
+fn projection_entry(registry: &Registry, meta: crate::registry::ProjectionMeta) -> Value {
+    let def = registry.definitions().projection_def(&meta);
+    let from = if let Some(name) = &def.upstream {
+        json!({"projection": name})
+    } else if meta.traits.len() == 1 {
         json!(meta.traits[0].to_string())
     } else {
         json!(meta
@@ -758,7 +764,14 @@ fn projection_entry(meta: crate::registry::ProjectionMeta) -> Value {
             .map(ToString::to_string)
             .collect::<Vec<_>>())
     };
-    json!({ "name": meta.name, "plugin": meta.plugin_id, "from": from })
+    let mut entry = json!({ "name": meta.name, "plugin": meta.plugin_id, "from": from });
+    if let Some((name, on)) = &def.join {
+        entry["join"] = json!({"projection": name, "on": on});
+    }
+    if def.distinct {
+        entry["distinct"] = json!(true);
+    }
+    entry
 }
 
 /// 视图的匹配条件：索引、详情、`describe` 共用同一份形状。

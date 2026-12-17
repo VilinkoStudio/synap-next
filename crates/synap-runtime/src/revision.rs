@@ -99,6 +99,10 @@ enum Shape {
     Projection {
         name: String,
         traits: Vec<TraitId>,
+        upstream: Option<String>,
+        join: Option<(String, usize)>,
+        distinct: bool,
+        index: bool,
     },
     /// 声明式视图。`render` 只经由 `source` 参与修订：布局调整就是新修订，不改形状。
     View {
@@ -218,9 +222,20 @@ impl DefinitionRecord {
                 found.insert(DefKey::Trait(trait_id.clone()));
                 found.insert(DefKey::Schema(schema.clone()));
             }
-            Shape::Projection { traits, .. } => {
+            Shape::Projection {
+                traits,
+                upstream,
+                join,
+                ..
+            } => {
                 for id in traits {
                     found.insert(DefKey::Trait(id.clone()));
+                }
+                if let Some(name) = upstream {
+                    found.insert(DefKey::Projection(name.clone()));
+                }
+                if let Some((right, _)) = join {
+                    found.insert(DefKey::Projection(right.clone()));
                 }
             }
             Shape::View {
@@ -545,6 +560,10 @@ fn projection_record(
         Shape::Projection {
             name: def.name.clone(),
             traits: def.traits.clone(),
+            upstream: def.upstream.clone(),
+            join: def.join.clone(),
+            distinct: def.distinct,
+            index: def.index,
         },
         functions,
     ))
@@ -812,11 +831,8 @@ fn compose_breaks(
     breaks
 }
 
-// 去掉函数源码 span 里顺手抓进来的 `key = ` 前缀和尾逗号。
-// 按行抓 span 时，`construct = function(args) ... end,` 整行都会进来；
-// 老库里存的已经是这个形状。新解析的也一样。
-// 归一化成裸函数体，调用处再统一包一层 `key = ... ,`。
-// 前缀对不上（将来抓得干净了）就原样返回，包一层照样合法。
+// 旧定义可能保存裸函数，也可能保存 `key = function(...) ... end,`。
+// 合成时统一去掉字段名和尾逗号，再由外层写回。
 fn body_of<'a>(key: &str, source: &'a str) -> &'a str {
     let mut body = source.trim();
     if let Some(stripped) = body.strip_suffix(',') {
@@ -1040,8 +1056,17 @@ fn emit(record: &DefinitionRecord) -> String {
             out.push('}');
             out
         }
-        Shape::Projection { name, traits } => {
-            let from = if traits.len() == 1 {
+        Shape::Projection {
+            name,
+            traits,
+            upstream,
+            join,
+            distinct,
+            index,
+        } => {
+            let from = if let Some(upstream) = upstream {
+                format!("{{ projection = {upstream:?} }}")
+            } else if traits.len() == 1 {
                 format!("\"{}\"", traits[0])
             } else {
                 let list = traits
@@ -1051,7 +1076,15 @@ fn emit(record: &DefinitionRecord) -> String {
                     .join(", ");
                 format!("{{ {list} }}")
             };
-            let mut out = format!("projection \"{name}\" {{\n  from = {from},\n");
+            let mut out = format!("projection {name:?} {{\n  from = {from},\n");
+            if let Some((right, on)) = join {
+                out.push_str(&format!(
+                    "  join = {{ projection = {right:?}, on = {on} }},\n"
+                ));
+            }
+            if *distinct {
+                out.push_str("  distinct = true,\n");
+            }
             if let Some(filter) = record.functions.get("filter") {
                 out.push_str(&format!("  filter = {},\n", body_of("filter", filter)));
             }
@@ -1060,7 +1093,7 @@ fn emit(record: &DefinitionRecord) -> String {
                     out.push_str(&format!("  {slot} = {},\n", body_of(slot, source)));
                 }
             }
-            out.push_str("  index = true,\n}");
+            out.push_str(&format!("  index = {index},\n}}"));
             out
         }
         // 视图声明原样写回：`render` 是 `ui.*` 构造出来的树，重新合成它没有意义，
@@ -1199,12 +1232,41 @@ fn encode(owner: &str, shape: &Shape, functions: &BTreeMap<String, String>) -> V
             put_name(&mut buf, schema);
             put_str(&mut buf, doc);
         }
-        Shape::Projection { name, traits } => {
-            put_str(&mut buf, "projection");
+        Shape::Projection {
+            name,
+            traits,
+            upstream,
+            join,
+            distinct,
+            index,
+        } => {
+            // 原有实体源投影保持旧标签与旧布局，字节和修订不变。
+            let extended = upstream.is_some() || *distinct || !*index;
+            put_str(
+                &mut buf,
+                if extended {
+                    "projection-v2"
+                } else {
+                    "projection"
+                },
+            );
             put_str(&mut buf, name);
             put_u32(&mut buf, traits.len() as u32);
             for trait_id in traits {
                 put_trait(&mut buf, trait_id);
+            }
+            if extended {
+                put_opt_str(&mut buf, upstream.as_deref());
+                match join {
+                    None => buf.push(0),
+                    Some((right, on)) => {
+                        buf.push(1);
+                        put_str(&mut buf, right);
+                        put_u32(&mut buf, *on as u32);
+                    }
+                }
+                buf.push(u8::from(*distinct));
+                buf.push(u8::from(*index));
             }
         }
         Shape::View {
@@ -1379,7 +1441,18 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
                              legacy layout",
                         ));
                     }
-                    return Ok((owner, Shape::Projection { name, traits }, functions));
+                    return Ok((
+                        owner,
+                        Shape::Projection {
+                            name,
+                            traits,
+                            upstream: None,
+                            join: None,
+                            distinct: false,
+                            index: true,
+                        },
+                        functions,
+                    ));
                 }
                 Err(modern_error) => {
                     // 历史块（e00e1b0 之前）没有 traits 数组长度前缀。单独隔离在这里，
@@ -1390,8 +1463,51 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
                             "definition projection block is not a valid layout (current: {modern_error})"
                         ))
                     })?;
-                    return Ok((owner, Shape::Projection { name, traits }, functions));
+                    return Ok((
+                        owner,
+                        Shape::Projection {
+                            name,
+                            traits,
+                            upstream: None,
+                            join: None,
+                            distinct: false,
+                            index: true,
+                        },
+                        functions,
+                    ));
                 }
+            }
+        }
+        "projection-v2" => {
+            let name = take_str(&mut cur)?;
+            let traits = take_projection_traits(&mut cur)?;
+            let upstream = take_opt_str(&mut cur)?;
+            let join = if take_bool(&mut cur)? {
+                let right = take_str(&mut cur)?;
+                let on = take_u32(&mut cur)? as usize;
+                if on == 0 {
+                    return Err(PluginError::manifest(
+                        "definition projection join index must be positive",
+                    ));
+                }
+                Some((right, on))
+            } else {
+                None
+            };
+            let distinct = take_bool(&mut cur)?;
+            let index = take_bool(&mut cur)?;
+            if traits.is_empty() != upstream.is_some() || (join.is_some() && upstream.is_none()) {
+                return Err(PluginError::manifest(
+                    "definition projection has inconsistent sources",
+                ));
+            }
+            Shape::Projection {
+                name,
+                traits,
+                upstream,
+                join,
+                distinct,
+                index,
             }
         }
         "view" => {
@@ -1524,7 +1640,7 @@ fn take_str(cur: &mut &[u8]) -> Result<String, PluginError> {
 }
 
 fn take_opt_str(cur: &mut &[u8]) -> Result<Option<String>, PluginError> {
-    if take_u8(cur)? == 1 {
+    if take_bool(cur)? {
         Ok(Some(take_str(cur)?))
     } else {
         Ok(None)
@@ -1546,6 +1662,16 @@ fn take_u8(cur: &mut &[u8]) -> Result<u8, PluginError> {
     };
     *cur = rest;
     Ok(*first)
+}
+
+fn take_bool(cur: &mut &[u8]) -> Result<bool, PluginError> {
+    match take_u8(cur)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(PluginError::manifest(
+            "definition block has a bad boolean byte",
+        )),
+    }
 }
 
 fn take_map(cur: &mut &[u8]) -> Result<BTreeMap<String, String>, PluginError> {
@@ -1794,7 +1920,7 @@ projection "synap.workspace/pages" {
         );
         assert_eq!(decoded.canonical(), bytes.as_slice());
         match &decoded.shape {
-            Shape::Projection { name, traits } => {
+            Shape::Projection { name, traits, .. } => {
                 assert_eq!(name, "synap.workspace/pages");
                 assert_eq!(traits.len(), 1);
                 assert_eq!(traits[0].to_string(), "synap.workspace/Page@1");
@@ -1856,5 +1982,193 @@ projection "synap.workspace/pages" {
                 .unwrap()
                 .revision()
         );
+    }
+}
+
+#[cfg(test)]
+mod composition_tests {
+    use super::*;
+    use crate::plugin::Plugin;
+
+    const COMPOSED: &str = r#"
+plugin "test.compose" { api = 1 }
+projection "test.compose/up" {
+  from = "std/Checkable@1",
+  map = function(t) return { t.id }, { id = t.id } end,
+  index = false,
+}
+projection "test.compose/right" { from = "std/Checkable@1", filter = function(t) if t.Checkable.done then return false end return true end, map = function(t) local s = [=[end, }]=]; return { t.id }, { id = t.id, label = s } end, index = false }
+projection "test.compose/joined" {
+  from = { projection = "test.compose/up" },
+  join = { projection = "test.compose/right", on = 2 },
+  distinct = true,
+  map = function(t) return t.left.key, t.left.value end,
+  index = true,
+}
+"#;
+
+    fn projection<'a>(plugin: &'a Plugin, name: &str) -> &'a DefinitionRecord {
+        plugin
+            .records()
+            .iter()
+            .find(|record| record.key() == &DefKey::Projection(name.to_owned()))
+            .expect("projection record")
+    }
+
+    #[test]
+    fn composed_projection_metadata_and_references_roundtrip() {
+        let plugin = Plugin::load(COMPOSED.as_bytes()).expect("composed plugin loads");
+        let joined = projection(&plugin, "test.compose/joined");
+        match &joined.shape {
+            Shape::Projection {
+                name,
+                traits,
+                upstream,
+                join,
+                distinct,
+                index,
+            } => {
+                assert_eq!(name, "test.compose/joined");
+                assert!(traits.is_empty());
+                assert_eq!(upstream.as_deref(), Some("test.compose/up"));
+                assert_eq!(
+                    join.as_ref().map(|(right, on)| (right.as_str(), *on)),
+                    Some(("test.compose/right", 2))
+                );
+                assert!(*distinct);
+                assert!(*index);
+            }
+            other => panic!("unexpected shape: {other:?}"),
+        }
+        let refs = joined.references();
+        assert!(refs.contains(&DefKey::Projection("test.compose/up".to_owned())));
+        assert!(refs.contains(&DefKey::Projection("test.compose/right".to_owned())));
+        assert_eq!(refs.len(), 2);
+
+        let up = projection(&plugin, "test.compose/up");
+        match &up.shape {
+            Shape::Projection {
+                traits,
+                upstream,
+                join,
+                distinct,
+                index,
+                ..
+            } => {
+                assert_eq!(traits.len(), 1);
+                assert!(upstream.is_none());
+                assert!(join.is_none());
+                assert!(!*distinct);
+                assert!(!*index);
+            }
+            other => panic!("unexpected shape: {other:?}"),
+        }
+        assert_eq!(
+            up.references(),
+            vec![DefKey::Trait(
+                crate::types::parse_trait("std/Checkable@1").unwrap()
+            )]
+        );
+    }
+
+    #[test]
+    fn two_indistinguishable_map_spans_cannot_silently_swap_callbacks() {
+        let source = br#"plugin "test.pair" { api = 1 }
+projection "test.pair/a" { from = "std/Titled@1", map = function(t) return {t.id}, 1 end, index = true } projection "test.pair/b" { from = "std/Titled@1", map = function(t) return {t.id}, 2 end, index = true }
+"#;
+        let err = Plugin::load(source).expect_err("both maps have the same line span");
+        assert!(
+            err.to_string().contains("separate `map` functions"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn composed_projection_synthesizes_and_reloads_with_same_revision() {
+        let plugin = Plugin::load(COMPOSED.as_bytes()).expect("composed plugin loads");
+        let out = synthesize(plugin.id(), 1, plugin.records());
+        let reloaded = Plugin::load(out.as_bytes()).expect("synthesized plugin reloads");
+        for record in plugin.records() {
+            let again = reloaded
+                .records()
+                .iter()
+                .find(|candidate| candidate.key() == record.key())
+                .expect("record survives synthesis");
+            assert_eq!(again.revision(), record.revision(), "{:?}", record.key());
+            assert_eq!(again.canonical(), record.canonical(), "{:?}", record.key());
+        }
+    }
+
+    #[test]
+    fn composed_projection_block_rejects_every_truncation() {
+        let plugin = Plugin::load(COMPOSED.as_bytes()).expect("composed plugin loads");
+        let record = projection(&plugin, "test.compose/joined");
+        let canonical = record.canonical().to_vec();
+        for length in 0..canonical.len() {
+            assert!(
+                DefinitionRecord::decode(&canonical[..length]).is_err(),
+                "composed prefix of {length} bytes must not decode"
+            );
+        }
+        let decoded = DefinitionRecord::decode(&canonical).expect("full record decodes");
+        assert_eq!(decoded.revision(), record.revision());
+        match &decoded.shape {
+            Shape::Projection {
+                traits,
+                upstream,
+                join,
+                distinct,
+                index,
+                ..
+            } => {
+                assert!(traits.is_empty());
+                assert_eq!(upstream.as_deref(), Some("test.compose/up"));
+                assert_eq!(
+                    join.as_ref().map(|(right, on)| (right.as_str(), *on)),
+                    Some(("test.compose/right", 2))
+                );
+                assert!(*distinct);
+                assert!(*index);
+            }
+            other => panic!("unexpected shape: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn original_entity_projection_keeps_old_layout_and_revision() {
+        let mut bytes = Vec::new();
+        put_str(&mut bytes, MAGIC);
+        put_str(&mut bytes, "test.compose");
+        put_str(&mut bytes, "projection");
+        put_str(&mut bytes, "test.compose/plain");
+        put_u32(&mut bytes, 1);
+        put_trait(
+            &mut bytes,
+            &crate::types::parse_trait("std/Checkable@1").unwrap(),
+        );
+        put_u32(&mut bytes, 1);
+        put_str(&mut bytes, "map");
+        put_str(&mut bytes, "function(t) return t.key, t.value end");
+        let decoded = DefinitionRecord::decode(&bytes).expect("old layout decodes");
+        match &decoded.shape {
+            Shape::Projection {
+                traits,
+                upstream,
+                join,
+                distinct,
+                index,
+                ..
+            } => {
+                assert_eq!(traits.len(), 1);
+                assert!(upstream.is_none());
+                assert!(join.is_none());
+                assert!(!*distinct);
+                assert!(*index);
+            }
+            other => panic!("unexpected shape: {other:?}"),
+        }
+        let encoded = encode(decoded.owner(), &decoded.shape, &decoded.functions);
+        assert_eq!(encoded, bytes, "original layout must not be re-tagged");
+        assert_eq!(decoded.revision(), *blake3::hash(&bytes).as_bytes());
     }
 }

@@ -27,7 +27,8 @@ use synap_store::{
 use crate::error::PluginError;
 use crate::plugin::Plugin;
 use crate::pool::{Pool, PoolError};
-use crate::registry::{Definitions, ProjectionMeta, Registry};
+use crate::projection::{self, Delta, Stage};
+use crate::registry::{Definitions, Registry};
 use crate::revision::{self, DefKey, DefinitionRecord};
 use crate::types::VersionedName;
 use crate::SEARCH_PROJECTION;
@@ -1107,16 +1108,7 @@ impl Engine {
 
     /// 投影的物理命名空间。名字不存在时是 `None`。
     pub fn projection_namespace(&self, name: &str) -> Option<ProjNamespace> {
-        if let Some(namespace) = system_namespace(name) {
-            return Some(namespace);
-        }
-        let meta = self
-            .registry
-            .projection_metas()
-            .into_iter()
-            .find(|meta| meta.name == name)?;
-        self.plugins.get(&meta.plugin_id)?;
-        Some(namespace_for(self.registry.definitions(), &meta))
+        namespace_in(&self.registry, name)
     }
 
     /// 某个根上的投影物理命名空间：main 用缓存的注册表，草稿用该根的定义。
@@ -2998,6 +2990,9 @@ impl Engine {
                 }
                 None => {
                     target.commit(self.volume(), None, batch)?;
+                    if root == MAIN_ROOT {
+                        self.reload_main()?;
+                    }
                 }
             }
         }
@@ -3298,6 +3293,9 @@ impl Engine {
         let deltas = self.volume.projection_delta(before, after, limit)?;
         let mut out = Vec::with_capacity(deltas.len());
         for delta in deltas {
+            if delta.name.starts_with(projection::INTERNAL) {
+                continue;
+            }
             let first: Vec<serde_json::Value> = delta
                 .first
                 .iter()
@@ -3495,13 +3493,8 @@ impl Engine {
         root: &str,
         registry: &Registry,
     ) -> Result<EngineDriver, EngineError> {
-        let mut plugins = BTreeMap::new();
         let mut versions = BTreeMap::new();
         for plugin in registry.definitions().plugins() {
-            plugins.insert(
-                plugin.id().to_owned(),
-                revision::fingerprint(plugin.records()),
-            );
             for record in plugin.records() {
                 if record.schema_name().is_some() {
                     versions.insert(
@@ -3550,7 +3543,6 @@ impl Engine {
             pool,
             defs: registry.definitions_arc(),
             versions,
-            plugins,
             notes: Arc::clone(&self.issues),
         })
     }
@@ -3642,24 +3634,14 @@ impl Engine {
     }
 }
 
-/// 投影命名空间只覆盖这条投影自己依赖的定义。
-fn namespace_for(defs: &crate::registry::Definitions, meta: &ProjectionMeta) -> ProjNamespace {
-    ProjNamespace {
-        proj_id: meta.name.clone(),
-        def_hash: defs.projection_hash(meta),
-    }
-}
-
-/// 某个注册表里投影的物理命名空间；插件停用（不在表里）时不出现。
+/// 只对外暴露已注册的索引。中间流和计数树在任何根上都不能通过名字读取。
 fn namespace_in(registry: &Registry, name: &str) -> Option<ProjNamespace> {
-    if let Some(namespace) = system_namespace(name) {
-        return Some(namespace);
-    }
-    let meta = registry
-        .projection_metas()
-        .into_iter()
-        .find(|meta| meta.name == name)?;
-    Some(namespace_for(registry.definitions(), &meta))
+    system_namespace(name).or_else(|| {
+        registry
+            .definitions()
+            .public_projection(name)
+            .map(|stage| stage.namespace.clone())
+    })
 }
 
 /// `sys/plugin` 与 `sys/definition` 是运行时自己的块，不是业务实体。
@@ -3685,16 +3667,12 @@ fn incompatible(stored: &BTreeMap<DefKey, DefinitionRecord>, candidate: &Plugin)
 
 /// 投影驱动：把 `World` 里变化的实体算成各命名空间的行变更。
 ///
-/// 输入来自提交时定稿的数据：`changed`/`all` 给实体头块，`rows` 只在某个实体
-/// 算不出旧行时才读，用来撤销它在索引里的残留。Lua 只在 worker 池里跑，
-/// 和原来 `catch_up` 同一套闭包。
-/// 缺命名空间（新装插件、`drop_namespace` 之后）时按 `all` 做全量重建；
-/// 空结果也要落一个空命名空间，免得下一轮一直重算。
+/// 实体头来自同一提交的 `changed` / `all`。需要全量输入时优先复用上游树；
+/// 缺失的实体源才读 `all`。空结果也要落一个空命名空间，免得下一轮一直重算。
 pub(crate) struct EngineDriver {
     pool: Arc<Pool>,
     defs: Arc<Definitions>,
     versions: BTreeMap<BlockHash, String>,
-    plugins: BTreeMap<String, BlockHash>,
     notes: Arc<Mutex<Vec<Issue>>>,
 }
 
@@ -3704,7 +3682,6 @@ impl EngineDriver {
             pool: Arc::clone(&engine.pool),
             defs: engine.registry.definitions_arc(),
             versions: engine.versions.clone(),
-            plugins: engine.plugins.clone(),
             notes: Arc::clone(&engine.issues),
         }
     }
@@ -3712,31 +3689,18 @@ impl EngineDriver {
 
 /// 一条实体在某条投影里的全部行，按索引键有序。
 type EntityRows = BTreeMap<IndexKey, Vec<u8>>;
-/// 一侧的行：`Ok(None)` 表示这一侧的旧状态读不出来，不能当作空集。
-type SideRows = Result<Option<EntityRows>, String>;
+/// 读不出输入和输入正常、结果为空必须区分，前者需要从旧索引恢复贡献。
+type SideRows = Result<EntityRows, String>;
 type JobOut = (SideRows, SideRows);
-
-impl EngineDriver {
-    /// 已加载插件的投影和各自的命名空间。
-    fn live(&self) -> Vec<(ProjectionMeta, ProjNamespace)> {
-        self.defs
-            .projection_metas()
-            .into_iter()
-            .filter(|meta| self.plugins.contains_key(&meta.plugin_id))
-            .map(|meta| {
-                let namespace = namespace_for(&self.defs, &meta);
-                (meta, namespace)
-            })
-            .collect()
-    }
-}
 
 impl ProjectionDriver for EngineDriver {
     fn namespaces(&self) -> BTreeSet<ProjNamespace> {
-        let mut set: BTreeSet<ProjNamespace> = self
-            .live()
-            .into_iter()
-            .map(|(_, namespace)| namespace)
+        let mut set: BTreeSet<_> = self
+            .defs
+            .projections
+            .iter()
+            .flat_map(Stage::namespaces)
+            .cloned()
             .collect();
         set.extend([sys_timeline_namespace(), sys_backlinks_namespace()]);
         set
@@ -3782,172 +3746,145 @@ impl ProjectionDriver for EngineDriver {
             }
         }
 
-        // 2. 插件声明的 Lua 投影。
-        for (meta, namespace) in &self.live() {
-            let (meta, namespace) = (meta.clone(), namespace.clone());
-
-            // 缺命名空间：按新根上的全部实体整棵建一次。算不出行的实体只是缺席，
-            // 空结果也要写下去——否则下一轮会一直当成“没建过”重算。
-            if !world.has(&namespace) {
-                let all: &Vec<_> = match &mut all {
-                    Some(all) => all,
-                    slot => slot.insert(world.all()?),
-                };
-                let mut entities = Vec::with_capacity(all.len());
-                let mut jobs = Vec::with_capacity(all.len());
-                for state in all {
-                    let head = head_state(
-                        &self.versions,
-                        &self.defs,
-                        &self.notes,
-                        state.entity,
-                        &state.blocks,
-                    );
-                    let HeadState::Known(schema, payload) = head else {
-                        continue;
+        projection::plan(
+            &self.defs.projections,
+            world,
+            &self.pool,
+            &self.notes,
+            &mut writes,
+            |stage, build| {
+                if build {
+                    let states = match &mut all {
+                        Some(states) => states,
+                        slot => slot.insert(world.all()?),
                     };
-                    let entity = state.entity;
-                    entities.push(entity);
-                    let meta = meta.clone();
-                    jobs.push(move |registry: &Registry| -> Result<EntityRows, String> {
-                        registry
-                            .projection_rows(&meta, entity, &schema, &payload)
-                            .map_err(|error| error.to_string())
-                    });
+                    self.build_source(stage, states)
+                } else {
+                    self.source_delta(stage, world)
                 }
-                let mut ops = Vec::new();
-                for (result, entity) in self.pool.run_many(jobs).into_iter().zip(entities) {
-                    match result.map_err(|error| StoreError::Worker(error.to_string()))? {
-                        Ok(rows) => ops.extend(
-                            rows.into_iter()
-                                .map(|(key, value)| ProjChange::Put { key, value }),
-                        ),
-                        Err(message) => note(
-                            &self.notes,
-                            format!("entity {entity}"),
-                            format!("left out of projection `{}`: {message}", meta.name),
-                        ),
-                    }
-                }
-                writes.push(NamespaceWrite { namespace, ops });
+            },
+        )?;
+        Ok(writes)
+    }
+}
+
+impl EngineDriver {
+    fn build_source(
+        &self,
+        stage: &Stage,
+        states: &[synap_store::EntityState],
+    ) -> Result<Delta, StoreError> {
+        let slot = stage.slot;
+        let mut jobs = Vec::with_capacity(states.len());
+        for state in states {
+            let entity = state.entity;
+            let head = head_state(
+                &self.versions,
+                &self.defs,
+                &self.notes,
+                entity,
+                &state.blocks,
+            );
+            if matches!(head, HeadState::Absent) {
                 continue;
             }
-
-            // 增量：只算变化的实体。两侧都读不出状态、也进不了这条投影的直接跳过。
-            let mut targets = Vec::with_capacity(world.changed().len());
-            for unit in world.changed() {
-                let before = head_state(
-                    &self.versions,
-                    &self.defs,
+            jobs.push(move |registry: &Registry| (entity, head.rows(registry, slot, entity)));
+        }
+        let mut output = Delta::default();
+        for result in self.pool.run_many(jobs) {
+            let (entity, rows) = result.map_err(|error| StoreError::Worker(error.to_string()))?;
+            match rows {
+                Ok(rows) => output.added.extend(rows),
+                Err(message) => note(
                     &self.notes,
-                    unit.entity,
-                    &unit.before,
-                );
-                let after = head_state(
-                    &self.versions,
-                    &self.defs,
-                    &self.notes,
-                    unit.entity,
-                    &unit.after,
-                );
-                if matches!((&before, &after), (HeadState::Absent, HeadState::Absent)) {
-                    continue;
-                }
-                targets.push((unit.entity, before, after));
+                    format!("entity {entity}"),
+                    format!("left out of projection `{}`: {message}", stage.meta.name),
+                ),
             }
-            let mut entities = Vec::with_capacity(targets.len());
-            let mut jobs = Vec::with_capacity(targets.len());
-            for (entity, before, after) in targets {
-                entities.push((entity, before.reason(), after.reason()));
-                let meta = meta.clone();
-                jobs.push(move |registry: &Registry| -> JobOut {
-                    let rows = |head: &HeadState| -> SideRows {
-                        match head {
-                            HeadState::Absent => Ok(Some(EntityRows::new())),
-                            HeadState::Known(schema, payload) => registry
-                                .projection_rows(&meta, entity, schema, payload)
-                                .map(Some)
-                                .map_err(|error| error.to_string()),
-                            HeadState::Unknown(_) => Ok(None),
+        }
+        Ok(output)
+    }
+
+    fn source_delta(&self, stage: &Stage, world: &World<'_>) -> Result<Delta, StoreError> {
+        let slot = stage.slot;
+        let mut jobs = Vec::with_capacity(world.changed().len());
+        for unit in world.changed() {
+            let entity = unit.entity;
+            let state = |blocks: &[Block]| {
+                head_state(&self.versions, &self.defs, &self.notes, entity, blocks)
+            };
+            let before = state(&unit.before);
+            let after = state(&unit.after);
+            if matches!((&before, &after), (HeadState::Absent, HeadState::Absent)) {
+                continue;
+            }
+            jobs.push(move |registry: &Registry| -> (EntityId, JobOut) {
+                (
+                    entity,
+                    (
+                        before.rows(registry, slot, entity),
+                        after.rows(registry, slot, entity),
+                    ),
+                )
+            });
+        }
+        let mut output = Delta::default();
+        let mut indexed: Option<BTreeMap<EntityId, EntityRows>> = None;
+        for result in self.pool.run_many(jobs) {
+            let (entity, sides) = result.map_err(|error| StoreError::Worker(error.to_string()))?;
+            match sides {
+                (Ok(before), Ok(after)) => output.extend(before, after),
+                (before, after) => {
+                    let mut why = Vec::new();
+                    let mut side = |result: SideRows, label: &str| match result {
+                        Ok(rows) => Some(rows),
+                        Err(message) => {
+                            why.push(format!("{label} value: {message}"));
+                            None
                         }
                     };
-                    (rows(&before), rows(&after))
-                });
-            }
-            let mut ops = Vec::new();
-            // 这个命名空间已有的行，第一次需要撤销时才整棵读一遍。
-            let mut indexed: Option<BTreeMap<EntityId, Vec<IndexKey>>> = None;
-            for ((entity, before_reason, after_reason), result) in
-                entities.into_iter().zip(self.pool.run_many(jobs))
-            {
-                let (before, after) =
-                    result.map_err(|error| StoreError::Worker(error.to_string()))?;
-                match (before, after) {
-                    (Ok(Some(before)), Ok(Some(after))) => diff_many(before, after, &mut ops),
-                    (before, after) => {
-                        let mut why = Vec::new();
-                        let mut fresh = None;
-                        match &before {
-                            Err(message) => why.push(format!("old value: {message}")),
-                            Ok(None) => why.push(format!(
-                                "old value: {}",
-                                before_reason.as_deref().unwrap_or("unreadable")
-                            )),
-                            Ok(Some(_)) => {}
-                        }
-                        match after {
-                            Err(message) => why.push(format!("new value: {message}")),
-                            Ok(None) => why.push(format!(
-                                "new value: {}",
-                                after_reason.as_deref().unwrap_or("unreadable")
-                            )),
-                            Ok(Some(rows)) => fresh = Some(rows),
-                        }
-                        // 至少一侧算不出行：这一侧不能当成空集。撤销这个实体在索引里
-                        // 的全部行（含旧版本留下的残影），再把算得出来的新行放回去。
-                        let existing = match &mut indexed {
+                    let old = side(before, "old");
+                    let fresh = side(after, "new").unwrap_or_default();
+                    // 旧覆盖值也是下游撤销的输入。只有旧输入无法解释时才读物化树。
+                    let old = if let Some(old) = old {
+                        old
+                    } else if stage.can_recover_by_entity() {
+                        let grouped = match &mut indexed {
                             Some(existing) => existing,
                             slot => {
-                                let mut grouped: BTreeMap<EntityId, Vec<IndexKey>> =
-                                    BTreeMap::new();
-                                for row in world.rows(&namespace)? {
-                                    grouped.entry(row.key.entity).or_default().push(row.key);
+                                let mut grouped: BTreeMap<EntityId, EntityRows> = BTreeMap::new();
+                                for row in world.rows(&stage.namespace)? {
+                                    grouped
+                                        .entry(row.key.entity)
+                                        .or_default()
+                                        .insert(row.key, row.value);
                                 }
                                 slot.insert(grouped)
                             }
                         };
-                        let (removed, keys) = match existing.remove(&entity) {
-                            Some(keys) => (keys.len(), keys),
-                            None => (0, Vec::new()),
-                        };
-                        ops.extend(keys.into_iter().map(|key| ProjChange::Delete { key }));
-                        if let Some(rows) = fresh {
-                            ops.extend(
-                                rows.into_iter()
-                                    .map(|(key, value)| ProjChange::Put { key, value }),
-                            );
-                        }
-                        let dropped = match removed {
-                            0 => String::new(),
-                            n => format!(" (dropped {n} index rows)"),
-                        };
-                        note(
-                            &self.notes,
-                            format!("entity {entity}"),
-                            format!(
-                                "left out of projection `{}`: {}{dropped}",
-                                meta.name,
-                                why.join("; ")
-                            ),
-                        );
-                    }
+                        grouped.remove(&entity).unwrap_or_default()
+                    } else {
+                        // 纯函数失败的输入在上一次提交中也没有贡献。
+                        EntityRows::new()
+                    };
+                    let dropped = match old.len() {
+                        0 => String::new(),
+                        n => format!(" (dropped {n} index rows)"),
+                    };
+                    output.extend(old, fresh);
+                    note(
+                        &self.notes,
+                        format!("entity {entity}"),
+                        format!(
+                            "left out of projection `{}`: {}{dropped}",
+                            stage.meta.name,
+                            why.join("; ")
+                        ),
+                    );
                 }
             }
-            if !ops.is_empty() {
-                writes.push(NamespaceWrite { namespace, ops });
-            }
         }
-        Ok(writes)
+        Ok(output)
     }
 }
 
@@ -4151,7 +4088,7 @@ fn clip_utf8(text: &str, max_bytes: usize) -> String {
 }
 
 /// 记一条问题。锁拿不到就丢掉：读侧的提示不能把提交卡死。
-fn note(notes: &Mutex<Vec<Issue>>, subject: String, message: String) {
+pub(crate) fn note(notes: &Mutex<Vec<Issue>>, subject: String, message: String) {
     if let Ok(mut issues) = notes.lock() {
         let issue = Issue { subject, message };
         if issues.contains(&issue) {
@@ -4243,11 +4180,16 @@ enum HeadState {
 }
 
 impl HeadState {
-    /// 读不出来的原因，给 Issue 用。
-    fn reason(&self) -> Option<String> {
+    fn rows(self, registry: &Registry, slot: usize, entity: EntityId) -> SideRows {
         match self {
-            Self::Unknown(reason) => Some(reason.clone()),
-            _ => None,
+            Self::Absent => Ok(EntityRows::new()),
+            Self::Unknown(reason) => Err(reason),
+            Self::Known(schema, payload) => {
+                let meta = &registry.definitions().projections[slot].meta;
+                registry
+                    .projection_rows(meta, entity, &schema, &payload)
+                    .map_err(|error| error.to_string())
+            }
         }
     }
 }

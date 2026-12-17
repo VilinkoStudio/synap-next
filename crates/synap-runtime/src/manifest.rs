@@ -156,13 +156,21 @@ pub struct ImplDef {
     pub doc: String,
 }
 
-/// 一条投影声明。源只能是 Trait（一个或一组）。
+/// 一条投影声明。实体源的 `from` 是一个或一组 Trait，组合源读取上游投影。
 #[derive(Debug)]
 pub struct ProjectionDef {
     /// 投影名，形如 `namespace/name`。
     pub name: String,
-    /// 数据源能力。命中其中任意一个 Trait 的实体都进这条投影。
+    /// 数据源能力。命中其中任意一个 Trait 的实体都进这条投影；派生源为空。
     pub traits: Vec<TraitId>,
+    /// 上游投影名（`from = { projection = "..." }`）。
+    pub upstream: Option<String>,
+    /// 等值连接右侧投影与两侧匹配的前导键分量数（`on`）。
+    pub join: Option<(String, usize)>,
+    /// 映射后按完整（逻辑键元组，覆盖值）去重。
+    pub distinct: bool,
+    /// 是否作为可读索引暴露给查询与目录；`false` 是插件内部流。
+    pub index: bool,
     /// 先过滤，可选。
     pub filter: Option<FnId>,
     /// 产出一行（0～1）的 key 与 value。和 `flat_map` 二选一。
@@ -1482,60 +1490,82 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
             "projection `{name}` must be namespace/name"
         )));
     }
-    let traits = match opt_value(spec, "from")? {
-        Some(Value::String(text)) => vec![parse_trait(&text.to_str()?)?],
-        Some(Value::Table(list)) => {
-            let mut traits: Vec<TraitId> = Vec::new();
-            for item in list.sequence_values::<String>() {
-                let trait_id = parse_trait(&item?)?;
-                // 去重但保留作者写的顺序：`from` 的顺序决定短名冲突时的优先级。
-                if !traits.contains(&trait_id) {
-                    traits.push(trait_id);
-                }
-            }
-            if traits.is_empty() {
-                return Err(PluginError::manifest(format!(
-                    "projection `{name}`: `from` must list at least one trait"
-                )));
-            }
-            traits
-        }
-        Some(other) => {
-            return Err(PluginError::manifest(format!(
-                "projection `{name}`: `from` must be a trait id or an array of them, got `{}`",
-                other.type_name()
-            )));
-        }
-        None => {
-            return Err(PluginError::manifest(format!(
-                "projection `{name}` needs `from = \"<trait@major>\"` or `from = {{ ... }}`"
-            )));
-        }
-    };
-    if spec.raw_get::<Option<bool>>("index")? != Some(true) {
-        return Err(PluginError::manifest(format!(
-            "projection `{name}` needs `index = true`"
-        )));
-    }
+    let prefix = format!("projection `{name}`");
     // 只认这几个键：拼错的 `fitler` 必须当场报错，不能悄悄变成没人读的字段。
     for pair in spec.clone().pairs::<String, Value>() {
         let (key, _) = pair?;
         if !matches!(
             key.as_str(),
-            "from" | "filter" | "map" | "flat_map" | "index"
+            "from" | "filter" | "map" | "flat_map" | "index" | "join" | "distinct"
         ) {
             return Err(PluginError::manifest(format!(
-                "projection `{name}`: unknown field `{key}`"
+                "{prefix}: unknown field `{key}`"
             )));
         }
     }
-    let index = sink.borrow().declarations.projections.len();
+    let (traits, upstream) = match opt_value(spec, "from")? {
+        Some(Value::String(text)) => (vec![parse_trait(&text.to_str()?)?], None),
+        Some(Value::Table(list)) => parse_projection_from(&prefix, &list)?,
+        Some(other) => {
+            return Err(PluginError::manifest(format!(
+                "{prefix}: `from` must be a trait id or an array of them, or `from = {{ projection = \"<namespace/name>\" }}`, got `{}`",
+                other.type_name()
+            )));
+        }
+        None => {
+            return Err(PluginError::manifest(format!(
+                "{prefix} needs `from = \"<trait@major>\"` or `from = {{ ... }}` (or `from = {{ projection = \"<namespace/name>\" }}`)"
+            )));
+        }
+    };
+    let join = match opt_value(spec, "join")? {
+        None => None,
+        Some(_) if upstream.is_none() => {
+            return Err(PluginError::manifest(format!(
+                "{prefix}: `join` is only allowed with an upstream projection source"
+            )));
+        }
+        Some(Value::Table(table)) => Some(parse_projection_join(&prefix, &table)?),
+        Some(other) => {
+            return Err(PluginError::manifest(format!(
+                "{prefix}: `join` must be a table, got `{}`",
+                other.type_name()
+            )));
+        }
+    };
+    let distinct = match opt_value(spec, "distinct")? {
+        None => false,
+        Some(Value::Boolean(value)) => value,
+        Some(other) => {
+            return Err(PluginError::manifest(format!(
+                "{prefix}: `distinct` must be a boolean, got `{}`",
+                other.type_name()
+            )));
+        }
+    };
+    let index = match opt_value(spec, "index")? {
+        Some(Value::Boolean(value)) => value,
+        Some(other) => {
+            return Err(PluginError::manifest(format!(
+                "{prefix}: `index` must be a boolean, got `{}`",
+                other.type_name()
+            )));
+        }
+        None => {
+            return Err(PluginError::manifest(format!(
+                "{prefix} needs `index = true` or `index = false`"
+            )));
+        }
+    };
+    let projection_index = sink.borrow().declarations.projections.len();
     let filter = match spec.raw_get::<Option<Function>>("filter")? {
         Some(function) => Some(required_registered(
             lua,
             sink,
             Value::Function(function),
-            FnId::ProjectionFilter { projection: index },
+            FnId::ProjectionFilter {
+                projection: projection_index,
+            },
         )?),
         None => None,
     };
@@ -1543,7 +1573,7 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
     let (map, flat_map) = match (opt_value(spec, "map")?, opt_value(spec, "flat_map")?) {
         (Some(_), Some(_)) => {
             return Err(PluginError::manifest(format!(
-                "projection `{name}`: `map` and `flat_map` are mutually exclusive"
+                "{prefix}: `map` and `flat_map` are mutually exclusive"
             )));
         }
         (Some(Value::Function(function)), None) => (
@@ -1551,7 +1581,9 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
                 lua,
                 sink,
                 Value::Function(function),
-                FnId::ProjectionMap { projection: index },
+                FnId::ProjectionMap {
+                    projection: projection_index,
+                },
             )?),
             None,
         ),
@@ -1561,17 +1593,19 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
                 lua,
                 sink,
                 Value::Function(function),
-                FnId::ProjectionFlatMap { projection: index },
+                FnId::ProjectionFlatMap {
+                    projection: projection_index,
+                },
             )?),
         ),
         (None, None) => {
             return Err(PluginError::manifest(format!(
-                "projection `{name}` needs exactly one of `map = function ... end` / `flat_map = function ... end`"
+                "{prefix} needs exactly one of `map = function ... end` / `flat_map = function ... end`"
             )));
         }
         (Some(other), _) | (_, Some(other)) => {
             return Err(PluginError::manifest(format!(
-                "projection `{name}`: `map` / `flat_map` must be a function, got `{}`",
+                "{prefix}: `map` / `flat_map` must be a function, got `{}`",
                 other.type_name()
             )));
         }
@@ -1582,11 +1616,157 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
         .push(ProjectionDef {
             name: name.to_owned(),
             traits,
+            upstream,
+            join,
+            distinct,
+            index,
             filter,
             map,
             flat_map,
         });
     Ok(())
+}
+
+/// 解析投影的 `from`：Trait 数组或 `{ projection = "ns/name" }`。
+///
+/// 表键必须严格：数组键是 1..=n 连续整数，描述表只认 `projection`，
+/// 两者混用、空洞、额外键或非字符串条目都当场报错。
+fn parse_projection_from(
+    prefix: &str,
+    table: &Table,
+) -> Result<(Vec<TraitId>, Option<String>), PluginError> {
+    let mut array = BTreeMap::new();
+    let mut projection = None;
+    for pair in table.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        match key {
+            Value::String(field) if field.as_bytes().as_ref() == b"projection" => {
+                projection = Some(value);
+            }
+            Value::String(field) => {
+                return Err(PluginError::manifest(format!(
+                    "{prefix}: `from` has unknown field `{}`",
+                    field.to_str()?
+                )));
+            }
+            other => {
+                let index = projection_position(&other).ok_or_else(|| PluginError::manifest(format!(
+                    "{prefix}: `from` has malformed key `{}`; expected a contiguous array or `projection`",
+                    other.type_name()
+                )))?;
+                array.insert(index, value);
+            }
+        }
+    }
+    if let Some(value) = projection {
+        if !array.is_empty() {
+            return Err(PluginError::manifest(format!(
+                "{prefix}: `from` cannot mix array entries with `projection`"
+            )));
+        }
+        return Ok((
+            Vec::new(),
+            Some(projection_name(prefix, "from.projection", &value)?),
+        ));
+    }
+    if array.is_empty() {
+        return Err(PluginError::manifest(format!(
+            "{prefix}: `from` must list at least one trait"
+        )));
+    }
+    if array.last_key_value().map(|(i, _)| *i) != Some(array.len()) {
+        return Err(PluginError::manifest(format!(
+            "{prefix}: `from` array entries must be a contiguous list starting at 1"
+        )));
+    }
+    let mut traits = Vec::with_capacity(array.len());
+    for value in array.into_values() {
+        let text = match value {
+            Value::String(text) => text,
+            other => {
+                return Err(PluginError::manifest(format!(
+                    "{prefix}: `from` trait entries must be strings, got `{}`",
+                    other.type_name()
+                )));
+            }
+        };
+        let trait_id = parse_trait(&text.to_str()?)?;
+        // 去重但保留作者写的顺序：`from` 的顺序决定短名冲突时的优先级。
+        if !traits.contains(&trait_id) {
+            traits.push(trait_id);
+        }
+    }
+    Ok((traits, None))
+}
+
+/// 解析连接声明：只认 `projection` 与必填的正整数 `on`。
+fn parse_projection_join(prefix: &str, table: &Table) -> Result<(String, usize), PluginError> {
+    let mut projection = None;
+    let mut on = None;
+    for pair in table.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        let text = match key {
+            Value::String(text) => text,
+            other => {
+                return Err(PluginError::manifest(format!(
+                    "{prefix}: `join` has malformed key `{}`; expected `projection` and `on`",
+                    other.type_name()
+                )));
+            }
+        };
+        match text.to_str()?.as_ref() {
+            "projection" => projection = Some(value),
+            "on" => on = Some(value),
+            other => {
+                return Err(PluginError::manifest(format!(
+                    "{prefix}: `join` has unknown field `{other}`"
+                )));
+            }
+        }
+    }
+    let projection = projection.ok_or_else(|| {
+        PluginError::manifest(format!(
+            "{prefix}: `join` needs `projection = \"<namespace/name>\"`"
+        ))
+    })?;
+    let projection = projection_name(prefix, "join.projection", &projection)?;
+    let on = on.ok_or_else(|| {
+        PluginError::manifest(format!("{prefix}: `join` needs `on = <positive integer>`"))
+    })?;
+    let on = projection_position(&on).ok_or_else(|| {
+        PluginError::manifest(format!(
+            "{prefix}: `join.on` must be a positive integer fitting u32"
+        ))
+    })?;
+    Ok((projection, on))
+}
+
+fn projection_name(prefix: &str, field: &str, value: &Value) -> Result<String, PluginError> {
+    let Value::String(text) = value else {
+        return Err(PluginError::manifest(format!(
+            "{prefix}: `{field}` must be a string, got `{}`",
+            value.type_name()
+        )));
+    };
+    let name = text.to_str()?.to_owned();
+    if SchemaId::parse(&name).is_err() {
+        return Err(PluginError::manifest(format!(
+            "{prefix}: `{field}` `{name}` must be namespace/name"
+        )));
+    }
+    Ok(name)
+}
+
+/// Lua 数组从 1 起；定义块中连接宽度按 u32 编码。拒绝字符串和布尔的隐式转换。
+fn projection_position(value: &Value) -> Option<usize> {
+    let index = match value {
+        Value::Integer(n) => u32::try_from(*n).ok()?,
+        Value::Number(n) if n.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(n) => {
+            *n as u32
+        }
+        _ => return None,
+    };
+    (index > 0).then_some(index as usize)
 }
 
 fn declare_view(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), PluginError> {
@@ -1782,104 +1962,99 @@ fn declaration_source(
 /// 从声明起始行找到配对的 `}`，跳过字符串与注释。
 fn declaration_end(lines: &[String], start: usize) -> Option<usize> {
     let mut depth = 0usize;
-    let mut opened = false;
-    let mut long_bracket: Option<usize> = None;
-    let mut quote: Option<char> = None;
-    let mut line_comment = false;
-    for (offset, line) in lines[start..].iter().enumerate() {
-        let chars: Vec<char> = line.chars().collect();
-        let mut index = 0;
-        while index < chars.len() {
-            let current = chars[index];
-            if let Some(level) = long_bracket {
-                if current == ']' {
-                    let mut cursor = index + 1;
-                    let mut equals = 0;
-                    while chars.get(cursor) == Some(&'=') {
-                        equals += 1;
-                        cursor += 1;
-                    }
-                    if equals == level && chars.get(cursor) == Some(&']') {
-                        long_bracket = None;
-                        index = cursor + 1;
-                        continue;
-                    }
-                }
-                index += 1;
-                continue;
-            }
-            if line_comment {
-                break;
-            }
-            if let Some(delimiter) = quote {
-                if current == '\\' {
-                    index += 2;
-                    continue;
-                }
-                if current == delimiter {
-                    quote = None;
-                }
-                index += 1;
-                continue;
-            }
-            if current == '-' && chars.get(index + 1) == Some(&'-') {
-                match long_bracket_open(&chars, index + 2) {
-                    Some((level, next)) => {
-                        long_bracket = Some(level);
-                        index = next;
-                    }
-                    None => line_comment = true,
-                }
-                continue;
-            }
-            if current == '[' {
-                if let Some((level, next)) = long_bracket_open(&chars, index) {
-                    long_bracket = Some(level);
-                    index = next;
-                    continue;
+    for (line, _, token) in lua_tokens(&lines[start..]) {
+        match token {
+            "{" => depth += 1,
+            "}" => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(start + line);
                 }
             }
-            match current {
-                '\'' | '"' => quote = Some(current),
-                '{' => {
-                    depth += 1;
-                    opened = true;
-                }
-                '}' => {
-                    if depth == 0 {
-                        return None;
-                    }
-                    depth -= 1;
-                    if opened && depth == 0 {
-                        return Some(start + offset);
-                    }
-                }
-                _ => {}
-            }
-            index += 1;
+            _ => {}
         }
-        line_comment = false;
     }
     None
 }
 
-fn long_bracket_open(chars: &[char], from: usize) -> Option<(usize, usize)> {
-    if chars.get(from) != Some(&'[') {
+/// Lua 已经解析过语法。这里只定位源码里的标识符和分隔符，保留行号与字节位置。
+fn lua_tokens(lines: &[String]) -> impl Iterator<Item = (usize, usize, &str)> {
+    let mut line = 0;
+    let mut column = 0;
+    let mut long = None;
+    let mut quote = None;
+    std::iter::from_fn(move || loop {
+        let text = lines.get(line)?;
+        let bytes = text.as_bytes();
+        let Some(&ch) = bytes.get(column) else {
+            line += 1;
+            column = 0;
+            continue;
+        };
+        let start = column;
+        column += 1;
+        if let Some(level) = long {
+            if ch == b']' && bracket_level(bytes, start, b']') == Some(level) {
+                column += level + 1;
+                long = None;
+            }
+            continue;
+        }
+        if let Some(delimiter) = quote {
+            if ch == b'\\' {
+                column += 1;
+            } else if ch == delimiter {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == b'-' && bytes.get(column) == Some(&b'-') {
+            column += 1;
+            long = bracket_level(bytes, column, b'[');
+            column = long.map_or(bytes.len(), |level| column + level + 2);
+            continue;
+        }
+        if ch == b'[' {
+            if let Some(level) = bracket_level(bytes, start, b'[') {
+                long = Some(level);
+                column += level + 1;
+                continue;
+            }
+        }
+        if matches!(ch, b'\'' | b'"') {
+            quote = Some(ch);
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == b'_' || !ch.is_ascii() {
+            while bytes
+                .get(column)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || !b.is_ascii())
+            {
+                column += 1;
+            }
+        }
+        return Some((line, start, &text[start..column]));
+    })
+}
+
+fn bracket_level(bytes: &[u8], start: usize, bracket: u8) -> Option<usize> {
+    if bytes.get(start) != Some(&bracket) {
         return None;
     }
-    let mut cursor = from + 1;
-    let mut level = 0;
-    while chars.get(cursor) == Some(&'=') {
-        level += 1;
+    let mut cursor = start + 1;
+    while bytes.get(cursor) == Some(&b'=') {
         cursor += 1;
     }
-    (chars.get(cursor) == Some(&'[')).then_some((level, cursor + 1))
+    (bytes.get(cursor) == Some(&bracket)).then_some(cursor - start - 1)
 }
 
 fn register(lua: &Lua, sink: &Sink, id: FnId, value: Value) -> Result<(), PluginError> {
     let key = match value {
         Value::Function(function) => {
-            let source = function_source(&function, &sink.borrow().lines)?;
+            let source = function_source(&function, &id, &sink.borrow().lines)?;
             sink.borrow_mut().bodies.insert(id.clone(), source);
             lua.create_registry_value(function)?
         }
@@ -1898,7 +2073,11 @@ fn register(lua: &Lua, sink: &Sink, id: FnId, value: Value) -> Result<(), Plugin
 }
 
 /// 函数在文件里的原文。捕获了外层局部变量的函数拒绝：定义要能单独加载。
-fn function_source(function: &mlua::Function, lines: &[String]) -> Result<String, PluginError> {
+fn function_source(
+    function: &mlua::Function,
+    id: &FnId,
+    lines: &[String],
+) -> Result<String, PluginError> {
     let info = function.info();
     if info.num_upvalues > 0 {
         return Err(PluginError::manifest(
@@ -1915,7 +2094,73 @@ fn function_source(function: &mlua::Function, lines: &[String]) -> Result<String
             "function source span is outside the file",
         ));
     }
-    Ok(lines[start - 1..end].join("\n"))
+    let span = &lines[start - 1..end];
+    // LuaJIT 只给行号。一个声明可以把 from、filter、map、index 全写在同一行。
+    // 只保存这个槽位的函数；已独占行的函数保留原字节，避免已有定义平白换修订。
+    let (field, indent) = match id {
+        FnId::ComponentConstruct { .. } | FnId::SchemaConstruct { .. } => ("construct", 2),
+        FnId::ComponentUpgrade { .. } | FnId::SchemaUpgrade { .. } => ("upgrade", 2),
+        FnId::ComponentBehaviorExtract { .. } => ("extract", 6),
+        FnId::ComponentBehaviorMethod { method, .. } => (method.as_str(), 6),
+        FnId::SchemaAction { action, .. } => (action.as_str(), 4),
+        FnId::ImplExtract { .. } => ("extract", 2),
+        FnId::ImplMethod { method, .. } => (method.as_str(), 2),
+        FnId::ProjectionFilter { .. } => ("filter", 2),
+        FnId::ProjectionMap { .. } => ("map", 2),
+        FnId::ProjectionFlatMap { .. } => ("flat_map", 2),
+    };
+    let mut prev = ["", ""];
+    let mut depth = 0usize;
+    let mut open = None;
+    let mut found = None;
+    for (line, column, token) in lua_tokens(span) {
+        match token {
+            "function" => {
+                if depth == 0 && line == 0 && prev == [field, "="] {
+                    open = Some(column);
+                }
+                depth += 1;
+            }
+            "if" | "do" => depth += 1,
+            "end" if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(first) = open.take().filter(|_| line + 1 == span.len()) {
+                        if found.replace((first, column + token.len())).is_some() {
+                            return Err(PluginError::manifest(format!(
+                                "separate `{field}` functions on line {start} onto different lines"
+                            )));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        prev = [prev[1], token];
+    }
+    let Some((first, last)) = found else {
+        return Ok(span.join("\n"));
+    };
+    let prefix = span[0][..first].trim();
+    let suffix = span[span.len() - 1][last..].trim();
+    if prefix.strip_prefix(field) == Some(" =") && matches!(suffix, "" | ",") {
+        return Ok(span.join("\n"));
+    }
+    let mut isolated = format!("{:indent$}{field} = ", "");
+    for (i, part) in span.iter().enumerate() {
+        if i != 0 {
+            isolated.push('\n');
+        }
+        let begin = if i == 0 { first } else { 0 };
+        let end = if i + 1 == span.len() {
+            last
+        } else {
+            part.len()
+        };
+        isolated.push_str(&part[begin..end]);
+    }
+    isolated.push(',');
+    Ok(isolated)
 }
 
 fn required_registered(
@@ -2058,4 +2303,140 @@ fn opt_string(table: &Table, key: &str) -> Result<Option<String>, PluginError> {
 
 fn doc_of(table: &Table) -> Result<String, PluginError> {
     Ok(opt_string(table, "doc")?.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod projection_syntax_tests {
+    use super::ProjectionDef;
+    use crate::error::PluginError;
+    use crate::plugin::Plugin;
+
+    fn load(body: &str) -> Result<Plugin, PluginError> {
+        let source = format!(
+            "plugin \"test.proj\" {{ api = 1 }}\nprojection \"test.proj/p\" {{\n{body}\n}}\n"
+        );
+        Plugin::load(source.as_bytes())
+    }
+
+    fn declaration(plugin: &Plugin) -> &ProjectionDef {
+        plugin
+            .declarations()
+            .projections
+            .first()
+            .expect("projection declaration")
+    }
+
+    #[test]
+    fn original_entity_projection_keeps_defaults() {
+        let plugin = load(
+            r#"from = { "std/Checkable@1", "std/Titled@1" },
+map = function(t) return { t.id }, { id = t.id } end,
+index = true,"#,
+        )
+        .expect("old syntax loads");
+        let def = declaration(&plugin);
+        assert_eq!(def.name, "test.proj/p");
+        assert_eq!(def.traits.len(), 2);
+        assert_eq!(def.traits[0].to_string(), "std/Checkable@1");
+        assert_eq!(def.traits[1].to_string(), "std/Titled@1");
+        assert!(def.upstream.is_none());
+        assert!(def.join.is_none());
+        assert!(!def.distinct);
+        assert!(def.index);
+    }
+
+    #[test]
+    fn composed_projection_reads_upstream_join_and_distinct() {
+        let plugin = load(
+            r#"from = { projection = "test.proj/up" },
+join = { projection = "test.proj/right", on = 2 },
+distinct = true,
+map = function(t) return t.left.key, t.left.value end,
+index = false,"#,
+        )
+        .expect("composition syntax loads");
+        let def = declaration(&plugin);
+        assert!(def.traits.is_empty());
+        assert_eq!(def.upstream.as_deref(), Some("test.proj/up"));
+        assert_eq!(
+            def.join
+                .as_ref()
+                .map(|(projection, on)| (projection.as_str(), *on)),
+            Some(("test.proj/right", 2))
+        );
+        assert!(def.distinct);
+        assert!(!def.index);
+    }
+
+    #[test]
+    fn malformed_projection_declarations_are_rejected() {
+        const TRAIT: &str = r#""std/Checkable@1""#;
+        const ROWS: &str = r#"{ projection = "test.proj/up" }"#;
+        for (from, extra, expected) in [
+            (
+                TRAIT,
+                r#"join = { projection = "test.proj/right", on = 1 }"#,
+                "only allowed with an upstream",
+            ),
+            (r#"{ "std/Checkable@1", extra = "x" }"#, "", "unknown field"),
+            (
+                r#"{ [1] = "std/Checkable@1", [3] = "std/Titled@1" }"#,
+                "",
+                "contiguous",
+            ),
+            (r#"{ [0] = "std/Checkable@1" }"#, "", "malformed key"),
+            (r#"{ [1.5] = "std/Checkable@1" }"#, "", "malformed key"),
+            (r#"{ "std/Checkable@1", 2 }"#, "", "must be strings"),
+            ("{}", "", "at least one trait"),
+            (
+                r#"{ projection = "test.proj/up", extra = true }"#,
+                "",
+                "unknown field",
+            ),
+            (
+                r#"{ projection = "test.proj/up", "std/Checkable@1" }"#,
+                "",
+                "cannot mix",
+            ),
+            ("{ projection = 42 }", "", "must be a string"),
+            (r#"{ projection = "nope" }"#, "", "namespace/name"),
+            (ROWS, "join = { on = 1 }", "needs `projection"),
+            (
+                ROWS,
+                r#"join = { projection = "test.proj/right" }"#,
+                "needs `on",
+            ),
+            (
+                ROWS,
+                r#"join = { "test.proj/right", on = 1 }"#,
+                "malformed key",
+            ),
+            (
+                ROWS,
+                r#"join = { projection = "test.proj/right", on = 1, extra = true }"#,
+                "unknown field",
+            ),
+            (TRAIT, r#"distinct = "true""#, "must be a boolean"),
+            (TRAIT, "distinct = 1", "must be a boolean"),
+        ] {
+            let body = format!(
+                "from = {from}, map = function(t) return t.key, t.value end, index = true, {extra}"
+            );
+            let error = load(&body).err().expect("invalid projection").to_string();
+            assert!(error.contains(expected), "{body}: {error}");
+        }
+        for on in ["0", "-1", "1.5", "4294967296", "\"1\"", "true"] {
+            let body = format!(
+                r#"from = {ROWS}, join = {{ projection = "test.proj/right", on = {on} }}, map = function(t) return t.left.key, t.left.value end, index = true"#
+            );
+            let error = load(&body).err().expect("bad width").to_string();
+            assert!(error.contains("positive integer"), "{on}: {error}");
+        }
+        for index in ["", "index = 1", "index = \"true\""] {
+            let body =
+                format!("from = {TRAIT}, map = function(t) return t.key, t.value end, {index}");
+            let error = load(&body).err().expect("bad visibility").to_string();
+            assert!(error.contains("index"), "{index}: {error}");
+        }
+    }
 }
