@@ -56,7 +56,7 @@ class HttpBackend extends SynapBackend with ContextCapture
       headers: {'content-type': 'application/json'},
       body: jsonEncode({
         'queries': queries,
-        if (draft != null) 'draft': draft,
+        'draft': ?draft,
       }),
     );
     _check(res);
@@ -148,7 +148,7 @@ class HttpBackend extends SynapBackend with ContextCapture
     final uri = Uri.parse('$_base/v1/search').replace(queryParameters: {
       'q': query,
       if (limit != null) 'limit': '$limit',
-      if (draft != null) 'draft': draft,
+      'draft': ?draft,
     });
     final res = await _client.get(uri);
     _check(res);

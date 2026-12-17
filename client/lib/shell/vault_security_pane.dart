@@ -50,12 +50,13 @@ class _VaultSecurityPaneState extends State<VaultSecurityPane> {
       final result = await vaultProtection(_directory);
       if (mounted) setState(() => _protection = result);
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         setState(() {
           _protection ??= {'custody': 'unknown'};
           _message = '$e';
           _failed = true;
         });
+      }
     }
   }
 
@@ -67,17 +68,19 @@ class _VaultSecurityPaneState extends State<VaultSecurityPane> {
     });
     try {
       final message = await action();
-      if (mounted)
+      if (mounted) {
         setState(() {
           _message = message;
           _failed = false;
         });
+      }
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         setState(() {
           _message = '$e';
           _failed = true;
         });
+      }
     } finally {
       await _load();
       if (mounted) setState(() => _busy = false);
@@ -279,8 +282,9 @@ class _VaultSecurityPaneState extends State<VaultSecurityPane> {
             onPressed: _busy
                 ? null
                 : () => _run(() async {
-                    if (_destination.text.trim().isEmpty)
+                    if (_destination.text.trim().isEmpty) {
                       throw StateError('请填写新的备份目录');
+                    }
                     await backupVault(
                       _directory,
                       _code.text.trim(),
@@ -322,8 +326,9 @@ class _VaultSecurityPaneState extends State<VaultSecurityPane> {
                   : () => _run(() async {
                       final source = _source.text.trim();
                       final destination = _restoreDestination.text.trim();
-                      if (source.isEmpty || destination.isEmpty)
+                      if (source.isEmpty || destination.isEmpty) {
                         throw StateError('请填写备份目录和新目录');
+                      }
                       await restoreVault(
                         source,
                         destination,
@@ -334,8 +339,9 @@ class _VaultSecurityPaneState extends State<VaultSecurityPane> {
                         BackendMode.localFfi,
                         localVaultDir: destination,
                       );
-                      if (session.error != null)
+                      if (session.error != null) {
                         throw StateError(session.error!);
+                      }
                       return '已恢复并打开，解锁密钥已保存到系统密钥库。';
                     }),
             ),

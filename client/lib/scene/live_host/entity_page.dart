@@ -368,7 +368,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
                   children: [
                     Text('正文', style: t.sectionLabelStyle),
                     const Spacer(),
-                    if (editBody != null) editBody,
+                    ?editBody,
                   ],
                 ),
                 const SizedBox(height: 8),

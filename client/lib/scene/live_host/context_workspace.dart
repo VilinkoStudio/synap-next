@@ -108,8 +108,9 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
     if (backend == null) return;
     try {
       final entity = await backend.getEntity(widget.contextId);
-      if (!mounted || version != _loadVersion || !identical(backend, _backend))
+      if (!mounted || version != _loadVersion || !identical(backend, _backend)) {
         return;
+      }
       final traits = entity['traits'] is Map
           ? (entity['traits'] as Map).map((k, v) => MapEntry('$k', v))
           : const <String, dynamic>{};
@@ -256,7 +257,7 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
     final members = contextTrait is Map && contextTrait['members'] is List
         ? [
             for (final ref in contextTrait['members'] as List)
-              if (refIdOf(ref) case final id?) id,
+              ?refIdOf(ref),
           ]
         : const <String>[];
     final catalog = widget.session.catalog;

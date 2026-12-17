@@ -159,7 +159,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
   ];
   Map<String, String> get contexts => {
     for (final row in _rows(contextProjection))
-      if (refIdOf(row['id']) case final id?) id: _title(row, id),
+      if (refIdOf(row['id']) case final String id) id: _title(row, id),
   };
 
   String _title(Map row, String id) {

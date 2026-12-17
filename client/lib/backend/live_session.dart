@@ -208,8 +208,9 @@ class LiveSessionController extends ChangeNotifier {
       );
     }
     await settings?.saveConnection(next.name, nextUrl, nextDir);
-    if (_mode == BackendMode.localFfi)
+    if (_mode == BackendMode.localFfi) {
       await settings?.rememberVault(_localVaultDir);
+    }
   }
 
   Future<void> connect() async {

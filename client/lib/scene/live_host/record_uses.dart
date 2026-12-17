@@ -172,8 +172,9 @@ class _RecordUsesState extends State<_RecordUses> {
     String trait,
     String method,
   ) async {
-    if (!widget.writable || !_allows(row.value, trait, method))
+    if (!widget.writable || !_allows(row.value, trait, method)) {
       throw StateError('用途只读');
+    }
     await _checkSource();
     if (!mounted) throw StateError('来源已切换');
     final backend = widget.backend;
@@ -204,10 +205,11 @@ class _RecordUsesState extends State<_RecordUses> {
         final trait = done == null ? 'std/AttachedTo@1' : 'std/Checkable@1';
         final method = done == null ? 'detach' : 'set_done';
         await _validate(row, id, trait, method);
-        if (mounted)
+        if (mounted) {
           await widget.backend.callEntity(id, trait, method, {
-            if (done != null) 'done': done,
+            'done': ?done,
           });
+        }
       });
 
   @override

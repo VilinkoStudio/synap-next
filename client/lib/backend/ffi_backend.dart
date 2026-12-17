@@ -140,7 +140,7 @@ class FfiBackend extends SynapBackend
     final raw = await bridge.bridgeRead(
       bodyJson: jsonEncode({
         'queries': queries,
-        if (draft != null) 'draft': draft,
+        'draft': ?draft,
       }),
     );
     return _decodeMap(raw);

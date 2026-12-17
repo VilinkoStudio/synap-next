@@ -8,6 +8,10 @@
 # The following line activates a set of recommended lints for Flutter apps,
 # packages, and plugins designed to encourage good coding practices.
 analyzer:
+  errors:
+    # Flutter 3.47+ 标记了 package:flutter/material.dart 与 cupertino.dart 弃用；
+    # 与 fluent_ui / adwaitter 并用期间暂忽略该迁移提示，其余 lint 仍按严格校验执行。
+    deprecated_member_use: ignore
   exclude:
     - build/**
     - android/**

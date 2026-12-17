@@ -350,8 +350,9 @@ class _ProjectionRowRenderer {
     if (host.ancestors.contains(id) ||
         !(declared is List
             ? declared.contains(trait)
-            : _coveredTraits(projection, map).containsKey(trait)))
+            : _coveredTraits(projection, map).containsKey(trait))) {
       return null;
+    }
     return (
       entityId: id,
       quickLabel: value is bool ? (value ? '重新打开' : '标记完成') : null,
@@ -384,8 +385,9 @@ class _ProjectionRowRenderer {
     final raw = row.value;
     final map = raw is Map ? raw.cast<String, dynamic>() : null;
     final id = refIdOf(map?['id']);
-    if (id != null && host.ancestors.contains(id))
+    if (id != null && host.ancestors.contains(id)) {
       return host.link(id, density);
+    }
     // Todo previews are indexed by source. A todo can itself be a source of
     // another row; that must never replace its own projection evidence.
     final cover = id == null || projection == workspaceTodos
@@ -506,8 +508,9 @@ class _DefaultRowFrame extends StatelessWidget {
     }
     title ??= _firstLine(excerpt);
     if (isTodo) title ??= sourceLabel ?? (subject == null ? '无标题待办' : '来源暂无预览');
-    if (projection == 'std/attachments')
+    if (projection == 'std/attachments') {
       title ??= done == null ? '关联记录' : '待办事项';
+    }
     if (projection == 'sys/timeline' ||
         projection == _membersProjection ||
         projection == null) {
