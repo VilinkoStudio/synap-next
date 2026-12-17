@@ -39,7 +39,7 @@ jobs:
           # 代码类提交的 scope 只能是模块词表里的名字（见 CONTRIBUTING）
           if [[ "$TITLE" =~ ^(feat|fix|refactor|perf|build|ci)\(([a-z0-9._-]+)\) ]]; then
             scope="${BASH_REMATCH[2]}"
-            case ",core,store,runtime,node,relay,http,sync,bridge,ai,app,repo,ci,deps," in
+            case ",core,store,runtime,node,relay,http,sync,bridge,ai,app,design,repo,ci,deps," in
               *",$scope,"*) ;;
               *) echo "::error::scope '$scope' 不在词表里"; exit 1 ;;
             esac
@@ -78,20 +78,30 @@ jobs:
         run: cargo test --workspace --all-targets
 
       - name: Flutter
-        if: hashFiles('app/pubspec.yaml') != ''
+        if: hashFiles('client/pubspec.yaml') != ''
         uses: subosito/flutter-action@v2
         with:
-          # 固定 SDK：新 stable 已把 package:flutter/material.dart 标记弃用，
-          # 版本漂移会直接让 analyze 失败。升级 SDK 时同步改 .fvmrc。
-          flutter-version: 3.44.0
+          # 固定 SDK 版本并与 .fvmrc 保持一致，升级 SDK 时同步修改。
+          flutter-version: 3.50.1
           cache: true
 
-      # 只跑 analyze：flutter test 会触发 native assets，构建 crates/synap-bridge，
-      # 而 bridge 还停在旧的 Runtime/MemKv API 上。bridge 迁到 Engine/Volume 后把
-      # flutter test 加回来。
+      # 只跑 analyze：flutter test 会触发 native assets 构建 bridge；
+      # widget 测试落地后再把 flutter test 加回来。
       - name: flutter analyze
-        if: hashFiles('app/pubspec.yaml') != ''
-        working-directory: app
+        if: hashFiles('client/pubspec.yaml') != ''
+        working-directory: client
         run: |
           flutter pub get
           flutter analyze
+
+      - name: 校验设计资产与 2D 生成一致性
+        if: hashFiles('design/source/synap_logo_2d.py') != ''
+        run: |
+          python3 -m py_compile design/source/*.py
+          python3 design/source/synap_logo_2d.py --all
+          git diff --exit-code -- design/output/
+          if [ -n "$(git ls-files --others --exclude-standard -- design/output/)" ]; then
+            echo "::error::design/output/ 存在未提交的新生成文件，请先本地运行 synap_logo_2d.py --all 并提交"
+            git ls-files --others --exclude-standard -- design/output/
+            exit 1
+          fi
