@@ -20,27 +20,32 @@
 ```mermaid
 flowchart LR
   subgraph node [synap-node]
-    CLI[CLI]
-    HTTP[synap-http<br/>HTTP · WebSocket · MCP]
+    CLI[synap-node CLI]
+    HTTP[synap-http<br/>App REST / WebSocket]
+    MCP[synap-mcp<br/>MCP]
     STATIC[Web 客户端静态文件]
     NET[synap-net · 同步]
     RT[synap-runtime + synap-store]
-    CLI --> RT
+    CLI --> HTTP
     HTTP --> RT
+    MCP --> RT
     NET --> RT
   end
   BROWSER[浏览器 · Flutter Web] --> HTTP
   BROWSER -.加载.-> STATIC
-  AGENT[AI Agent / 脚本 / 其他项目] --> HTTP
+  AGENT[AI Agent / MCP 客户端] --> MCP
+  AICLI[synap-cli · stdio] --> MCP
   PHONE[手机 / 桌面客户端] <-->|块同步| NET
 ```
 
 一个二进制，也发布为 Docker 镜像：
 
-* **CLI：** 建库、装插件、导入导出、查询与写入。插件作者（常常是 AI）可以直接对着 CLI 开发和调试。
-* **HTTP / WebSocket / MCP：** 与客户端相同的窄腰契约，加上一组通用 MCP 工具。
+* **CLI：** 建库、装插件、导入导出、查询与写入（`create`、`attach`、`call`），以及开草稿、看变更集、应用（`--draft <id>` 与 `draft` 子命令）。插件作者（常常是 AI）可以直接对着 CLI 开发和调试：在草稿里装、试、看，满意了再应用。
+* **离线维护：** `synap-node gc --data-dir <库目录>` 独占已有卷，默认只统计。`--collect` 回收不可达记录；`--compact` 先回收再压实。命令不通过 HTTP 或 MCP 远程执行，见 [014 回收](014-gc.md)。
+* **App HTTP / WebSocket：** 与客户端相同的窄腰契约，给界面和外部应用取数。
+* **MCP：** 独立 listener 上的 AI 工具面；外部 agent 直接连，或经 `synap-cli` 从 stdio 转发。
 * **同步对端：** 手机与桌面在打开时同它交换块，不再需要两台设备同时在线。
-* **托管 Web 客户端：** Flutter Web 的构建产物作为静态文件由节点提供，浏览器即客户端。
+* **托管 Web 客户端：** Web 客户端是仓库顶层 `web/` 的独立产物（Flutter Web 纯 Dart，无 Rust/wasm、无 `flutter_rust_bridge`，经 `synap-http` 常驻远端连接），`flutter build web --release` 的 `build/web` 由节点直接托管，浏览器即客户端，经 `synap-http` 连接本节点的库。节点不为界面保存任何状态。
 * **多个库：** 像 CouchDB 的多个数据库一样，一个节点可以承载多个相互隔离的库，各自装各自的插件。个人数据是一个库，自己其他项目的小数据可以是另一个库。
 
 ## 三、节点能不能看到明文：可信节点与盲中继
@@ -50,7 +55,7 @@ flowchart LR
 | | 盲中继 | 可信节点 |
 | --- | --- | --- |
 | 持有密钥 | 否，只保存加密后的块 | 是 |
-| 能做什么 | 作为同步对端参与 Merkle 对账，保存密文 | 运行插件与投影，提供 HTTP / MCP 与 Web 界面 |
+| 能做什么 | 作为同步对端参与 Merkle 对账，保存密文 | 运行插件与投影，提供 App HTTP / MCP 与 Web 界面 |
 | 被攻破时 | 内容不泄露 | 内容泄露 |
 | 适合部署在 | 任何地方，包括第三方托管 | 自己控制的机器 |
 
@@ -65,7 +70,7 @@ flowchart LR
 * **中继是一个不持有密钥的同步对端。** 它保存的是 `SyncId → 密文帧` 的集合，并在这组 `SyncId` 上自己维护 Merkle Search Tree。这棵树里没有任何秘密——`SyncId` 本身已经是带密钥的不透明哈希——所以中继能参与对账，却不知道任何一块是什么。
 * **协议与可信节点完全相同。** 设备与中继、设备与设备、设备与可信节点之间，跑的都是 005 的同一个 Sans-IO 状态机。
 * **不再需要租约与确认。** 集合并集是幂等的：块重复推送无害，丢失了下次对账自然补上。邮箱模型里为“恰好送达一次”准备的租约、确认与“最新一格”覆盖语义都可以去掉。
-* **存储换成块存储。** 块集合只增不减、持续增长，不适合放在 Redis 里；盲中继直接复用 `synap-store` 的块表与 Merkle 摘要（以 `SyncId` 为键、只存密文帧），只是不加载 `synap-runtime`。
+* **存储换成块存储。** 块集合只增不减、持续增长，不适合放在 Redis 里；盲中继直接复用 `synap-store` 的块表与块集合树（以 `SyncId` 为键、只存密文帧，树的算法来自 `synap-core`，见 005 §3），只是不加载 `synap-runtime`。
 
 旧中继里仍然值得原样搬过来的部分：
 
@@ -85,7 +90,7 @@ flowchart LR
 “通用”指内核不认识任何 Synap 产品概念——情景、待办都只是插件，所以节点天然能装别的插件、服务别的项目。但它的定位是**个人节点**，以下几件事刻意不做：
 
 * **多用户与权限：** 现在的模型是一个库、一把密钥、一个主人。多人协作需要另一套权限设计，不在当前范围内。
-* **SQL 与任意即席查询：** 只有投影管道；临时查询以“只算一次”的管道提交。
+* **SQL 与任意即席查询：** 已知 ID 可 `get`，集合只读目标中已注册的投影。HTTP 的一次读取、WS 的持续订阅、MCP 的 `query` 都不能提交临时管道、谓词或任意图路径。新投影通过插件注册，见 [006 §10](006-synap-runtime.md)。
 * **高并发业务负载：** 每次写入都经过 Lua 沙箱，redb 只有一个写入者。个人与小型项目的数据量绰绰有余，但它不是业务数据库。
 * **在节点里跑任意脚本：** Python 这类外部计算以客户端身份接入。简单的直接读投影、写回来；要嵌进一条管线的，经 `jobs` 领取管线停在 `:ask` 处的待办项，算完交回，节点从不主动调用它（006 §10.7）。节点不托管脚本、不执行外部代码，脚本也就不需要进沙箱。
 
@@ -99,9 +104,34 @@ flowchart LR
 * **传输解耦：** 同一套同步状态机可以接入多种后端——局域网直连（mDNS + WebSocket/QUIC）、个人节点或中继、纯静态对象存储（S3 / WebDAV，将块集合打包同步）。
 * **运行方式：** 在节点与桌面上作为后台常驻任务；在手机上由宿主按系统保活策略触发增量同步。
 
-## 六、`synap-http`：网络接口与 MCP
+## 六、两套网络接口：App 与 AI
 
-* **职责：** 直接依赖 `synap-runtime`，把窄腰契约映射到网络，让外部调用方与官方客户端处于完全平等的地位。它与 `synap-bridge` 一样只做翻译，不扩展语义。
-* **两类协议：**
-  * **结构化 HTTP / WebSocket 接口：** 与 `SynapBackend` 一一对应（见 007），供 Flutter Web 客户端、CLI 工具、本地脚本、浏览器插件以及未来的 Markdown 文件夹双向桥接器使用。
-  * **MCP 端点：** 面向外部 AI Agent。只有几个固定的通用工具（`describe`、`query`、`call`、`construct`、`plugin`、`export` / `import` 等），能力靠 `describe` 自省发现，不随插件增多而膨胀（见 006 §12）。节点不写大模型代码，只把内核的完整上下文安全地暴露出去：Schema 与 Trait 自省、投影读取、经沙箱与不可变块保护的写入，乃至注册新的数据插件。
+两套接口同进程、同一个库，但各有自己的 listener，因为受众和形状不同。
+
+* **`synap-http`（App）：** 经 `synap-surface::Library` 把内核契约映射成 HTTP / WebSocket，不扩展读写语义。元数据走 `GET /v1/catalog` 启动清单，`GET /v1/schemas?id=`、`GET /v1/traits?id=`、`GET /v1/components?id=`、`GET /v1/projections?id=`（以及声明式视图 `GET /v1/views?id=`，见 [012 §5](012-ui-composition.md#五ui-插件存储与生命周期同库按条管理)）按需取详情；这些请求和 `GET /v1/describe` 都可带 `draft=<id>`，不带时读 main。UI 不因要看草稿而改用 AI 的 `describe`。
+* 单插件导出用 `GET /v1/plugins?id=<namespace>`，可带 `draft=<id>`，返回 `{id, source}`。向 `POST /v1/plugins?draft=<id>` 提交 `{source, install:true}` 试装到草稿。用 `DELETE /v1/drafts/{id}/views?id=<view@major>` 在该草稿中撤下一个视图；两种写入均返回草稿变更集。
+* 挂载写入：`POST /v1/entities/{id}/attachments[?draft=<id>]` 为来源实体 `{id}` 创建独立挂载实体 B，请求体 `{"trait":"std/Checkable@1","schema"?:"ns/provider@1","args"?:{...}}`，成功返回 `201 {"id":"B"}`。`trait` 必填，`schema` 只在多个合格提供者间消歧，省略 `args` 视为 `{}`；来源 A 保持不变。只有 `entry.provides` 等于所请求 Trait 的入口才可选（如 `std/check@1` 提供 `std/Checkable@1`），工作区待办是普通构造入口，不走这条路由。`?draft=` 缺省才是 main，显式空或空白 id 是错误而不是回退 main。
+* 投影读取：`POST /v1/read` 一次读一组窗口，`WS /v1/watch` 推送 main 的整组快照，
+  语义见 [006 §10.4](006-synap-runtime.md)。`GET /v1/rows` 给 CLI 和脚本读覆盖值。WS 升级不绕过认证，
+  浏览器连接检查 `Origin`（同源或回环开发源放行）；节点默认只听回环，不因此开放公网。
+* **`synap-mcp`（AI）：** 面向外部 Agent。`describe` 发现定义，`get` 看实体，`query` 读具名投影，`construct`、`call` 和 `attach` 执行写入；`attach` 参数为 `{entity, trait, schema?, args?, draft?}`，创建 B 并返回其 ID。`draft.batch` 支持 `op: "attach"`：来源 `entity` 可以是源实体 UUID 或本批已绑定的名字，`bind` 可给新建的 B 起批内名。安装新插件不增加工具数，见 [006 §12](006-synap-runtime.md#12-对外几个通用工具加上自省)。
+* **`synap-cli`：** 独立的小二进制，把 stdio 上的 MCP JSON-RPC 转发到节点的 MCP listener，让只会 stdio 的 AI 客户端也能用。它不打开库，不成为第二个写入口。
+
+### 同一个库，各入口能做什么
+
+`GET /v1/capabilities` 和本地桥的 `bridge_capabilities` 列出操作、支持的宿主和目标。它们描述接口能力，不列库里装了什么插件，也不授予写权限。`attach` 在 App HTTP、节点 CLI 和 AI/MCP 宿主可用，独立 FFI 不变。MCP 客户端看工具清单与参数；内置 AI 还要服从当前模式的策略。下表描述当前接口，[015 §5](015-records-and-attachments.md#从同一条记录发起操作) 说明挂载在各入口的证据要求。
+
+| 入口 | 发现与读取 | 写入与审阅 |
+| --- | --- | --- |
+| App HTTP / WS | `catalog` 和定义详情；`read` 在 main 或指定草稿上读同一快照的多个窗口，可续页；`watch` 只订阅 main | 实体构造、挂载 `POST /v1/entities/{id}/attachments`、方法调用、删除；`POST /v1/drafts/{id}/batch` 提交整批，应用时传审核根 |
+| 本地 FFI | `bridge_metadata`、`bridge_read` 与 main 的订阅；桥支持的目标未必都已在 Dart 方法上开放 | 独立 FFI 接口不变，不新增 attach；`bridge_draft` 可接操作列表和审核根；[App 的情景录入](007-synap-app.md) 当前分步暂存 |
+| `synap-node` 在线命令 | `describe`、`get`、`rows`，`rows` 按键前缀和条数读，不持续订阅 | `create`、`call`、`attach <id> --trait <trait> [--schema <schema>] [--args <json>] [--draft <id>]`；`draft batch` 可从 stdin 读计划；`draft apply` 自行读取最新变更集再提交 |
+| MCP 与内置 AI | `describe`、`get`、`search`；`query` 按投影名、可选键前缀和条数读覆盖值 | `construct`、`call`、`attach`、`draft`；`attach` 参数 `{entity, trait, schema?, args?, draft?}`；删除只能放进 `draft.batch`，其中支持 `op: "attach"` 与 `bind`。内置只读模式拒绝写入 |
+
+**窗口与目标。** `rows` 和 `query` 没有 `after`，也不返回整组快照。读满上限时无法断言已经读完，更不能把多次请求当成同一时刻的结果。需要续页或同根比较时用 `read`。草稿预览显式指定同一个 `draft`，修改后重读；把草稿 ID 交给只支持 main 的订阅无法预览草稿。客户端应在发送前拒绝这种组合。
+
+**出错时保留原意。** 省略目标才读 main。空白草稿 ID（`invalid_query`）须改参数，草稿不存在（`draft_missing`）须重新选择。缺少投影、读取失败或接口不支持应各自说明；只有成功读到零行才可把这个窗口显示为空。不要换库、改读 main 或过滤另一页作为替代。
+
+**两次审阅不能互换。** [006 §13.5](006-synap-runtime.md#135-批量写入draftbatch) 的 `batch` 是草稿内的一步。要发布人看过的版本，调用方须保存那次 `changeset` 的 `root`，将其作为 `expected_root` 交给 `apply`。`draft_changed` 要重新审阅，`applied: false` 也不算发布。当前 CLI 自取根只能防止取根后草稿又变，不能确认先前单独审过的版本。需要这项保证的脚本应走可显式传根的 HTTP 接口；CLI 要支持这种用法，也需允许调用者传入原审核根。
+
+默认 `serve` 起两个 listener：`127.0.0.1:8790` 给 App，`127.0.0.1:8791` 给 AI。`--listen` / `--mcp-listen` 分别改它们；暴露到公网时分开授权。
