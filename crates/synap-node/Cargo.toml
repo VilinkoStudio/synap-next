@@ -1,0 +1,29 @@
+[package]
+name = "synap-node"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless Synap personal node"
+
+[[bin]]
+name = "synap-node"
+path = "src/main.rs"
+
+[dependencies]
+synap-core.workspace = true
+synap-http = { path = "../synap-http" }
+synap-mcp = { path = "../synap-mcp" }
+synap-surface = { path = "../synap-surface" }
+synap-engine = { path = "../synap-engine" }
+synap-net = { path = "../synap-net" }
+synap-runtime.workspace = true
+synap-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+tokio-tungstenite = "0.29"
+futures-util = "0.3"

@@ -1,0 +1,20 @@
+# 场景元数据：harness 读它决定怎么跑；agent 看不到这个文件。
+id = "memory-recall"
+tags = ["recall"]
+runs = 3
+timeout_s = 1800
+holdout = false
+max_turns = 60
+max_tool_calls = 120
+
+[[phases]]
+name = "store"
+prompt = "task.md"
+access = "write"
+
+[[phases]]
+name = "recall"
+prompt = "questions.md"
+access = "read"
+quiz = "memory-recall"
+control = true

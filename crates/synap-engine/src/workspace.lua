@@ -1,0 +1,295 @@
+plugin "synap.workspace" { api = 1 }
+
+schema "synap.workspace/note" {
+  compose = { title = "std/Title@1", body = "std/Text@1" },
+  args = { title = "text", text = "text" },
+  construct = function(a) return { title = a.title, body = a.text } end,
+  doc = "随手记",
+}
+
+projection "synap.workspace/contexts" {
+  from = "std/Context@1",
+  map = function(t)
+    local title = t.Titled and t.Titled.title or ""
+    local body = t.HasText and t.HasText.body or ""
+    local tags = (t.Tagged and t.Tagged.tags and #t.Tagged.tags > 0) and t.Tagged.tags or nil
+    local member_count = #(t.Context.members or {})
+    return { title, t.id }, {
+      id = t.id,
+      title = title,
+      body = body,
+      tags = tags,
+      member_count = member_count,
+    }
+  end,
+  index = true,
+}
+
+-- 成员由情景维护；键带成员位置，改名不重写任何情景。
+projection "synap.workspace/members" {
+  from = "std/Context@1",
+  flat_map = function(t)
+    local rows = {}
+    for position, member in ipairs(t.Context.members or {}) do
+      rows[position] = { key = { t.id, position }, value = { id = member, context = t.id } }
+    end
+    return rows
+  end,
+  index = true,
+}
+
+-- 具名引用预览：展示层按可见 ID 成组订阅。只发布完整的 Trait 值；
+-- 长正文只给 UTF-8 安全的摘要，不冒充 HasText，也不把整篇复制进索引。
+projection "synap.workspace/previews" {
+  from = { "std/Titled@1", "std/HasText@1", "std/Checkable@1", "std/Tagged@1", "std/AttachedTo@1" },
+  map = function(t)
+    local traits = {
+      ["std/Titled@1"] = t.Titled,
+      ["std/Checkable@1"] = t.Checkable,
+      ["std/Tagged@1"] = t.Tagged,
+      ["std/AttachedTo@1"] = t.AttachedTo,
+    }
+    local excerpt
+    if t.HasText then
+      local body = t.HasText.body
+      if #body <= 160 then
+        traits["std/HasText@1"] = t.HasText
+      else
+        local n = 161
+        while string.byte(body, n) >= 0x80 and string.byte(body, n) < 0xc0 do n = n - 1 end
+        excerpt = string.sub(body, 1, n - 1)
+      end
+    end
+    return { t.id }, { id = t.id, schema = t.schema, traits = traits, excerpt = excerpt }
+  end,
+  index = true,
+}
+
+projection "synap.workspace/todos" {
+  from = "std/Checkable@1",
+  filter = function(t) return not t.Checkable.done end,
+  map = function(t)
+    local title = t.Titled and t.Titled.title or ""
+    local tags = (t.Tagged and t.Tagged.tags and #t.Tagged.tags > 0) and t.Tagged.tags or nil
+    local at_ms = (t.Temporal and t.Temporal.at and t.Temporal.at.physical_ms) or 0
+    local sort_key = (at_ms ~= 0) and (-at_ms) or 0
+    return { sort_key, t.id }, {
+      id = t.id,
+      title = title,
+      done = false,
+      subject = t.AttachedTo and t.AttachedTo.subject,
+      tags = tags,
+      at_ms = at_ms,
+    }
+  end,
+  index = true,
+}
+
+-- 情景清单：按成员找待办。中间流只给本插件的连接用，不是页面或查询入口。
+projection "synap.workspace/contexts_by_member" {
+  from = { projection = "synap.workspace/members" },
+  map = function(row)
+    return { row.value.id }, { context = row.value.context }
+  end,
+  index = false,
+}
+
+projection "synap.workspace/todo_paths" {
+  from = { projection = "synap.workspace/todos" },
+  flat_map = function(row)
+    local b = row.value
+    local paths = { { key = { b.id }, value = { id = b.id } } }
+    if b.subject and b.subject.id ~= b.id.id then
+      paths[2] = { key = { b.subject }, value = { id = b.id } }
+    end
+    return paths
+  end,
+  index = false,
+}
+
+-- 一项待办既可能是直接成员，也可能挂在成员下面。去重只看这两个身份。
+projection "synap.workspace/todo_contexts" {
+  from = { projection = "synap.workspace/contexts_by_member" },
+  join = { projection = "synap.workspace/todo_paths", on = 1 },
+  map = function(pair)
+    return { pair.right.value.id }, { context = pair.left.value.context }
+  end,
+  distinct = true,
+  index = false,
+}
+
+projection "synap.workspace/todo_display" {
+  from = { projection = "synap.workspace/todos" },
+  map = function(row) return { row.value.id }, row.value end,
+  index = false,
+}
+
+projection "synap.workspace/context_todos" {
+  from = { projection = "synap.workspace/todo_contexts" },
+  join = { projection = "synap.workspace/todo_display", on = 1 },
+  map = function(pair)
+    local todo = pair.right.value
+    todo.context = pair.left.value.context
+    return { todo.context, todo.id }, todo
+  end,
+  index = true,
+}
+
+projection "synap.workspace/attention" {
+  from = "std/Attention@1",
+  filter = function(t) return t.Attention.reason ~= "" and not (t.Checkable and t.Checkable.done) end,
+  map = function(t)
+    return { t.Attention.since.physical_ms }, { id = t.id, title = t.Titled and t.Titled.title or "", reason = t.Attention.reason }
+  end,
+  index = true,
+}
+
+-- One entity per user-facing page. Its entity ID is also its navigation ID.
+trait "synap.workspace/Page@1" {
+  read = { projection = "text", position = "i64", view_id = "text?", window = "text?", listed = "bool" },
+  write = {
+    configure = { args = { projection = "text", position = "i64", view_id = "text?", window = "text?" } },
+    set_listed = { args = { listed = "bool" } },
+  },
+}
+
+schema "synap.workspace/page" {
+  compose = { title = "std/Title@1", tags = "std/Tags@1?" },
+  fields = { projection = "text", position = "i64", view_id = "text?", window = "text?", listed = "bool" },
+  args = {
+    title = "text",
+    projection = "text",
+    position = "i64?",
+    view_id = "text?",
+    window = "text?",
+    tags = "[string]?",
+    listed = "bool?",
+  },
+  construct = function(a)
+    if a.title == "" or a.projection == "" then error("page requires title and projection") end
+    local listed = true
+    if a.listed == false then listed = false end
+    return {
+      title = a.title,
+      tags = a.tags or {},
+      projection = a.projection,
+      position = a.position or 0,
+      view_id = a.view_id,
+      window = a.window,
+      listed = listed,
+    }
+  end,
+  doc = "用户可打开的工作区页面。projection 是数据源，window 可选时间窗（如 today），tags 决定侧栏分组（如 日常）。页面不参与搜索。",
+}
+
+impl "synap.workspace/Page@1" {
+  schema = "synap.workspace/page@1",
+  extract = function(r)
+    return {
+      projection = r.projection,
+      position = r.position,
+      view_id = r.view_id,
+      window = r.window,
+      listed = r.listed,
+    }
+  end,
+  configure = function(r, a)
+    if a.projection == "" then error("page requires projection") end
+    r.projection, r.position, r.view_id, r.window = a.projection, a.position, a.view_id, a.window
+    return r
+  end,
+  set_listed = function(r, a) r.listed = a.listed return r end,
+}
+
+-- 页面标签的普通写入口：用户在设置里补打/修改/清空分组标签都走这里。
+-- 旧库的一次性迁移不在这里判断，`library.rs` 只在能证实旧版创世预设时才补标签。
+impl "std/Tagged@1" {
+  schema = "synap.workspace/page@1",
+  extract = function(r)
+    return { tags = r.tags or {} }
+  end,
+  set_tags = function(r, a)
+    r.tags = a.tags
+    return r
+  end,
+}
+
+-- 保护边界：页面是导航用的系统对象，不是检索语料。空 `Searchable` 就是作者显式
+-- 声明的“不参与搜索”（见 `std/Searchable@1`），比按 Schema 名字前缀排除更牢靠：
+-- 改名不会漏，业务 Schema 也不会因为叫了 `synap.*` 就被藏起来。它与页面的
+-- `listed` 是两件事：`listed` 管侧栏里的业务可见性，这里管搜索语料。
+impl "std/Searchable@1" {
+  schema = "synap.workspace/page@1",
+  extract = function(r)
+    return {}
+  end,
+}
+
+projection "synap.workspace/pages" {
+  from = "synap.workspace/Page@1",
+  filter = function(t) return t.Page.listed end,
+  map = function(t)
+    local tags = (t.Tagged and t.Tagged.tags and #t.Tagged.tags > 0) and t.Tagged.tags or nil
+    return { t.Page.position, t.id }, {
+      id = t.id,
+      title = t.Titled.title,
+      projection = t.Page.projection,
+      view_id = t.Page.view_id,
+      window = t.Page.window,
+      position = t.Page.position,
+      listed = true,
+      tags = tags,
+    }
+  end,
+  index = true,
+}
+
+projection "synap.workspace/all_pages" {
+  from = "synap.workspace/Page@1",
+  map = function(t)
+    local tags = (t.Tagged and t.Tagged.tags and #t.Tagged.tags > 0) and t.Tagged.tags or nil
+    return { t.Page.position, t.id }, {
+      id = t.id,
+      title = t.Titled.title,
+      projection = t.Page.projection,
+      view_id = t.Page.view_id,
+      window = t.Page.window,
+      position = t.Page.position,
+      listed = t.Page.listed,
+      tags = tags,
+    }
+  end,
+  index = true,
+}
+
+-- 有标题的独立待办。保留 v1 的 subject 字段和显式实现；仅给原文加勾选用 std/check。
+schema "synap.workspace/todo" {
+  compose = { title = "std/Title@1", check = "std/Check@1" },
+  fields = { subject = "ref?" },
+  args = { title = "text", subject = "ref?" },
+  -- 从当前实体新建待办的入口元数据。宿主校验，不是命令。
+  entry = { label = "基于此新建待办", subject = "subject", prefill = "title" },
+  construct = function(a)
+    return { title = a.title, done = false, subject = a.subject }
+  end,
+  doc = "待办。标题必填，缺省未完成，可选挂载到一个来源。",
+}
+
+-- 没有来源时，待办照常进入清单，但不出现在任何挂载列表里。
+impl "std/AttachedTo@1" {
+  schema = "synap.workspace/todo@1",
+  extract = function(r)
+    if r.subject == nil then
+      return nil
+    end
+    return { subject = r.subject }
+  end,
+  set_subject = function(r, a)
+    r.subject = a.subject
+    return r
+  end,
+  detach = function(r, a)
+    r.subject = nil
+    return r
+  end,
+}
