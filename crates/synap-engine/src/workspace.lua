@@ -85,6 +85,56 @@ projection "synap.workspace/todos" {
   index = true,
 }
 
+-- 情景清单：按成员找待办。中间流只给本插件的连接用，不是页面或查询入口。
+projection "synap.workspace/contexts_by_member" {
+  from = { projection = "synap.workspace/members" },
+  map = function(row)
+    return { row.value.id }, { context = row.value.context }
+  end,
+  index = false,
+}
+
+projection "synap.workspace/todo_paths" {
+  from = { projection = "synap.workspace/todos" },
+  flat_map = function(row)
+    local b = row.value
+    local paths = { { key = { b.id }, value = { id = b.id } } }
+    if b.subject and b.subject.id ~= b.id.id then
+      paths[2] = { key = { b.subject }, value = { id = b.id } }
+    end
+    return paths
+  end,
+  index = false,
+}
+
+-- 一项待办既可能是直接成员，也可能挂在成员下面。去重只看这两个身份。
+projection "synap.workspace/todo_contexts" {
+  from = { projection = "synap.workspace/contexts_by_member" },
+  join = { projection = "synap.workspace/todo_paths", on = 1 },
+  map = function(pair)
+    return { pair.right.value.id }, { context = pair.left.value.context }
+  end,
+  distinct = true,
+  index = false,
+}
+
+projection "synap.workspace/todo_display" {
+  from = { projection = "synap.workspace/todos" },
+  map = function(row) return { row.value.id }, row.value end,
+  index = false,
+}
+
+projection "synap.workspace/context_todos" {
+  from = { projection = "synap.workspace/todo_contexts" },
+  join = { projection = "synap.workspace/todo_display", on = 1 },
+  map = function(pair)
+    local todo = pair.right.value
+    todo.context = pair.left.value.context
+    return { todo.context, todo.id }, todo
+  end,
+  index = true,
+}
+
 projection "synap.workspace/attention" {
   from = "std/Attention@1",
   filter = function(t) return t.Attention.reason ~= "" and not (t.Checkable and t.Checkable.done) end,

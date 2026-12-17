@@ -4,7 +4,7 @@ use synap_core::{CanonicalValue, EntityId, KeyComponent, KeyScalar, TraitId};
 use synap_runtime::{
     from_json, read_group_at, sys_backlinks_namespace, to_json, Engine, VersionedName, STDLIB,
 };
-use synap_store::{KeyWindow, MasterCustody, ScanDir, Volume, MAIN_ROOT};
+use synap_store::{KeyWindow, MasterCustody, ProjChange, ScanDir, Volume, MAIN_ROOT};
 
 const WORKSPACE: &[u8] = include_bytes!("../../synap-engine/src/workspace.lua");
 
@@ -171,6 +171,173 @@ fn member_windows_keep_context_order_and_follow_independent_previews() {
     assert_eq!(ids(&members(&e, k)), [b.to_string()]);
     assert_eq!(ids(&members(&e, l)), [a.to_string()]);
     assert!(e.issues().is_empty(), "{:?}", e.issues());
+}
+
+fn context_todos(e: &Engine, root: &str, context: EntityId) -> Vec<Value> {
+    values_at(
+        e,
+        root,
+        "synap.workspace/context_todos",
+        json!([rid(context)]),
+    )
+}
+
+#[test]
+fn context_todos_retract_only_the_last_path_and_follow_the_carrier() {
+    let vault = Vault::new();
+    let mut e = vault.create();
+    let a = note(&mut e, "report");
+    let other = note(&mut e, "new report");
+    let b = todo(&mut e, "measure", Some(a));
+    let c = check_on(&mut e, a, None);
+    let child = todo(&mut e, "one more hop", Some(b));
+    let k = create(
+        &mut e,
+        "std/context@1",
+        json!({"title":"K","members":[rid(a),rid(b)]}),
+    );
+    let l = create(
+        &mut e,
+        "std/context@1",
+        json!({"title":"L","members":[rid(other)]}),
+    );
+    let rows = |e: &Engine| context_todos(e, MAIN_ROOT, k);
+    assert_eq!(
+        ids(&rows(&e)),
+        sorted(vec![b.to_string(), c.to_string(), child.to_string()])
+    );
+    assert_eq!(row_of(&rows(&e), c)["title"], "");
+    assert_eq!(row_of(&rows(&e), b)["context"], rid(k));
+    drop(e);
+    let mut e = vault.reopen();
+    write(
+        &mut e,
+        k,
+        "std/Context",
+        "remove_member",
+        json!({"member":rid(b)}),
+    );
+    // B 仍经 A 可达，C 也还在；更深一层的待办不跟随它们进入 K。
+    assert_eq!(ids(&rows(&e)), sorted(vec![b.to_string(), c.to_string()]));
+    write(
+        &mut e,
+        b,
+        "std/Titled",
+        "set_title",
+        json!({"title":"retitled"}),
+    );
+    assert_eq!(row_of(&rows(&e), b)["title"], "retitled");
+    done(&mut e, b, true);
+    assert_eq!(ids(&rows(&e)), [c.to_string()]);
+    done(&mut e, b, false);
+    attach(&mut e, b, other);
+    assert_eq!(ids(&rows(&e)), [c.to_string()]);
+    assert_eq!(ids(&context_todos(&e, MAIN_ROOT, l)), [b.to_string()]);
+    attach(&mut e, b, a);
+    write(
+        &mut e,
+        k,
+        "std/Context",
+        "add_member",
+        json!({"member":rid(b)}),
+    );
+    let before = rows(&e);
+    e.rebuild_projections(MAIN_ROOT).unwrap();
+    assert_eq!(rows(&e), before);
+    write(&mut e, b, "std/AttachedTo", "detach", json!({}));
+    assert_eq!(row_of(&rows(&e), b)["title"], "retitled");
+    write(
+        &mut e,
+        k,
+        "std/Context",
+        "remove_member",
+        json!({"member":rid(b)}),
+    );
+    assert_eq!(ids(&rows(&e)), [c.to_string()]);
+    e.delete(c).unwrap();
+    assert!(rows(&e).is_empty());
+    assert!(e.issues().is_empty(), "{:?}", e.issues());
+}
+
+#[test]
+fn context_todo_paths_switch_in_one_draft_commit_without_losing_identity() {
+    let vault = Vault::new();
+    let mut e = vault.create();
+    let a = note(&mut e, "source");
+    let b = todo(&mut e, "task", Some(a));
+    let k = create(
+        &mut e,
+        "std/context@1",
+        json!({"title":"K","members":[rid(a)]}),
+    );
+    let watch = e
+        .volume()
+        .watch(
+            e.projection_namespace("synap.workspace/context_todos")
+                .unwrap(),
+            KeyWindow::All,
+        )
+        .unwrap();
+    let page = |e: &Engine, root: &str| {
+        read_group_at(
+            e,
+            &json!({"queries":{"q":{
+                "projection":"synap.workspace/context_todos", "prefix":[rid(k)]
+            }}}),
+            root,
+        )
+        .unwrap()["results"]["q"]["rows"]
+            .clone()
+    };
+    let original = page(&e, MAIN_ROOT);
+    assert_eq!(original[0]["value"]["subject"], rid(a));
+    for apply in [false, true] {
+        let d = e.open_draft().unwrap();
+        let root = Volume::draft_root_name(&d);
+        e.batch_in_draft(&d, serde_json::from_value(json!([
+            {"op":"call","entity":b.to_string(),"trait":"std/AttachedTo@1","method":"detach","args":{}},
+            {"op":"call","entity":b.to_string(),"trait":"std/Titled@1","method":"set_title","args":{"title":"replacement"}},
+            {"op":"call","entity":k.to_string(),"trait":"std/Context@1","method":"add_member","args":{"member":rid(b)}}
+        ])).unwrap()).unwrap();
+        let after = page(&e, &root);
+        assert_eq!(after.as_array().unwrap().len(), 1);
+        assert_eq!(after[0]["key"], original[0]["key"]);
+        assert_eq!(after[0]["value"]["id"], rid(b));
+        assert_eq!(after[0]["value"]["title"], "replacement");
+        assert!(after[0]["value"].get("subject").is_none());
+        assert_eq!(page(&e, MAIN_ROOT), original);
+        e.rebuild_projections(&root).unwrap();
+        assert_eq!(page(&e, &root), after);
+        let report = e.changeset(&d, 10).unwrap();
+        assert!(
+            report["projections"].as_array().unwrap().iter().all(|p| {
+                let name = p["name"].as_str().unwrap();
+                e.projection_info_at(&root, name).is_ok()
+            }),
+            "{report}"
+        );
+        assert!(watch.try_recv().is_none());
+        if apply {
+            e.apply_draft(&d, false).unwrap();
+            assert_eq!(page(&e, MAIN_ROOT), after);
+            let event = watch.try_recv().expect("committed cover update");
+            assert!(matches!(event.changes.as_slice(), [ProjChange::Put { .. }]));
+            assert!(watch.try_recv().is_none());
+        } else {
+            e.undo_draft(&d, 1).unwrap();
+            assert_eq!(page(&e, &root), original);
+            e.discard_draft(&d).unwrap();
+            assert_eq!(page(&e, MAIN_ROOT), original);
+        }
+    }
+    write(
+        &mut e,
+        k,
+        "std/Context",
+        "remove_member",
+        json!({"member":rid(b)}),
+    );
+    assert!(context_todos(&e, MAIN_ROOT, k).is_empty());
 }
 
 fn attachments(e: &Engine, root: &str) -> Vec<Value> {
