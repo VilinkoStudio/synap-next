@@ -45,13 +45,56 @@ jobs:
             esac
           fi
 
-  verify:
+  # PR 按变更路径分流，只跑受影响的检查；push（main / dev/**）始终全量跑。
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      client: ${{ steps.filter.outputs.client }}
+      design: ${{ steps.filter.outputs.design }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: 判断受影响模块
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "client=true" >> "$GITHUB_OUTPUT"
+            echo "design=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD)"
+          echo "Changed files:"
+          echo "$changed"
+
+          rust=false
+          client=false
+          design=false
+
+          if echo "$changed" | grep -Eq '^(Cargo\.toml|Cargo\.lock|\.cargo/|crates/|evals/|\.github/workflows/ci\.yml$)'; then
+            rust=true
+          fi
+          if echo "$changed" | grep -Eq '^(client/|\.fvmrc$|\.github/workflows/ci\.yml$)'; then
+            client=true
+          fi
+          if echo "$changed" | grep -Eq '^(design/|\.github/workflows/ci\.yml$)'; then
+            design=true
+          fi
+
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "client=$client" >> "$GITHUB_OUTPUT"
+          echo "design=$design" >> "$GITHUB_OUTPUT"
+
+  verify-rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-
-      # crates/ 与 app/ 目前还在 .gitignore 里，下面的步骤按文件存在与否自动跳过。
-      # 代码进仓后这里自然生效，不需要再改 workflow。
 
       - name: Rust 工具链
         if: hashFiles('Cargo.toml') != ''
@@ -65,6 +108,12 @@ jobs:
         if: hashFiles('Cargo.toml') != ''
         uses: Swatinem/rust-cache@v2
 
+      - name: 安装 cargo-nextest
+        if: hashFiles('Cargo.toml') != ''
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
       - name: cargo fmt
         if: hashFiles('Cargo.toml') != ''
         run: cargo fmt --all --check
@@ -73,9 +122,16 @@ jobs:
         if: hashFiles('Cargo.toml') != ''
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: cargo test
+      - name: cargo nextest
         if: hashFiles('Cargo.toml') != ''
-        run: cargo test --workspace --all-targets
+        run: cargo nextest run --workspace --all-targets
+
+  verify-client:
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
 
       - name: Flutter
         if: hashFiles('client/pubspec.yaml') != ''
@@ -94,6 +150,13 @@ jobs:
           flutter pub get
           flutter analyze
 
+  verify-design:
+    needs: changes
+    if: needs.changes.outputs.design == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
       - name: 校验设计资产与 2D 生成一致性
         if: hashFiles('design/source/synap_logo_2d.py') != ''
         run: |
@@ -105,3 +168,21 @@ jobs:
             git ls-files --others --exclude-standard -- design/output/
             exit 1
           fi
+
+  # 保持必填状态检查名为 verify（与 main 分支保护规则一致）。
+  verify:
+    needs: [verify-rust, verify-client, verify-design]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: 汇总检查结果
+        run: |
+          for result in \
+            "${{ needs.verify-rust.result }}" \
+            "${{ needs.verify-client.result }}" \
+            "${{ needs.verify-design.result }}"; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "::error::前置检查未通过：$result"; exit 1 ;;
+            esac
+          done
