@@ -2,7 +2,7 @@
 
 **已定的设计方向**：记录时保留已有的内容和结构，用途可以后来再加。需要独立身份的用途由另一个实体承担。找一组记录时，应用和 Agent 都只读已注册的具名投影。
 
-**首批实现（runtime / node）**：`std/record@1`、`std/Attributes@1`、`std/AttachedTo@1`、`std/Attachment@1`、`std/check@1`、`std/attachments`、`synap.workspace/todo@1`、构造入口 `entry`（含 `provides`）以及通用 `attach`（HTTP / CLI / MCP / 批量）。调用方式见 [010 插件速查](010-plugin-quickstart.md)。下文的菜单是交互设想，跨实体算子仍在设计中。
+**首批实现（runtime / node）**：`std/record@1`、`std/Attributes@1`、`std/AttachedTo@1`、`std/Attachment@1`、`std/check@1`、`std/attachments`、`synap.workspace/todo@1`、构造入口 `entry`（含 `provides`）以及通用 `attach`（HTTP / CLI / MCP / 批量）。调用方式见 [010 插件速查](010-plugin-quickstart.md)。客户端支持回车记录、从详情添加勾选和用选中文本新建待办。跨实体算子仍在设计中。
 
 ## 1. 读到一半，随手建个待办
 
