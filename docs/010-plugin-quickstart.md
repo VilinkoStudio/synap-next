@@ -105,7 +105,7 @@ component "demo/Minutes@1" {
 | `component "id@major"` | 可复用字段 + 能力 | `fields`、`construct` | `merge`、`impl`、`upgrade`、`doc` |
 | `schema "ns/name"` | 实体类型 | — | `compose`、`fields`、`args`、`construct`、`entry`、`merge`、`delegate`、`upgrade`、`on_delete_conflict`、`doc` |
 | `impl "trait@major"` | 一条实现 | `schema`、`extract` | 写方法（自己的 schema 必须写全；别人的 schema 只能读）、`doc` |
-| `projection "ns/name"` | 只读索引 | `from`、`map` 或 `flat_map`、`index = true` | `filter` |
+| `projection "ns/name"` | 只读索引或插件私有中间流 | `from`、`map` 或 `flat_map`、`index = true` 或 `index = false` | `filter`、`join`、`distinct` |
 | `view "ns/name@major"` | [声明式视图原型](012-ui-composition.md#六声明式-view-语法与安装期校验) | `match`、`slot`、`density`、`render` | `label`、`doc` |
 
 内置组件：`std/Title@1`、`std/Text@1`、`std/Check@1`、`std/Time@1`、`std/Tags@1`、`std/Children@1`、`std/Members@1`、`std/Attention@1`、`std/Attachment@1`。内置能力：`Titled`、`HasText`、`Checkable`、`Temporal`、`Tagged`、`Tree`、`Context`、`Attention`、`Searchable`、`Attributes`、`AttachedTo`。内置能力载体：`std/check@1`（`std/Check@1 + std/Attachment@1`，只为已有实体提供 `Checkable`，不带标题）。
@@ -164,13 +164,53 @@ schema "demo/estimate" {
 
 调用 `synap-node attach "$A" --trait demo/Estimated@1 --args '{"minutes":30}'`。`args` 不能包含 `subject`；多个合格提供者时必须用 `--schema`（HTTP/MCP 是 `schema`）指定。`requires` 可选，例如 `requires = "std/HasText@1"`。
 
-## 投影：只认能力，不认类型
+## 投影：实体源只认能力，组合可接上游
 
-- `from` 写 **trait**，不写 schema：所有实现者都进这条投影；`extract` 返回 `nil` 的实体不在里面（成员资格是动态的）。
-- `map` 返回两个值：**key 元组**（只放标量，决定排序）和 **value 表**（覆盖索引里给列表看的字段）。
-- 一条输入要产出多行时，用 `flat_map` 代替 `map`，返回 `{ key = {...}, value = {...} }` 的列表；同一实体的多行要有不同的键。`filter` 可选，在映射之前跑。
-- 函数里能看到的：`t.id`、`t.<Trait短名>`（如 `t.Checkable`、`t.Priority`），以及 schema 组合进来的其它能力。**看不到 schema 私有字段**——要给人看，就写进 trait 的 `read` 并在 `extract` 里交出去。直接 Trait 只来自实体自己的实现，不由引用转发或继承。
+- 实体源 `from = "std/Checkable@1"` 写 **trait**（或 trait 列表），不写 schema：所有实现者都进这条投影；`extract` 返回 `nil` 的实体不在里面（成员资格是动态的）。函数里能看到的：`t.id`、`t.<Trait短名>`（如 `t.Checkable`、`t.Priority`），以及 schema 组合进来的其它能力。**看不到 schema 私有字段**——要给人看，就写进 trait 的 `read` 并在 `extract` 里交出去。直接 Trait 只来自实体自己的实现，不由引用转发或继承。
+- `map` 返回两个值：**key 元组**（只放标量，决定排序）和 **value 表**（覆盖索引里给列表看的字段；可放 `ref`，如 `id = t.id`、`subject`，保持引用类型）。一条输入要产出多行时用 `flat_map`，返回 `{ key = {...}, value = {...} }` 列表。`filter` 可选，在 `map`/`flat_map` 之前跑。
+- 组合上游写 `from = { projection = "ns/name" }`，输入用 `t.key` 和 `t.value`；上游可以是同插件的私有流，也可以是其他插件的公开投影。`join = { projection = "ns/right", on = N }` 可选，只和这种 `from` 搭配：`N` 必须是正整数，按两侧前 N 个带类型的逻辑键分量相等配对，不比较隐藏物理后缀；下游看到 `t.left` 和 `t.right`，各有 `key`/`value`。`distinct = true` 对 `map`/`flat_map` 后的相同逻辑键和覆盖值按贡献数去重（`0 ↔ 正数` 才增删），先定身份再补显示。
+- `index = true` 是公开投影，可读取、订阅、被 `view` 匹配，也可作其他插件的上游；`index = false` 是插件私有流，不能读取、不能被 `view` 引用，也不能跨插件作上游。公开上游可以跨插件；上游缺失或依赖成环在安装时报错；定义修订沿上游传递。私有的一元流可以不落成树。
 - 读挂载用 `std/attachments`（键前缀 `[{"$ref": A}]`，覆盖值含 `id`、`subject`、`schema` 以及可用时的 `title`/`done`）；`sys/backlinks` 的前缀也接受 `[{"$ref": A}]` 或 A 的 UUID，但它列出所有引用字段（包括 `std/Context` 成员），不能代替挂载投影。
+
+按情景列未完成待办：每个待办从自身 ID 和 `subject` 发出路径，与成员引用按第一分量连接，`(K, B)` 去重后带标题公开。只覆盖直接成员待办和挂在直接成员下的一跳：
+
+```lua
+projection "demo/member_refs" {
+  from = { projection = "synap.workspace/members" },
+  map = function(t)
+    return { t.value.id }, { context = t.value.context }
+  end,
+  index = false,
+}
+
+projection "demo/todo_paths" {
+  from = { projection = "synap.workspace/todos" },
+  flat_map = function(t)
+    local b = t.value
+    local paths = { { key = { b.id }, value = { id = b.id, title = b.title, subject = b.subject } } }
+    if b.subject and b.subject.id ~= b.id.id then
+      paths[#paths + 1] = { key = { b.subject }, value = { id = b.id, title = b.title, subject = b.subject } }
+    end
+    return paths
+  end,
+  index = false,
+}
+
+projection "demo/context_todos" {
+  from = { projection = "demo/member_refs" },
+  join = { projection = "demo/todo_paths", on = 1 },
+  map = function(t)
+    local id, context = t.right.value.id, t.left.value.context
+    return { context, id }, {
+      id = id, context = context, title = t.right.value.title, subject = t.right.value.subject,
+    }
+  end,
+  distinct = true,
+  index = true,
+}
+```
+
+然后按 `[{"$ref":"<K>"}]` 读 `demo/context_todos`。作者自己的中间流保留 `index = false`，只把最终结果设为 `index = true`；环、未知上游与私有流跨插件引用都会在安装时被拒绝。
 
 ## 会被当场拒绝的写法
 
@@ -180,7 +220,9 @@ schema "demo/estimate" {
 | `extract` 少交 `read` 里的必填字段 | ``impl `…` for `…`: extract returned no `x`, but read declares it`` |
 | `extract` 交了 `read` 没声明的字段 | ``impl `…` for `…` returned unknown field `x` `` |
 | 投影写了 `fitler` | ``projection `…`: unknown field `fitler` `` |
-| 投影没写 `map` / `index = true` | ``projection `…` needs `map = function ... end` `` / ``needs `index = true` `` |
+| 投影没写 `map` / `flat_map`，或两个都写 | ``projection `…` needs exactly one of `map = function ... end` / `flat_map = function ... end` `` / ``projection `…`: `map` and `flat_map` are mutually exclusive`` |
+| 投影没写 `index = true` 或 `index = false` | ``projection `…` needs `index = true` or `index = false` `` |
+| `join.on` 不是正整数，或 `join` 没有上游 `from` | ``projection `…`: `join.on` must be a positive integer, got `0` `` / ``projection `…`: `join` is only allowed with an upstream projection source`` |
 | `construct` 收到没声明的参数 | ``schema `…` constructor does not take `x` `` |
 | 必填字段 / 必填组件缺失 | ``schema `…` field `x` is missing`` / ``schema `…` is missing required component partition `x` `` |
 | 给别人的 schema 写 impl 且带写方法 | ``extension impls are read-only`` |
@@ -192,7 +234,7 @@ schema "demo/estimate" {
 
 ## 版本
 
-- 引用处（`impl` 的 `schema`、投影的 `from`、Trait 引用）**必须写 `@major`**。
+- 引用 Trait 或 Schema 处（`impl` 的 `schema`、`entry.requires` / `provides`、以 Trait 为源的 `from`）**必须写 `@major`**；投影引用写 `ns/name`，不带版本（`from = { projection = "ns/name" }`、`join.projection`）。
 - 声明处（`schema`、`component`）可以省略，默认 `@1`。
 - 同一大版本只能做兼容修改（加可选字段、加方法）；删字段、加必填字段、删方法要起新大版本并写 `upgrade`（见 006 §6）。
 
