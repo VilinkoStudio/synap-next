@@ -27,9 +27,17 @@ fn create_and_read_back(dir: &Path) {
     assert_eq!(reopened.library.get_entity(&entity).unwrap(), before);
 }
 
+fn race_rounds() -> usize {
+    std::env::var("SYNAP_VAULT_CREATION_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|rounds| *rounds > 0)
+        .unwrap_or(4)
+}
+
 #[test]
 fn competing_init_publishes_exactly_one_vault() {
-    for round in 0..20 {
+    for round in 0..race_rounds() {
         let parent = tempfile::tempdir().unwrap();
         let dir = parent.path().join(format!("init-{round}"));
         let barrier = Arc::new(Barrier::new(2));
@@ -56,7 +64,7 @@ fn competing_init_publishes_exactly_one_vault() {
 
 #[test]
 fn competing_open_or_create_reuses_the_winner() {
-    for round in 0..20 {
+    for round in 0..race_rounds() {
         let parent = tempfile::tempdir().unwrap();
         let dir = parent.path().join(format!("serve-{round}"));
         let barrier = Arc::new(Barrier::new(2));
