@@ -154,8 +154,9 @@ Map<String, dynamic> _traitValues(Object? raw) => raw is Map
 /// A similarly named field in an arbitrary row (including timeline) is not proof.
 Map<String, dynamic> _coveredTraits(String? projection, Map row) {
   if (row['traits'] != null) return _traitValues(row['traits']);
-  if (projection != 'std/attachments' && projection != workspaceTodos)
+  if (projection != 'std/attachments' && projection != workspaceTodos) {
     return const {};
+  }
   final title = row['title'];
   return {
     if (title is String &&

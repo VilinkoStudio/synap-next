@@ -6,4 +6,5 @@
 ///
 /// 条件导出保证 Web 构建的 Dart 图里没有 FRB：`frb_generated.web.dart`
 /// 残留已删除，不得接 `RustLib.init`。
+library;
 export 'backend_factory_io.dart' if (dart.library.js_interop) 'backend_factory_web.dart';

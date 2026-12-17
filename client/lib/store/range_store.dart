@@ -83,7 +83,7 @@ class RangeStore extends ChangeNotifier {
         'window': {
           'kind': 'page',
           'limit': pageSize,
-          if (after != null) 'after': after,
+          'after': ?after,
         },
       },
     };
@@ -97,8 +97,8 @@ class RangeStore extends ChangeNotifier {
         'direction': 'forward',
         'window': {
           'kind': 'span',
-          if (lower != null) 'lower': lower,
-          if (upper != null) 'upper': upper,
+          'lower': ?lower,
+          'upper': ?upper,
         },
       },
     };

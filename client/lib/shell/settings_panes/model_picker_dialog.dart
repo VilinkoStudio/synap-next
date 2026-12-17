@@ -85,7 +85,7 @@ class _ModelPickerDialogState extends State<ModelPickerDialog> {
                       )
                     : ListView.separated(
                         itemCount: filtered.length,
-                        separatorBuilder: (_, __) => const SizedBox(height: 2),
+                        separatorBuilder: (_, _) => const SizedBox(height: 2),
                         itemBuilder: (context, index) {
                           final model = filtered[index];
                           final selected = model == widget.initialModel;

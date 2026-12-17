@@ -65,7 +65,7 @@ class _LiveTextEditDialogState extends State<_LiveTextEditDialog> {
           onPressed: () async {
             try {
               await widget.onSave(_ctrl.text);
-              if (mounted) Navigator.pop(context);
+              if (context.mounted) Navigator.pop(context);
             } catch (e) {
               if (mounted) setState(() => _err = '$e');
             }

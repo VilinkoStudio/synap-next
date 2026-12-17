@@ -38,8 +38,9 @@ class _ReferencePreviewsState extends State<_ReferencePreviews> {
     final switched = !identical(oldWidget.backend, widget.backend);
     if (!switched &&
         widget.ids.length == oldWidget.ids.length &&
-        widget.ids.containsAll(oldWidget.ids))
+        widget.ids.containsAll(oldWidget.ids)) {
       return;
+    }
     _stop();
     if (switched) {
       _covers.clear();
@@ -106,8 +107,9 @@ class _ReferencePreviewsState extends State<_ReferencePreviews> {
         widget.backend.watch(queries).listen((frame) {
           if (frame['type'] == 'snapshot' ||
               frame['type'] == 'local' ||
-              frame['type'] == 'error')
+              frame['type'] == 'error') {
             update(frame);
+          }
         }, onError: (Object _) => update(null)),
       );
     }

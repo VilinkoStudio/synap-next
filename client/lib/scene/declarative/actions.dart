@@ -140,8 +140,9 @@ extension _RendererActions on _DeclarativeViewRendererState {
 
     void check(String name, Object? spec) {
       final value = prefill[name];
-      if (value != null && (value is! String || value.trim().isNotEmpty))
+      if (value != null && (value is! String || value.trim().isNotEmpty)) {
         return;
+      }
       if (spec is Map && spec['optional'] == true) return;
       final type = spec is Map ? spec['type'] : spec;
       final raw = type is String ? type.trim() : 'text';
