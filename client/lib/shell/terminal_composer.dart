@@ -5,14 +5,16 @@ enum _Command {
   ask('/ask', '提问', 'answer'),
   create('/create', '创建工具或视图', 'create'),
   migrate('/migrate', '批量整理或迁移', 'migrate'),
-  ingest('/ingest', '记入已有类型', 'ingest');
+  ingest('/ingest', '记入已有类型', 'ingest'),
+  ai('/ai', '交给 AI 判断用途', null);
 
   const _Command(this.token, this.label, this.hint);
   final String token, label;
   final String? hint;
 
   static _Command? parse(String text) {
-    final token = text.trimLeft().split(RegExp(r'\s+')).first;
+    if (!text.startsWith('/')) return null;
+    final token = text.split(RegExp(r'\s+')).first;
     return values.where((c) => c.token == token).firstOrNull;
   }
 }
@@ -94,6 +96,7 @@ class _TerminalComposer extends StatefulWidget {
     required this.focus,
     required this.reply,
     required this.configured,
+    required this.supported,
     required this.onSubmit,
     required this.onSettings,
     required this.onHistory,
@@ -101,7 +104,7 @@ class _TerminalComposer extends StatefulWidget {
   });
   final FocusNode focus;
   final LiveAiEntry? reply;
-  final bool configured;
+  final bool configured, supported;
   final Future<bool> Function(_Command?, String) onSubmit;
   final VoidCallback onSettings, onCancelReply;
   final VoidCallback? onHistory;
@@ -128,8 +131,15 @@ class _TerminalComposerState extends State<_TerminalComposer> {
         !widget.focus.hasFocus) {
       return const [];
     }
-    final token = text.split(RegExp(r'\s+')).first;
-    return _Command.values.where((c) => c.token.startsWith(token)).toList();
+    // An argument must never turn an abbreviated prefix into an AI request.
+    if (text.contains(RegExp(r'\s'))) return const [];
+    return _Command.values
+        .where(
+          (c) =>
+              (widget.configured || c == _Command.createRecord) &&
+              c.token.startsWith(text),
+        )
+        .toList();
   }
 
   @override
@@ -162,13 +172,10 @@ class _TerminalComposerState extends State<_TerminalComposer> {
   }
 
   void pick(_Command command) {
-    portal.hide();
-    final typed = input.text.trimLeft();
-    final token = typed.split(RegExp(r'\s+')).first;
-    final argument = typed.substring(token.length).trim();
-    if (command == _Command.createRecord || argument.isNotEmpty) {
+    if (portal.isShowing) portal.hide();
+    if (command == _Command.createRecord) {
       dismissed = input.text;
-      submit(command: command, prefill: argument);
+      submit(command: command);
       return;
     }
     final prefix = '${command.token} ';
@@ -202,6 +209,27 @@ class _TerminalComposerState extends State<_TerminalComposer> {
     return false;
   }
 
+  void ask() {
+    const prefix = '/ask ';
+    acceptedPrefix = prefix;
+    setText(prefix + input.text);
+  }
+
+  void cancelCommand(_Command mode) {
+    setText(
+      input.text.substring(mode.token.length).replaceFirst(RegExp(r'^\s'), ''),
+    );
+  }
+
+  void setText(String text) {
+    setState(() => error = null);
+    input.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    widget.focus.requestFocus();
+  }
+
   void sendOrChoose() {
     if (portal.isShowing && matches.isNotEmpty) {
       pick(matches[highlighted]);
@@ -213,12 +241,13 @@ class _TerminalComposerState extends State<_TerminalComposer> {
   Future<void> submit({_Command? command, String? prefill}) async {
     if (sending || input.value.composing.isValid) return;
     final original = input.text;
-    final trimmed = original.trim();
-    final mode = command ?? _Command.parse(trimmed);
+    final mode = command ?? _Command.parse(original);
     final body = command != null
         ? prefill ?? ''
-        : trimmed.substring(mode?.token.length ?? 0).trim();
-    if (body.isEmpty && mode != _Command.createRecord) {
+        : mode == null
+        ? original
+        : original.substring(mode.token.length).trim();
+    if (body.trim().isEmpty && mode != _Command.createRecord) {
       if (mode != null) pick(mode);
       return;
     }
@@ -348,72 +377,104 @@ class _TerminalComposerState extends State<_TerminalComposer> {
                         .textStyle(SynapTextRole.caption)
                         .copyWith(color: t.danger),
                   ),
-                Row(
-                  children: [
-                    SynapIconButton(
-                      icon: Icons.add,
-                      tooltip: '按类型新建',
-                      onPressed: sending
-                          ? null
-                          : () => submit(
-                              command: _Command.createRecord,
-                              prefill: input.text.trim(),
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: input,
+                  builder: (_, value, _) {
+                    final mode = _Command.parse(value.text);
+                    final plain = mode == null && reply == null;
+                    final canSubmit =
+                        value.text.trim().isNotEmpty &&
+                        !value.composing.isValid &&
+                        !sending;
+                    final compact =
+                        bounds.maxWidth < 540 ||
+                        MediaQuery.textScalerOf(context).scale(14) > 18;
+                    final field = _SubmitField(
+                      input: input,
+                      focus: widget.focus,
+                      hint: reply != null ? '继续追问…' : '记下此刻的想法…',
+                      onSubmit: sendOrChoose,
+                      onMenuKey: menuKey,
+                    );
+                    final label = mode == _Command.createRecord
+                        ? '新建'
+                        : plain
+                        ? '记下'
+                        : '发送';
+                    final actions = Row(
+                      children: [
+                        IconButton(
+                          tooltip: '按类型新建',
+                          icon: const Icon(Icons.add),
+                          onPressed: sending
+                              ? null
+                              : () => submit(
+                                  command: _Command.createRecord,
+                                  prefill: input.text.trim(),
+                                ),
+                        ),
+                        if (mode != null || reply != null)
+                          SynapBadge(
+                            label: mode?.token ?? '追问中',
+                            tone: SynapTone.accent,
+                          ),
+                        if (compact) const Spacer() else Expanded(child: field),
+                        if (widget.onHistory != null && (!compact || plain))
+                          IconButton(
+                            icon: const Icon(Icons.history),
+                            tooltip: 'AI 对话记录',
+                            onPressed: widget.onHistory,
+                          ),
+                        if (plain && widget.configured)
+                          TextButton(
+                            onPressed: sending || value.composing.isValid
+                                ? null
+                                : ask,
+                            child: const Text('问 AI'),
+                          ),
+                        if (!widget.configured &&
+                            widget.supported &&
+                            (plain || !compact))
+                          IconButton(
+                            icon: const Icon(Icons.tune),
+                            tooltip: '设置 AI',
+                            onPressed: widget.onSettings,
+                          ),
+                        if (mode != null)
+                          IconButton(
+                            tooltip: '取消命令',
+                            onPressed: sending
+                                ? null
+                                : () => cancelCommand(mode),
+                            icon: const Icon(Icons.close, size: 18),
+                          ),
+                        SizedBox(width: t.gap(SynapGap.xs)),
+                        Tooltip(
+                          message: plain ? '回车记下，Shift + 回车换行' : label,
+                          child: FilledButton(
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size(64, 40),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(
+                                  t.controlRadius,
+                                ),
+                              ),
                             ),
-                    ),
-                    Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: t.gap(SynapGap.xs),
-                      ),
-                      child: ValueListenableBuilder<TextEditingValue>(
-                        valueListenable: input,
-                        builder: (_, value, _) {
-                          final mode = _Command.parse(value.text);
-                          return SynapBadge(
-                            label:
-                                mode?.token ?? (reply == null ? '自动' : '追问中'),
-                            tone: mode != null || reply != null
-                                ? SynapTone.accent
-                                : SynapTone.neutral,
-                          );
-                        },
-                      ),
-                    ),
-                    Expanded(
-                      child: _SubmitField(
-                        input: input,
-                        focus: widget.focus,
-                        hint: reply == null ? '记一笔，或问点什么…' : '继续追问…',
-                        onSubmit: sendOrChoose,
-                        onMenuKey: menuKey,
-                      ),
-                    ),
-                    SynapIconButton(
-                      icon: Icons.history,
-                      tooltip: '输入记录',
-                      onPressed: widget.onHistory,
-                    ),
-                    if (!widget.configured)
-                      SynapIconButton(
-                        icon: Icons.tune,
-                        tooltip: '设置整理助手',
-                        onPressed: widget.onSettings,
-                      ),
-                    ValueListenableBuilder<TextEditingValue>(
-                      valueListenable: input,
-                      builder: (_, value, _) {
-                        final enabled =
-                            value.text.trim().isNotEmpty &&
-                            !value.composing.isValid &&
-                            !sending;
-                        return SynapIconButton(
-                          icon: Icons.arrow_upward,
-                          tooltip: '发送',
-                          active: enabled,
-                          onPressed: enabled ? sendOrChoose : null,
-                        );
-                      },
-                    ),
-                  ],
+                            onPressed: canSubmit ? sendOrChoose : null,
+                            child: Text(sending ? '提交中' : label),
+                          ),
+                        ),
+                      ],
+                    );
+                    if (!compact) return actions;
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [field, actions],
+                    );
+                  },
                 ),
               ],
             ),

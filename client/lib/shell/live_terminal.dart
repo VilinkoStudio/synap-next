@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import '../backend/ai_controller.dart';
 import '../backend/live_session.dart';
+import '../backend/record_actions.dart';
 import '../backend/synap_backend.dart';
 import '../backend/workspace_pages.dart';
 import '../design/synap_kit.dart';
@@ -25,6 +26,7 @@ class LiveSceneTerminal extends StatefulWidget {
     required this.session,
     required this.ai,
     this.sceneId,
+    this.captureContext,
     this.onOpenEntity,
     this.stage,
     this.sceneTitle,
@@ -34,6 +36,9 @@ class LiveSceneTerminal extends StatefulWidget {
   final LiveSessionController session;
   final AiController ai;
   final String? sceneId;
+
+  /// Only a context can accept members. A projection or AI scene ID cannot.
+  final String? captureContext;
   final ValueChanged<String>? onOpenEntity;
   final Widget? stage;
   final String? sceneTitle;
@@ -49,6 +54,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
   final focus = FocusNode();
   _Panel? panel;
   String? selectedId, replyTo, completionId;
+  ({String id, String text})? saved;
   bool collapsed = false;
   Timer? completionTimer;
   late Map<String, String> statuses;
@@ -136,13 +142,33 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
         backend,
         widget.session.catalog,
         initialText: text,
+        create: (schema, args) =>
+            createInScene(backend, schema, args, widget.captureContext),
       );
       if (id != null && mounted && identical(backend, widget.session.backend)) {
         openEntity(id);
       }
       return id != null;
     }
-    final parent = replyTo;
+    final parent = entry(replyTo)?.id;
+    if (command == null && parent == null) {
+      final backend = widget.session.backend;
+      if (backend == null) throw StateError('请先连接一个库');
+      final writer = QuickRecord.fromCatalog(widget.session.catalog);
+      if (writer == null) throw StateError('当前库不支持随手记，请用「按类型新建」');
+      final id = await writer.save(
+        backend,
+        text,
+        contextId: widget.captureContext,
+      );
+      if (mounted && identical(backend, widget.session.backend)) {
+        setState(() => saved = (id: id, text: text.trim()));
+      }
+      return true;
+    }
+    if (!widget.ai.isConfigured) {
+      throw StateError(widget.ai.supported ? '请先设置 AI' : '当前连接不支持 AI');
+    }
     if (parent != null && command == null) {
       await widget.ai.draftAction(
         itemId: parent,
@@ -187,6 +213,8 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
       setState(() => replyTo = null);
     } else if (panel != null) {
       setState(() => panel = null);
+    } else if (saved != null) {
+      setState(() => saved = null);
     } else {
       return false;
     }
@@ -202,7 +230,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
       case _Panel.tasks:
         final history = panel == _Panel.history;
         return _EntryList(
-          title: history ? '输入记录' : '全部后台任务',
+          title: history ? 'AI 对话记录' : '全部后台任务',
           entries: history ? entries.reversed.toList() : tasks,
           onClose: () => setState(() => panel = null),
           onOpen: (e) =>
@@ -293,6 +321,40 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (saved case final record?)
+                  Row(
+                    children: [
+                      Icon(Icons.check_circle_outline, size: 16, color: t.ok),
+                      SizedBox(width: t.gap(SynapGap.xs)),
+                      Text('已记下', style: t.textStyle(SynapTextRole.caption)),
+                      Expanded(
+                        child: TextButton(
+                          onPressed: () {
+                            setState(() => saved = null);
+                            openEntity(record.id);
+                          },
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  record.text,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              const Text('查看'),
+                              const Icon(Icons.chevron_right, size: 16),
+                            ],
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '收起保存提示',
+                        onPressed: () => setState(() => saved = null),
+                        icon: const Icon(Icons.close, size: 16),
+                      ),
+                    ],
+                  ),
                 if (done != null)
                   _CompletionNotice(
                     entry: done,
@@ -349,6 +411,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
                     focus: focus,
                     reply: entry(replyTo),
                     configured: widget.ai.isConfigured,
+                    supported: widget.ai.supported,
                     onSubmit: submit,
                     onSettings: widget.onSettings,
                     onCancelReply: () => setState(() => replyTo = null),

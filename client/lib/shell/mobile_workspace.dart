@@ -166,6 +166,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     for (final value in [row['title'], row['excerpt']]) {
       if (value is String && value.trim().isNotEmpty) return value;
     }
+    if (row['done'] case final bool done) return done ? '已完成的事项' : '待办事项';
     return '记录 ${shortId(id)}';
   }
 
@@ -550,6 +551,8 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       ]);
     } else if (p.kind == _PageKind.terminal) {
       body = LiveSceneTerminal(
+        key: ValueKey((live.backend, p.id)),
+        captureContext: live.contextById(p.id)?.id,
         session: live,
         sceneId: p.id,
         sceneTitle: p.title,
@@ -559,6 +562,8 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       );
     } else if (p.kind == _PageKind.context) {
       body = LiveSceneTerminal(
+        key: ValueKey((live.backend, p.id)),
+        captureContext: p.id,
         session: live,
         sceneId: p.id,
         sceneTitle: p.title,

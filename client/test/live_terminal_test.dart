@@ -17,6 +17,10 @@ import 'package:synap_client/shell/live_terminal.dart';
 class _Backend extends Fake implements SynapBackend {
   _Backend({this.staged = false});
   final bool staged;
+  bool legacy = false;
+  final schemas = <String>[];
+  Completer<void>? receipt;
+  StateError? failure;
   final reads = <String>[];
   final writes = <Map<String, dynamic>>[];
   final updates = StreamController<WatchFrame>.broadcast();
@@ -27,6 +31,7 @@ class _Backend extends Fake implements SynapBackend {
     ],
     'schemas': [
       {'id': 'synap.workspace/note@1'},
+      if (!legacy) {'id': 'std/record@1'},
     ],
     'views': [
       if (staged)
@@ -115,7 +120,10 @@ class _Backend extends Fake implements SynapBackend {
   Future<Map<String, dynamic>> traitInfo(String id) async => {'id': id};
   @override
   Future<String> createEntity(String schema, Map<String, dynamic> args) async {
+    schemas.add(schema);
+    if (failure case final error?) throw error;
     writes.add(args);
+    await receipt?.future;
     return 'new-note';
   }
 
@@ -145,10 +153,10 @@ class _Session extends LiveSessionController {
 class _TestAi extends AiController {
   final recorded = <(String, String?, String)>[];
   final actions = <(String, String, String?)>[];
-  Completer<void>? receipt;
+  bool configured = true;
   final opened = <String>[];
   @override
-  bool get isConfigured => true;
+  bool get isConfigured => configured;
 
   @override
   Future<void> enqueue({
@@ -158,7 +166,6 @@ class _TestAi extends AiController {
     String? intentHint,
   }) async {
     recorded.add((sceneId, intentHint, text));
-    await receipt?.future;
   }
 
   @override
@@ -254,7 +261,67 @@ void main() {
     session.dispose();
   });
 
-  testWidgets('Enter 发送、Shift+Enter 替换选区为换行、IME 确认候选词。打字不重建画布', (tester) async {
+  testWidgets('窄屏一次性提问，取消命令保留原文，下一条恢复记下', (tester) async {
+    tester.view.physicalSize = const Size(340, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await _mount(tester, ai, session);
+    final field = find.byType(TextField);
+    await tester.enterText(field, '怎么冲咖啡？');
+    await tester.tap(find.text('问 AI'));
+    await tester.pump();
+    expect(ai.recorded, isEmpty);
+    await tester.tap(find.byTooltip('取消命令'));
+    await tester.pump();
+    expect(tester.widget<TextField>(field).controller!.text, '怎么冲咖啡？');
+    await tester.tap(find.text('问 AI'));
+    await tester.pump();
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pump();
+    expect(ai.recorded, [('today', 'answer', '怎么冲咖啡？')]);
+    expect(session.main.writes, isEmpty);
+    await tester.enterText(field, '  豆子 15g\n水 240g\n');
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pump();
+    expect(session.main.writes.single, {'body': '  豆子 15g\n水 240g\n'});
+    expect(ai.recorded, hasLength(1));
+    await tester.tap(find.text('查看'));
+    await tester.pump();
+    expect(session.currentEntityId, 'new-note');
+  });
+
+  testWidgets('未配置 AI 直接保存；失败保留输入，不会以旧格式重写', (tester) async {
+    ai.configured = false;
+    session.main.failure = StateError('连接中断');
+    await _mount(tester, ai, session);
+    final field = find.byType(TextField);
+    await tester.enterText(field, '雨后散步');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(session.main.schemas, ['std/record@1']);
+    expect(tester.widget<TextField>(field).controller!.text, '雨后散步');
+    expect(find.textContaining('连接中断'), findsOneWidget);
+    session.main.failure = null;
+    await tester.tap(find.text('记下'));
+    await tester.pump();
+    expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+    expect(find.text('已记下'), findsOneWidget);
+    expect(ai.recorded, isEmpty);
+  });
+
+  testWidgets('旧库只提供笔记时保留全文，缺省标题取第一行', (tester) async {
+    session.main.legacy = true;
+    await _mount(tester, ai, session);
+    await tester.enterText(find.byType(TextField), '备忘\n试用旧节点');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(session.main.schemas.single, 'synap.workspace/note@1');
+    expect(session.main.writes.single, {'title': '备忘', 'text': '备忘\n试用旧节点'});
+    expect(ai.recorded, isEmpty);
+  });
+
+  testWidgets('Enter 记下、Shift+Enter 替换选区为换行、IME 确认候选词。打字不重建画布', (tester) async {
     var builds = 0;
     await _mount(
       tester,
@@ -298,13 +365,33 @@ void main() {
       await tester.sendKeyUpEvent(modifier);
     }
     expect(ai.recorded, isEmpty);
-    ai.receipt = Completer<void>();
+    expect(session.main.writes, isEmpty);
+    session.main.receipt = Completer<void>();
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.enterText(field, '明天买票');
-    ai.receipt!.complete();
+    session.main.receipt!.complete();
     await tester.pump();
-    expect(ai.recorded, [('today', null, '买\n咖啡')]);
+    expect(ai.recorded, isEmpty);
+    expect(session.main.schemas, ['std/record@1']);
+    expect(session.main.writes, [
+      {'body': '买\n咖啡'},
+    ]);
     expect(controller.text, '明天买票');
+  });
+
+  testWidgets('带参数的命令前缀不触发 AI，完整 /ai 才请求判断', (tester) async {
+    await _mount(tester, ai, session);
+    final field = find.byType(TextField);
+    await tester.enterText(field, '/a private');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(session.main.writes.single, {'body': '/a private'});
+    expect(ai.recorded, isEmpty);
+    await tester.enterText(field, '/ai 安排行程');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(ai.recorded, [('today', null, '安排行程')]);
+    expect(session.main.writes, hasLength(1));
   });
 
   testWidgets('/ 命令键盘补全，显式模式直发，/new 带关键词进入预填表单', (tester) async {
@@ -338,6 +425,7 @@ void main() {
       await tester.pump();
       expect(ai.recorded.last, ('today', hint, '买咖啡'));
     }
+    session.main.legacy = true;
     await tester.enterText(field, '/new 买咖啡');
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
@@ -435,7 +523,7 @@ void main() {
     ai.emit([old, answer]);
     await tester.pump(const Duration(seconds: 3));
     expect(find.text('这周花了多少？'), findsNothing);
-    await tester.tap(find.byTooltip('输入记录'));
+    await tester.tap(find.byTooltip('AI 对话记录'));
     await tester.pump();
     await tester.tap(find.text('这周花了多少？'));
     await tester.pump();

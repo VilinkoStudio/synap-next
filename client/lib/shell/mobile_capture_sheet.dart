@@ -1,8 +1,7 @@
 import 'package:flutter/material.dart';
 import '../backend/live_session.dart';
-import '../backend/synap_backend.dart';
+import '../backend/record_actions.dart';
 import '../views/create_form.dart';
-import 'workspace_directory.dart';
 
 /// 移动端统一录入：直写当前真实库，可选挂载到指定情景。
 class MobileCaptureSheet extends StatefulWidget {
@@ -25,19 +24,13 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
   late String target = widget.initialContext;
   bool saving = false;
   String? error;
-  bool get supportsNote =>
-      widget.session.catalog == null ||
-      widget.session.schemas.any((s) => s['id'] == noteSchema);
-  Future<String> create(String schema, Map<String, dynamic> args) async {
-    final backend = widget.session.backend!;
-    return target.isEmpty
-        ? backend.createEntity(schema, args)
-        : (backend as ContextCapture).captureInContext(schema, args, target);
-  }
+  QuickRecord? get writer => QuickRecord.fromCatalog(widget.session.catalog);
+  String? get contextId => target.isEmpty ? null : target;
 
   Future<void> submit({bool form = false}) async {
-    final raw = widget.controller.text.trim();
-    if (saving || (!form && raw.isEmpty) || widget.session.backend == null) {
+    final raw = widget.controller.text;
+    final backend = widget.session.backend;
+    if (saving || (!form && raw.trim().isEmpty) || backend == null) {
       return;
     }
     setState(() {
@@ -48,16 +41,18 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
       if (form) {
         final id = await openCreateForm(
           context,
-          widget.session.backend!,
+          backend,
           widget.session.catalog,
-          create: create,
+          create: (schema, args) =>
+              createInScene(backend, schema, args, contextId),
         );
         if (id == null) return;
       } else {
-        await create(noteSchema, {'title': raw.split('\n').first, 'text': raw});
+        await writer!.save(backend, raw, contextId: contextId);
       }
-      if (!form) widget.controller.clear();
-      if (mounted) Navigator.pop(context);
+      if (!mounted || !identical(backend, widget.session.backend)) return;
+      if (!form && widget.controller.text == raw) widget.controller.clear();
+      Navigator.pop(context);
     } catch (e) {
       if (mounted) setState(() => error = '$e');
     } finally {
@@ -112,12 +107,14 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
                       ? null
                       : (id) => setState(() => target = id ?? ''),
                 ),
-              if (supportsNote) ...[
+              if (writer != null) ...[
                 const SizedBox(height: 12),
                 TextField(
                   controller: widget.controller,
                   autofocus: true,
                   enabled: !saving,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => submit(),
                   minLines: 2,
                   maxLines: 5,
                   decoration: const InputDecoration(hintText: '记下此刻的想法…'),

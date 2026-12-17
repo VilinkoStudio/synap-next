@@ -299,6 +299,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
       session: session,
       ai: widget.aiController,
       sceneId: contextId,
+      captureContext: id == null ? contextId : null,
       sceneTitle: session.contextById(contextId)?.title,
       stage: stage,
       onSettings: () => _openSettings(SettingsTab.ai),
