@@ -11,7 +11,7 @@
 keyword "id" { 字段表 }
 ```
 
-`keyword` 只有 `plugin`、`trait`、`component`、`schema`、`impl`、`projection`。
+数据声明使用 `plugin`、`trait`、`component`、`schema`、`impl`、`projection`。当前原型还支持可选的 `view` 声明。
 声明顺序无关，函数都是纯函数。定义里的函数**不要捕获文件顶层的 `local`**：每条定义要能单独存取，要复用的辅助函数复制进函数体里。
 
 ## 最小插件：不写 trait 也不写 impl
@@ -106,7 +106,7 @@ component "demo/Minutes@1" {
 | `schema "ns/name"` | 实体类型 | — | `compose`、`fields`、`args`、`construct`、`entry`、`merge`、`delegate`、`upgrade`、`on_delete_conflict`、`doc` |
 | `impl "trait@major"` | 一条实现 | `schema`、`extract` | 写方法（自己的 schema 必须写全；别人的 schema 只能读）、`doc` |
 | `projection "ns/name"` | 只读索引 | `from`、`map` 或 `flat_map`、`index = true` | `filter` |
-| `view "ns/name@major"` | 声明式视图 | `match`、`slot`、`density`、`render` | `label`、`doc` |
+| `view "ns/name@major"` | [声明式视图原型](012-ui-composition.md#六声明式-view-语法与安装期校验) | `match`、`slot`、`density`、`render` | `label`、`doc` |
 
 内置组件：`std/Title@1`、`std/Text@1`、`std/Check@1`、`std/Time@1`、`std/Tags@1`、`std/Children@1`、`std/Members@1`、`std/Attention@1`、`std/Attachment@1`。内置能力：`Titled`、`HasText`、`Checkable`、`Temporal`、`Tagged`、`Tree`、`Context`、`Attention`、`Searchable`、`Attributes`、`AttachedTo`。内置能力载体：`std/check@1`（`std/Check@1 + std/Attachment@1`，只为已有实体提供 `Checkable`，不带标题）。
 

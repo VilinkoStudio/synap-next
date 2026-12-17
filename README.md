@@ -239,7 +239,7 @@ flutter run -d linux                                                        # �
 ```
 
 - **浏览器端**是纯 Dart 薄客户端（不编译 Rust / Wasm），通过 HTTP / WebSocket 连接个人节点。
-- **桌面与手机端**默认通过 FFI 在本地运行内核，也可在设置页切换到远端节点；目前本地内核读写、零插件默认渲染、实时节点工作台与进程内 AI 场景队列已接通，场景壳与声明式视图仍在持续迭代。构建细节见 [`client/README.md`](client/README.md)。
+- **桌面与手机端**默认通过 FFI 在本地运行内核，也可在设置页切换到远端节点；目前本地内核读写、零插件默认渲染、实时节点工作台与进程内 AI 场景队列已接通。构建细节见 [`client/README.md`](client/README.md)。
 
 ---
 
@@ -248,7 +248,8 @@ flutter run -d linux                                                        # �
 Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重新设计。旧版以碎片记录为核心，在扩展到待办、知识库等用途时遇到结构限制，因此从更底层重新开始。
 
 - **已可用**（日常已在用真实记忆库）：加密不可变块存储、插件加载与严格类型校验、增量读投影、能力写方法、草稿完整生命周期（open / changeset / undo / apply / discard / batch）、[CLI / HTTP / MCP / FFI 的共享读写契约与接口差异](docs/008-synap-node.md#同一个库各入口能做什么)、明文 Markdown 导出与导入、盲中继同步、容器评测回路、客户端本地 FFI 与默认兜底渲染。
-- **在建**：场景驱动的客户端壳与真实入库接线、声明式视图解释器、场景终端与后台队列交互打磨、写回管线、预设包与情景推断。
+- **在建**：场景驱动的客户端壳与真实入库接线、场景终端与后台队列交互打磨、写回管线、预设包与情景推断。
+- **试验中**：自研 Lua 声明式 UI 已有可运行原型，是否长期保留未定。默认显示和视图匹配的设计见 [012](docs/012-ui-composition.md)。
 - **还没做**：认证与 HTTPS（HTTP 默认只听回环地址）、多用户、单节点多库、物理删除（当前删除为逻辑删除标记）、`format = 1` 兼容承诺。
 
 - [x] 底层存储、类型系统与产品形态设计
@@ -297,7 +298,7 @@ Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重�
 | [009](docs/009-evaluation.md) | 用容器评测回路迭代内核 |
 | [010](docs/010-plugin-quickstart.md) | 插件语法快速入门 |
 | [011](docs/011-default-view.md) | 没有定制 UI 时的默认视图规则 |
-| [012](docs/012-ui-composition.md) | UI 组合、匹配与声明式视图（设计稿） |
+| [012](docs/012-ui-composition.md) | UI 组合与匹配、声明式视图原型 |
 | [013](docs/013-scene-terminal.md) | 场景终端与异步 AI 输入队列（设计稿） |
 | [014](docs/014-gc.md) | 回收：根的生命周期、空间诊断与离线压实 |
 | [015](docs/015-records-and-attachments.md) | 开放记录、独立挂载与关系投影（设计决策与待选方案） |
