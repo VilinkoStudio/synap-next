@@ -128,7 +128,7 @@ workflow 先校验三件事，任一不满足直接失败：
 - tag 指向的提交在 `main` 上；
 - tag 版本与 `app/pubspec.yaml` 一致。
 
-校验通过后构建 `synap-node` 和 `synap-relay`，用 `cliff.toml` 取上一个 tag 到当前 tag 的提交生成发布说明，创建 GitHub Release；带 `-` 的版本（如 `v0.2.0-rc.1`）自动标为 prerelease。
+校验通过后构建 `synap-node`、`synap-relay` 以及 Linux / Windows / Android 客户端，用 `cliff.toml` 取上一个 tag 到当前 tag 的提交生成发布说明，创建 GitHub Release；带 `-` 的版本（如 `v0.2.0-rc.1`）自动标为 prerelease。
 
 打完 tag 后本地预览发布说明：
 
