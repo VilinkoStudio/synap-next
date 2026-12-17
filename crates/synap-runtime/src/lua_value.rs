@@ -24,6 +24,20 @@ pub(crate) const MAX_DEPTH: usize = 64;
 /// LuaJIT 的数字是 double，超出这个范围的整数进出 Lua 会悄悄变值。
 const MAX_SAFE_INT: i64 = 1 << 53;
 
+#[allow(clippy::useless_conversion)]
+pub(crate) fn lua_to_i64(value: mlua::Integer) -> i64 {
+    i64::from(value)
+}
+
+#[allow(clippy::useless_conversion)]
+fn i64_to_lua(value: i64) -> mlua::Result<mlua::Integer> {
+    mlua::Integer::try_from(value).map_err(|_| {
+        mlua::Error::RuntimeError(format!(
+            "integer {value} exceeds platform Lua integer range"
+        ))
+    })
+}
+
 fn too_deep(path: &str) -> PluginError {
     PluginError::manifest(format!(
         "{path}: value is nested deeper than {MAX_DEPTH} levels (or contains a cycle)"
@@ -50,7 +64,7 @@ fn push_at(lua: &mlua::Lua, value: &CanonicalValue, depth: usize) -> mlua::Resul
                     "integer {value} cannot pass through Lua without losing precision (limit is ±2^53)"
                 )));
             }
-            Value::Integer(*value)
+            Value::Integer(i64_to_lua(*value)?)
         }
         CanonicalValue::Float(value) => Value::Number(*value),
         CanonicalValue::String(text) => Value::String(lua.create_string(text)?),
@@ -178,7 +192,7 @@ fn push_open(lua: &mlua::Lua, value: &CanonicalValue, depth: usize) -> mlua::Res
         }
         CanonicalValue::List(items) => {
             for (i, item) in items.iter().enumerate() {
-                insert(Value::Integer((i + 1) as i64), item)?;
+                insert(Value::Integer(i64_to_lua((i + 1) as i64)?), item)?;
             }
         }
         _ => unreachable!(),
@@ -281,7 +295,7 @@ fn take_open(
         for pair in table.pairs::<Value, Value>() {
             let (key, value) = pair?;
             let i = out.len();
-            if key != Value::Integer((i + 1) as i64) {
+            if !matches!(key, Value::Integer(n) if lua_to_i64(n) == (i + 1) as i64) {
                 return Err(PluginError::manifest(format!(
                     "{path}: expected a dense list"
                 )));
@@ -349,6 +363,7 @@ fn take_at(
         },
         TypeSpec::Int(kind) => match value {
             Value::Integer(value) => {
+                let value = lua_to_i64(value);
                 let (low, high) = kind.bounds();
                 if value < low || value > high {
                     return Err(PluginError::manifest(format!(
@@ -448,7 +463,7 @@ fn take_any_at(value: Value, path: &str, depth: usize) -> Result<CanonicalValue,
         Value::Nil => CanonicalValue::Null,
         ref v if v.is_null() => CanonicalValue::Null,
         Value::Boolean(value) => CanonicalValue::Bool(value),
-        Value::Integer(value) => CanonicalValue::Int(value),
+        Value::Integer(value) => CanonicalValue::Int(lua_to_i64(value)),
         Value::Number(value) => CanonicalValue::Float(value),
         Value::String(text) => match text.to_str() {
             Ok(text) => CanonicalValue::String(text.to_owned()),
@@ -537,7 +552,9 @@ fn is_array(entries: &[(Value, Value)]) -> bool {
     entries
         .iter()
         .enumerate()
-        .all(|(index, (key, _))| matches!(key, Value::Integer(value) if *value == index as i64 + 1))
+        .all(|(index, (key, _))| {
+            matches!(key, Value::Integer(value) if lua_to_i64(*value) == index as i64 + 1)
+        })
 }
 
 fn mismatch<T>(path: &str, expected: &str, value: &Value) -> Result<T, PluginError> {
