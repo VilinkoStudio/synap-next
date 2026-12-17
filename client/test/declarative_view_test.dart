@@ -297,6 +297,54 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('配方参数齐全时跳过可选曲线与笔记，直接打开新记录', (tester) async {
+    final backend = _FakeBackend();
+    final opened = <String>[];
+    await _pumpThemed(
+      tester,
+      DeclarativeViewRenderer(
+        backend: backend,
+        ast: _brewCardAst(),
+        data: _brewData(),
+        density: Density.page,
+        onOpenEntity: opened.add,
+      ),
+    );
+    await tester.tap(find.text('按此参数再冲一杯'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(backend.created.single.$1, 'coffee/brew@1');
+    expect(backend.created.single.$2, {'bean': '耶加雪菲', 'ratio': 16.5});
+    expect(opened, ['created-entity']);
+  });
+
+  testWidgets('缺豆名只补豆名，保留视图给出的粉水比与目标类型', (tester) async {
+    final backend = _FakeBackend();
+    await _pumpThemed(
+      tester,
+      DeclarativeViewRenderer(
+        backend: backend,
+        ast: _brewCardAst(),
+        data: const ViewData(
+          traits: {
+            'coffee/Brew@1': {'ratio': 16.5},
+          },
+        ),
+        density: Density.page,
+      ),
+    );
+    await tester.tap(find.text('按此参数再冲一杯'));
+    await tester.pumpAndSettle();
+    expect(backend.created, isEmpty);
+    expect(find.byType(TextField), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '保山');
+    await tester.pump();
+    await tester.tap(find.text('创建'));
+    await tester.pumpAndSettle();
+    expect(backend.created.single.$1, 'coffee/brew@1');
+    expect(backend.created.single.$2, {'ratio': 16.5, 'bean': '保山'});
+  });
+
   testWidgets('brew_rating@1 点击 stars 调用 callEntity(set_rating)', (
     tester,
   ) async {
@@ -615,6 +663,7 @@ Future<void> _pumpThemed(
 class _FakeBackend extends SynapBackend {
   int viewInfoCalls = 0;
   final List<_RecordedCall> calls = <_RecordedCall>[];
+  final created = <(String, Map<String, dynamic>)>[];
 
   @override
   Future<Map<String, dynamic>> viewInfo(String id, {String? draft}) async {
@@ -642,17 +691,21 @@ class _FakeBackend extends SynapBackend {
   }
 
   @override
-  Future<String> createEntity(String schema, Map<String, dynamic> args) async =>
-      'created-entity';
+  Future<String> createEntity(String schema, Map<String, dynamic> args) async {
+    created.add((schema, args));
+    return 'created-entity';
+  }
 
   @override
   Future<Map<String, dynamic>> schemaInfo(String id) async => <String, dynamic>{
     'id': id,
     'construct': <String, dynamic>{
-      'args': <dynamic>[
-        <String, dynamic>{'name': 'ratio'},
-        <String, dynamic>{'name': 'bean'},
-      ],
+      'args': {
+        'bean': 'text',
+        'ratio': 'float?',
+        'curve': '[float]?',
+        'text': 'text?',
+      },
     },
   };
 

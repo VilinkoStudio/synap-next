@@ -100,36 +100,25 @@ extension _RendererActions on _DeclarativeViewRendererState {
 
     _update(() => _busy = true);
     try {
-      Map<String, dynamic>? info;
-      try {
-        info = await widget.backend.schemaInfo(schema);
-      } catch (_) {
-        info = null;
-      }
-      if (!mounted) return;
+      final backend = widget.backend;
+      final info = await backend.schemaInfo(schema);
+      if (!mounted || !identical(backend, widget.backend)) return;
 
-      final required = _requiredConstructArgs(info);
-      final complete = required == null
-          ? prefill.values.every((value) => value != null)
-          : required.every(
-              (name) => prefill[name] != null && '${prefill[name]}'.isNotEmpty,
+      final missing = _missingConstructArgs(info, prefill);
+      final id = missing.isEmpty
+          ? await backend.createEntity(schema, prefill)
+          : await openEntryForm(
+              context,
+              backend,
+              label: '新建 $schema',
+              schema: schema,
+              parameters: missing,
+              prefill: null,
+              selection: '',
+              create: (values) =>
+                  backend.createEntity(schema, {...prefill, ...values}),
             );
-
-      if (!complete) {
-        // 缺必填项：交给宿主新建表单，带当前 schema 与目录。
-        final id = await openCreateForm(
-          context,
-          widget.backend,
-          widget.catalog,
-        );
-        if (!mounted || id == null) return;
-        _snack('已新建记录');
-        widget.onOpenEntity?.call(id);
-        return;
-      }
-
-      final id = await widget.backend.createEntity(schema, prefill);
-      if (!mounted) return;
+      if (!mounted || id == null) return;
       _snack('已新建记录');
       widget.onOpenEntity?.call(id);
     } catch (error) {
@@ -140,29 +129,34 @@ extension _RendererActions on _DeclarativeViewRendererState {
     }
   }
 
-  /// 兼容 `construct.args` 的两种形状：`[{name, optional?}]` 列表或名称映射。
-  List<String>? _requiredConstructArgs(Map<String, dynamic>? info) {
-    final construct = info?['construct'];
-    if (construct is! Map) return null;
-    final args = construct['args'];
-    if (args is List) {
-      final required = <String>[];
+  /// 节点的类型签名用 ? 标注可选参数，旧目录也允许显式 optional。
+  Map<String, String> _missingConstructArgs(
+    Map<String, dynamic> info,
+    Map<String, dynamic> prefill,
+  ) {
+    final missing = <String, String>{};
+    final construct = info['construct'];
+    final args = construct is Map ? construct['args'] : null;
+
+    void check(String name, Object? spec) {
+      final value = prefill[name];
+      if (value != null && (value is! String || value.trim().isNotEmpty))
+        return;
+      if (spec is Map && spec['optional'] == true) return;
+      final type = spec is Map ? spec['type'] : spec;
+      final raw = type is String ? type.trim() : 'text';
+      if (!raw.endsWith('?')) missing[name] = raw;
+    }
+
+    if (args is Map) {
+      args.cast<String, dynamic>().forEach(check);
+    } else if (args is List) {
       for (final item in args) {
         if (item is Map && item['name'] is String) {
-          if (item['optional'] != true) required.add(item['name'] as String);
+          check(item['name'] as String, item);
         }
       }
-      return required;
     }
-    if (args is Map) {
-      final required = <String>[];
-      for (final entry in args.entries) {
-        final value = entry.value;
-        final optional = value is Map && value['optional'] == true;
-        if (!optional) required.add('${entry.key}');
-      }
-      return required;
-    }
-    return null;
+    return missing;
   }
 }
