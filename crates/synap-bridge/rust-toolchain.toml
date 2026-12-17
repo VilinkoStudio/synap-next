@@ -3,9 +3,10 @@
 # channel 选用本机已装的 dated nightly，避免每次进目录触发下载。
 [toolchain]
 channel = "nightly-2026-02-28"
-# 只列本机已装的 target；Apple/Windows target 由对应平台的机器或 CI 补装。
+# FRB native-assets 后端（native_toolchain_rust）会校验目标平台是否列在 targets 里。
 targets = [
   "x86_64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
   "aarch64-linux-android",
   "armv7-linux-androideabi",
   "x86_64-linux-android",
