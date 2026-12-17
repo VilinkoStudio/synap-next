@@ -350,7 +350,7 @@ impl SceneQueueWorker {
             .filter(|item| {
                 seen.insert(item.scene_id.clone())
                     && !in_flight.contains(&item.scene_id)
-                    && !backoff.get(&item.id).is_some_and(|until| *until > now)
+                    && backoff.get(&item.id).is_none_or(|until| *until <= now)
             })
             .collect())
     }

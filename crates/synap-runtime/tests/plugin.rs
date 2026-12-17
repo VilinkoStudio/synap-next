@@ -895,7 +895,10 @@ impl "test.writes/Kind@1" {
     let error = Registry::load([STDLIB.as_bytes(), PARTIAL_WRITES.as_bytes()])
         .expect_err("partial impl is rejected at install");
     let message = error.to_string();
-    assert!(message.contains("missing write method `reset_kind`"), "{message}");
+    assert!(
+        message.contains("missing write method `reset_kind`"),
+        "{message}"
+    );
 }
 
 #[test]

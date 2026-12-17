@@ -164,18 +164,12 @@ fn parses_the_three_spec_examples() {
     let card = &views[1];
     assert_eq!(card.id, name("coffee/brew_card@1"));
     assert_eq!(card.slot, ViewSlot::Body);
-    assert_eq!(
-        card.densities,
-        vec![ViewDensity::Card, ViewDensity::Page]
-    );
+    assert_eq!(card.densities, vec![ViewDensity::Card, ViewDensity::Page]);
     assert_eq!(card.match_spec.schema, Some(name("coffee/brew@1")));
     assert_eq!(card.match_spec.traits.len(), 1);
 
     let metric = |label: &str, value: CanonicalValue| {
-        node(
-            "metric",
-            &[("label", string(label)), ("value", value)],
-        )
+        node("metric", &[("label", string(label)), ("value", value)])
     };
     let fmt = |template: &str, path: &str| {
         node(
@@ -201,7 +195,10 @@ fn parses_the_three_spec_examples() {
                             (
                                 "children",
                                 list(vec![
-                                    metric("粉水比", node("get", &[("path", string("Brew.ratio"))])),
+                                    metric(
+                                        "粉水比",
+                                        node("get", &[("path", string("Brew.ratio"))]),
+                                    ),
                                     metric("水温", fmt("{0} °C", "Brew.temp_c")),
                                     metric("耗时", fmt("{0} s", "Brew.seconds")),
                                 ]),
@@ -228,10 +225,7 @@ fn parses_the_three_spec_examples() {
                                 "cond",
                                 node(
                                     "eq",
-                                    &[
-                                        ("left", node("density", &[])),
-                                        ("right", string("page")),
-                                    ],
+                                    &[("left", node("density", &[])), ("right", string("page"))],
                                 ),
                             ),
                             (
@@ -254,14 +248,20 @@ fn parses_the_three_spec_examples() {
                                                                 "bean".to_owned(),
                                                                 node(
                                                                     "get",
-                                                                    &[("path", string("Brew.bean"))],
+                                                                    &[(
+                                                                        "path",
+                                                                        string("Brew.bean"),
+                                                                    )],
                                                                 ),
                                                             ),
                                                             (
                                                                 "ratio".to_owned(),
                                                                 node(
                                                                     "get",
-                                                                    &[("path", string("Brew.ratio"))],
+                                                                    &[(
+                                                                        "path",
+                                                                        string("Brew.ratio"),
+                                                                    )],
                                                                 ),
                                                             ),
                                                         ])),
@@ -343,10 +343,7 @@ view "coffee/brew_rating@1" {
 "#;
     let error = error(source);
     let text = error.to_string();
-    assert!(
-        text.contains("not a function"),
-        "unexpected error: {text}"
-    );
+    assert!(text.contains("not a function"), "unexpected error: {text}");
     assert!(text.contains("ui.when / ui.switch / ui.each"), "{text}");
     assert!(text.contains("view 'coffee/brew_rating@1'"), "{text}");
 }
@@ -544,7 +541,10 @@ view "coffee/brew_rating@1" {
     let Some(CanonicalValue::Map(args)) = call.get("args") else {
         panic!("args map");
     };
-    assert_eq!(args.get("rating"), Some(&node("arg", &[("name", string("value"))])));
+    assert_eq!(
+        args.get("rating"),
+        Some(&node("arg", &[("name", string("value"))]))
+    );
     assert_eq!(
         args.get("note"),
         Some(&node(

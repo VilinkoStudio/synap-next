@@ -1094,13 +1094,15 @@ fn declare_component(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(
     Ok(())
 }
 
+type ComponentImpl = (Vec<TraitId>, BTreeMap<TraitId, BTreeMap<String, FnId>>);
+
 fn parse_component_impl(
     lua: &Lua,
     sink: &Sink,
     component: &VersionedName,
     index: usize,
     spec: &Table,
-) -> Result<(Vec<TraitId>, BTreeMap<TraitId, BTreeMap<String, FnId>>), PluginError> {
+) -> Result<ComponentImpl, PluginError> {
     let Some(value) = opt_value(spec, "impl")? else {
         return Ok((Vec::new(), BTreeMap::new()));
     };
@@ -2422,20 +2424,20 @@ index = false,"#,
             let body = format!(
                 "from = {from}, map = function(t) return t.key, t.value end, index = true, {extra}"
             );
-            let error = load(&body).err().expect("invalid projection").to_string();
+            let error = load(&body).expect_err("invalid projection").to_string();
             assert!(error.contains(expected), "{body}: {error}");
         }
         for on in ["0", "-1", "1.5", "4294967296", "\"1\"", "true"] {
             let body = format!(
                 r#"from = {ROWS}, join = {{ projection = "test.proj/right", on = {on} }}, map = function(t) return t.left.key, t.left.value end, index = true"#
             );
-            let error = load(&body).err().expect("bad width").to_string();
+            let error = load(&body).expect_err("bad width").to_string();
             assert!(error.contains("positive integer"), "{on}: {error}");
         }
         for index in ["", "index = 1", "index = \"true\""] {
             let body =
                 format!("from = {TRAIT}, map = function(t) return t.key, t.value end, {index}");
-            let error = load(&body).err().expect("bad visibility").to_string();
+            let error = load(&body).expect_err("bad visibility").to_string();
             assert!(error.contains("index"), "{index}: {error}");
         }
     }

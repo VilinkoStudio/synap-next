@@ -529,7 +529,7 @@ fn gc_command(args: GcArgs) -> anyhow::Result<()> {
     }
 
     let report = volume.collect_garbage(synap_store::MAIN_HISTORY)?;
-    let gc = serde_json::to_value(&report)?;
+    let gc = serde_json::to_value(report)?;
     if !args.compact {
         let after = volume.space_usage(synap_store::MAIN_HISTORY)?;
         let body = serde_json::json!({"before": before, "gc": gc, "after": after});

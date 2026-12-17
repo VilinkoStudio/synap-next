@@ -156,13 +156,8 @@ fn page_query(limit: usize, after: Option<&str>, direction: &str) -> Value {
 
 fn open_engine(path: &Path) -> Engine {
     let created = Volume::create(path, MasterCustody::Embedded).expect("create volume");
-    Engine::open_with_workers(
-        created.volume,
-        &[STDLIB.as_bytes(), TODO.as_bytes()],
-        7,
-        1,
-    )
-    .expect("open engine")
+    Engine::open_with_workers(created.volume, &[STDLIB.as_bytes(), TODO.as_bytes()], 7, 1)
+        .expect("open engine")
 }
 
 fn name(text: &str) -> VersionedName {
@@ -187,7 +182,11 @@ fn create(engine: &mut Engine, title: &str, due_ms: u64, status: &str) -> Entity
                     ("title".to_owned(), text(title)),
                     (
                         "due".to_owned(),
-                        CanonicalValue::Hlc(Hlc { physical_ms: due_ms, logical: 0, node_id: 7 }),
+                        CanonicalValue::Hlc(Hlc {
+                            physical_ms: due_ms,
+                            logical: 0,
+                            node_id: 7,
+                        }),
                     ),
                     ("status".to_owned(), text(status)),
                 ]
@@ -204,7 +203,11 @@ fn finish(engine: &mut Engine, id: EntityId) {
             id,
             &trait_id("std/Checkable@1"),
             "set_done",
-            &CanonicalValue::Map([("done".to_owned(), CanonicalValue::Bool(true))].into_iter().collect()),
+            &CanonicalValue::Map(
+                [("done".to_owned(), CanonicalValue::Bool(true))]
+                    .into_iter()
+                    .collect(),
+            ),
         )
         .expect("finish");
 }
@@ -220,7 +223,10 @@ fn read_err(engine: &Engine, queries: Value) -> synap_runtime::QueryError {
 }
 
 fn main_rows(out: &Value) -> Vec<Value> {
-    out["results"]["main"]["rows"].as_array().cloned().unwrap_or_default()
+    out["results"]["main"]["rows"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn seed5(engine: &mut Engine) {
@@ -249,8 +255,14 @@ fn group_shares_one_snapshot_and_definition() {
     assert_eq!(ra.len(), 2);
     assert_eq!(rb.len(), 5);
     // 整组同一快照；定义是投影修订的 hex。
-    assert_eq!(out["results"]["a"]["definition"], out["results"]["b"]["definition"]);
-    assert_eq!(out["results"]["a"]["definition"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        out["results"]["a"]["definition"],
+        out["results"]["b"]["definition"]
+    );
+    assert_eq!(
+        out["results"]["a"]["definition"].as_str().unwrap().len(),
+        64
+    );
 }
 
 #[test]
@@ -262,8 +274,14 @@ fn duplicate_sort_values_are_split_by_full_key() {
     let first = read(&engine, json!({ "main": page_query(1, None, "forward") }));
     let rows1 = main_rows(&first);
     assert_eq!(rows1.len(), 1);
-    let next = first["results"]["main"]["next"].as_str().unwrap().to_owned();
-    let second = read(&engine, json!({ "main": page_query(1, Some(&next), "forward") }));
+    let next = first["results"]["main"]["next"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second = read(
+        &engine,
+        json!({ "main": page_query(1, Some(&next), "forward") }),
+    );
     let rows2 = main_rows(&second);
     assert_eq!(rows2.len(), 1);
     // 同排序值、不同实体：键不同，不丢不重。
@@ -279,12 +297,21 @@ fn forward_and_backward_paging_cover_all() {
     seed5(&mut engine);
     let p1 = read(&engine, json!({ "main": page_query(2, None, "forward") }));
     let n1 = p1["results"]["main"]["next"].as_str().unwrap().to_owned();
-    let p2 = read(&engine, json!({ "main": page_query(2, Some(&n1), "forward") }));
+    let p2 = read(
+        &engine,
+        json!({ "main": page_query(2, Some(&n1), "forward") }),
+    );
     let n2 = p2["results"]["main"]["next"].as_str().unwrap().to_owned();
-    let p3 = read(&engine, json!({ "main": page_query(2, Some(&n2), "forward") }));
+    let p3 = read(
+        &engine,
+        json!({ "main": page_query(2, Some(&n2), "forward") }),
+    );
     assert_eq!(main_rows(&p3).len(), 1);
     // 往回：从尾游标倒读两条，是游标之前两行的逆序（`backward Exclusive` 定上界）。
-    let back = read(&engine, json!({ "main": page_query(2, Some(&n2), "backward") }));
+    let back = read(
+        &engine,
+        json!({ "main": page_query(2, Some(&n2), "backward") }),
+    );
     let brows = main_rows(&back);
     assert_eq!(brows.len(), 2);
     let p1rows = main_rows(&p1);
@@ -365,12 +392,20 @@ fn cursor_after_deleted_row_still_pages() {
     let cursor = p1["results"]["main"]["next"].as_str().unwrap().to_owned();
     // 把边界行勾掉：游标指向的行已经不在树里，翻页仍从该字节位置之后读。
     // 值里的 `id` 是 `{"$ref": "<uuid>"}` 引用（与键里的实体标识同一实体）。
-    let victim = rows1.last().unwrap()["value"]["id"]["$ref"].as_str().unwrap().to_owned();
+    let victim = rows1.last().unwrap()["value"]["id"]["$ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     finish(&mut engine, victim.parse().expect("entity"));
-    let p2 = read(&engine, json!({ "main": page_query(10, Some(&cursor), "forward") }));
+    let p2 = read(
+        &engine,
+        json!({ "main": page_query(10, Some(&cursor), "forward") }),
+    );
     let rows2 = main_rows(&p2);
     assert_eq!(rows2.len(), 3, "{p2}");
-    assert!(rows2.iter().all(|r| r["key"] != rows1.last().unwrap()["key"]));
+    assert!(rows2
+        .iter()
+        .all(|r| r["key"] != rows1.last().unwrap()["key"]));
 }
 
 #[test]
@@ -379,25 +414,43 @@ fn query_errors_have_codes() {
     let mut engine = open_engine(&file.path);
     seed5(&mut engine);
 
-    let err = read_err(&engine, json!({ "main": { "projection": "no/such", "window": { "kind": "page" } } }));
+    let err = read_err(
+        &engine,
+        json!({ "main": { "projection": "no/such", "window": { "kind": "page" } } }),
+    );
     assert_eq!((err.status, err.code), (404, "unknown_projection"), "{err}");
 
-    let err = read_err(&engine, json!({ "main": { "projection": PROJ, "direction": "sideways", "window": { "kind": "page" } } }));
+    let err = read_err(
+        &engine,
+        json!({ "main": { "projection": PROJ, "direction": "sideways", "window": { "kind": "page" } } }),
+    );
     assert_eq!((err.status, err.code), (400, "invalid_query"), "{err}");
 
-    let err = read_err(&engine, json!({ "main": { "projection": PROJ, "window": { "kind": "page", "limit": 0 } } }));
+    let err = read_err(
+        &engine,
+        json!({ "main": { "projection": PROJ, "window": { "kind": "page", "limit": 0 } } }),
+    );
     assert_eq!((err.status, err.code), (400, "invalid_query"), "{err}");
 
-    let err = read_err(&engine, json!({ "main": { "projection": PROJ, "window": { "kind": "page", "limit": 1001 } } }));
+    let err = read_err(
+        &engine,
+        json!({ "main": { "projection": PROJ, "window": { "kind": "page", "limit": 1001 } } }),
+    );
     assert_eq!((err.status, err.code), (413, "query_too_large"), "{err}");
 
-    let err = read_err(&engine, json!({ "main": { "projection": PROJ, "window": { "kind": "page", "after": "zzzz" } } }));
+    let err = read_err(
+        &engine,
+        json!({ "main": { "projection": PROJ, "window": { "kind": "page", "after": "zzzz" } } }),
+    );
     assert_eq!((err.status, err.code), (400, "invalid_query"), "{err}");
 
     // 组查询数上限。
     let mut queries = serde_json::Map::new();
     for i in 0..33 {
-        queries.insert(format!("q{i}"), json!({ "projection": PROJ, "window": { "kind": "page" } }));
+        queries.insert(
+            format!("q{i}"),
+            json!({ "projection": PROJ, "window": { "kind": "page" } }),
+        );
     }
     let err = read_err(&engine, Value::Object(queries));
     assert_eq!((err.status, err.code), (413, "query_too_large"), "{err}");
@@ -409,14 +462,25 @@ fn stale_cursor_after_redefinition() {
     let mut engine = open_engine(&file.path);
     seed5(&mut engine);
     let p1 = read(&engine, json!({ "main": page_query(2, None, "forward") }));
-    let def1 = p1["results"]["main"]["definition"].as_str().unwrap().to_owned();
+    let def1 = p1["results"]["main"]["definition"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let cursor = p1["results"]["main"]["next"].as_str().unwrap().to_owned();
     // 换定义：修订变，新读带新修订，旧键按 `stale_cursor` 停掉。
-    engine.plugin_via_draft(TODO_V2.as_bytes(), true).expect("reinstall");
+    engine
+        .plugin_via_draft(TODO_V2.as_bytes(), true)
+        .expect("reinstall");
     let p2 = read(&engine, json!({ "main": page_query(2, None, "forward") }));
-    let def2 = p2["results"]["main"]["definition"].as_str().unwrap().to_owned();
+    let def2 = p2["results"]["main"]["definition"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_ne!(def1, def2, "revision must bump");
-    let err = read_err(&engine, json!({ "main": page_query(2, Some(&cursor), "forward") }));
+    let err = read_err(
+        &engine,
+        json!({ "main": page_query(2, Some(&cursor), "forward") }),
+    );
     assert_eq!((err.status, err.code), (409, "stale_cursor"), "{err}");
 }
 
@@ -475,11 +539,7 @@ fn a_group_read_lets_a_change_outside_its_window_replay() {
     engine
         .create(
             &name("std/context@1"),
-            &CanonicalValue::Map(
-                [("title".to_owned(), text("旁边的"))]
-                    .into_iter()
-                    .collect(),
-            ),
+            &CanonicalValue::Map([("title".to_owned(), text("旁边的"))].into_iter().collect()),
         )
         .expect("unrelated main write");
     assert!(matches!(
@@ -526,7 +586,10 @@ fn span_budget_is_capped() {
         create(&mut engine, &format!("bulk{i:04}"), 1000 + i as u64, "open");
     }
     // 固定区间不补位、不静默截断：超预算直接 413。
-    let err = read_err(&engine, json!({ "main": { "projection": PROJ, "window": { "kind": "span" } } }));
+    let err = read_err(
+        &engine,
+        json!({ "main": { "projection": PROJ, "window": { "kind": "span" } } }),
+    );
     assert_eq!((err.status, err.code), (413, "query_too_large"), "{err}");
     // page 照常工作。
     let p1 = read(&engine, json!({ "main": page_query(40, None, "forward") }));

@@ -68,7 +68,10 @@ fn a_preview_import_draft_indexes_the_new_plugin_before_it_is_published() {
         "the draft must index its own entities: {titles:?}"
     );
     assert!(
-        target.library.rows("test.indexed/titles", None, 100).is_err(),
+        target
+            .library
+            .rows("test.indexed/titles", None, 100)
+            .is_err(),
         "main does not know this plugin yet"
     );
 
@@ -89,20 +92,30 @@ fn a_preview_import_draft_indexes_the_new_plugin_before_it_is_published() {
         })
         .unwrap();
     assert_eq!(applied["applied"], true);
-    let titles = titled(&target
-        .library
-        .rows("test.indexed/titles", None, 100)
-        .unwrap());
-    assert!(titles.iter().any(|title| title == "草稿里的索引"), "{titles:?}");
+    let titles = titled(
+        &target
+            .library
+            .rows("test.indexed/titles", None, 100)
+            .unwrap(),
+    );
+    assert!(
+        titles.iter().any(|title| title == "草稿里的索引"),
+        "{titles:?}"
+    );
 
     drop(target);
     drop(source);
     let reopened = open_session(&temp.path().join("target"), "target").unwrap();
-    let titles = titled(&reopened
-        .library
-        .rows("test.indexed/titles", None, 100)
-        .unwrap());
-    assert!(titles.iter().any(|title| title == "草稿里的索引"), "{titles:?}");
+    let titles = titled(
+        &reopened
+            .library
+            .rows("test.indexed/titles", None, 100)
+            .unwrap(),
+    );
+    assert!(
+        titles.iter().any(|title| title == "草稿里的索引"),
+        "{titles:?}"
+    );
 }
 
 #[test]
@@ -219,7 +232,10 @@ projection "aaa.consumer/titles" {
     let usage = &diagnostics["storage"]["reachability"];
     assert!(usage["retained_blocks"]["bytes"].as_u64().unwrap() > 0);
     assert!(usage["live_nodes"]["count"].as_u64().unwrap() > 0);
-    assert_eq!(diagnostics["storage"]["volume_bytes"], diagnostics["volume_bytes"]);
+    assert_eq!(
+        diagnostics["storage"]["volume_bytes"],
+        diagnostics["volume_bytes"]
+    );
     assert!(diagnostics["gc"]["pending_work"].is_number());
     assert!(maintenance::restore(&backup, &restored).is_err());
     #[cfg(unix)]

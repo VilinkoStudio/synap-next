@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use synap_core::{EntityId, TraitId};
-use synap_runtime::{
-    from_json, read_group, Engine, ImportOptions, VersionedName, STDLIB,
-};
+use synap_runtime::{from_json, read_group, Engine, ImportOptions, VersionedName, STDLIB};
 use synap_store::{MasterCustody, Volume, MAIN_ROOT};
 
 const NOTES: &str = r#"
@@ -86,10 +84,7 @@ struct Torrent(PathBuf);
 
 impl Torrent {
     fn new(tag: &str) -> Self {
-        Self(
-            std::env::temp_dir()
-                .join(format!("synap-flatmap-{tag}-{}.redb", EntityId::new())),
-        )
+        Self(std::env::temp_dir().join(format!("synap-flatmap-{tag}-{}.redb", EntityId::new())))
     }
 
     fn open(&self, extra: &[&[u8]]) -> Engine {

@@ -271,7 +271,7 @@ fn search_visibility_follows_declarations_not_namespace_prefixes() {
     // 空 `Searchable` 是作者声明：这条 Schema 的实体不进搜索语料。
     assert!(e.search("private", 20).unwrap().is_empty());
     // 改名到系统命名空间也不会被藏起来，业务对象照常可检索。
-    let mut expected = vec![page, borrowed];
+    let mut expected = [page, borrowed];
     expected.sort();
     assert_eq!(
         e.search("coff", 20)
@@ -384,7 +384,10 @@ fn search_without_the_plugin_is_empty_not_an_error() {
     assert_eq!(e.search("cof", 20).unwrap(), Vec::<Value>::new());
     assert!(e.search("耶加", 20).unwrap().is_empty());
     assert!(e.projection_namespace("synap.search/terms").is_none());
-    let projections = e.catalog().unwrap()["projections"].as_array().unwrap().clone();
+    let projections = e.catalog().unwrap()["projections"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert!(
         projections
             .iter()
@@ -421,7 +424,10 @@ fn tagged_notes_are_searchable_without_the_searchable_trait() {
         [json!(titled.to_string()), json!(body_only.to_string())]
     );
     // 标签也进倒排，即使没写 Searchable。
-    assert_eq!(ids(e.search("wor", 20).unwrap()), [json!(tagged.to_string())]);
+    assert_eq!(
+        ids(e.search("wor", 20).unwrap()),
+        [json!(tagged.to_string())]
+    );
     // CJK 词组、多词交集。
     assert_eq!(e.search("京都咖啡", 20).unwrap().len(), 1);
     assert_eq!(e.search("京都 咖啡", 20).unwrap().len(), 1);
@@ -436,11 +442,17 @@ fn tagged_notes_are_searchable_without_the_searchable_trait() {
     )
     .unwrap();
     assert!(e.search("work", 20).unwrap().is_empty());
-    assert_eq!(ids(e.search("deca", 20).unwrap()), [json!(tagged.to_string())]);
+    assert_eq!(
+        ids(e.search("deca", 20).unwrap()),
+        [json!(tagged.to_string())]
+    );
 
     // 标题命中消失后只剩正文里那条。
     tombstone(&e, titled);
-    assert_eq!(ids(e.search("cof", 20).unwrap()), [json!(body_only.to_string())]);
+    assert_eq!(
+        ids(e.search("cof", 20).unwrap()),
+        [json!(body_only.to_string())]
+    );
 
     // 草稿里的文本只对草稿根可见。
     let draft = e.open_draft().unwrap();
@@ -480,10 +492,7 @@ fn an_explicit_searchable_trait_wins_over_the_titled_fallback() {
     // Searchable 只暴露 corpus，标题不再参与召回。
     assert!(e.search("titl", 20).unwrap().is_empty());
     // corpus 里的词可检索。
-    assert_eq!(
-        e.search("geis", 20).unwrap()[0]["id"],
-        bean.to_string()
-    );
+    assert_eq!(e.search("geis", 20).unwrap()[0]["id"], bean.to_string());
     // 空 corpus 是作者声明“不参与搜索”，Titled 的标题也不能把它拉回来。
     assert!(e.search("secr", 20).unwrap().is_empty());
 }

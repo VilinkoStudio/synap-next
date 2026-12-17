@@ -98,8 +98,7 @@ fn every_lifecycle_command_requires_a_non_blank_target() {
 
     // `open`/`list` take no target at all.
     for action in [DraftAction::Open, DraftAction::List] {
-        let command =
-            DraftCommand::from_parts(action, None, None, false, 20, None, None).unwrap();
+        let command = DraftCommand::from_parts(action, None, None, false, 20, None, None).unwrap();
         assert_eq!(command.action(), action);
     }
 }
@@ -185,7 +184,10 @@ fn limits_share_one_default_and_one_upper_bound() {
     assert_eq!(zero.message, "limit must be at least 1");
 
     let too_big = page_limit(Some(MAX_PAGE_LIMIT + 1), DEFAULT_ROWS_LIMIT).unwrap_err();
-    assert_eq!((too_big.status, too_big.code), (400, ErrorCode::InvalidQuery));
+    assert_eq!(
+        (too_big.status, too_big.code),
+        (400, ErrorCode::InvalidQuery)
+    );
     assert_eq!(too_big.message, "limit must be at most 1000");
 }
 
@@ -210,7 +212,10 @@ fn error_codes_are_stable_and_carry_their_flags() {
     assert_eq!(ErrorCode::parse("unknown-code"), None);
 
     let changed = LibraryError::draft_changed("d1");
-    assert_eq!((changed.status, changed.code), (409, ErrorCode::DraftChanged));
+    assert_eq!(
+        (changed.status, changed.code),
+        (409, ErrorCode::DraftChanged)
+    );
     assert!(!changed.retryable && !changed.committed);
     assert_eq!(changed.details.as_ref().unwrap()["draft"], "d1");
 
@@ -250,7 +255,10 @@ fn capability_table_is_unique_and_matches_the_wire_shape() {
             cap.operation
         );
         assert!(
-            cap.main || cap.draft || cap.operation.starts_with("draft.") || cap.operation == "vault.maintenance",
+            cap.main
+                || cap.draft
+                || cap.operation.starts_with("draft.")
+                || cap.operation == "vault.maintenance",
             "{} names a target",
             cap.operation
         );

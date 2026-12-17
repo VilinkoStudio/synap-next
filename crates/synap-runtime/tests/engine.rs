@@ -617,7 +617,14 @@ fn head_block(engine: &Engine, entity: synap_core::EntityId) -> synap_core::Bloc
 fn migrate_copy(parent: &synap_core::Block, source: &str, node: u32) -> synap_core::Block {
     let file = TempFile::new();
     let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
-    created.volume.commit(MAIN_ROOT, None, synap_store::CommitBatch::of_blocks(vec![parent.clone()])).expect("copy parent");
+    created
+        .volume
+        .commit(
+            MAIN_ROOT,
+            None,
+            synap_store::CommitBatch::of_blocks(vec![parent.clone()]),
+        )
+        .expect("copy parent");
     let engine = Engine::open(
         created.volume,
         &[STDLIB.as_bytes(), source.as_bytes()],
@@ -728,8 +735,8 @@ fn reopen(path: &Path, sources: &[&str]) -> Engine {
 fn the_installed_revision_survives_reopening_without_its_source() {
     let file = TempFile::new();
     let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
-    let v1 = Engine::open(created.volume, &[STDLIB.as_bytes(), PAIR_V1.as_bytes()], 7)
-        .expect("open");
+    let v1 =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), PAIR_V1.as_bytes()], 7).expect("open");
     let first = v1.plugin_version("test.pair").expect("v1");
     drop(v1);
     let v2 = reopen(&file.path, &[STDLIB, PAIR_V2]);
@@ -740,12 +747,20 @@ fn the_installed_revision_survives_reopening_without_its_source() {
     // 不带插件源码重开：库里两个修订的定义块都在，生效的必须是后装的那个。
     for _ in 0..3 {
         let mut engine = reopen(&file.path, &[STDLIB]);
-        assert_eq!(engine.plugin_version("test.pair"), Some(second), "{:?}", engine.issues());
+        assert_eq!(
+            engine.plugin_version("test.pair"),
+            Some(second),
+            "{:?}",
+            engine.issues()
+        );
         let id = engine
             .create(&name("test.pair/left@1"), &map(&[("name", text("L"))]))
             .expect("create");
         let view = engine.volume().view(MAIN_ROOT).expect("view");
-        let head = view.block(&view.heads(&id).expect("heads")[0]).expect("block").expect("head");
+        let head = view
+            .block(&view.heads(&id).expect("heads")[0])
+            .expect("block")
+            .expect("head");
         let payload = CanonicalValue::decode(&head.payload).expect("payload");
         assert!(format!("{payload:?}").contains("L!"), "{payload:?}");
     }
@@ -756,9 +771,17 @@ fn the_installed_revision_survives_reopening_without_its_source() {
 fn a_definition_the_new_version_drops_stays_dropped() {
     let file = TempFile::new();
     let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
-    let v1 = Engine::open(created.volume, &[STDLIB.as_bytes(), LISTED_V1.as_bytes()], 7)
-        .expect("open");
-    assert!(v1.projection_namespace("test.listed/by_name").is_some(), "{:?}", v1.issues());
+    let v1 = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), LISTED_V1.as_bytes()],
+        7,
+    )
+    .expect("open");
+    assert!(
+        v1.projection_namespace("test.listed/by_name").is_some(),
+        "{:?}",
+        v1.issues()
+    );
     drop(v1);
     let v2 = reopen(&file.path, &[STDLIB, LISTED_V2]);
     assert!(v2.projection_namespace("test.listed/by_name").is_none());
@@ -779,31 +802,81 @@ fn draft_stays_off_main_until_apply_and_replays_when_main_moves() {
     let created = engine
         .create_in_draft(&draft, &todo, &args("草稿里的", 2, "open"))
         .unwrap();
-    assert!(engine.volume().view(MAIN_ROOT).unwrap().heads(&created).unwrap().is_empty());
+    assert!(engine
+        .volume()
+        .view(MAIN_ROOT)
+        .unwrap()
+        .heads(&created)
+        .unwrap()
+        .is_empty());
     let draft_root = synap_store::Volume::draft_root_name(&draft);
     assert_eq!(
-        engine.volume().view(&draft_root).unwrap().heads(&created).unwrap().len(),
+        engine
+            .volume()
+            .view(&draft_root)
+            .unwrap()
+            .heads(&created)
+            .unwrap()
+            .len(),
         1
     );
 
     engine.undo_draft(&draft, 1).unwrap();
-    assert!(engine.volume().view(&draft_root).unwrap().heads(&created).unwrap().is_empty());
+    assert!(engine
+        .volume()
+        .view(&draft_root)
+        .unwrap()
+        .heads(&created)
+        .unwrap()
+        .is_empty());
 
     let created = engine
         .create_in_draft(&draft, &todo, &args("草稿里的", 2, "open"))
         .unwrap();
     // main 在草稿开着时新建了别的实体：重放应当干净，id 不变。
     let other = engine.create(&todo, &args("旁边的", 3, "open")).unwrap();
-    assert!(matches!(engine.apply_draft(&draft, true).unwrap(), synap_runtime::DraftApply::Applied));
-    assert_eq!(engine.volume().view(MAIN_ROOT).unwrap().heads(&created).unwrap().len(), 1);
-    assert_eq!(engine.volume().view(MAIN_ROOT).unwrap().heads(&other).unwrap().len(), 1);
+    assert!(matches!(
+        engine.apply_draft(&draft, true).unwrap(),
+        synap_runtime::DraftApply::Applied
+    ));
+    assert_eq!(
+        engine
+            .volume()
+            .view(MAIN_ROOT)
+            .unwrap()
+            .heads(&created)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        engine
+            .volume()
+            .view(MAIN_ROOT)
+            .unwrap()
+            .heads(&other)
+            .unwrap()
+            .len(),
+        1
+    );
 
     let draft = engine.open_draft().unwrap();
     engine
-        .write_in_draft(&draft, existing, &trait_id("std/Checkable@1"), "set_done", &map(&[("done", CanonicalValue::Bool(true))]))
+        .write_in_draft(
+            &draft,
+            existing,
+            &trait_id("std/Checkable@1"),
+            "set_done",
+            &map(&[("done", CanonicalValue::Bool(true))]),
+        )
         .unwrap();
     engine
-        .write(existing, &trait_id("std/Checkable@1"), "set_done", &map(&[("done", CanonicalValue::Bool(true))]))
+        .write(
+            existing,
+            &trait_id("std/Checkable@1"),
+            "set_done",
+            &map(&[("done", CanonicalValue::Bool(true))]),
+        )
         .unwrap();
     match engine.apply_draft(&draft, true).unwrap() {
         synap_runtime::DraftApply::Warning { entities } => {
@@ -820,7 +893,11 @@ fn undo_then_read_sees_that_step() {
     let mut engine = open_engine(&file.path);
     let draft = engine.open_draft().unwrap();
     let id = engine
-        .create_in_draft(&draft, &name("vilinko.todo/item@1"), &args("草稿", 1, "open"))
+        .create_in_draft(
+            &draft,
+            &name("vilinko.todo/item@1"),
+            &args("草稿", 1, "open"),
+        )
         .unwrap();
     engine
         .write_in_draft(
@@ -844,10 +921,20 @@ fn a_draft_write_stays_out_of_the_main_blockset() {
     let before = engine.volume().blockset_root().unwrap();
     let draft = engine.open_draft().unwrap();
     let id = engine
-        .create_in_draft(&draft, &name("vilinko.todo/item@1"), &args("只在草稿", 1, "open"))
+        .create_in_draft(
+            &draft,
+            &name("vilinko.todo/item@1"),
+            &args("只在草稿", 1, "open"),
+        )
         .unwrap();
     assert_eq!(engine.volume().blockset_root().unwrap(), before);
-    assert!(engine.volume().view(MAIN_ROOT).unwrap().heads(&id).unwrap().is_empty());
+    assert!(engine
+        .volume()
+        .view(MAIN_ROOT)
+        .unwrap()
+        .heads(&id)
+        .unwrap()
+        .is_empty());
     let report = engine.changeset(&draft, 5).unwrap();
     let projections = report["projections"].as_array().unwrap();
     assert!(
@@ -894,7 +981,9 @@ fn a_queried_projection_that_main_changes_is_a_warning() {
         .create(&name("vilinko.todo/item@1"), &args("还开着", 1, "open"))
         .unwrap();
     let draft = engine.open_draft().unwrap();
-    engine.note_query(&draft, "vilinko.todo/open_by_due").unwrap();
+    engine
+        .note_query(&draft, "vilinko.todo/open_by_due")
+        .unwrap();
     engine
         .write(
             id,
@@ -905,7 +994,10 @@ fn a_queried_projection_that_main_changes_is_a_warning() {
         .unwrap();
     match engine.apply_draft(&draft, true).unwrap() {
         synap_runtime::DraftApply::Warning { entities } => {
-            assert_eq!(entities, vec!["projection:vilinko.todo/open_by_due".to_owned()]);
+            assert_eq!(
+                entities,
+                vec!["projection:vilinko.todo/open_by_due".to_owned()]
+            );
         }
         synap_runtime::DraftApply::Applied => panic!("a changed projection must warn"),
     }
@@ -1049,12 +1141,8 @@ fn a_rows_read_lets_an_unrelated_main_change_replay() {
 fn a_replaced_definition_refuses_a_draft_recorded_under_the_old_one() {
     let file = TempFile::new();
     let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
-    let mut v1 = Engine::open(
-        created.volume,
-        &[STDLIB.as_bytes(), BOARD_V1.as_bytes()],
-        7,
-    )
-    .expect("open v1");
+    let mut v1 = Engine::open(created.volume, &[STDLIB.as_bytes(), BOARD_V1.as_bytes()], 7)
+        .expect("open v1");
     let card = v1
         .create(
             &name("test.board/card@1"),
@@ -1074,12 +1162,8 @@ fn a_replaced_definition_refuses_a_draft_recorded_under_the_old_one() {
 
     // 重开时换了投影定义：main 的 `defs` 变了，草稿依赖的是旧定义。
     let volume = Volume::open(&file.path, None).expect("reopen");
-    let mut v2 = Engine::open(
-        volume,
-        &[STDLIB.as_bytes(), BOARD_V2.as_bytes()],
-        7,
-    )
-    .expect("open v2");
+    let mut v2 =
+        Engine::open(volume, &[STDLIB.as_bytes(), BOARD_V2.as_bytes()], 7).expect("open v2");
     match v2.apply_draft(&draft, true).expect("apply") {
         synap_runtime::DraftApply::Warning { entities } => {
             assert!(
@@ -1150,12 +1234,8 @@ fn a_search_read_is_a_replay_dependency() {
 fn a_legacy_step_without_recorded_dependencies_needs_unchanged_definitions() {
     let file = TempFile::new();
     let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
-    let mut v1 = Engine::open(
-        created.volume,
-        &[STDLIB.as_bytes(), BOARD_V1.as_bytes()],
-        7,
-    )
-    .expect("open v1");
+    let mut v1 = Engine::open(created.volume, &[STDLIB.as_bytes(), BOARD_V1.as_bytes()], 7)
+        .expect("open v1");
     let card = v1
         .create(
             &name("test.board/card@1"),
@@ -1185,12 +1265,8 @@ fn a_legacy_step_without_recorded_dependencies_needs_unchanged_definitions() {
     drop(v1);
 
     let volume = Volume::open(&file.path, None).expect("reopen");
-    let mut v2 = Engine::open(
-        volume,
-        &[STDLIB.as_bytes(), BOARD_V2.as_bytes()],
-        7,
-    )
-    .expect("open v2");
+    let mut v2 =
+        Engine::open(volume, &[STDLIB.as_bytes(), BOARD_V2.as_bytes()], 7).expect("open v2");
     match v2.apply_draft(&draft, true).expect("apply") {
         synap_runtime::DraftApply::Warning { entities } => {
             assert_eq!(entities, vec!["definitions".to_owned()]);
@@ -1220,7 +1296,11 @@ fn every_ok_step_logs_the_root_committed_with_it() {
     let mut engine = open_engine(&file.path);
     let draft = engine.open_draft().unwrap();
     let id = engine
-        .create_in_draft(&draft, &name("vilinko.todo/item@1"), &args("日志", 1, "open"))
+        .create_in_draft(
+            &draft,
+            &name("vilinko.todo/item@1"),
+            &args("日志", 1, "open"),
+        )
         .unwrap();
     assert_last_step_root(&engine, &draft);
     engine
@@ -1313,7 +1393,11 @@ fn a_failing_install_leaves_the_draft_untouched() {
     let mut engine = open_engine(&file.path);
     let draft = engine.open_draft().unwrap();
     let id = engine
-        .create_in_draft(&draft, &name("vilinko.todo/item@1"), &args("先存着", 1, "open"))
+        .create_in_draft(
+            &draft,
+            &name("vilinko.todo/item@1"),
+            &args("先存着", 1, "open"),
+        )
         .unwrap();
     let root = Volume::draft_root_name(&draft);
     let before = engine.volume().draft_record(&draft).unwrap();
@@ -1334,9 +1418,16 @@ impl "test.broken/Broken@1" {
     assert!(error.to_string().contains("missing"), "{error}");
 
     let after = engine.volume().draft_record(&draft).unwrap();
-    assert_eq!(before, after, "a failed install must not move the draft root");
+    assert_eq!(
+        before, after,
+        "a failed install must not move the draft root"
+    );
     let view = engine.volume().view(&root).unwrap();
-    assert_eq!(defs_before, view.defs().unwrap(), "definitions must not change");
+    assert_eq!(
+        defs_before,
+        view.defs().unwrap(),
+        "definitions must not change"
+    );
     assert_eq!(view.heads(&id).unwrap().len(), 1);
 }
 
@@ -1368,7 +1459,10 @@ projection "test.draftonly/by_title" {
         .create_in_draft(
             &draft,
             &name("test.draftonly/note@1"),
-            &map(&[("title", text("草稿里的笔记")), ("body", text("只有草稿能看到"))]),
+            &map(&[
+                ("title", text("草稿里的笔记")),
+                ("body", text("只有草稿能看到")),
+            ]),
         )
         .unwrap();
     let root = Volume::draft_root_name(&draft);
@@ -1397,13 +1491,18 @@ projection "test.draftonly/by_title" {
     )
     .expect("draft query");
     assert_eq!(
-        read["results"]["by_title"]["rows"].as_array().unwrap().len(),
+        read["results"]["by_title"]["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
         1,
         "{read}"
     );
 
     // main 上既没有这个定义，也没有这棵树。
-    assert!(engine.projection_namespace("test.draftonly/by_title").is_none());
+    assert!(engine
+        .projection_namespace("test.draftonly/by_title")
+        .is_none());
     let described = engine.describe().unwrap();
     assert!(
         !described["schemas"]
@@ -1414,7 +1513,6 @@ projection "test.draftonly/by_title" {
         "{described}"
     );
 }
-
 
 fn tombstone(engine: &Engine, entity: synap_core::EntityId) {
     let view = engine.volume().view(MAIN_ROOT).unwrap();
@@ -1439,7 +1537,11 @@ fn tombstone(engine: &Engine, entity: synap_core::EntityId) {
     drop(view);
     engine
         .volume()
-        .commit(MAIN_ROOT, None, synap_store::CommitBatch::of_blocks(vec![dead]))
+        .commit(
+            MAIN_ROOT,
+            None,
+            synap_store::CommitBatch::of_blocks(vec![dead]),
+        )
         .unwrap();
 }
 
@@ -1582,8 +1684,12 @@ fn head_chain(engine: &Engine, entity: synap_core::EntityId) -> Vec<synap_core::
 fn a_refused_upgrade_blocks_writes_on_main_and_in_a_draft() {
     let file = TempFile::new();
     let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
-    let mut v1 =
-        Engine::open(created.volume, &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()], 7).expect("open v1");
+    let mut v1 = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()],
+        7,
+    )
+    .expect("open v1");
     let note = name("test.legacy/note@1");
     let good = v1
         .create(&note, &map(&[("note", text("keep"))]))
@@ -1644,8 +1750,12 @@ fn a_refused_upgrade_blocks_writes_on_main_and_in_a_draft() {
 fn a_replayed_write_cannot_upgrade_a_refused_record() {
     let file = TempFile::new();
     let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
-    let mut v1 =
-        Engine::open(created.volume, &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()], 7).expect("open v1");
+    let mut v1 = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()],
+        7,
+    )
+    .expect("open v1");
     let note = name("test.legacy/note@1");
     let bad = v1
         .create(&note, &map(&[("note", text("skip"))]))
@@ -1703,12 +1813,8 @@ fn a_record_that_lags_only_on_its_component_partition_is_protected() {
     drop(v1);
 
     let volume = Volume::open(&file.path, None).expect("reopen");
-    let mut v2 = Engine::open(
-        volume,
-        &[STDLIB.as_bytes(), LEGACY_COMP_V2.as_bytes()],
-        7,
-    )
-    .expect("open v2");
+    let mut v2 =
+        Engine::open(volume, &[STDLIB.as_bytes(), LEGACY_COMP_V2.as_bytes()], 7).expect("open v2");
     // 组件变了、Schema 没变：两条记录的 schema 修订相同，只有组件分区不同。
     assert_eq!(
         head_block(&v2, bad).header.schema_version,
@@ -1733,20 +1839,22 @@ fn a_record_that_lags_only_on_its_component_partition_is_protected() {
         matches!(error, synap_runtime::EngineError::MigrationRequired { .. }),
         "{error:?}"
     );
-    assert_eq!(head_block(&v2, bad).hash().unwrap(), bad_head.hash().unwrap());
+    assert_eq!(
+        head_block(&v2, bad).hash().unwrap(),
+        bad_head.hash().unwrap()
+    );
     // 重试入口同样只给原因，不写块。
     assert!(v2.migrate_entity(bad).is_err());
-    assert_eq!(head_block(&v2, bad).hash().unwrap(), bad_head.hash().unwrap());
+    assert_eq!(
+        head_block(&v2, bad).hash().unwrap(),
+        bad_head.hash().unwrap()
+    );
     drop(v2);
 
     // 修好 `upgrade` 再开库：只迁移一次，之后的重试是空操作。
     let volume = Volume::open(&file.path, None).expect("reopen");
-    let mut v3 = Engine::open(
-        volume,
-        &[STDLIB.as_bytes(), LEGACY_COMP_V3.as_bytes()],
-        7,
-    )
-    .expect("open v3");
+    let mut v3 =
+        Engine::open(volume, &[STDLIB.as_bytes(), LEGACY_COMP_V3.as_bytes()], 7).expect("open v3");
     assert_eq!(
         v3.get_entity(bad).expect("migrated")["fields"]["extra"],
         "upgraded"
@@ -1764,8 +1872,12 @@ fn a_record_that_lags_only_on_its_component_partition_is_protected() {
 fn a_call_on_a_stale_head_writes_the_same_migration_block_under_any_clock() {
     let file = TempFile::new();
     let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
-    let mut v1 =
-        Engine::open(created.volume, &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()], 7).expect("open v1");
+    let mut v1 = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()],
+        7,
+    )
+    .expect("open v1");
     let note = name("test.legacy/note@1");
     let entity = v1
         .create(&note, &map(&[("note", text("keep"))]))
@@ -1782,16 +1894,15 @@ fn a_call_on_a_stale_head_writes_the_same_migration_block_under_any_clock() {
 
 /// 在只装了 v2 的新库里直接放进旧 head，再调写方法：先补迁移块，再写。
 /// 返回迁移块的哈希。
-fn call_on_copied_head(
-    parent: &synap_core::Block,
-    note: &str,
-    node: u32,
-) -> synap_core::BlockHash {
+fn call_on_copied_head(parent: &synap_core::Block, note: &str, node: u32) -> synap_core::BlockHash {
     let file = TempFile::new();
     let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
-    let mut engine =
-        Engine::open(created.volume, &[STDLIB.as_bytes(), LEGACY_V2.as_bytes()], node)
-            .expect("open v2");
+    let mut engine = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), LEGACY_V2.as_bytes()],
+        node,
+    )
+    .expect("open v2");
     engine
         .volume()
         .commit(
@@ -1825,8 +1936,12 @@ fn call_on_copied_head(
 fn migrate_entity_retries_a_stale_head_and_only_migrates_once() {
     let file = TempFile::new();
     let created = Volume::create(&file.path, MasterCustody::Embedded).expect("create");
-    let mut v1 =
-        Engine::open(created.volume, &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()], 7).expect("open v1");
+    let mut v1 = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), LEGACY_V1.as_bytes()],
+        7,
+    )
+    .expect("open v1");
     let note = name("test.legacy/note@1");
     let entity = v1
         .create(&note, &map(&[("note", text("keep"))]))
@@ -1837,8 +1952,12 @@ fn migrate_entity_retries_a_stale_head_and_only_migrates_once() {
     // 只装了 v2 的新库里直接放进旧 head：重试入口把它显式迁移一次。
     let file2 = TempFile::new();
     let created = Volume::create(&file2.path, MasterCustody::Embedded).expect("create");
-    let mut v2 =
-        Engine::open(created.volume, &[STDLIB.as_bytes(), LEGACY_V2.as_bytes()], 7).expect("open v2");
+    let mut v2 = Engine::open(
+        created.volume,
+        &[STDLIB.as_bytes(), LEGACY_V2.as_bytes()],
+        7,
+    )
+    .expect("open v2");
     v2.volume()
         .commit(
             MAIN_ROOT,

@@ -85,9 +85,13 @@ fn seen(e: &Engine, note: EntityId, full: EntityId) {
 fn open_records_round_trip_values_and_reject_bad_writes() {
     let vault = Vault::new();
     let mut e = vault.open();
-    let note = e.create(&schema(), &cv(&json!({"body": "quokka body"}))).unwrap();
+    let note = e
+        .create(&schema(), &cv(&json!({"body": "quokka body"})))
+        .unwrap();
     expect(&e, note, "quokka body", &json!({}));
-    let bare = e.create(&schema(), &cv(&json!({"attributes": {"only": true}}))).unwrap();
+    let bare = e
+        .create(&schema(), &cv(&json!({"attributes": {"only": true}})))
+        .unwrap();
     expect(&e, bare, "", &json!({"only": true}));
 
     let mut spec = json!({
@@ -115,20 +119,43 @@ fn open_records_round_trip_values_and_reject_bad_writes() {
 
     spec.as_object_mut().unwrap().remove("flag");
     spec.as_object_mut().unwrap().remove("extra");
-    op(&mut e, full, "std/Attributes.remove", json!({"key": "flag"})).unwrap();
-    op(&mut e, full, "std/Attributes.remove", json!({"key": "extra"})).unwrap();
-    op(&mut e, full, "std/HasText.set_body", json!({"body": "edited quokka"})).unwrap();
+    op(
+        &mut e,
+        full,
+        "std/Attributes.remove",
+        json!({"key": "flag"}),
+    )
+    .unwrap();
+    op(
+        &mut e,
+        full,
+        "std/Attributes.remove",
+        json!({"key": "extra"}),
+    )
+    .unwrap();
+    op(
+        &mut e,
+        full,
+        "std/HasText.set_body",
+        json!({"body": "edited quokka"}),
+    )
+    .unwrap();
     expect(&e, full, "edited quokka", &spec);
     seen(&e, note, full);
 
     let prior = heads(&e, full);
-    let bad_attrs = e.create(&schema(), &cv(&json!({"attributes": [1]}))).unwrap_err();
+    let bad_attrs = e
+        .create(&schema(), &cv(&json!({"attributes": [1]})))
+        .unwrap_err();
     let bad_attrs = bad_attrs.to_string();
     assert!(bad_attrs.contains("construct.attributes"), "{bad_attrs}");
     assert!(bad_attrs.contains("map"), "{bad_attrs}");
     let bad_patch = op(&mut e, full, "std/Attributes.patch", json!({"values": [1]}));
     let bad_patch = bad_patch.unwrap_err().to_string();
-    assert!(bad_patch.contains("patch.values") && bad_patch.contains("map"), "{bad_patch}");
+    assert!(
+        bad_patch.contains("patch.values") && bad_patch.contains("map"),
+        "{bad_patch}"
+    );
     let bad_key = op(&mut e, full, "std/Attributes.remove", json!({"key": 1}));
     assert!(bad_key.unwrap_err().to_string().contains("remove.key"));
     let huge = json!({"values": {"deep": {"n": PAST_LUA}}});

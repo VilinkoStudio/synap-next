@@ -90,7 +90,9 @@ pub fn execute(
         MaintenanceCommand::Diagnostics => {
             let mut info = inspect(dir)?;
             info["engine_version"] = json!(env!("CARGO_PKG_VERSION"));
-            info["storage"] = json!(engine.volume().space_usage(synap_store::MAIN_HISTORY)
+            info["storage"] = json!(engine
+                .volume()
+                .space_usage(synap_store::MAIN_HISTORY)
                 .map_err(|e| e.to_string())?);
             info["issues"] = engine.catalog().map_err(|e| e.to_string())?["issues"].clone();
             Ok(info)
@@ -183,9 +185,7 @@ fn preview_import(engine: &mut Engine, source: &Path) -> Result<Value, String> {
                 },
             )
             .map_err(|e| e.to_string())?;
-        let report = engine
-            .apply_import_plan(plan)
-            .map_err(|e| e.to_string())?;
+        let report = engine.apply_import_plan(plan).map_err(|e| e.to_string())?;
         let errors: Vec<_> = report.errors.iter().map(|(path, reason)| json!({"file": path.strip_prefix(source).unwrap_or(path), "reason": reason})).collect();
         let changeset = engine.changeset(&id, 100).map_err(|e| e.to_string())?;
         Ok(

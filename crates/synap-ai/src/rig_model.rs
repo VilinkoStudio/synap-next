@@ -87,7 +87,7 @@ impl ChatModel for RigModel {
             }
         };
         Box::pin(futures::stream::unfold(
-            StreamState::Reading(stream),
+            StreamState::Reading(Box::new(stream)),
             |state| async move {
                 let StreamState::Reading(mut stream) = state else {
                     return None;
@@ -129,7 +129,7 @@ impl ChatModel for RigModel {
 }
 
 enum StreamState {
-    Reading(rig_core::streaming::CompletionStream),
+    Reading(Box<rig_core::streaming::CompletionStream>),
     Done,
 }
 

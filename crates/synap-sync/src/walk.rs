@@ -5,7 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use synap_core::{open_node, insert, NodeHash, NodeSink, NodeSource, OpenedNode, SyncId, TreeError};
+use synap_core::{
+    insert, open_node, NodeHash, NodeSink, NodeSource, OpenedNode, SyncId, TreeError,
+};
 
 /// 内存里的一棵不加密 `blockset` 树。中继用它维护自己的节点。
 #[derive(Debug, Default, Clone)]

@@ -1144,9 +1144,7 @@ fn edit_node(
             let mut items = Vec::with_capacity(children.len() + 1);
             let mut changed = false;
             let mut tail_removed = false;
-            for (index, (child, replacement)) in
-                children.iter().zip(replacements.into_iter()).enumerate()
-            {
+            for (index, (child, replacement)) in children.iter().zip(replacements).enumerate() {
                 match replacement {
                     None => items.push(Piece::unchanged((child.0.clone(), child.1))),
                     Some(pieces) => {

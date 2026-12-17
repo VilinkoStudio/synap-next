@@ -15,8 +15,8 @@ use synap_ai::model::Usage;
 use synap_ai::Agent;
 use synap_surface::DraftCommand;
 use synap_tools::{
-    names, specs, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost,
-    ToolSpec,
+    names, specs, AttachArgs, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError,
+    ToolHost, ToolSpec,
 };
 use tokio::sync::mpsc;
 
@@ -223,6 +223,10 @@ impl ToolHost for RecallHost {
         Err(read_only(names::CONSTRUCT))
     }
 
+    async fn attach(&self, _: AttachArgs) -> Result<Value, ToolError> {
+        Err(read_only(names::ATTACH))
+    }
+
     async fn call(&self, _: CallArgs) -> Result<Value, ToolError> {
         Err(read_only(names::CALL))
     }
@@ -309,6 +313,10 @@ mod tests {
         }
 
         async fn construct(&self, _: ConstructArgs) -> Result<Value, ToolError> {
+            unreachable!("write tool reached the wrapped host")
+        }
+
+        async fn attach(&self, _: AttachArgs) -> Result<Value, ToolError> {
             unreachable!("write tool reached the wrapped host")
         }
 

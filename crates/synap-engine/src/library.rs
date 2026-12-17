@@ -325,7 +325,7 @@ fn engine_thread(
                 let diagnostics =
                     matches!(command, crate::maintenance::MaintenanceCommand::Diagnostics);
                 let mut result = crate::maintenance::execute(&mut engine, _data_dir, command)
-                    .map_err(|message| LibraryError::invalid(message));
+                    .map_err(LibraryError::invalid);
                 if diagnostics {
                     if let Ok(value) = &mut result {
                         value["gc"] = gc.diagnostics(engine.volume());

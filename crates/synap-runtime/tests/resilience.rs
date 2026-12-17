@@ -398,7 +398,11 @@ fn export_then_import_writes_nothing_and_edits_become_new_blocks() {
         )
         .expect("import into a draft");
     assert_eq!((dry.updated, dry.deleted), (1, 1));
-    assert_eq!(block_count(&engine), before, "a draft import leaves main alone");
+    assert_eq!(
+        block_count(&engine),
+        before,
+        "a draft import leaves main alone"
+    );
     engine.discard_draft(&draft).expect("discard");
 
     let report = engine
@@ -773,8 +777,12 @@ schema "test.memo/note" { fields = { note = "text" } }
 plugin "test.memo" { api = 1 }
 schema "test.memo/note" { fields = { title = "text" } }
 "#;
-    let mut left = Engine::open(left_created.volume, &[STDLIB.as_bytes(), memo.as_bytes()], 1)
-        .expect("open left");
+    let mut left = Engine::open(
+        left_created.volume,
+        &[STDLIB.as_bytes(), memo.as_bytes()],
+        1,
+    )
+    .expect("open left");
     let id = left
         .create(&name("test.memo/note@1"), &map(&[("note", text("hello"))]))
         .expect("create");
@@ -808,8 +816,8 @@ schema "test.memo/note" { fields = { title = "text" } }
 fn diary_engine() -> (TempFile, Engine) {
     let file = TempFile::new();
     let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
-    let engine = Engine::open(created.volume, &[STDLIB.as_bytes(), DIARY.as_bytes()], 1)
-        .expect("open");
+    let engine =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), DIARY.as_bytes()], 1).expect("open");
     (file, engine)
 }
 
@@ -835,7 +843,9 @@ fn seeded() -> (TempFile, Engine, Vec<EntityId>, PathBuf) {
 }
 
 fn entry_path(dir: &Path, id: EntityId) -> PathBuf {
-    dir.join("test.diary").join("entry").join(format!("{id}.md"))
+    dir.join("test.diary")
+        .join("entry")
+        .join(format!("{id}.md"))
 }
 
 struct Snapshot {
@@ -906,7 +916,7 @@ fn destructive_import_refuses_missing_empty_unreadable_broken_and_duplicate_inpu
     for dir in [&empty, &unreadable, &broken, &duplicate] {
         let error = engine
             .import_text(
-                &dir,
+                dir,
                 ImportOptions {
                     delete_missing: true,
                     ..ImportOptions::default()
@@ -959,7 +969,12 @@ fn destructive_import_tombstones_only_missing_objects_and_only_once() {
         )
         .expect("one missing entity");
     assert_eq!(
-        (report.unchanged, report.updated, report.created, report.deleted),
+        (
+            report.unchanged,
+            report.updated,
+            report.created,
+            report.deleted
+        ),
         (1, 0, 0, 1),
         "{report:?}"
     );
@@ -1168,30 +1183,39 @@ fn two_drafts_index_with_their_own_definitions_and_a_failure_does_not_leak() {
     // 第一份草稿里的候选定义建不起来：整个提交拒绝，不影响第二份和 main。
     let first_root_before = engine.volume().root(&first_root).expect("first root");
     assert!(
-        engine
-            .stage_plugin(&first, BOUND_CLASH.as_bytes())
-            .is_err(),
+        engine.stage_plugin(&first, BOUND_CLASH.as_bytes()).is_err(),
         "a clashing candidate must be rejected"
     );
     assert_eq!(
         engine.volume().root(&first_root).expect("first root"),
         first_root_before
     );
-    assert_eq!(rows_at(&engine, &first_root, "test.bound/titles"), first_rows);
+    assert_eq!(
+        rows_at(&engine, &first_root, "test.bound/titles"),
+        first_rows
+    );
     assert_eq!(
         rows_at(&engine, &second_root, "test.bound/titles"),
         second_rows
     );
-    assert_eq!(engine.volume().root(MAIN_ROOT).expect("main root"), main_before);
+    assert_eq!(
+        engine.volume().root(MAIN_ROOT).expect("main root"),
+        main_before
+    );
 
     // 丢掉第一份草稿：第二份的索引和 main 都不变。
-    engine.discard_draft(&first).expect("discard the first draft");
+    engine
+        .discard_draft(&first)
+        .expect("discard the first draft");
     assert!(!engine.list_drafts().expect("drafts").contains(&first));
     assert_eq!(
         rows_at(&engine, &second_root, "test.bound/titles"),
         second_rows
     );
-    assert_eq!(engine.volume().root(MAIN_ROOT).expect("main root"), main_before);
+    assert_eq!(
+        engine.volume().root(MAIN_ROOT).expect("main root"),
+        main_before
+    );
 
     // 退回一步：草稿索引回到上一步的树，main 仍不动。
     let titled = TraitId::parse("std/Titled", 1).expect("trait");
@@ -1212,7 +1236,10 @@ fn two_drafts_index_with_their_own_definitions_and_a_failure_does_not_leak() {
         rows_at(&engine, &second_root, "test.bound/titles"),
         second_rows
     );
-    assert_eq!(engine.volume().root(MAIN_ROOT).expect("main root"), main_before);
+    assert_eq!(
+        engine.volume().root(MAIN_ROOT).expect("main root"),
+        main_before
+    );
 
     // 发布第二份草稿：main 用它的定义算索引；重开后仍是这个结果。
     match engine.apply_draft(&second, false).expect("apply") {
@@ -1243,8 +1270,7 @@ fn an_interrupted_import_leaves_the_draft_and_main_indexes_untouched() {
     let dir = temp_dir();
     let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
     let mut engine =
-        Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
-            .expect("open");
+        Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1).expect("open");
     let id = EntityId::new();
     let path = write_bound_item(&dir, id, "draft title");
     engine
@@ -1286,10 +1312,7 @@ fn an_interrupted_import_leaves_the_draft_and_main_indexes_untouched() {
     assert!(matches!(error, EngineError::ImportRefused(_)), "{error}");
     assert_eq!(engine.volume().root(&root).expect("draft root"), draft_root);
     assert_eq!(rows_at(&engine, &root, "test.bound/titles"), draft_rows);
-    assert_eq!(
-        rows_at(&engine, MAIN_ROOT, "test.bound/titles"),
-        main_rows
-    );
+    assert_eq!(rows_at(&engine, MAIN_ROOT, "test.bound/titles"), main_rows);
 
     // 被拒绝之后，这份草稿还能继续提交；main 的索引始终没动。
     engine
@@ -1299,10 +1322,7 @@ fn an_interrupted_import_leaves_the_draft_and_main_indexes_untouched() {
         rows_at(&engine, &root, "test.bound/titles").is_empty(),
         "the tombstone removes the draft row"
     );
-    assert_eq!(
-        rows_at(&engine, MAIN_ROOT, "test.bound/titles"),
-        main_rows
-    );
+    assert_eq!(rows_at(&engine, MAIN_ROOT, "test.bound/titles"), main_rows);
 
     // 计划之后草稿被丢掉：提交必须拒绝，不能在旧路径上新建一个没人管的根。
     let planned = engine.open_draft().expect("draft for the plan");
@@ -1332,8 +1352,7 @@ fn a_replayed_import_indexes_with_the_candidate_definitions() {
     let dir = temp_dir();
     let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
     let mut engine =
-        Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
-            .expect("open");
+        Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1).expect("open");
     let id = EntityId::new();
     let path = write_bound_item(&dir, id, "draft title");
     engine
@@ -1364,10 +1383,7 @@ fn a_replayed_import_indexes_with_the_candidate_definitions() {
 
     // main 在草稿打开后写了另一条：应用走重放，不是快进。
     let other = engine
-        .create(
-            &name("test.bound/item@1"),
-            &map(&[("title", text("旁边"))]),
-        )
+        .create(&name("test.bound/item@1"), &map(&[("title", text("旁边"))]))
         .expect("unrelated main write");
     match engine.apply_draft(&draft, true).expect("apply") {
         synap_runtime::DraftApply::Applied => {}
@@ -1413,8 +1429,7 @@ fn rebuild_projections_repairs_an_index_left_behind_by_a_wrong_driver() {
     let file = TempFile::new();
     let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
     let mut engine =
-        Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
-            .expect("open");
+        Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1).expect("open");
     engine
         .create(
             &name("test.bound/item@1"),
@@ -1480,8 +1495,8 @@ fn a_failed_replay_keeps_the_draft_and_leaves_no_temp_root() {
     let file = TempFile::new();
     let dir = temp_dir();
     let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
-    let mut engine = Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
-        .expect("open");
+    let mut engine =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1).expect("open");
     let id = EntityId::new();
     write_bound_item(&dir, id, "原来的");
     engine
@@ -1500,7 +1515,9 @@ fn a_failed_replay_keeps_the_draft_and_leaves_no_temp_root() {
         .expect("draft write");
     // 注入提交失败：main 删掉了重放要挂上去的实体，这一步的提交必然失败。
     engine.delete(id).expect("main delete");
-    let error = engine.apply_draft(&draft, true).expect_err("replay must fail");
+    let error = engine
+        .apply_draft(&draft, true)
+        .expect_err("replay must fail");
     assert!(!error.to_string().is_empty());
     assert!(
         engine
@@ -1515,8 +1532,8 @@ fn a_failed_replay_keeps_the_draft_and_leaves_no_temp_root() {
 
     // 重启：草稿还在，可读；遗留的重放根（如果有）归这次打开回收。
     let volume = Volume::open(&file.0, None).expect("reopen");
-    let engine = Engine::open(volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
-        .expect("open again");
+    let engine =
+        Engine::open(volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1).expect("open again");
     assert!(engine.list_drafts().expect("drafts").contains(&draft));
     draft_still_readable(&engine, &draft, id, "草稿改过");
 }
@@ -1527,8 +1544,8 @@ fn a_replay_stops_when_its_recorded_read_can_no_longer_be_proven() {
     let file = TempFile::new();
     let dir = temp_dir();
     let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
-    let mut engine = Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
-        .expect("open");
+    let mut engine =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1).expect("open");
     let id = EntityId::new();
     write_bound_item(&dir, id, "被读过");
     engine
@@ -1574,8 +1591,8 @@ fn a_replay_stops_when_its_recorded_read_can_no_longer_be_proven() {
 fn a_restart_reclaims_a_replay_root_left_by_a_crash() {
     let file = TempFile::new();
     let created = Volume::create(&file.0, MasterCustody::Embedded).expect("create");
-    let engine = Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
-        .expect("open");
+    let engine =
+        Engine::open(created.volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1).expect("open");
     let name = engine
         .volume()
         .fork_replay_root("crashed")
@@ -1588,8 +1605,8 @@ fn a_restart_reclaims_a_replay_root_left_by_a_crash() {
     drop(engine);
 
     let volume = Volume::open(&file.0, None).expect("reopen");
-    let engine = Engine::open(volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1)
-        .expect("open again");
+    let engine =
+        Engine::open(volume, &[STDLIB.as_bytes(), BOUND_V1.as_bytes()], 1).expect("open again");
     assert!(
         engine.volume().root(&name).expect("root").is_none(),
         "exclusive restart reclaims the leftover replay root"

@@ -61,7 +61,10 @@ fn fresh_empty_vault_exposes_sys_timeline() {
         }),
     )
     .unwrap();
-    assert_eq!(empty["results"]["main"]["rows"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        empty["results"]["main"]["rows"].as_array().unwrap().len(),
+        0
+    );
 }
 
 #[test]
@@ -78,13 +81,9 @@ schema "demo/item" {
 "#;
     let temp = TempFile::new();
     let created = Volume::create(&temp.path, MasterCustody::Embedded).unwrap();
-    let mut engine = Engine::open_with_workers(
-        created.volume,
-        &[STDLIB.as_bytes(), src.as_bytes()],
-        1,
-        1,
-    )
-    .unwrap();
+    let mut engine =
+        Engine::open_with_workers(created.volume, &[STDLIB.as_bytes(), src.as_bytes()], 1, 1)
+            .unwrap();
 
     let schema = VersionedName::parse("demo/item@1").unwrap();
     let mut a1 = BTreeMap::new();

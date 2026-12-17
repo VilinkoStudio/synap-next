@@ -53,14 +53,23 @@ pub struct ImportStats {
 pub fn export_blocks(volume: &Volume, dir: &Path) -> Result<ExportStats, StoreError> {
     std::fs::create_dir_all(dir)?;
     if std::fs::read_dir(dir)?.next().is_some() {
-        return Err(StoreError::Export(format!("{} is not empty", dir.display())));
+        return Err(StoreError::Export(format!(
+            "{} is not empty",
+            dir.display()
+        )));
     }
     let view = volume.view(MAIN_ROOT)?;
-    let ids = everything(&ReadNodes::new(&view.txn, Sealing::Plain), view.record.blockset)?;
+    let ids = everything(
+        &ReadNodes::new(&view.txn, Sealing::Plain),
+        view.record.blockset,
+    )?;
     let sync_ids = view.txn.open_table(SYNC_IDS)?;
     let mut blocks = Vec::with_capacity(ids.len());
     for (id, _) in ids {
-        let id: [u8; 32] = id.as_slice().try_into().map_err(|_| StoreError::CorruptValue)?;
+        let id: [u8; 32] = id
+            .as_slice()
+            .try_into()
+            .map_err(|_| StoreError::CorruptValue)?;
         let hash = sync_ids.get(&id)?.ok_or(StoreError::CorruptValue)?.value();
         let hash = BlockHash::from_bytes(hash);
         // 导出即自证：`View::block` 按规范字节重算过哈希。
@@ -74,7 +83,10 @@ pub fn export_blocks(volume: &Volume, dir: &Path) -> Result<ExportStats, StoreEr
     })?;
     drop(sync_ids);
     drop(view);
-    let mut stats = ExportStats { blocks: 0, bytes: 0 };
+    let mut stats = ExportStats {
+        blocks: 0,
+        bytes: 0,
+    };
     for (index, (_, block)) in ordered.iter().enumerate() {
         let canonical = block.canonical_bytes()?;
         stats.bytes += canonical.len() as u64;
@@ -169,13 +181,32 @@ mod tests {
         let out = TempDir::new("export-out");
         let (e1, e2) = (eid(1), eid(2));
         let first = a
-            .commit(MAIN_ROOT, None, batch(vec![block(e1, vec![], b"a1"), block(e2, vec![], b"b1")]))
+            .commit(
+                MAIN_ROOT,
+                None,
+                batch(vec![block(e1, vec![], b"a1"), block(e2, vec![], b"b1")]),
+            )
             .unwrap();
-        let a1 = a.view(MAIN_ROOT).unwrap().heads(&e1).unwrap().pop().unwrap();
-        a.commit(MAIN_ROOT, Some(first.root), batch(vec![block(e1, vec![a1], b"a2")]))
+        let a1 = a
+            .view(MAIN_ROOT)
+            .unwrap()
+            .heads(&e1)
+            .unwrap()
+            .pop()
             .unwrap();
+        a.commit(
+            MAIN_ROOT,
+            Some(first.root),
+            batch(vec![block(e1, vec![a1], b"a2")]),
+        )
+        .unwrap();
         // 草稿里的块不导出。
-        a.commit("draft/x", None, batch(vec![block(eid(9), vec![], b"draft")])).unwrap();
+        a.commit(
+            "draft/x",
+            None,
+            batch(vec![block(eid(9), vec![], b"draft")]),
+        )
+        .unwrap();
 
         let stats = export_blocks(&a, &out.path).unwrap();
         assert_eq!(stats.blocks, 3);
@@ -184,7 +215,13 @@ mod tests {
         let vault_b = TempDir::new("export");
         let b = vault_b.volume();
         let imported = import_blocks(&b, &out.path).unwrap();
-        assert_eq!(imported, ImportStats { new_blocks: 3, skipped: 0 });
+        assert_eq!(
+            imported,
+            ImportStats {
+                new_blocks: 3,
+                skipped: 0
+            }
+        );
         assert_eq!(a.blockset_ids().unwrap().len(), 3);
         assert_eq!(b.blockset_ids().unwrap().len(), 3);
         for entity in [e1, e2] {
@@ -197,12 +234,20 @@ mod tests {
         let vault = TempDir::new("export");
         let volume = vault.volume();
         let out = TempDir::new("export-out");
-        volume.commit(MAIN_ROOT, None, batch(vec![block(eid(1), vec![], b"a1")])).unwrap();
+        volume
+            .commit(MAIN_ROOT, None, batch(vec![block(eid(1), vec![], b"a1")]))
+            .unwrap();
         export_blocks(&volume, &out.path).unwrap();
         let before = volume.root(MAIN_ROOT).unwrap();
         // 导出后原样导入：不写任何块，根不变。
         let stats = import_blocks(&volume, &out.path).unwrap();
-        assert_eq!(stats, ImportStats { new_blocks: 0, skipped: 1 });
+        assert_eq!(
+            stats,
+            ImportStats {
+                new_blocks: 0,
+                skipped: 1
+            }
+        );
         assert_eq!(volume.root(MAIN_ROOT).unwrap(), before);
     }
 

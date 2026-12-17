@@ -594,11 +594,10 @@ mod tests {
         let mut ids = Vec::new();
         for item in msg[key].as_array().cloned().unwrap_or_default() {
             let text = item.as_str().unwrap_or_default();
-            match hex_decode32(text) {
-                Ok(raw) => ids.push(SyncId::from_bytes(raw)),
-                // 坏身份跳过：relay 是盲的，不整轮失败。
-                Err(_) => {}
+            if let Ok(raw) = hex_decode32(text) {
+                ids.push(SyncId::from_bytes(raw));
             }
+            // 坏身份跳过：relay 是盲的，不整轮失败。
         }
         Ok(ids)
     }
@@ -1086,11 +1085,8 @@ mod live_tests {
         // 接住 TCP 就不再说话：WS 握手会一直等响应。
         let idle = tokio::spawn(async move {
             let mut held = Vec::new();
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => held.push(stream),
-                    Err(_) => break,
-                }
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
             }
         });
 

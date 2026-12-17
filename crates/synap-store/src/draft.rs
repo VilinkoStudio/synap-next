@@ -666,10 +666,7 @@ pub(crate) fn append_step_in_txn(
     drop(guard);
     meta.touched_ms = now_ms;
     meta.steps.push(step);
-    drafts.insert(
-        draft.as_bytes(),
-        encode_meta(&meta).as_slice(),
-    )?;
+    drafts.insert(draft.as_bytes(), encode_meta(&meta).as_slice())?;
     Ok(())
 }
 
@@ -951,8 +948,7 @@ mod tests {
             deps: vec![dep.clone()],
             ..legacy
         };
-        let round: DraftStep =
-            serde_json::from_slice(&serde_json::to_vec(&step).unwrap()).unwrap();
+        let round: DraftStep = serde_json::from_slice(&serde_json::to_vec(&step).unwrap()).unwrap();
         assert_eq!(round.deps, vec![dep]);
     }
 

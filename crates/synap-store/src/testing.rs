@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use synap_core::{
-    Block, BlockHash, BlockHeader, EntityId, Hlc, IndexKey, KeyComponent, KeyScalar,
-    ProjNamespace, SchemaId,
+    Block, BlockHash, BlockHeader, EntityId, Hlc, IndexKey, KeyComponent, KeyScalar, ProjNamespace,
+    SchemaId,
 };
 
 use crate::crypto::MasterCustody;

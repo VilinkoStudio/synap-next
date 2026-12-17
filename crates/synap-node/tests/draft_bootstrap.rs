@@ -129,13 +129,7 @@ fn plugin_installed_from_cli_is_discoverable_only_in_its_draft_until_apply() {
     assert!(over.contains("limit must be at most 1000"), "{over}");
     let unknown = cli_err(&["rows", "--projection", "me.course/absent"]);
     assert!(unknown.contains("unknown_projection"), "{unknown}");
-    let blank = cli_err(&[
-        "rows",
-        "--projection",
-        "me.course/failing",
-        "--draft",
-        " ",
-    ]);
+    let blank = cli_err(&["rows", "--projection", "me.course/failing", "--draft", " "]);
     assert!(blank.contains("draft id must not be empty"), "{blank}");
     let missing_draft = cli_err(&[
         "rows",

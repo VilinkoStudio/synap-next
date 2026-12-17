@@ -62,10 +62,7 @@ struct Library(PathBuf);
 
 impl Library {
     fn new(tag: &str) -> Self {
-        Self(std::env::temp_dir().join(format!(
-            "synap-fault-{tag}-{}.redb",
-            EntityId::new()
-        )))
+        Self(std::env::temp_dir().join(format!("synap-fault-{tag}-{}.redb", EntityId::new())))
     }
 
     fn open(&self) -> Engine {
@@ -144,7 +141,12 @@ fn rows(e: &Engine, root: &str, projection: &str, extra: Value) -> Vec<Value> {
 fn titles(e: &Engine, projection: &str) -> Vec<String> {
     rows(e, MAIN_ROOT, projection, json!({}))
         .into_iter()
-        .map(|row| row["value"]["title"].as_str().unwrap_or_default().to_owned())
+        .map(|row| {
+            row["value"]["title"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
         .collect()
 }
 
@@ -223,11 +225,23 @@ fn a_map_error_drops_the_old_row_and_reports_an_issue() {
 
     // 另有一个实体照常：分组读取也只看到当前的两行。
     assert_eq!(
-        rows(&e, MAIN_ROOT, "test.fault/by_title", json!({ "text_prefix": "boo" })).len(),
+        rows(
+            &e,
+            MAIN_ROOT,
+            "test.fault/by_title",
+            json!({ "text_prefix": "boo" })
+        )
+        .len(),
         0
     );
     assert_eq!(
-        rows(&e, MAIN_ROOT, "test.fault/by_title", json!({ "text_prefix": "kee" })).len(),
+        rows(
+            &e,
+            MAIN_ROOT,
+            "test.fault/by_title",
+            json!({ "text_prefix": "kee" })
+        )
+        .len(),
         1
     );
     assert_eq!(b, b);
@@ -237,7 +251,13 @@ fn a_map_error_drops_the_old_row_and_reports_an_issue() {
     let e = library.reopen();
     assert_eq!(titles(&e, "test.fault/by_title"), vec!["alpha2", "keep"]);
     assert_eq!(
-        rows(&e, MAIN_ROOT, "test.fault/by_title", json!({ "text_prefix": "boo" })).len(),
+        rows(
+            &e,
+            MAIN_ROOT,
+            "test.fault/by_title",
+            json!({ "text_prefix": "boo" })
+        )
+        .len(),
         0,
         "no residue after reopening"
     );
@@ -313,7 +333,12 @@ fn drafts_repair_their_rows_the_same_way_as_main() {
     let draft_titles = |e: &Engine| -> Vec<String> {
         rows(e, &root, "test.fault/by_title", json!({}))
             .into_iter()
-            .map(|row| row["value"]["title"].as_str().unwrap_or_default().to_owned())
+            .map(|row| {
+                row["value"]["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect()
     };
     let draft_tags = |e: &Engine| -> Vec<String> {
@@ -340,7 +365,11 @@ fn drafts_repair_their_rows_the_same_way_as_main() {
         &from_json(&json!({ "tags": ["boom"] })).expect("args"),
     )
     .expect("break the draft flat_map");
-    assert_eq!(draft_titles(&e), vec!["alpha"], "draft must not keep `beta`");
+    assert_eq!(
+        draft_titles(&e),
+        vec!["alpha"],
+        "draft must not keep `beta`"
+    );
     assert_eq!(
         draft_tags(&e),
         vec!["x"],
