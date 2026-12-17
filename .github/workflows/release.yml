@@ -223,6 +223,20 @@ jobs:
           flutter build apk --release
           cp build/app/outputs/flutter-apk/app-release.apk "../synap-client-${GITHUB_REF_NAME}-android.apk"
 
+      - name: 检查 APK 内的 Android 桥接库
+        shell: bash
+        run: |
+          apk="synap-client-${GITHUB_REF_NAME}-android.apk"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            so="$RUNNER_TEMP/libsynap_bridge-$abi.so"
+            unzip -p "$apk" "lib/$abi/libsynap_bridge.so" > "$so"
+            symbols=$(readelf --dyn-syms --wide "$so")
+            if grep -Eq '[[:space:]]UND[[:space:]]+__clear_cache(@|$)' <<< "$symbols"; then
+              echo "::error::$abi 的 libsynap_bridge.so 仍依赖外部 __clear_cache"
+              exit 1
+            fi
+          done
+
       - uses: actions/upload-artifact@v4
         with:
           name: client-android

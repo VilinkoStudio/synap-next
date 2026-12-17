@@ -6,3 +6,8 @@
 # 通过 TARGET_CFLAGS 强制 LuaJIT 走内部展开（luajit2 Makefile 会经 TARGET_TESTARCH
 # 同步给 buildvm、DynASM 与全部 C 目标文件）。
 TARGET_CFLAGS = "-DLUAJIT_NO_UNWIND"
+
+# 由 NDK Clang 选择目标 ABI 的 compiler-rt，提供 LuaJIT 在 ARM 上用的 __clear_cache。
+# Android 共享库的强引用必须在链接时解析，不能等到设备 dlopen 才报错。
+[target.'cfg(target_os = "android")']
+rustflags = ["-Cdefault-linker-libraries=yes", "-Clink-arg=-Wl,--no-undefined"]
