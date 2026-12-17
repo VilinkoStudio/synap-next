@@ -25,6 +25,46 @@ projection "synap.workspace/contexts" {
   index = true,
 }
 
+-- 成员由情景维护；键带成员位置，改名不重写任何情景。
+projection "synap.workspace/members" {
+  from = "std/Context@1",
+  flat_map = function(t)
+    local rows = {}
+    for position, member in ipairs(t.Context.members or {}) do
+      rows[position] = { key = { t.id, position }, value = { id = member, context = t.id } }
+    end
+    return rows
+  end,
+  index = true,
+}
+
+-- 具名引用预览：展示层按可见 ID 成组订阅。只发布完整的 Trait 值；
+-- 长正文只给 UTF-8 安全的摘要，不冒充 HasText，也不把整篇复制进索引。
+projection "synap.workspace/previews" {
+  from = { "std/Titled@1", "std/HasText@1", "std/Checkable@1", "std/Tagged@1", "std/AttachedTo@1" },
+  map = function(t)
+    local traits = {
+      ["std/Titled@1"] = t.Titled,
+      ["std/Checkable@1"] = t.Checkable,
+      ["std/Tagged@1"] = t.Tagged,
+      ["std/AttachedTo@1"] = t.AttachedTo,
+    }
+    local excerpt
+    if t.HasText then
+      local body = t.HasText.body
+      if #body <= 160 then
+        traits["std/HasText@1"] = t.HasText
+      else
+        local n = 161
+        while string.byte(body, n) >= 0x80 and string.byte(body, n) < 0xc0 do n = n - 1 end
+        excerpt = string.sub(body, 1, n - 1)
+      end
+    end
+    return { t.id }, { id = t.id, schema = t.schema, traits = traits, excerpt = excerpt }
+  end,
+  index = true,
+}
+
 projection "synap.workspace/todos" {
   from = "std/Checkable@1",
   filter = function(t) return not t.Checkable.done end,

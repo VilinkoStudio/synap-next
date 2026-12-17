@@ -115,6 +115,64 @@ fn values_at(e: &Engine, root: &str, projection: &str, prefix: Value) -> Vec<Val
         .map(|r| r["value"].clone())
         .collect()
 }
+#[test]
+fn member_windows_keep_context_order_and_follow_independent_previews() {
+    let vault = Vault::new();
+    let mut e = vault.create();
+    let a = note(&mut e, "旧标题");
+    let b = create(&mut e, "std/record@1", json!({"body":"鸟".repeat(70)}));
+    let k = create(&mut e, "std/context@1", json!({"title":"观察"}));
+    let l = create(&mut e, "std/context@1", json!({"title":"周末"}));
+    for (ctx, member) in [(k, b), (k, a), (l, a)] {
+        write(
+            &mut e,
+            ctx,
+            "std/Context",
+            "add_member",
+            json!({"member":rid(member)}),
+        );
+    }
+    let members =
+        |e: &Engine, ctx| values_at(e, MAIN_ROOT, "synap.workspace/members", json!([rid(ctx)]));
+    let preview =
+        |e: &Engine, id| values_at(e, MAIN_ROOT, "synap.workspace/previews", json!([rid(id)]));
+    let entries = members(&e, k);
+    let recorded = e.get_entity(k).unwrap();
+    let ordered: Vec<_> = entries.iter().map(|row| &row["id"]).collect();
+    assert_eq!(
+        json!(ordered),
+        recorded["traits"]["std/Context@1"]["members"]
+    );
+    assert_eq!(ids(&entries), sorted(vec![a.to_string(), b.to_string()]));
+    assert_eq!(ids(&members(&e, l)), [a.to_string()]);
+    let long = &preview(&e, b)[0];
+    assert_eq!(long["excerpt"], "鸟".repeat(53));
+    assert!(long["traits"].get("std/HasText@1").is_none());
+    write(
+        &mut e,
+        a,
+        "std/Titled",
+        "set_title",
+        json!({"title":"新标题"}),
+    );
+    assert_eq!(
+        preview(&e, a)[0]["traits"]["std/Titled@1"]["title"],
+        "新标题"
+    );
+    assert_eq!(members(&e, k), entries);
+    assert_eq!(e.get_entity(k).unwrap(), recorded);
+    write(
+        &mut e,
+        k,
+        "std/Context",
+        "remove_member",
+        json!({"member":rid(a)}),
+    );
+    assert_eq!(ids(&members(&e, k)), [b.to_string()]);
+    assert_eq!(ids(&members(&e, l)), [a.to_string()]);
+    assert!(e.issues().is_empty(), "{:?}", e.issues());
+}
+
 fn attachments(e: &Engine, root: &str) -> Vec<Value> {
     values_at(e, root, "std/attachments", json!([]))
 }
