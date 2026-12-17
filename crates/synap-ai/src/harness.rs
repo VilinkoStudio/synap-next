@@ -20,8 +20,9 @@ pub const DEFAULT_INGEST_AUTO_APPLY_LIMIT: usize = 2;
 pub enum HarnessProfile {
     /// Answer a question using read-only tools.
     Answer,
-    /// Default terminal path: classify input into existing schemas, attach to
-    /// the active scene, auto-apply small pure additions, hold risky changes.
+    /// Default terminal path: capture raw material without upfront
+    /// classification, add capabilities or links when needed, auto-apply small
+    /// pure additions, hold risky changes.
     Ingest,
     /// Schema / projection / view creation: stage definitions and a sample
     /// entity inside one draft, verify via `query`, and hand off for review.
@@ -61,12 +62,23 @@ impl HarnessProfile {
             Self::Ingest => {
                 out.push_str(
                     "## Mode: Scene Ingest\n\
-                     - Classify the user's input into existing schemas and write inside a draft \
-                       (use `draft` action `open`, then `construct` / `call` or `draft` action `batch`).\n\
+                     - Capture the user's raw material verbatim first with `std/record@1` \
+                       (`body` and optional `attributes`) inside a draft instead of forcing an \
+                       upfront classification; add capabilities or links as separate entities \
+                       when needed. Use `draft` action `open`, then `construct` / `attach` / \
+                       `call` or `draft` action `batch`.\n\
                      - When the scene context already includes a catalog summary with constructor \
-                       arguments, skip calling `describe` unless you need details not listed.\n\
-                     - If the scene is a context entity (`std/Context@1`), attach newly created \
-                       entities to it when appropriate.\n\
+                       arguments and attach entries (`entry.provides` / `subject` / `requires`), \
+                       skip calling `describe` unless you need details not listed.\n\
+                     - If the scene is a context entity (`std/Context@1`), add a new or selected \
+                       entity as a member by calling `std/Context@1.add_member` on the context \
+                       entity; never use `attach` to add context members. `attach` creates an \
+                       independent capability entity B pointing at an existing record A (for \
+                       example `std/check@1` provides `std/Checkable@1`; A is not modified). \
+                       Use only a trait declared by a schema's `construct.entry.provides`, with \
+                       the source bound through `entry.subject` rather than passed in `args`. \
+                       In this restricted mode select the provider `schema` explicitly. A \
+                       titled `synap.workspace/todo@1` is made with normal `construct`, not attach.\n\
                      - Prefer the fewest writes. Do NOT invent new schemas in this mode (`plugin` \
                        is disabled). If existing schemas cannot faithfully hold a recurring \
                        tracking need, store a concise fallback note or report that Create mode \
@@ -82,7 +94,16 @@ impl HarnessProfile {
                        the plugin authoring guide before writing Lua.\n\
                      - Reuse standard components (`std/Title@1`, `std/Text@1`, `std/Check@1`, \
                        `std/Time@1`, `std/Tags@1`, `std/Children@1`, `std/Members@1`, \
-                       `std/Attention@1`) instead of duplicating fields.\n\
+                       `std/Attention@1`, `std/Attachment@1`) instead of duplicating fields.\n\
+                     - For a new attachable capability, compose `std/Attachment@1` (which \
+                       supplies `subject: ref?` and a custom delegated `std/AttachedTo@1` with \
+                       `detach` / `set_subject`) with your own component declaring the state and \
+                       trait, and advertise it with \
+                       `entry = { label, subject = \"subject\", provides = \"<trait>@1\" }` \
+                       (optionally `requires` for a trait the source must expose). `std/check@1` \
+                       is the built-in minimal `std/Checkable@1` carrier. Keep independent titled \
+                       entities (for example `synap.workspace/todo@1`) as normal schemas without \
+                       `entry.provides`.\n\
                      - Stage the plugin in your draft with `plugin` (`install: true`, `draft: id`), \
                        describe that draft again, construct the user's input as a real sample \
                        entity inside the same draft, and verify with `query`.\n\
@@ -175,9 +196,10 @@ impl SceneContext {
 /// Condense a full `describe` JSON payload into a compact, token-efficient
 /// summary for fast 1-turn [`HarnessProfile::Ingest`] runs.
 ///
-/// Keeps each schema's id, `construct.args` signature, traits and entity count,
-/// plus available projections and trait write methods, while omitting the bulky
-/// Lua authoring guide and plugin version history.
+/// Keeps each schema's id, `construct.args` signature, attach entry contract
+/// (`entry.provides` / `subject` / `requires`), traits and entity count, plus
+/// available projections and trait write methods, while omitting the bulky Lua
+/// authoring guide and plugin version history.
 #[must_use]
 pub fn summarize_describe(describe: &Value) -> String {
     let mut out = String::new();
@@ -201,6 +223,21 @@ pub fn summarize_describe(describe: &Value) -> String {
                     let names: Vec<&str> = traits.iter().filter_map(Value::as_str).collect();
                     if !names.is_empty() {
                         let _ = write!(out, " traits: [{}]", names.join(", "));
+                    }
+                }
+                let entry = schema
+                    .get("construct")
+                    .and_then(|construct| construct.get("entry"))
+                    .or_else(|| schema.get("entry"));
+                if let Some(entry) = entry {
+                    let mut parts = Vec::new();
+                    for key in ["subject", "provides", "requires"] {
+                        if let Some(value) = entry.get(key).and_then(Value::as_str) {
+                            parts.push(format!("{key}: {value}"));
+                        }
+                    }
+                    if !parts.is_empty() {
+                        let _ = write!(out, " entry: {{{}}}", parts.join(", "));
                     }
                 }
                 if let Some(doc) = schema.get("doc").and_then(Value::as_str) {
@@ -292,9 +329,27 @@ mod tests {
                     "doc": "Personal memory note.\nSecond line omitted.",
                     "entities": 12,
                     "construct": {
-                        "args": { "title": "text", "text": "text", "kind": "text?" }
+                        "args": { "title": "text", "text": "text", "kind": "text?" },
+                        "entry": {
+                            "label": "Add check",
+                            "subject": "subject",
+                            "provides": "std/Checkable@1",
+                            "requires": "std/HasText@1"
+                        }
                     },
                     "traits": ["std/Titled@1", "std/HasText@1"]
+                },
+                {
+                    "id": "std/check@1",
+                    "doc": "Add a check without copying text.",
+                    "entities": 2,
+                    "construct": { "args": { "subject": "ref" } },
+                    "entry": {
+                        "label": "Add check",
+                        "subject": "subject",
+                        "provides": "std/Checkable@1"
+                    },
+                    "traits": ["std/Checkable@1", "std/AttachedTo@1"]
                 }
             ],
             "traits": [
@@ -312,6 +367,11 @@ mod tests {
         let summary = summarize_describe(&describe);
         assert!(summary.contains("`mem/note@1` (12 entities)"));
         assert!(summary.contains("kind: text?, text: text, title: text"));
+        assert!(summary.contains(
+            "entry: {subject: subject, provides: std/Checkable@1, requires: std/HasText@1}"
+        ));
+        assert!(summary.contains("`std/check@1` (2 entities)"));
+        assert!(summary.contains("entry: {subject: subject, provides: std/Checkable@1}"));
         assert!(summary.contains("`std/Checkable@1`: set_done(done: bool)"));
         assert!(summary.contains("`mem/recent` (from `mem/Recall@1`)"));
         assert!(!summary.contains("huge lua guide"));
@@ -330,9 +390,17 @@ mod tests {
         assert!(ingest.contains("Japan Trip"));
         assert!(ingest.contains("d42"));
         assert!(ingest.contains("Flight ¥3200"));
+        assert!(ingest.contains("std/record@1"));
+        assert!(ingest.contains("entry.provides"));
+        assert!(ingest.contains("std/Context@1.add_member"));
+        assert!(ingest.contains("std/check@1"));
+        assert!(ingest.contains("select the provider `schema` explicitly"));
 
         let create = HarnessProfile::Create.system_prompt(&ctx, Some("reply in Chinese"));
         assert!(create.contains("Mode: Tool & Schema Creation"));
         assert!(create.contains("reply in Chinese"));
+        assert!(create.contains("std/Attachment@1"));
+        assert!(create.contains("entry = { label, subject"));
+        assert!(create.contains("std/check@1"));
     }
 }

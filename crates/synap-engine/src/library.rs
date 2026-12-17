@@ -60,6 +60,14 @@ enum Job {
         draft: Option<String>,
         reply: mpsc::Sender<Result<String, LibraryError>>,
     },
+    Attach {
+        entity: EntityId,
+        trait_id: TraitId,
+        schema: Option<VersionedName>,
+        args: CanonicalValue,
+        draft: Option<String>,
+        reply: mpsc::Sender<Result<String, LibraryError>>,
+    },
     Delete {
         entity: EntityId,
         draft: Option<String>,
@@ -246,7 +254,10 @@ impl EngineLibrary {
                     // 可选预设（缺插件、坏 payload、多 Head）只记 Issue，库照常打开。
                     let issues = seed_workspace_pages(&mut engine)?;
                     for issue in &issues {
-                        eprintln!("synap-engine startup issue: {}: {}", issue.subject, issue.message);
+                        eprintln!(
+                            "synap-engine startup issue: {}: {}",
+                            issue.subject, issue.message
+                        );
                     }
                     if let Ok(mut slot) = startup_issues_thread.lock() {
                         *slot = issues;
@@ -311,7 +322,8 @@ fn engine_thread(
         idle = false;
         match job {
             Job::Maintenance { command, reply } => {
-                let diagnostics = matches!(command, crate::maintenance::MaintenanceCommand::Diagnostics);
+                let diagnostics =
+                    matches!(command, crate::maintenance::MaintenanceCommand::Diagnostics);
                 let mut result = crate::maintenance::execute(&mut engine, _data_dir, command)
                     .map_err(|message| LibraryError::invalid(message));
                 if diagnostics {
@@ -352,7 +364,26 @@ fn engine_thread(
                     broadcast_main(&engine, &watch_tx);
                 }
             }
-            Job::Delete { entity, draft, reply } => {
+            Job::Attach {
+                entity,
+                trait_id,
+                schema,
+                args,
+                draft,
+                reply,
+            } => {
+                let result =
+                    engine.attach_in(entity, &trait_id, schema.as_ref(), args, draft.as_deref());
+                if draft.is_none() && result.is_ok() {
+                    broadcast_main(&engine, &watch_tx);
+                }
+                let _ = reply.send(result.map(|id| id.to_string()).map_err(engine_error));
+            }
+            Job::Delete {
+                entity,
+                draft,
+                reply,
+            } => {
                 let result = match draft.as_deref() {
                     Some(id) => engine.delete_in_draft(id, entity),
                     None => engine.delete(entity),
@@ -383,7 +414,12 @@ fn engine_thread(
                     broadcast_main(&engine, &watch_tx);
                 }
             }
-            Job::Search { query, limit, draft, reply } => {
+            Job::Search {
+                query,
+                limit,
+                draft,
+                reply,
+            } => {
                 let root = root_name(draft.as_deref());
                 let result = engine.search_at(&root, &query, limit).and_then(|rows| {
                     // 草稿搜索同样是重放依赖：查询词、上限和结果摘要一起记账。
@@ -409,7 +445,11 @@ fn engine_thread(
                     draft.as_deref(),
                 ));
             }
-            Job::ReadGroup { queries, draft, reply } => {
+            Job::ReadGroup {
+                queries,
+                draft,
+                reply,
+            } => {
                 let _ = reply.send(read_group(&engine, &queries, draft.as_deref()));
             }
             Job::Metadata {
@@ -462,7 +502,8 @@ fn engine_thread(
                 }
             }
             Job::RemoveView { draft, view, reply } => {
-                let result = engine.stage_remove_view(&draft, &view)
+                let result = engine
+                    .stage_remove_view(&draft, &view)
                     .and_then(|()| engine.changeset(&draft, 20));
                 let _ = reply.send(result.map_err(engine_error));
             }
@@ -575,7 +616,9 @@ fn read_group(
     })?;
     // 草稿的组读数按每个命名查询记一条依赖：定义、窗口、行摘要。
     if let Some(id) = draft {
-        engine.note_group(id, queries, &result).map_err(engine_error)?;
+        engine
+            .note_group(id, queries, &result)
+            .map_err(engine_error)?;
     }
     Ok(result)
 }
@@ -837,10 +880,38 @@ fn seed_workspace_pages(engine: &mut Engine) -> Result<Vec<Issue>, EngineError> 
     // 所有默认侧栏入口均作为真实页面实体入库，以 `tags = ["日常"]` 归入侧栏首个分组；
     // 是否在侧栏展示由 `listed` 控制（可在设置中实时开关），不再预种「全部情景」中转页。
     for (id, title, projection, position, window, listed) in [
-        ("00000000-0000-7000-8000-000000000101", "时间线", "sys/timeline", -40, None, true),
-        ("00000000-0000-7000-8000-000000000104", "今日", "sys/timeline", -30, Some("today"), true),
-        ("00000000-0000-7000-8000-000000000105", "待办", "synap.workspace/todos", -20, None, true),
-        ("00000000-0000-7000-8000-000000000102", "待处理", "synap.workspace/attention", -10, None, false),
+        (
+            "00000000-0000-7000-8000-000000000101",
+            "时间线",
+            "sys/timeline",
+            -40,
+            None,
+            true,
+        ),
+        (
+            "00000000-0000-7000-8000-000000000104",
+            "今日",
+            "sys/timeline",
+            -30,
+            Some("today"),
+            true,
+        ),
+        (
+            "00000000-0000-7000-8000-000000000105",
+            "待办",
+            "synap.workspace/todos",
+            -20,
+            None,
+            true,
+        ),
+        (
+            "00000000-0000-7000-8000-000000000102",
+            "待处理",
+            "synap.workspace/attention",
+            -10,
+            None,
+            false,
+        ),
     ] {
         let args = synap_runtime::from_json(&serde_json::json!({
             "title": title,
@@ -979,7 +1050,9 @@ fn draft_command(
             // one engine job, so no other draft write can slip between them.
             // The reviewer decides `rebase`: a plain review leaves it off, so a
             // moved main is a conflict instead of a silent replay.
-            let current = engine.volume().draft_record(&id)
+            let current = engine
+                .volume()
+                .draft_record(&id)
                 .map_err(|err| engine_error(err.into()))?;
             if current.hash().hex() != root {
                 return Err(LibraryError::draft_changed(&id));
@@ -1309,14 +1382,8 @@ impl Library for EngineLibrary {
         args: serde_json::Value,
     ) -> Result<(), LibraryError> {
         let entity = parse_entity(entity)?;
-        let (name, major) = trait_name.rsplit_once('@').ok_or_else(|| {
-            LibraryError::invalid(format!("trait `{trait_name}` must end with @major"))
-        })?;
-        let major: u16 = major.parse().map_err(|_| {
-            LibraryError::invalid(format!("trait `{trait_name}` has a bad major version"))
-        })?;
-        let trait_id = TraitId::parse(name, major)
-            .map_err(|_| LibraryError::invalid(format!("trait `{name}` is not namespace/name")))?;
+        let trait_id = synap_runtime::parse_trait(trait_name)
+            .map_err(|err| LibraryError::invalid(err.to_string()))?;
         let args = object_args(args)?;
         let (reply, rx) = mpsc::channel();
         self.ask(
@@ -1391,6 +1458,33 @@ impl Library for EngineLibrary {
         )
     }
 
+    fn attach_in(
+        &self,
+        entity: &str,
+        trait_name: &str,
+        schema: Option<&str>,
+        args: serde_json::Value,
+        draft: Option<&str>,
+    ) -> Result<String, LibraryError> {
+        let trait_id = synap_runtime::parse_trait(trait_name)
+            .map_err(|err| LibraryError::invalid(err.to_string()))?;
+        let schema = schema
+            .map(VersionedName::parse)
+            .transpose()
+            .map_err(|err| LibraryError::invalid(err.to_string()))?;
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::Attach {
+                entity: parse_entity(entity)?,
+                trait_id,
+                schema,
+                args: object_args(args)?,
+                draft: draft_target(draft)?,
+                reply,
+            },
+            rx,
+        )
+    }
     fn delete_in(&self, entity: &str, draft: Option<&str>) -> Result<(), LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(
@@ -1412,14 +1506,8 @@ impl Library for EngineLibrary {
         draft: Option<&str>,
     ) -> Result<(), LibraryError> {
         let entity = parse_entity(entity)?;
-        let (name, major) = trait_name.rsplit_once('@').ok_or_else(|| {
-            LibraryError::invalid(format!("trait `{trait_name}` must end with @major"))
-        })?;
-        let major: u16 = major.parse().map_err(|_| {
-            LibraryError::invalid(format!("trait `{trait_name}` has a bad major version"))
-        })?;
-        let trait_id = TraitId::parse(name, major)
-            .map_err(|_| LibraryError::invalid(format!("trait `{name}` is not namespace/name")))?;
+        let trait_id = synap_runtime::parse_trait(trait_name)
+            .map_err(|err| LibraryError::invalid(err.to_string()))?;
         let args = object_args(args)?;
         let (reply, rx) = mpsc::channel();
         self.ask(
@@ -1518,14 +1606,12 @@ fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
         synap_runtime::EngineError::UnknownSchema(name) => {
             LibraryError::not_found(format!("schema `{name}` is unknown"))
         }
-        synap_runtime::EngineError::UnknownProjection(name) => {
-            LibraryError::coded(
-                404,
-                ErrorCode::UnknownProjection,
-                format!("projection `{name}` is unknown"),
-            )
-            .with_details(serde_json::json!({ "projection": name.to_string() }))
-        }
+        synap_runtime::EngineError::UnknownProjection(name) => LibraryError::coded(
+            404,
+            ErrorCode::UnknownProjection,
+            format!("projection `{name}` is unknown"),
+        )
+        .with_details(serde_json::json!({ "projection": name.to_string() })),
         synap_runtime::EngineError::UnknownPlugin(name) => {
             LibraryError::not_found(format!("plugin `{name}` is unknown"))
         }
@@ -2027,21 +2113,47 @@ mod tests {
         let defaults = snapshot["results"]["pages"]["rows"].as_array().unwrap();
         assert_eq!(defaults.len(), 3);
         let timeline = defaults[0]["value"]["id"]["$ref"].as_str().unwrap();
-        library.call_entity(timeline, "synap.workspace/Page@1", "set_listed", json!({"listed":false})).unwrap();
+        library
+            .call_entity(
+                timeline,
+                "synap.workspace/Page@1",
+                "set_listed",
+                json!({"listed":false}),
+            )
+            .unwrap();
 
-        let draft = library.draft(DraftCommand::Open).unwrap()["id"].as_str().unwrap().to_owned();
-        let page = library.create_in("synap.workspace/page@1",
-            json!({"title":"记录","projection":"sys/timeline","position":10}), Some(&draft)).unwrap();
+        let draft = library.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let page = library
+            .create_in(
+                "synap.workspace/page@1",
+                json!({"title":"记录","projection":"sys/timeline","position":10}),
+                Some(&draft),
+            )
+            .unwrap();
         let staged = library.read_group_in(&query, Some(&draft)).unwrap();
         let rows = staged["results"]["pages"]["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
         assert!(rows[2]["key"].is_string());
         assert_eq!(rows[2]["value"]["id"]["$ref"], page);
-        assert_eq!(library.read_group(&query).unwrap()["results"]["pages"]["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            library.read_group(&query).unwrap()["results"]["pages"]["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         apply_reviewed(&library, &draft, false);
         drop(library);
         let library = open_session(&dir.0, "pages").unwrap().library;
-        assert_eq!(library.read_group(&query).unwrap()["results"]["pages"]["rows"].as_array().unwrap(), rows);
+        assert_eq!(
+            library.read_group(&query).unwrap()["results"]["pages"]["rows"]
+                .as_array()
+                .unwrap(),
+            rows
+        );
     }
 
     #[test]
@@ -2241,8 +2353,14 @@ mod tests {
         let dir = temp_dir();
         let old_std = include_str!("../../synap-runtime/stdlib/std.lua")
             .replace("    tags = \"std/Tags@1?\",\n", "")
-            .replace("  doc = \"情景：标题 + 正文 + 可选时间 + 可选分组标签 + 成员\",", "  doc = \"情景：标题 + 正文 + 可选时间 + 成员\",");
-        let old_std = old_std.split("-- 允许对未携带初始标签的旧情景随时打标签").next().unwrap();
+            .replace(
+                "  doc = \"情景：标题 + 正文 + 可选时间 + 可选分组标签 + 成员\",",
+                "  doc = \"情景：标题 + 正文 + 可选时间 + 成员\",",
+            );
+        let old_std = old_std
+            .split("-- 允许对未携带初始标签的旧情景随时打标签")
+            .next()
+            .unwrap();
         let old_workspace = r#"
 plugin "synap.workspace" { api = 1 }
 schema "synap.workspace/note" {
@@ -2315,15 +2433,32 @@ projection "synap.workspace/pages" {
             .unwrap();
             let page_schema = VersionedName::parse("synap.workspace/page@1").unwrap();
             for (id, title, proj, pos) in [
-                ("00000000-0000-7000-8000-000000000101", "时间线", "sys/timeline", -30),
-                ("00000000-0000-7000-8000-000000000102", "待处理", "synap.workspace/attention", -20),
-                ("00000000-0000-7000-8000-000000000103", "全部情景", "synap.workspace/contexts", -10),
+                (
+                    "00000000-0000-7000-8000-000000000101",
+                    "时间线",
+                    "sys/timeline",
+                    -30,
+                ),
+                (
+                    "00000000-0000-7000-8000-000000000102",
+                    "待处理",
+                    "synap.workspace/attention",
+                    -20,
+                ),
+                (
+                    "00000000-0000-7000-8000-000000000103",
+                    "全部情景",
+                    "synap.workspace/contexts",
+                    -10,
+                ),
             ] {
                 let args = synap_runtime::from_json(&json!({
                     "title": title, "projection": proj, "position": pos
                 }))
                 .unwrap();
-                engine.ensure_preset(id.parse().unwrap(), &page_schema, &args).unwrap();
+                engine
+                    .ensure_preset(id.parse().unwrap(), &page_schema, &args)
+                    .unwrap();
             }
             assert!(engine.issues().is_empty(), "{:?}", engine.issues());
 

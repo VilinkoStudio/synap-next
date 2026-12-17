@@ -34,7 +34,7 @@
 //! 声明结果只保存 [`FnId`]；函数句柄留在解释器里，定义可以跨线程共享。
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use mlua::{Function, Lua, RegistryKey, Table, Value};
@@ -87,12 +87,29 @@ pub struct ComponentDef {
     pub merge: Option<String>,
     /// 自动委托的 Trait。
     pub traits: Vec<TraitId>,
+    /// 组件自带的 Trait 实现：`Trait -> (extract/方法名 -> 函数)`。
+    pub behaviors: BTreeMap<TraitId, BTreeMap<String, FnId>>,
     /// 构造纯函数。
     pub construct: FnId,
     /// 小版本迁移。
     pub upgrade: Option<FnId>,
     /// 文档。
     pub doc: String,
+}
+
+/// 构造入口的发现元数据：声明“基于此新建”的菜单与来源参数绑定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstructEntry {
+    /// 入口显示名，非空。
+    pub label: String,
+    /// 接收来源引用的构造参数名，类型必须是 `ref` 或 `ref?`。
+    pub subject: String,
+    /// 可预填来源文本的构造参数名，类型必须是 `text` 或 `text?`。
+    pub prefill: Option<String>,
+    /// 来源实体必须具备的 Trait。
+    pub requires: Option<TraitId>,
+    /// 新实体显式提供的 Trait（例如托管能力）。
+    pub provides: Option<TraitId>,
 }
 
 /// 领域 Schema。
@@ -112,6 +129,8 @@ pub struct SchemaDef {
     pub construct: Option<FnId>,
     /// 构造函数的输入签名。有 `construct` 就必须有它。
     pub construct_args: Option<BTreeMap<String, TypeSpec>>,
+    /// 可选的构造入口声明。
+    pub entry: Option<ConstructEntry>,
     /// 私有动作。
     pub actions: BTreeMap<String, FnId>,
     /// 升级函数或迁移表。
@@ -439,6 +458,9 @@ fn install(lua: &Lua, sink: &Sink) -> mlua::Result<()> {
             Ok(table)
         })?,
     )?;
+    // nil 删除表项；开放映射内的显式空值必须能通过 Lua 往返。
+    synap.set("null", Value::NULL)?;
+    synap.set("patch", lua.create_function(crate::lua_value::patch_map)?)?;
     synap.set("api", crate::HOST_API)?;
     globals.set("synap", synap)?;
 
@@ -1033,10 +1055,7 @@ fn declare_component(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(
     let index = sink.borrow().declarations.components.len();
     let fields = strings_to_types(&required_table(spec, "fields")?)?;
     let merge = opt_string(spec, "merge")?;
-    let traits = string_list(spec, "impl")?
-        .iter()
-        .map(|text| parse_trait(text))
-        .collect::<Result<Vec<_>, _>>()?;
+    let (traits, behaviors) = parse_component_impl(lua, sink, &id, index, spec)?;
     let construct = required_function(
         lua,
         sink,
@@ -1059,11 +1078,129 @@ fn declare_component(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(
             fields,
             merge,
             traits,
+            behaviors,
             construct,
             upgrade,
             doc: doc_of(spec)?,
         });
     Ok(())
+}
+
+fn parse_component_impl(
+    lua: &Lua,
+    sink: &Sink,
+    component: &VersionedName,
+    index: usize,
+    spec: &Table,
+) -> Result<(Vec<TraitId>, BTreeMap<TraitId, BTreeMap<String, FnId>>), PluginError> {
+    let Some(value) = opt_value(spec, "impl")? else {
+        return Ok((Vec::new(), BTreeMap::new()));
+    };
+    let Value::Table(table) = value else {
+        return Err(PluginError::manifest(format!(
+            "component `{component}`: `impl` must be a table, got `{}`",
+            value.type_name()
+        )));
+    };
+    let mut ordinary: BTreeMap<i64, TraitId> = BTreeMap::new();
+    let mut keyed: BTreeMap<TraitId, Table> = BTreeMap::new();
+    for pair in table.clone().pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        match key {
+            Value::Integer(position) => {
+                let Value::String(text) = value else {
+                    return Err(PluginError::manifest(format!(
+                        "component `{component}`: `impl` entry `{position}` must be a trait string, got `{}`",
+                        value.type_name()
+                    )));
+                };
+                let trait_id = parse_trait(&text.to_str()?)?;
+                ordinary.insert(position, trait_id);
+            }
+            Value::String(text) => {
+                let trait_id = parse_trait(&text.to_str()?)?;
+                let Value::Table(behavior) = value else {
+                    return Err(PluginError::manifest(format!(
+                        "component `{component}`: `impl` `{trait_id}` must be a table of functions, got `{}`",
+                        value.type_name()
+                    )));
+                };
+                if keyed.insert(trait_id.clone(), behavior).is_some() {
+                    return Err(PluginError::manifest(format!(
+                        "component `{component}`: trait `{trait_id}` declared more than once in `impl`"
+                    )));
+                }
+            }
+            other => {
+                return Err(PluginError::manifest(format!(
+                    "component `{component}`: `impl` has malformed key `{}`",
+                    other.type_name()
+                )));
+            }
+        }
+    }
+    for (offset, position) in ordinary.keys().enumerate() {
+        if *position != offset as i64 + 1 {
+            return Err(PluginError::manifest(format!(
+                "component `{component}`: `impl` array entries must be a contiguous list"
+            )));
+        }
+    }
+    let mut traits = Vec::new();
+    let mut seen = BTreeSet::new();
+    for trait_id in ordinary.values().chain(keyed.keys()) {
+        if !seen.insert(trait_id.clone()) {
+            return Err(PluginError::manifest(format!(
+                "component `{component}`: trait `{trait_id}` declared more than once in `impl`"
+            )));
+        }
+        traits.push(trait_id.clone());
+    }
+    let mut behaviors = BTreeMap::new();
+    for (trait_id, behavior) in keyed {
+        let mut functions = BTreeMap::new();
+        for pair in behavior.clone().pairs::<Value, Value>() {
+            let (key, value) = pair?;
+            let Value::String(name) = key else {
+                return Err(PluginError::manifest(format!(
+                    "component `{component}`: `impl` `{trait_id}` has a non-string method key"
+                )));
+            };
+            let name = name.to_str()?.to_owned();
+            if name.is_empty() {
+                return Err(PluginError::manifest(format!(
+                    "component `{component}`: `impl` `{trait_id}` has an empty method name"
+                )));
+            }
+            let Value::Function(function) = value else {
+                return Err(PluginError::manifest(format!(
+                    "component `{component}`: `impl` `{trait_id}` `{name}` must be a function, got `{}`",
+                    value.type_name()
+                )));
+            };
+            let id = if name == "extract" {
+                FnId::ComponentBehaviorExtract {
+                    component: index,
+                    trait_id: trait_id.clone(),
+                }
+            } else {
+                FnId::ComponentBehaviorMethod {
+                    component: index,
+                    trait_id: trait_id.clone(),
+                    method: name.clone(),
+                }
+            };
+            register(lua, sink, id.clone(), Value::Function(function))?;
+            functions.insert(name, id);
+        }
+        if !functions.contains_key("extract") {
+            return Err(PluginError::manifest(format!(
+                "component `{component}`: `impl` `{trait_id}` needs `extract`"
+            )));
+        }
+        behaviors.insert(trait_id, functions);
+    }
+    Ok((traits, behaviors))
 }
 
 fn declare_schema(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), PluginError> {
@@ -1164,6 +1301,7 @@ fn declare_schema(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), 
             )));
         }
     }
+    let entry = parse_construct_entry(&id, spec, construct_args.as_ref())?;
     sink.borrow_mut().declarations.schemas.push(SchemaDef {
         id,
         compose,
@@ -1172,12 +1310,126 @@ fn declare_schema(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), 
         delegates,
         construct,
         construct_args,
+        entry,
         actions,
         upgrade,
         on_delete_conflict,
         doc: doc_of(spec)?,
     });
     Ok(())
+}
+
+fn parse_construct_entry(
+    schema: &VersionedName,
+    spec: &Table,
+    args: Option<&BTreeMap<String, TypeSpec>>,
+) -> Result<Option<ConstructEntry>, PluginError> {
+    let Some(value) = opt_value(spec, "entry")? else {
+        return Ok(None);
+    };
+    let Value::Table(table) = value else {
+        return Err(PluginError::manifest(format!(
+            "schema `{schema}`: `entry` must be a table, got `{}`",
+            value.type_name()
+        )));
+    };
+    for pair in table.clone().pairs::<String, Value>() {
+        let (key, _) = pair?;
+        if !matches!(
+            key.as_str(),
+            "label" | "subject" | "prefill" | "requires" | "provides"
+        ) {
+            return Err(PluginError::manifest(format!(
+                "schema `{schema}`: entry has unknown field `{key}`"
+            )));
+        }
+    }
+    let label = entry_string(schema, &table, "label")?
+        .ok_or_else(|| PluginError::manifest(format!("schema `{schema}`: entry needs `label`")))?;
+    if label.trim().is_empty() {
+        return Err(PluginError::manifest(format!(
+            "schema `{schema}`: entry `label` must not be blank"
+        )));
+    }
+    let args = args.ok_or_else(|| {
+        PluginError::manifest(format!(
+            "schema `{schema}`: `entry` needs explicit constructor `args`"
+        ))
+    })?;
+    let subject = entry_string(schema, &table, "subject")?.ok_or_else(|| {
+        PluginError::manifest(format!("schema `{schema}`: entry needs `subject`"))
+    })?;
+    match args.get(&subject) {
+        Some(TypeSpec::Ref) => {}
+        Some(TypeSpec::Optional(inner)) if matches!(inner.as_ref(), TypeSpec::Ref) => {}
+        Some(_) => {
+            return Err(PluginError::manifest(format!(
+                "schema `{schema}`: entry `subject` `{subject}` must be a `ref` or `ref?` argument"
+            )));
+        }
+        None => {
+            return Err(PluginError::manifest(format!(
+                "schema `{schema}`: entry `subject` `{subject}` must name an argument in `args`"
+            )));
+        }
+    }
+    let prefill = entry_string(schema, &table, "prefill")?;
+    if let Some(name) = &prefill {
+        match args.get(name) {
+            Some(TypeSpec::Text) => {}
+            Some(TypeSpec::Optional(inner)) if matches!(inner.as_ref(), TypeSpec::Text) => {}
+            Some(_) => {
+                return Err(PluginError::manifest(format!(
+                    "schema `{schema}`: entry `prefill` `{name}` must be a `text` or `text?` argument"
+                )));
+            }
+            None => {
+                return Err(PluginError::manifest(format!(
+                    "schema `{schema}`: entry `prefill` `{name}` must name an argument in `args`"
+                )));
+            }
+        }
+    }
+    let requires = match entry_string(schema, &table, "requires")? {
+        None => None,
+        Some(text) => Some(parse_trait(&text).map_err(|error| match error {
+            PluginError::Manifest(message) => {
+                PluginError::manifest(format!("schema `{schema}`: entry `requires`: {message}"))
+            }
+            other => other,
+        })?),
+    };
+    let provides = match entry_string(schema, &table, "provides")? {
+        None => None,
+        Some(text) => Some(parse_trait(&text).map_err(|error| match error {
+            PluginError::Manifest(message) => {
+                PluginError::manifest(format!("schema `{schema}`: entry `provides`: {message}"))
+            }
+            other => other,
+        })?),
+    };
+    Ok(Some(ConstructEntry {
+        label,
+        subject,
+        prefill,
+        requires,
+        provides,
+    }))
+}
+
+fn entry_string(
+    schema: &VersionedName,
+    table: &Table,
+    key: &str,
+) -> Result<Option<String>, PluginError> {
+    match opt_value(table, key)? {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.to_str()?.to_owned())),
+        Some(other) => Err(PluginError::manifest(format!(
+            "schema `{schema}`: entry `{key}` must be a string, got `{}`",
+            other.type_name()
+        ))),
+    }
 }
 
 fn declare_impl(

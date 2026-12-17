@@ -32,8 +32,8 @@ pub use engine::{
 pub use error::PluginError;
 pub use fnid::FnId;
 pub use manifest::{
-    ComponentDef, ComponentRef, Declarations, ImplDef, MethodDef, ProjectionDef, SchemaDef,
-    TraitDef, ViewDef, ViewDensity, ViewMatch, ViewSlot,
+    ComponentDef, ComponentRef, ConstructEntry, Declarations, ImplDef, MethodDef, ProjectionDef,
+    SchemaDef, TraitDef, ViewDef, ViewDensity, ViewMatch, ViewSlot,
 };
 pub use plugin::{Interpreter, Limits, Plugin, HOST_API};
 pub use pool::{Pool, PoolError};
@@ -49,7 +49,7 @@ pub use resolve::{
 pub use revision::{DefKey, DefinitionRecord};
 pub use task::{Budget, Task, TaskOutcome};
 pub use text::{from_json, to_json, ExportReport, ImportOptions, ImportPlan, ImportReport};
-pub use types::{IntType, TypeSpec, VersionedName};
+pub use types::{parse_trait, IntType, TypeSpec, VersionedName};
 
 /// 随运行时发行的标准库源码。它和第三方插件走同一条加载路径。
 pub const STDLIB: &str = include_str!("../stdlib/std.lua");

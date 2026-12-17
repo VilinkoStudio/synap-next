@@ -166,6 +166,17 @@ impl Library for StubVault {
         Ok("0193a000-0000-7000-8000-0000000000ff".to_owned())
     }
 
+    fn attach_in(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: Value,
+        _: Option<&str>,
+    ) -> Result<String, LibraryError> {
+        Ok("0193a000-0000-7000-8000-0000000000aa".to_owned())
+    }
+
     fn call_in(
         &self,
         _: &str,

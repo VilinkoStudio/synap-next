@@ -104,10 +104,10 @@ pub fn redact_result(_tool: &str, value: &mut Value) {
 
 /// Project secret fields out of an echoed tool call's arguments.
 ///
-/// The call names its schema (`construct`) or trait (`call`), including inside
-/// `draft.batch` ops; that name selects the fields to replace, so a write that
-/// carries a real key still reaches the host with it, while the trace and the
-/// model's own view of the call never contain it.
+/// The call names its schema (`construct` / `attach`) or trait (`call` /
+/// `attach`), including inside `draft.batch` ops; that name selects the fields
+/// to replace, so a write that carries a real key still reaches the host with
+/// it, while the trace and the model's own view of the call never contain it.
 pub fn redact_arguments(_tool: &str, arguments: &mut Value) {
     let Value::Object(map) = arguments else {
         return;
@@ -367,5 +367,34 @@ mod tests {
             json!({ "schema": "me.vault/credential_note@1", "args": { "api_key": "kept" } });
         redact_arguments("construct", &mut other);
         assert_eq!(other["args"]["api_key"], "kept");
+    }
+
+    #[test]
+    fn attach_arguments_are_projected_by_trait_schema_and_batch_op() {
+        let mut attach = json!({
+            "entity": "0193a-set",
+            "trait": "synap.settings/ModelService@1",
+            "schema": "synap.settings/model_service@1",
+            "args": { "base_url": "https://a.example", "api_key": SENTINEL },
+            "draft": "d1",
+        });
+        redact_arguments("attach", &mut attach);
+        assert!(!attach.to_string().contains(SENTINEL), "{attach}");
+        assert_eq!(attach["args"]["api_key"], REDACTED);
+        assert_eq!(attach["args"]["base_url"], "https://a.example");
+
+        let mut batch = json!({
+            "action": "batch",
+            "id": "d1",
+            "ops": [{
+                "op": "attach",
+                "entity": "0193a-set",
+                "trait": "synap.settings/ModelService@1",
+                "args": { "api_key": SENTINEL },
+            }],
+        });
+        redact_arguments("draft", &mut batch);
+        assert!(!batch.to_string().contains(SENTINEL), "{batch}");
+        assert_eq!(batch["ops"][0]["args"]["api_key"], REDACTED);
     }
 }

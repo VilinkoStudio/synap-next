@@ -1,5 +1,7 @@
 //! 稳定的函数身份。`Definitions` 只持它，不持 Lua 句柄。
 
+use synap_core::TraitId;
+
 /// 插件里一个纯函数的位置。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FnId {
@@ -12,6 +14,22 @@ pub enum FnId {
     ComponentUpgrade {
         /// 组件在插件声明里的下标。
         component: usize,
+    },
+    /// 组件自带实现的 `extract`。
+    ComponentBehaviorExtract {
+        /// 组件在插件声明里的下标。
+        component: usize,
+        /// 实现的 Trait。
+        trait_id: TraitId,
+    },
+    /// 组件自带实现的写方法。
+    ComponentBehaviorMethod {
+        /// 组件在插件声明里的下标。
+        component: usize,
+        /// 实现的 Trait。
+        trait_id: TraitId,
+        /// 方法名。
+        method: String,
     },
     /// Schema 的 `construct`。
     SchemaConstruct {

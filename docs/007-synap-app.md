@@ -18,16 +18,20 @@ flowchart LR
   R --> H[synap-http · 远端节点]
 ```
 
-`SynapBackend` 的方法与 002 定义的窄腰一一对应，只有 6 类：
+下面按 [002](002-architecture.md) 的设计列出六类职责，名称表示逻辑操作。当前各端已开放的能力见 [008 §六](008-synap-node.md#六两套网络接口app-与-ai)。
 
 1. `open_vault / close_vault`：打开数据目录并解锁（本地），或连接并认证某个节点上的库（远端）。
-2. `get / range / range_many / watch`：读取原语（语义见 006 §10.4）。`range` 一次调用返回一整批行和下一个游标；`range_many` 把多个前缀的 `range` 合成一次调用（导图逐层展开用）；`watch(index, key_range) -> Stream<DeltaBatch>` 只推送落入该区间的 Delta。临时投影也走这一入口，只算一次。
+2. `get / range / range_many / watch`：按 ID 读实体，按已注册投影的窗口读集合（006 §10.4）。`range` 返回一批行和续页游标，`range_many` 合并多个前缀的读取（如导图逐层展开）。`watch` 持续更新同一窗口；远端可以合并变化并推送最新完整结果。展开和收起决定订阅哪些窗口，不向后端提交图遍历程序。
 3. `dispatch(WriteReq)`：唯一写入口。`WriteReq` 只有两种形态——`TraitCall { entity_id, trait_id, method, args }` 与 `Construct { schema_id, args }`；插件管理（信任升级、归档）走保留的 `sys/*` Trait。
 4. `inspect_entity(entity_id)`：拉取实体的 `SchemaId`、当前具备的 Trait 列表、Heads、历史版本链与字段级冲突详情（用于 Lens 切换、时间轴和冲突 Diff 界面）。
 5. 元数据目录：`catalog`（插件/Schema/Trait/组件/实现/投影/声明式视图的一行清单，不带写作指南）与 `schema/trait/component/projection/view` 的按需详情（视图匹配见 [012 §5](012-ui-composition.md#五ui-插件存储与生命周期同库按条管理)）。草稿审阅页把同一草稿 ID 传给目录和详情，看到未发布的定义；普通页面省略 ID，读 main。UI 与 Agent 的 `describe` 使用同一份元数据，但 UI 不请求整份 `describe`。
 6. `sync_trigger / export_trigger`：触发同步或文件导入导出。
 
-视图、`RangeStore` 与宿主只依赖这个接口，从不判断数据在本地还是远端。
+视图、`RangeStore` 与宿主按操作能力选择交互，不按本地或远端分支。按 [015](015-records-and-attachments.md#从同一条记录发起操作) 的设计，挂载菜单要从当前目标的定义和来源实体共同得出。只有桥支持草稿参数、Dart 接口还没暴露时，不能拿 main 的定义代替草稿定义。
+
+目前 `read` 读 main，`readIn` 读指定草稿，`watch` 只订阅 main。草稿预览在操作后重读；切换库或草稿时清除旧目标的菜单和窗口，忽略迟到的结果。
+
+当前 `captureInContext` 把创建和加入情景分两步写进同一草稿，审阅后一起发布。若要求第二步失败时连草稿里的第一步也不能留下，或要一步 `undo`，客户端应把两步交给 [draft.batch](006-synap-runtime.md#135-批量写入draftbatch)。不能用连续两次写 main 模拟。
 
 ### `FfiBackend` 与 `synap-bridge`
 
@@ -138,7 +142,7 @@ synap-node rows --draft "$D" --projection synap.workspace/pages
 
 主画布完整交给当前视图自由排版。不归任何单个视图管的全局层，由宿主提供**槽位**、由第一方插件填充：
 
-* **统一入口与场景终端：** 宿主负责全局快捷键、手势、系统分享入口，以及挂在每个场景底部的常驻终端槽位（[013 场景终端](013-scene-terminal.md)）：支持确定性直达构造（`/` 命令与 `std/Capturable`）以及 0ms 自由输入入队。
+* **统一入口与场景终端：** 宿主负责全局快捷键、手势、系统分享入口和场景底部的终端槽位。按 [015](015-records-and-attachments.md) 的设计，保存记录、直接构造和发出处理请求是不同意图。保存不必等 [013 场景终端](013-scene-terminal.md) 的后台任务完成。
 * **待处理、今天、搜索、反向链接面板：** 都是第一方视图，读的是 `std/Attention`、`Temporal`、全文倒排与 `sys/backlinks` 等公共投影。
 * **冲突中心与历史时间轴：** 留在宿主内核（安全网），订阅 `ConflictRecord` 并使用 `inspect_entity`。
 * **AI 面板与草稿审阅：** AI 面板是一个可以关掉的第一方插件，经 `FfiBackend` 调用与外部 agent 相同的那组工具（003 第八节、006 §12）。草稿审阅留在宿主内核，和冲突中心并列：不管草稿来自 AI、明文导入还是插件安装，都在这里看变更集、应用或丢弃；应用时重放出了提醒，也停在这里等人决定（006 §13）。它是安全网，所以不交给插件。

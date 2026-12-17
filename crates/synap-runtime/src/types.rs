@@ -64,6 +64,8 @@ pub fn parse_trait(text: &str) -> Result<TraitId, PluginError> {
 pub enum TypeSpec {
     /// 不做额外校验。
     Any,
+    /// 字符串键的开放映射；值可嵌套，保留规范类型。
+    Map,
     /// 布尔。
     Bool,
     /// 整数，带范围。
@@ -151,10 +153,11 @@ impl FromStr for TypeSpec {
             "blob" => Self::Blob,
             "hlc" | "time" => Self::Hlc,
             "any" => Self::Any,
+            "map" => Self::Map,
             other => {
                 return Err(PluginError::manifest(format!(
                     "unknown type `{other}`; use one of bool, u8..u64, i8..i64, int, float, \
-                     text, bytes, ref, blob, time, any, [T], T?"
+                     text, bytes, ref, blob, time, map, any, [T], T?"
                 )))
             }
         })
@@ -162,10 +165,19 @@ impl FromStr for TypeSpec {
 }
 
 impl TypeSpec {
+    pub(crate) fn contains_map(&self) -> bool {
+        match self {
+            Self::Map => true,
+            Self::Optional(inner) | Self::List(inner) => inner.contains_map(),
+            _ => false,
+        }
+    }
+
     /// 类型字符串，和声明里的写法一致。
     pub fn describe(&self) -> String {
         match self {
             Self::Any => "any".to_owned(),
+            Self::Map => "map".to_owned(),
             Self::Bool => "bool".to_owned(),
             Self::Int(kind) => match kind {
                 IntType::U8 => "u8",

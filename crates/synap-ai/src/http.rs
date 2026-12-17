@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use reqwest::Url;
 use serde_json::Value;
 use synap_surface::{DraftCommand, ErrorCode};
-use synap_tools::{CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost};
+use synap_tools::{
+    AttachArgs, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost,
+};
 
 /// A node reachable over HTTP.
 #[derive(Debug, Clone)]
@@ -104,10 +106,7 @@ impl HttpToolHost {
                         status: Some(status.as_u16()),
                         code: error["code"].as_str().and_then(ErrorCode::parse),
                         committed: error["committed"].as_bool().unwrap_or(false),
-                        message: error["message"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or(text),
+                        message: error["message"].as_str().map(str::to_owned).unwrap_or(text),
                     });
                 }
             }
@@ -192,6 +191,25 @@ impl ToolHost for HttpToolHost {
         self.decode(response).await
     }
 
+    async fn attach(&self, args: AttachArgs) -> Result<Value, ToolError> {
+        let mut body = serde_json::json!({ "trait": args.trait_id, "args": args.args });
+        if let Some(schema) = args.schema {
+            body["schema"] = Value::String(schema);
+        }
+        let mut url = self.entity_url(&args.entity, Some("attachments"))?;
+        if let Some(draft) = &args.draft {
+            url.query_pairs_mut().append_pair("draft", draft);
+        }
+        let response = self
+            .client
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| ToolError::new(format!("cannot reach node: {error}")))?;
+        self.decode(response).await
+    }
+
     async fn call(&self, args: CallArgs) -> Result<Value, ToolError> {
         let body = serde_json::json!({
             "trait": args.trait_id,
@@ -241,8 +259,11 @@ impl ToolHost for HttpToolHost {
                 .await
             }
             DraftCommand::ApplyIfCurrent { id, rebase, root } => {
-                self.post_json(&format!("/v1/drafts/{id}/apply"),
-                    &serde_json::json!({ "rebase": rebase, "expected_root": root })).await
+                self.post_json(
+                    &format!("/v1/drafts/{id}/apply"),
+                    &serde_json::json!({ "rebase": rebase, "expected_root": root }),
+                )
+                .await
             }
             DraftCommand::Discard { id } => {
                 let url = self.url(&format!("/v1/drafts/{id}"), None)?;

@@ -38,6 +38,7 @@ async fn mcp_status_tool_round_trip() {
         "get",
         "query",
         "construct",
+        "attach",
         "call",
         "plugin",
         "draft",
@@ -73,6 +74,18 @@ async fn mcp_status_tool_round_trip() {
         ],
         "the tool list publishes the canonical action vocabulary"
     );
+    let attach = tools
+        .tools
+        .iter()
+        .find(|t| t.name == "attach")
+        .expect("attach tool listed");
+    let properties = attach.input_schema["properties"]
+        .as_object()
+        .expect("attach properties");
+    assert!(properties.contains_key("entity"));
+    assert!(properties.contains_key("trait"), "{properties:?}");
+    assert!(properties.contains_key("schema"));
+    assert!(properties.contains_key("args"));
 
     let closed = client
         .call_tool(CallToolRequestParams::new("describe"))
@@ -258,6 +271,19 @@ impl Library for StubVault {
         Ok(format!("created-{schema}-{draft:?}"))
     }
 
+    fn attach_in(
+        &self,
+        entity: &str,
+        trait_name: &str,
+        schema: Option<&str>,
+        _: Value,
+        draft: Option<&str>,
+    ) -> Result<String, LibraryError> {
+        Ok(format!(
+            "attached-{entity}-{trait_name}-{schema:?}-{draft:?}"
+        ))
+    }
+
     fn call_in(
         &self,
         _: &str,
@@ -438,6 +464,19 @@ async fn mcp_business_payloads_match_the_shared_execution() {
         (
             "construct",
             json!({ "schema": "mem/note@1", "args": { "title": "x" }, "draft": "d1" }),
+        ),
+        (
+            "attach",
+            json!({
+                "entity": NOTE_ID,
+                "trait": "std/Checkable@1",
+                "schema": "std/check@1",
+                "draft": "d1",
+            }),
+        ),
+        (
+            "attach",
+            json!({ "entity": NOTE_ID, "trait": "std/Attachable@1" }),
         ),
         (
             "call",

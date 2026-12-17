@@ -5,7 +5,7 @@
 //! 设计规则（见 crate 根文档）：**MCP 不镜像 HTTP**。tool 面向上下文——
 //! 组合、稠密、自描述，目标是智能体用最少的 round trip 从“理解”走到“动手”。
 //! 工具按一次会话的顺序排：`describe`（定义、实体数、问题和写插件的说明一次带回）
-//! → `get` / `query`（读一条、读一个投影）→ `construct` / `call`（经沙箱的写入）
+//! → `get` / `query`（读一条、读一个投影）→ `construct` / `attach` / `call`（经沙箱的写入）
 //! → `plugin`（试一个插件对现有数据的影响，确认后装进库）。
 //! 错误以 `is_error` 返回，正文是给模型看的原因。
 
@@ -19,8 +19,8 @@ use rmcp::{
 
 use synap_tools::descriptions;
 use synap_tools::{
-    execute::ToolCall, CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs, PluginArgs,
-    QueryArgs, SearchArgs, StatusArgs,
+    execute::ToolCall, AttachArgs, CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs,
+    PluginArgs, QueryArgs, SearchArgs, StatusArgs,
 };
 
 use synap_surface::NodeState;
@@ -121,6 +121,27 @@ impl NodeMcp {
         }): Parameters<ConstructArgs>,
     ) -> Result<String, String> {
         self.with_call(ToolCall::Construct(ConstructArgs {
+            schema,
+            args,
+            draft,
+        }))
+        .await
+    }
+
+    #[tool(description = descriptions::ATTACH)]
+    async fn attach(
+        &self,
+        Parameters(AttachArgs {
+            entity,
+            trait_id,
+            schema,
+            args,
+            draft,
+        }): Parameters<AttachArgs>,
+    ) -> Result<String, String> {
+        self.with_call(ToolCall::Attach(AttachArgs {
+            entity,
+            trait_id,
             schema,
             args,
             draft,

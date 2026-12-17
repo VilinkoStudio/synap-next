@@ -342,7 +342,7 @@ const fn capability(
 /// Every operation the application contract exposes, with its real targets
 /// and hosts. Keep this table and the call sites in sync; the surfaces test
 /// the rows they own against actual calls.
-pub const CAPABILITIES: [Capability; 21] = [
+pub const CAPABILITIES: [Capability; 22] = [
     capability("status", true, false, [true, true, true, true]),
     capability("read", true, true, [true, true, false, false]),
     capability("watch", true, false, [true, true, false, false]),
@@ -350,6 +350,7 @@ pub const CAPABILITIES: [Capability; 21] = [
     capability("rows", true, true, [true, true, true, true]),
     capability("get", true, true, [true, true, true, true]),
     capability("create", true, true, [true, true, true, true]),
+    capability("attach", true, true, [true, false, true, true]),
     capability("call", true, true, [true, true, true, true]),
     // The AI tools delete only through a reviewed `draft.batch`.
     capability("delete", true, true, [true, true, true, false]),
@@ -449,12 +450,23 @@ pub trait Library: VaultFacts {
     ) -> Result<serde_json::Value, LibraryError>;
 
     /// Stage removal of one view and return the changeset for review.
-    fn stage_remove_view(&self, draft: &str, view: &str) -> Result<serde_json::Value, LibraryError>;
+    fn stage_remove_view(&self, draft: &str, view: &str)
+        -> Result<serde_json::Value, LibraryError>;
 
     /// 在草稿里造实体。`draft` 为 `None` 才是 main；显式空 id 是 400。
     fn create_in(
         &self,
         schema: &str,
+        args: serde_json::Value,
+        draft: Option<&str>,
+    ) -> Result<String, LibraryError>;
+
+    /// 给来源附加独立的能力实体，返回新实体的 ID。多个提供者时才需要指定 schema。
+    fn attach_in(
+        &self,
+        entity: &str,
+        trait_name: &str,
+        schema: Option<&str>,
         args: serde_json::Value,
         draft: Option<&str>,
     ) -> Result<String, LibraryError>;

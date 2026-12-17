@@ -33,7 +33,7 @@ pub async fn classify_input(
 ) -> Result<HarnessProfile, AiError> {
     let request = ModelRequest {
         messages: vec![
-            ChatMessage::system("Classify the latest input using its scene, recent items and available schemas. Return exactly one word: answer (questions, greetings or conversation), create (build a reusable tool, or track structured data that needs a new schema), migrate (bulk changes or schema migration), ingest (capture or correct a record using an existing schema)."),
+            ChatMessage::system("Classify the latest input using its scene, recent items and available schemas. Return exactly one word: answer (questions, greetings or conversation), create (build a reusable tool, or track structured data that needs a new schema), migrate (bulk changes or schema migration), ingest (capture verbatim raw material with std/record@1 or correct an existing record)."),
             ChatMessage::user(text),
         ],
         tools: vec![],
@@ -715,7 +715,9 @@ mod tests {
 
     use serde_json::{json, Value};
     use synap_surface::DraftCommand;
-    use synap_tools::{CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError};
+    use synap_tools::{
+        AttachArgs, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError,
+    };
 
     use crate::model::{ModelError, ModelReply, ModelRequest, ModelToolCall, Usage};
 
@@ -853,6 +855,9 @@ mod tests {
         }
         async fn construct(&self, _: ConstructArgs) -> Result<Value, ToolError> {
             Ok(json!({ "id": "created-1" }))
+        }
+        async fn attach(&self, _: AttachArgs) -> Result<Value, ToolError> {
+            Ok(json!({ "id": "attached-1" }))
         }
         async fn call(&self, args: CallArgs) -> Result<Value, ToolError> {
             Ok(json!({ "id": args.entity }))

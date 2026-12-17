@@ -34,8 +34,8 @@ use serde_json::{json, Value};
 use synap_surface::{page_limit, DraftCommand, Library, DEFAULT_ROWS_LIMIT, DEFAULT_SEARCH_LIMIT};
 
 use crate::{
-    names, CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs, PluginArgs, QueryArgs,
-    SearchArgs, ToolError,
+    names, AttachArgs, CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs, PluginArgs,
+    QueryArgs, SearchArgs, ToolError,
 };
 
 /// One decoded tool call, ready to run against a [`Library`].
@@ -51,6 +51,8 @@ pub enum ToolCall {
     Get(GetArgs),
     /// Create an entity.
     Construct(ConstructArgs),
+    /// Attach a new provider entity to an existing source entity.
+    Attach(AttachArgs),
     /// Call a trait write method.
     Call(CallArgs),
     /// Check, stage or install one plugin.
@@ -69,6 +71,7 @@ impl ToolCall {
             ToolCall::Query(_) => names::QUERY,
             ToolCall::Get(_) => names::GET,
             ToolCall::Construct(_) => names::CONSTRUCT,
+            ToolCall::Attach(_) => names::ATTACH,
             ToolCall::Call(_) => names::CALL,
             ToolCall::Plugin(_) => names::PLUGIN,
             ToolCall::Draft(_) => names::DRAFT,
@@ -114,6 +117,7 @@ impl ToolCall {
             names::QUERY => ToolCall::Query(parse(args, name)?),
             names::GET => ToolCall::Get(parse(args, name)?),
             names::CONSTRUCT => ToolCall::Construct(parse(args, name)?),
+            names::ATTACH => ToolCall::Attach(parse(args, name)?),
             names::CALL => ToolCall::Call(parse(args, name)?),
             names::PLUGIN => ToolCall::Plugin(parse(args, name)?),
             names::DRAFT => ToolCall::Draft(parse::<DraftArgs>(args, name)?.command()?),
@@ -167,6 +171,18 @@ fn dispatch(library: &dyn Library, call: ToolCall) -> Result<Value, ToolError> {
         ToolCall::Construct(args) => {
             let id = library
                 .create_in(&args.schema, args.args, args.draft.as_deref())
+                .map_err(ToolError::from_library)?;
+            Ok(json!({ "id": id }))
+        }
+        ToolCall::Attach(args) => {
+            let id = library
+                .attach_in(
+                    &args.entity,
+                    &args.trait_id,
+                    args.schema.as_deref(),
+                    args.args,
+                    args.draft.as_deref(),
+                )
                 .map_err(ToolError::from_library)?;
             Ok(json!({ "id": id }))
         }
@@ -351,6 +367,21 @@ mod tests {
             Ok("0193a-new".to_owned())
         }
 
+        fn attach_in(
+            &self,
+            entity: &str,
+            trait_name: &str,
+            schema: Option<&str>,
+            _: Value,
+            draft: Option<&str>,
+        ) -> Result<String, LibraryError> {
+            self.log
+                .lock()
+                .expect("lock poisoned")
+                .push(format!("attach:{entity}:{trait_name}:{schema:?}:{draft:?}"));
+            Ok("0193a-attached".to_owned())
+        }
+
         fn call_in(
             &self,
             entity: &str,
@@ -437,6 +468,52 @@ mod tests {
         )
         .expect("construct");
         assert_eq!(out, created());
+
+        let out = run_json(
+            &library,
+            names::ATTACH,
+            json!({
+                "entity": "0193a-new",
+                "trait": "std/Checkable@1",
+                "schema": "std/check@1",
+                "draft": "d1",
+            }),
+        )
+        .expect("attach");
+        assert_eq!(out, json!({ "id": "0193a-attached" }));
+        assert!(library.log().iter().any(|line| {
+            line == "attach:0193a-new:std/Checkable@1:Some(\"std/check@1\"):Some(\"d1\")"
+        }));
+
+        let out = run_json(
+            &library,
+            names::ATTACH,
+            json!({ "entity": "0193a-new", "trait": "std/Checkable@1" }),
+        )
+        .expect("attach defaults args and omits schema");
+        assert_eq!(out, json!({ "id": "0193a-attached" }));
+        assert!(library
+            .log()
+            .iter()
+            .any(|line| line == "attach:0193a-new:std/Checkable@1:None:None"));
+
+        // A titled todo is an independent entity made with construct, not an
+        // attach provider.
+        let out = run_json(
+            &library,
+            names::CONSTRUCT,
+            json!({
+                "schema": "synap.workspace/todo@1",
+                "args": { "title": "y", "subject": { "$ref": "0193a-new" } },
+                "draft": "d1",
+            }),
+        )
+        .expect("construct independent todo");
+        assert_eq!(out, created());
+        assert!(library
+            .log()
+            .iter()
+            .any(|line| line == "create:synap.workspace/todo@1:Some(\"d1\")"));
 
         let out = run_json(
             &library,

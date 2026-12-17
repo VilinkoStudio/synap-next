@@ -7,6 +7,7 @@
 //! synap-node get    <id>                       # 一条实体
 //! synap-node plugin --file <path> [--install]  # 试插件；--install 时开草稿、装上、应用
 //! synap-node create --schema <name@major> --args <json> [--draft <id>]
+//! synap-node attach <id> --trait <name@major> [--schema <provider@major>] [--args <json>] [--draft <id>]
 //! synap-node call   <id> --trait <name@major> --method <name> --args <json> [--draft <id>]
 //! synap-node rows   --projection <name> [--key '["prefix"]'] [--limit N] [--draft <id>]
 //! synap-node draft  open|list|changeset|undo|apply|discard|batch
@@ -28,8 +29,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use synap_engine::{MainWatcher, library, vault};
 use clap::{Parser, Subcommand};
+use synap_engine::{library, vault, MainWatcher};
 use synap_http::build_app_router_with_watch;
 use synap_mcp::build_router as build_mcp_router;
 use synap_surface::{
@@ -64,6 +65,8 @@ enum Commands {
     Plugin(PluginArgs),
     /// 让节点新建一条实体。
     Create(CreateArgs),
+    /// 让节点挂一条 Trait 到已有实体上。
+    Attach(AttachArgs),
     /// 让节点调用一个 Trait 写方法。
     Call(CallArgs),
     /// 向节点要一页投影行。
@@ -174,6 +177,23 @@ struct CreateArgs {
     /// `namespace/name@major`。
     #[arg(long)]
     schema: String,
+    /// JSON 对象。省略时是 `{}`。
+    #[arg(long, default_value = "{}")]
+    args: String,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct AttachArgs {
+    #[clap(flatten)]
+    remote: RemoteArgs,
+    /// 要挂上去的实体 id。
+    id: String,
+    /// `namespace/name@major`。
+    #[arg(long = "trait")]
+    trait_name: String,
+    /// 有多个提供者时指定 `namespace/name@major`。
+    #[arg(long)]
+    schema: Option<String>,
     /// JSON 对象。省略时是 `{}`。
     #[arg(long, default_value = "{}")]
     args: String,
@@ -338,6 +358,22 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", body["id"].as_str().unwrap_or(""));
             Ok(())
         }
+        Commands::Attach(args) => {
+            let mut payload = serde_json::json!({
+                "trait": args.trait_name,
+                "args": parse_args(&args.args)?,
+            });
+            if let Some(schema) = args.schema {
+                payload["schema"] = serde_json::Value::String(schema);
+            }
+            let path = args.remote.data_path(&format!(
+                "/v1/entities/{}/attachments",
+                encode_query(&args.id)
+            ))?;
+            let body = client::send_json(&args.remote.url, "POST", &path, Some(&payload))?;
+            println!("{}", body["id"].as_str().unwrap_or(""));
+            Ok(())
+        }
         Commands::Call(args) => {
             let payload = serde_json::json!({
                 "trait": args.trait_name,
@@ -354,8 +390,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Rows(args) => {
             // The same default and upper bound as HTTP/FFI; a value above the
             // cap is rejected here instead of relying on the server's message.
-            let _ = page_limit(Some(args.limit), DEFAULT_ROWS_LIMIT)
-                .map_err(|err| err.message)?;
+            let _ = page_limit(Some(args.limit), DEFAULT_ROWS_LIMIT).map_err(|err| err.message)?;
             let mut path = format!(
                 "/v1/rows?projection={}&limit={}",
                 encode_query(&args.projection),
@@ -568,7 +603,9 @@ fn draft_command(args: DraftArgs) -> anyhow::Result<()> {
             Some(&serde_json::json!({ "n": n })),
         )?,
         DraftCommand::ApplyIfCurrent { id, rebase, root } => client::send_json(
-            &args.remote.url, "POST", &format!("/v1/drafts/{id}/apply"),
+            &args.remote.url,
+            "POST",
+            &format!("/v1/drafts/{id}/apply"),
             Some(&serde_json::json!({ "rebase": rebase, "expected_root": root })),
         )?,
         DraftCommand::Discard { id } => client::send_json(
@@ -717,7 +754,10 @@ fn sync_state_line(state: &synap_net::SyncState) -> String {
         synap_net::SyncState::Connecting => "connecting".to_owned(),
         synap_net::SyncState::Syncing => "reconciling".to_owned(),
         synap_net::SyncState::Live => "live".to_owned(),
-        synap_net::SyncState::Retrying { message, retry_secs } => {
+        synap_net::SyncState::Retrying {
+            message,
+            retry_secs,
+        } => {
             format!("{message}; retry in {retry_secs}s")
         }
     }

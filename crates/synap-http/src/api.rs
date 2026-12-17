@@ -12,8 +12,8 @@ use serde::Deserialize;
 
 use synap_surface::{
     capabilities, draft_target, page_limit, required_draft_id, DraftAction, DraftCommand,
-    ErrorCode, LibraryError, MetadataQuery, NodeState, DEFAULT_CHANGESET_LIMIT,
-    DEFAULT_ROWS_LIMIT, DEFAULT_SEARCH_LIMIT,
+    ErrorCode, LibraryError, MetadataQuery, NodeState, DEFAULT_CHANGESET_LIMIT, DEFAULT_ROWS_LIMIT,
+    DEFAULT_SEARCH_LIMIT,
 };
 
 /// One failed App call: the HTTP status plus the same JSON error envelope the
@@ -25,6 +25,7 @@ pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
         .route("/v1/entities", post(create_entity))
         .route("/v1/entities/{id}", get(get_entity).delete(delete_entity))
         .route("/v1/entities/{id}/calls", post(call_entity))
+        .route("/v1/entities/{id}/attachments", post(attach_entity))
         .route("/v1/search", get(search))
         .route("/v1/rows", get(rows))
         .route("/v1/read", post(read_group))
@@ -67,6 +68,14 @@ struct CallBody {
     method: String,
     #[serde(default)]
     args: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct AttachBody {
+    #[serde(rename = "trait")]
+    trait_name: String,
+    schema: Option<String>,
+    args: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,6 +175,24 @@ async fn call_entity(
         .call_in(&id, &body.trait_name, &body.method, body.args, draft)
         .map_err(fail)?;
     Ok(Json(serde_json::json!({ "id": id })))
+}
+
+async fn attach_entity(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<DraftQuery>,
+    Json(body): Json<AttachBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let draft = draft_of(&query).map_err(fail)?;
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    let args = body.args.unwrap_or_else(|| serde_json::json!({}));
+    let attachment = library
+        .attach_in(&id, &body.trait_name, body.schema.as_deref(), args, draft)
+        .map_err(fail)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "id": attachment })),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -440,14 +467,9 @@ async fn discard_draft(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let id = required_draft_id(Some(&id)).map_err(fail)?;
-    draft(
-        &state,
-        DraftCommand::Discard {
-            id: id.to_owned(),
-        },
-    )
-    .map(Json)
-    .map_err(fail)
+    draft(&state, DraftCommand::Discard { id: id.to_owned() })
+        .map(Json)
+        .map_err(fail)
 }
 
 async fn undo_draft(

@@ -25,6 +25,7 @@ pub mod names {
     pub const QUERY: &str = "query";
     pub const GET: &str = "get";
     pub const CONSTRUCT: &str = "construct";
+    pub const ATTACH: &str = "attach";
     pub const CALL: &str = "call";
     pub const PLUGIN: &str = "plugin";
     pub const DRAFT: &str = "draft";
@@ -34,7 +35,7 @@ pub mod names {
 /// endpoint so external agents and `synap-eval` see the same wording.
 pub mod descriptions {
     /// `describe`.
-    pub const DESCRIBE: &str = "Start here. Everything the vault at one explicit target knows: plugins, schemas (fields, components, traits, entity counts), traits (read shape, write methods), projections, current issues, and a short guide to writing plugins. Pass `draft` to read that draft; omit it for main.";
+    pub const DESCRIBE: &str = "Start here. Everything the vault at one explicit target knows: plugins, schemas (fields, components, traits, constructor arguments, attach entry declarations under construct.entry such as provides/subject/requires, entity counts), traits (read shape, write methods), projections, current issues, and a short guide to writing plugins. Pass `draft` to read that draft; omit it for main.";
     /// `get`.
     pub const GET: &str =
         "One entity: schema, flat fields, the value of every trait it has, and recent history.";
@@ -43,14 +44,16 @@ pub mod descriptions {
     /// `query`.
     pub const QUERY: &str = "Rows of a projection in key order, optionally restricted to a sort-key prefix. Each row is the projection's covering value.";
     /// `construct`.
-    pub const CONSTRUCT: &str = "Create an entity of a schema. Returns its id. Call `describe` first to see the schema's constructor arguments.";
+    pub const CONSTRUCT: &str = "Create an entity of a schema. Returns its id. Call `describe` first to see the schema's constructor arguments. Use this for independent entities, including titled ones that may optionally reference a source.";
+    /// `attach`.
+    pub const ATTACH: &str = "Attach a new capability entity B to an existing source A through a declared provider trait. Creates an independent entity B whose trait points at A and returns B's id; A is not modified. Call `describe` first and find a schema whose `construct.entry.provides` names the trait; its `entry.subject` argument is bound by attach, so never pass the source in `args`. `entry.requires`, when present, is a trait A must expose. Pass `schema` to choose among multiple providers or whenever policy requires an explicit schema (restricted modes refuse an omitted schema). Do not use attach to add members to `std/Context@1`: call `std/Context@1.add_member` on the context entity instead.";
     /// `call`.
     pub const CALL: &str =
         "Change an entity through a trait's write method. The only way to edit data.";
     /// `plugin`.
     pub const PLUGIN: &str = "Check or install one plugin. Without install, check it in a throwaway draft and return the changeset; the draft you name is untouched. With install and a draft id, stage the definitions in that draft only, returning its changeset so you can apply later. With install and no draft, check, install and apply; main is unchanged if anything fails.";
     /// `draft`.
-    pub const DRAFT: &str = "Draft lifecycle. `open` returns an id; `list` lists open ids. `changeset`, `undo`, `apply`, `discard` and `batch` act only on the `id` you name, never on a session current draft. `apply` always confirms a review: pass the `expected_root` returned by `changeset`; set `rebase` only when that changeset reported `main_moved`. An `applied: false` warning is not a publish. `batch` writes an ordered `construct`/`call`/`delete` list atomically as one step, and a delete op is {\"op\":\"delete\",\"entity\":\"<id>\"}. Later steps bind earlier results with `{\"$batch\": name}`.";
+    pub const DRAFT: &str = "Draft lifecycle. `open` returns an id; `list` lists open ids. `changeset`, `undo`, `apply`, `discard` and `batch` act only on the `id` you name, never on a session current draft. `apply` always confirms a review: pass the `expected_root` returned by `changeset`; set `rebase` only when that changeset reported `main_moved`. An `applied: false` warning is not a publish. `batch` writes an ordered `construct`/`attach`/`call`/`delete` list atomically as one step, and a delete op is {\"op\":\"delete\",\"entity\":\"<id>\"}. An attach step is {\"op\":\"attach\",\"entity\":\"<id>\",\"trait\":\"ns/Trait@1\",\"schema\"?:\"ns/provider@1\",\"args\"?:{...}}; `schema` names the declared provider schema (required when policy restricts schemas), and the host binds `entry.subject`, so omit it from `args`. Later steps bind earlier results with `{\"$batch\": name}`.";
     /// `status`.
     pub const STATUS: &str = "Node status: server name, version, data dir, uptime, open vault.";
 }
@@ -164,6 +167,28 @@ pub struct ConstructArgs {
     pub draft: Option<String>,
 }
 
+/// Arguments of `attach`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AttachArgs {
+    /// Existing source entity id (UUIDv7). It is not modified.
+    pub entity: String,
+    /// Trait id with major that the new entity provides, e.g. `std/Checkable@1`.
+    #[serde(rename = "trait")]
+    pub trait_id: String,
+    /// Optional provider schema id with major, e.g. `std/check@1`, used only
+    /// to disambiguate among eligible providers or when policy requires it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// Constructor arguments, validated by the provider schema's `args`
+    /// declaration. The host binds the declared `entry.subject` argument from
+    /// `entity`, so omit it here.
+    #[serde(default = "empty_object")]
+    pub args: Value,
+    /// Operate on this draft instead of main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+}
+
 /// Arguments of `call`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CallArgs {
@@ -219,9 +244,11 @@ pub struct DraftArgs {
     /// How many entity samples the changeset includes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
-    /// Batch operations for action `batch`. `construct` steps can `bind` a
-    /// name; later steps reference it with `{"$batch": name}`, which resolves
-    /// to the created entity's id string (use `synap.ref` in Lua to reference it).
+    /// Batch operations for action `batch`. `construct` and `attach` steps can
+    /// `bind` a name; later steps reference it with `{"$batch": name}`, which
+    /// resolves to the created entity's id string (use `synap.ref` in Lua to
+    /// reference it). An attach step omits the bound `entry.subject` from
+    /// `args`; `schema` selects the provider schema explicitly when needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ops: Option<Value>,
 }
@@ -287,6 +314,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec::<QueryArgs>(names::QUERY, descriptions::QUERY),
         spec::<GetArgs>(names::GET, descriptions::GET),
         spec::<ConstructArgs>(names::CONSTRUCT, descriptions::CONSTRUCT),
+        spec::<AttachArgs>(names::ATTACH, descriptions::ATTACH),
         spec::<CallArgs>(names::CALL, descriptions::CALL),
         spec::<PluginArgs>(names::PLUGIN, descriptions::PLUGIN),
         spec::<DraftArgs>(names::DRAFT, descriptions::DRAFT),
@@ -321,6 +349,8 @@ pub trait ToolHost: Send + Sync {
     async fn get(&self, args: GetArgs) -> Result<Value, ToolError>;
     /// Construct an entity.
     async fn construct(&self, args: ConstructArgs) -> Result<Value, ToolError>;
+    /// Attach a new provider entity to an existing source entity.
+    async fn attach(&self, args: AttachArgs) -> Result<Value, ToolError>;
     /// Call a trait's write method.
     async fn call(&self, args: CallArgs) -> Result<Value, ToolError>;
     /// Check or install a plugin.
@@ -356,6 +386,7 @@ pub trait ToolHost: Send + Sync {
                 execute::ToolCall::Query(parsed) => self.query(parsed).await,
                 execute::ToolCall::Get(parsed) => self.get(parsed).await,
                 execute::ToolCall::Construct(parsed) => self.construct(parsed).await,
+                execute::ToolCall::Attach(parsed) => self.attach(parsed).await,
                 execute::ToolCall::Call(parsed) => self.call(parsed).await,
                 execute::ToolCall::Plugin(parsed) => self.plugin(parsed).await,
                 execute::ToolCall::Draft(command) => self.draft(command).await,
@@ -391,6 +422,7 @@ mod tests {
                 names::QUERY,
                 names::GET,
                 names::CONSTRUCT,
+                names::ATTACH,
                 names::CALL,
                 names::PLUGIN,
                 names::DRAFT,
@@ -413,6 +445,33 @@ mod tests {
             .expect("properties object");
         assert!(properties.contains_key("trait"), "{properties:?}");
         assert!(!properties.contains_key("trait_id"));
+    }
+
+    #[test]
+    fn attach_arguments_keep_the_wire_name_and_optional_schema() {
+        let spec = specs()
+            .into_iter()
+            .find(|spec| spec.name == names::ATTACH)
+            .expect("attach spec");
+        let properties = spec.parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        assert!(properties.contains_key("entity"));
+        assert!(properties.contains_key("trait"), "{properties:?}");
+        assert!(properties.contains_key("schema"));
+        assert!(properties.contains_key("args"));
+        assert!(!properties.contains_key("trait_id"));
+
+        let args = serde_json::from_value::<AttachArgs>(json!({
+            "entity": "0193a-source",
+            "trait": "std/Checkable@1",
+        }))
+        .expect("omit optional fields");
+        assert_eq!(args.schema, None);
+        assert_eq!(args.args, json!({}));
+        let wire = serde_json::to_value(&args).expect("serializes");
+        assert_eq!(wire.get("schema"), None, "absent schema stays absent");
+        assert_eq!(wire.get("draft"), None, "absent draft stays absent");
     }
 
     #[test]

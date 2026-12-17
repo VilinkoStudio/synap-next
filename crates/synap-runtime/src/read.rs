@@ -355,7 +355,8 @@ pub fn read_group_at(engine: &Engine, body: &Value, root: &str) -> Result<Value,
             .projection_namespace_at(root, projection)
             .ok_or_else(|| QueryError::unknown(format!("projection `{projection}` is unknown")))?;
         let definition = hex(&namespace.def_hash);
-        let prefix = parse_prefix(spec_obj.get("prefix"))?;
+        let mut prefix = parse_prefix(spec_obj.get("prefix"))?;
+        crate::engine::normalize_prefix(projection, &mut prefix);
         // `text_prefix` 和 `prefix` 都限定窗口，语义上互斥，不能悄悄叠加。
         let text_prefix = match spec_obj.get("text_prefix") {
             None | Some(Value::Null) => None,

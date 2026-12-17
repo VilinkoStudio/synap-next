@@ -24,6 +24,11 @@ use crate::types::{TypeSpec, VersionedName};
 /// Schema 自有字段在 payload 里的分区名。用户别名不能以 `$` 开头。
 pub const SELF_PARTITION: &str = "$self";
 
+/// 显式挂载共享的关系契约；具体能力和构造参数由插件决定。
+pub(crate) fn attached_to() -> TraitId {
+    TraitId::parse("std/AttachedTo", 1).expect("standard attachment trait")
+}
+
 /// 一条 `flat_map` 投影对单个实体最多产出的行数。写错的遍历不能把索引撑爆。
 pub const MAX_PROJECTION_ROWS: usize = 512;
 
@@ -168,6 +173,23 @@ impl Definitions {
         definitions.validate_delegation()?;
         definitions.validate_projections()?;
         definitions.collect_traits()?;
+        for (_, schema) in definitions.schemas() {
+            let Some(entry) = &schema.entry else { continue };
+            if let Some(required) = &entry.requires {
+                definitions.trait_def(required)?;
+            }
+            if let Some(provides) = &entry.provides {
+                let resolved = definitions.schema(&schema.id)?;
+                for id in [provides, &attached_to()] {
+                    if !resolved.traits.contains(id) {
+                        return Err(PluginError::manifest(format!(
+                            "schema `{}`: attachment entry must implement `{id}`",
+                            schema.id
+                        )));
+                    }
+                }
+            }
+        }
         definitions.validate_views()?;
         Ok(definitions)
     }
@@ -277,7 +299,8 @@ impl Definitions {
     ///   只有 `std/Checkable@1`，行却读 `t.Temporal.at`。
     pub fn projection_hash(&self, meta: &ProjectionMeta) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"synap-projection-v4");
+        // v5: 只有实例实际提取出至少一种来源能力，才会调用投影。
+        hasher.update(b"synap-projection-v5");
         hasher.update(meta.name.as_bytes());
         if let Some(revision) = self.revisions.projections.get(&meta.name) {
             hasher.update(revision);
@@ -490,7 +513,7 @@ impl Definitions {
                 .filter(|site| site.0 == owner)
                 .collect();
             // 扩展 Impl（别的插件写的）只读：它没有自己的存储，写方法只能改到原插件的字段。
-            // 这是定稿，不是临时限制；要挂数据走扩展组件（尚未实现）。
+            // 需要独立数据时，由插件自己的实体持有，引用原实体。
             for site in sites.iter().filter(|site| site.0 != owner) {
                 let (plugin, def) = self.impl_def(site);
                 if !def.methods.is_empty() {
@@ -530,6 +553,27 @@ impl Definitions {
     }
 
     fn validate_delegation(&self) -> Result<(), PluginError> {
+        for (_, component) in self.components() {
+            for (id, functions) in &component.behaviors {
+                let contract = self.trait_def(id)?;
+                for name in functions.keys() {
+                    if name != "extract" && !contract.write.contains_key(name) {
+                        return Err(PluginError::UnknownMethod {
+                            trait_id: id.to_string(),
+                            method: name.clone(),
+                        });
+                    }
+                }
+                for name in contract.write.keys() {
+                    if !functions.contains_key(name) {
+                        return Err(PluginError::manifest(format!(
+                            "component {}: implementation of {id} is missing {name}",
+                            component.id
+                        )));
+                    }
+                }
+            }
+        }
         for (name, resolved) in &self.schemas {
             let (_, def) = self.schema_def(resolved);
             let mut candidates: BTreeMap<TraitId, Vec<String>> = BTreeMap::new();
@@ -737,6 +781,20 @@ impl Definitions {
                 def.fields.get(field).expect("owner has the field")
             }
         }
+    }
+
+    fn push_record(
+        &self,
+        lua: &mlua::Lua,
+        resolved: &ResolvedSchema,
+        fields: &BTreeMap<String, CanonicalValue>,
+    ) -> Result<mlua::Table, PluginError> {
+        Ok(lua_value::push_fields(lua, fields, |name| {
+            resolved
+                .owners
+                .get(name)
+                .map(|owner| self.field_spec(resolved, name, owner))
+        })?)
     }
 
     fn impl_site(
@@ -1148,7 +1206,8 @@ impl Registry {
                     Some(value) if !matches!(value, CanonicalValue::Null) => {
                         let value = coerce(value.clone(), spec);
                         lua_value::check(&value, spec, &format!("{schema}.construct.{name}"))?;
-                        args_table.raw_set(name.as_str(), lua_value::push(lua, &value)?)?;
+                        args_table
+                            .raw_set(name.as_str(), lua_value::push_typed(lua, &value, spec)?)?;
                     }
                     _ => {
                         if !matches!(spec, TypeSpec::Optional(_) | TypeSpec::Any) {
@@ -1210,7 +1269,7 @@ impl Registry {
             let site = *resolved.components.get(alias).expect("resolved site");
             let (_, component) = self.defs.component(site);
             let lua = self.interpreters[site.0].lua();
-            let args_table = push_args(lua, &CanonicalValue::Map(args.clone()))?;
+            let args_table = lua_value::push_fields(lua, &args, |name| component.fields.get(name))?;
             let value = self.invoke(site.0, &component.construct, (args_table,), budget)?;
             let Value::Table(table) = value else {
                 return Err(PluginError::NotATable {
@@ -1301,6 +1360,23 @@ impl Registry {
         Ok(())
     }
 
+    /// 组件实现只能看见自己的分区；同一 Schema 的其它组件和自有字段不进入 Lua。
+    fn component_table(
+        &self,
+        plugin: usize,
+        component: &ComponentDef,
+        flat: &BTreeMap<String, CanonicalValue>,
+    ) -> Result<mlua::Table, PluginError> {
+        let lua = self.interpreters[plugin].lua();
+        let table = lua.create_table()?;
+        for (name, spec) in &component.fields {
+            if let Some(value) = flat.get(name) {
+                table.raw_set(name.as_str(), lua_value::push_typed(lua, value, spec)?)?;
+            }
+        }
+        Ok(table)
+    }
+
     /// 取一个实体当前具备的 Trait 值。`None` 表示此刻不具备。
     pub fn extract(
         &self,
@@ -1322,84 +1398,91 @@ impl Registry {
         let resolved = self.defs.schema(schema)?;
         let trait_def = self.defs.trait_def(trait_id)?;
         let record = self.defs.decode(schema, resolved, payload)?;
-        match self.defs.impl_site(schema, resolved, trait_id)? {
+        let (plugin, extract, input) = match self.defs.impl_site(schema, resolved, trait_id)? {
             ImplSite::Explicit(site) => {
                 let (_, def) = self.defs.impl_def(&site);
                 let lua = self.interpreters[site.0].lua();
-                let table = push_args(lua, &CanonicalValue::Map(record.fields.clone()))?;
-                let value = self.invoke(site.0, &def.extract, (table,), budget)?;
-                let table = match value {
-                    Value::Table(table) => table,
-                    Value::Nil => return Ok(None),
-                    other => {
-                        return Err(PluginError::NotATable {
-                            where_: format!("{trait_id}.extract (got {})", other.type_name()),
-                        });
-                    }
-                };
-                let mut out = BTreeMap::new();
-                for pair in table.pairs::<String, Value>() {
-                    let (field, value) = pair?;
-                    let Some(spec) = trait_def.read.get(&field) else {
-                        return Err(PluginError::manifest(format!(
-                            "impl `{trait_id}` for `{schema}` returned unknown field `{field}`"
-                        )));
-                    };
-                    out.insert(
-                        field.clone(),
-                        if matches!(value, Value::Nil) {
-                            CanonicalValue::Null
-                        } else {
-                            lua_value::take(value, spec, &format!("{trait_id}.{field}"))?
-                        },
-                    );
-                }
-                // read 声明了就必须交：可选字段缺席补 null，必填字段缺席当场报错，
-                // 不留到投影里变成一句 nil 索引。
-                for (field, spec) in &trait_def.read {
-                    if out.contains_key(field) {
-                        continue;
-                    }
-                    if matches!(spec, TypeSpec::Optional(_) | TypeSpec::Any) {
-                        out.insert(field.clone(), CanonicalValue::Null);
-                    } else {
-                        return Err(PluginError::manifest(format!(
-                            "impl `{trait_id}` for `{schema}`: extract returned no `{field}`, but read declares it"
-                        )));
-                    }
-                }
-                Ok(Some(CanonicalValue::Map(out)))
+                (
+                    site.0,
+                    &def.extract,
+                    self.defs.push_record(lua, resolved, &record.fields)?,
+                )
             }
             ImplSite::Delegated { alias } => {
                 if !record.present.contains(&alias) {
                     return Ok(None);
                 }
-                let (_, component) = self.defs.component(
-                    *resolved
-                        .components
-                        .get(&alias)
-                        .expect("delegated alias has a component"),
-                );
-                let mut out = BTreeMap::new();
-                for field in trait_def.read.keys() {
-                    if !component.fields.contains_key(field) {
-                        return Err(PluginError::manifest(format!(
-                            "`{trait_id}` is delegated to `{}`, which has no field `{field}`",
-                            component.id
-                        )));
+                let site = resolved.components[&alias];
+                let (_, component) = self.defs.component(site);
+                let Some(behavior) = component.behaviors.get(trait_id) else {
+                    let mut out = BTreeMap::new();
+                    for field in trait_def.read.keys() {
+                        if !component.fields.contains_key(field) {
+                            return Err(PluginError::manifest(format!(
+                                "`{trait_id}` is delegated to `{}`, which has no field `{field}`",
+                                component.id
+                            )));
+                        }
+                        out.insert(
+                            field.clone(),
+                            record
+                                .fields
+                                .get(field)
+                                .cloned()
+                                .unwrap_or(CanonicalValue::Null),
+                        );
                     }
-                    out.insert(
-                        field.clone(),
-                        record
-                            .fields
-                            .get(field)
-                            .cloned()
-                            .unwrap_or(CanonicalValue::Null),
-                    );
-                }
-                Ok(Some(CanonicalValue::Map(out)))
+                    return Ok(Some(CanonicalValue::Map(out)));
+                };
+                (
+                    site.0,
+                    &behavior["extract"],
+                    self.component_table(site.0, component, &record.fields)?,
+                )
+            }
+        };
+        let value = self.invoke(plugin, extract, (input,), budget)?;
+        let table = match value {
+            Value::Table(table) => table,
+            Value::Nil => return Ok(None),
+            other => {
+                return Err(PluginError::NotATable {
+                    where_: format!("{trait_id}.extract (got {})", other.type_name()),
+                });
+            }
+        };
+        let mut out = BTreeMap::new();
+        for pair in table.pairs::<String, Value>() {
+            let (field, value) = pair?;
+            let Some(spec) = trait_def.read.get(&field) else {
+                return Err(PluginError::manifest(format!(
+                    "impl `{trait_id}` for `{schema}` returned unknown field `{field}`"
+                )));
+            };
+            out.insert(
+                field.clone(),
+                if matches!(value, Value::Nil) {
+                    CanonicalValue::Null
+                } else {
+                    lua_value::take(value, spec, &format!("{trait_id}.{field}"))?
+                },
+            );
+        }
+        // read 声明了就必须交：可选字段缺席补 null，必填字段缺席当场报错，
+        // 不留到投影里变成一句 nil 索引。
+        for (field, spec) in &trait_def.read {
+            if out.contains_key(field) {
+                continue;
+            }
+            if matches!(spec, TypeSpec::Optional(_) | TypeSpec::Any) {
+                out.insert(field.clone(), CanonicalValue::Null);
+            } else {
+                return Err(PluginError::manifest(format!(
+                    "impl `{trait_id}` for `{schema}`: extract returned no `{field}`, but read declares it"
+                )));
             }
         }
+        Ok(Some(CanonicalValue::Map(out)))
     }
 
     /// 把旧版本的 payload 升到当前 Schema。
@@ -1434,7 +1517,7 @@ impl Registry {
             };
             fields.remove(PARTITION_REV);
             let lua = self.interpreters[site.0].lua();
-            let table = push_args(lua, &CanonicalValue::Map(fields))?;
+            let table = lua_value::push_fields(lua, &fields, |name| component.fields.get(name))?;
             let value = self.invoke(site.0, function, (table,), Budget::default())?;
             let Value::Table(returned) = value else {
                 return Err(PluginError::NotATable {
@@ -1494,7 +1577,7 @@ impl Registry {
             Some(function) => {
                 let index = resolved.site.0;
                 let lua = self.interpreters[index].lua();
-                let table = push_args(lua, &CanonicalValue::Map(flat))?;
+                let table = self.defs.push_record(lua, resolved, &flat)?;
                 let value = self.invoke(index, function, (table,), Budget::default())?;
                 let Value::Table(returned) = value else {
                     return Err(PluginError::NotATable {
@@ -1615,7 +1698,9 @@ impl Registry {
                         });
                     }
                 }
-                Some(_) => {}
+                Some(value) => {
+                    lua_value::check(value, spec, &format!("{trait_id}.{method}.{name}"))?;
+                }
             }
         }
         for name in args.keys() {
@@ -1630,84 +1715,105 @@ impl Registry {
         let record = self.defs.decode(schema, resolved, payload)?;
         let site = self.defs.impl_site(schema, resolved, trait_id)?;
         let mut flat = record.fields;
-        let mut present = record.present;
-        match site {
+        let present = record.present;
+        let (plugin, function, input, component) = match site {
             ImplSite::Explicit(site) => {
                 let (_, def) = self.defs.impl_def(&site);
-                let Some(function) = def.methods.get(method) else {
-                    return Err(PluginError::UnknownMethod {
-                        trait_id: trait_id.to_string(),
-                        method: method.to_owned(),
-                    });
-                };
+                let function =
+                    def.methods
+                        .get(method)
+                        .ok_or_else(|| PluginError::UnknownMethod {
+                            trait_id: trait_id.to_string(),
+                            method: method.to_owned(),
+                        })?;
                 let lua = self.interpreters[site.0].lua();
-                let record_table = push_args(lua, &CanonicalValue::Map(flat.clone()))?;
-                let args_table = push_args(lua, &CanonicalValue::Map(args))?;
-                let ctx = lua.create_table()?;
-                ctx.raw_set("now", lua_value::push(lua, &CanonicalValue::Hlc(now))?)?;
-                let value =
-                    self.invoke(site.0, function, (record_table, args_table, ctx), budget)?;
-                let Value::Table(table) = value else {
-                    return Err(PluginError::NotATable {
-                        where_: format!("{trait_id}.{method}"),
-                    });
-                };
-                // `r.x = nil` 表示清空字段：返回的表里没有的字段一律视为清空。
-                let returned: BTreeSet<String> = table
-                    .pairs::<String, Value>()
-                    .filter_map(|pair| pair.ok().map(|(field, _)| field))
-                    .collect();
-                for (field, value) in flat.iter_mut() {
-                    if !returned.contains(field) {
-                        *value = CanonicalValue::Null;
-                    }
-                }
-                for pair in table.pairs::<String, Value>() {
-                    let (field, value) = pair?;
-                    let Some(owner) = resolved.owners.get(&field) else {
-                        return Err(PluginError::UnknownField {
-                            schema: schema.to_string(),
-                            field,
-                        });
-                    };
-                    let spec = self.defs.field_spec(resolved, &field, owner);
-                    let canonical = if matches!(value, Value::Nil) {
-                        CanonicalValue::Null
-                    } else {
-                        lua_value::take(value, spec, &format!("{schema}.{field}"))?
-                    };
-                    flat.insert(field, canonical);
-                }
+                (
+                    site.0,
+                    function,
+                    self.defs.push_record(lua, resolved, &flat)?,
+                    None,
+                )
             }
             ImplSite::Delegated { alias } => {
-                let (_, component) =
-                    self.defs
-                        .component(*resolved.components.get(&alias).ok_or_else(|| {
-                            PluginError::ComponentAbsent {
-                                schema: schema.to_string(),
-                                component: alias.clone(),
-                            }
-                        })?);
                 if !present.contains(&alias) {
                     return Err(PluginError::ComponentAbsent {
                         schema: schema.to_string(),
-                        component: alias.clone(),
+                        component: alias,
                     });
                 }
-                for (name, value) in args {
-                    let Some(field_spec) = component.fields.get(&name) else {
-                        return Err(PluginError::manifest(format!(
+                let site = resolved.components[&alias];
+                let (_, component) = self.defs.component(site);
+                let Some(behavior) = component.behaviors.get(trait_id) else {
+                    for (name, value) in args {
+                        let Some(field_spec) = component.fields.get(&name) else {
+                            return Err(PluginError::manifest(format!(
                             "`{trait_id}.{method}` is delegated to `{}`, which has no field `{name}`",
                             component.id
                         )));
-                    };
-                    lua_value::check(&value, field_spec, &format!("{trait_id}.{method}.{name}"))?;
-                    flat.insert(name, value);
-                }
-                present.insert(alias);
+                        };
+                        lua_value::check(
+                            &value,
+                            field_spec,
+                            &format!("{trait_id}.{method}.{name}"),
+                        )?;
+                        flat.insert(name, value);
+                    }
+                    return self
+                        .defs
+                        .encode(schema, resolved, &flat, &record.extras, &present);
+                };
+                (
+                    site.0,
+                    &behavior[method],
+                    self.component_table(site.0, component, &flat)?,
+                    Some(component),
+                )
+            }
+        };
+        let lua = self.interpreters[plugin].lua();
+        let args_table = lua_value::push_fields(lua, &args, |name| signature.args.get(name))?;
+        let ctx = lua.create_table()?;
+        ctx.raw_set("now", lua_value::push(lua, &CanonicalValue::Hlc(now))?)?;
+        let value = self.invoke(plugin, function, (input, args_table, ctx), budget)?;
+        let Value::Table(table) = value else {
+            return Err(PluginError::NotATable {
+                where_: format!("{trait_id}.{method}"),
+            });
+        };
+        // nil 清除字段。组件委托只能替换自己的字段，其他分区原样保留。
+        for (name, value) in &mut flat {
+            if component.is_none_or(|c| c.fields.contains_key(name)) {
+                *value = CanonicalValue::Null;
             }
         }
-
+        for pair in table.pairs::<String, Value>() {
+            let (field, value) = pair?;
+            let spec = match component {
+                Some(c) => c.fields.get(&field),
+                None => resolved
+                    .owners
+                    .get(&field)
+                    .map(|owner| self.defs.field_spec(resolved, &field, owner)),
+            }
+            .ok_or_else(|| PluginError::UnknownField {
+                schema: schema.to_string(),
+                field: field.clone(),
+            })?;
+            let canonical = lua_value::take(value, spec, &format!("{schema}.{field}"))?;
+            flat.insert(field, canonical);
+        }
+        if let Some(component) = component {
+            for (field, spec) in &component.fields {
+                if !matches!(spec, TypeSpec::Optional(_) | TypeSpec::Any)
+                    && matches!(flat.get(field), None | Some(CanonicalValue::Null))
+                {
+                    return Err(PluginError::MissingField {
+                        schema: schema.to_string(),
+                        field: field.clone(),
+                    });
+                }
+            }
+        }
         self.defs
             .encode(schema, resolved, &flat, &record.extras, &present)
     }
@@ -1756,7 +1862,9 @@ impl Registry {
             return Ok(BTreeMap::new());
         }
         let def = &self.defs.plugins[meta.plugin].declarations().projections[meta.index];
-        let table = self.projection_table(meta, entity, schema, resolved, payload)?;
+        let Some(table) = self.projection_table(meta, entity, schema, resolved, payload)? else {
+            return Ok(BTreeMap::new());
+        };
         if let Some(filter) = &def.filter {
             let verdict = self.invoke(meta.plugin, filter, (table.clone(),), Budget::default())?;
             match verdict {
@@ -1806,7 +1914,7 @@ impl Registry {
         schema: &VersionedName,
         resolved: &ResolvedSchema,
         payload: &CanonicalValue,
-    ) -> Result<mlua::Table, PluginError> {
+    ) -> Result<Option<mlua::Table>, PluginError> {
         let mut ordered: Vec<&TraitId> = Vec::new();
         for trait_id in &meta.traits {
             if resolved.traits.contains(trait_id) && !ordered.contains(&trait_id) {
@@ -1823,16 +1931,28 @@ impl Registry {
 
         let lua = self.interpreters[meta.plugin].lua();
         let table = lua.create_table()?;
-        let mut used: BTreeSet<String> = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        let mut matched = false;
         for trait_id in ordered {
+            let source = meta.traits.contains(trait_id);
+            // 来源排在辅助能力前。没有来源就不用解码其他分区。
+            if !source && !matched {
+                return Ok(None);
+            }
             let short = short_name(trait_id);
-            if !used.insert(short.clone()) {
+            if used.contains(&short) {
                 continue;
             }
-            let source = meta.traits.contains(trait_id);
             match self.extract(schema, trait_id, payload) {
                 Ok(Some(value)) => {
-                    table.raw_set(short.as_str(), lua_value::push(lua, &value)?)?;
+                    matched |= source;
+                    let read = &self.defs.trait_def(trait_id)?.read;
+                    let fields = value.as_map().expect("extracted trait is a map");
+                    table.raw_set(
+                        short.as_str(),
+                        lua_value::push_fields(lua, fields, |name| read.get(name))?,
+                    )?;
+                    used.insert(short);
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -1842,9 +1962,12 @@ impl Registry {
                 }
             }
         }
+        if !matched {
+            return Ok(None);
+        }
         table.raw_set("id", lua_value::push(lua, &CanonicalValue::Ref(entity))?)?;
         table.raw_set("schema", schema.to_string())?;
-        Ok(table)
+        Ok(Some(table))
     }
 
     /// `map`：一次调用产出 0～1 行（`key` 数组，`value` 覆盖值）。

@@ -103,6 +103,17 @@ impl Library for StubVault {
         Ok("ent-new".to_owned())
     }
 
+    fn attach_in(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: Value,
+        _: Option<&str>,
+    ) -> Result<String, LibraryError> {
+        Ok("ent-new".to_owned())
+    }
+
     fn call_in(
         &self,
         _: &str,
@@ -220,6 +231,27 @@ async fn local_and_http_agree_on_every_tool_payload() {
         "construct",
         json!({ "schema": "mem/note@1", "args": { "title": "x" }, "draft": "d1" }),
         200,
+        json!({ "id": "ent-new" }),
+    )
+    .await;
+
+    // attach: creates B and returns its id, same shape as construct.
+    compare(
+        "attach",
+        json!({
+            "entity": NOTE_ID,
+            "trait": "std/Checkable@1",
+            "schema": "std/check@1",
+            "draft": "d1",
+        }),
+        201,
+        json!({ "id": "ent-new" }),
+    )
+    .await;
+    compare(
+        "attach",
+        json!({ "entity": NOTE_ID, "trait": "std/Checkable@1" }),
+        201,
         json!({ "id": "ent-new" }),
     )
     .await;

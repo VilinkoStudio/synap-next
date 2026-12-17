@@ -559,7 +559,9 @@ mod tests {
     use async_trait::async_trait;
     use std::collections::VecDeque;
     use std::sync::Mutex;
-    use synap_tools::{CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError};
+    use synap_tools::{
+        AttachArgs, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError,
+    };
 
     struct Scripted {
         replies: Mutex<VecDeque<ModelReply>>,
@@ -700,6 +702,10 @@ mod tests {
             self.calls.lock().unwrap().push("construct".to_owned());
             Ok(serde_json::json!({"id": "e"}))
         }
+        async fn attach(&self, _: AttachArgs) -> Result<serde_json::Value, ToolError> {
+            self.calls.lock().unwrap().push("attach".to_owned());
+            Ok(serde_json::json!({"id": "e-attached"}))
+        }
         async fn call(&self, _: CallArgs) -> Result<serde_json::Value, ToolError> {
             self.calls.lock().unwrap().push("call".to_owned());
             Ok(serde_json::json!({"ok": true}))
@@ -741,7 +747,7 @@ mod tests {
         assert_eq!(*host.calls.lock().unwrap(), vec!["describe"]);
         let requests = model.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].tools.len(), 9);
+        assert_eq!(requests[0].tools.len(), 10);
         assert!(matches!(
             requests[1].messages.last(),
             Some(ChatMessage::Tool {

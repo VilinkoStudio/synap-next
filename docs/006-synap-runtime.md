@@ -4,7 +4,7 @@
 
 本文的设计取向一句话概括：**类型系统学编程语言，合并语义学 CRDT，演化学数据库迁移。** 编程语言只解决了第一件事；持久化、多端并发的数据还要面对语言从不需要面对的三件事——实例比代码活得久、同一对象被并发修改、两台设备跑着不同版本的代码。
 
-> 只想快速上手写插件？看 [010 插件语法快速入门](010-plugin-quickstart.md)；本文讲语义。
+> 只想快速上手写插件？看 [010 插件语法快速入门](010-plugin-quickstart.md)；本文讲语义。开放记录、独立挂载与关系投影的设计取舍见 [015](015-records-and-attachments.md)。文中的设计示例不都是当前插件 API。
 
 还有一个贯穿全文的前提：**这些定义多半由 AI 来写。** 所以原语要少、靠组合，作者写的永远是"针对一条记录的纯函数"，遍历、增量、合并、缓存这些复杂性由 runtime 隐藏。
 
@@ -61,7 +61,7 @@ trait "std/Checkable@1" {
 }
 ```
 
-一条 Trait 定义包含三部分：**读取形状**（extract 产出的规范化值）、**写入方法**（带签名的动作）、**文档**。
+一条 Trait 定义包含三部分：**读取形状**（extract 产出的规范化值）、**写入方法**（带签名的动作）、**文档**。能力也是插件留给外界的组织单位：Schema 与组件负责实现，工具、UI 和投影只按 Trait 读写；换一种实现或换一个载体，消费方不必改。
 
 * `TraitId@major` 版本化；同一个大版本里只允许向后兼容的修改（加可选字段、加方法），runtime 会校验（§6.1）。
 * Trait 定义本身也作为 Block 入库同步。
@@ -80,7 +80,7 @@ impl "std/Checkable@1" {
 ```
 
 * **不做结构匹配**（不学 Go interface）。内核只认 `(TraitId, SchemaId) → Impl` 这张**实现表**，从不猜一个结构"长得像"某个 Trait。
-* **任何插件都能给别人的 Schema 写 Impl（学 Kotlin 扩展）：** 官方待办没有实现"可计入周报"，你的周报插件可以替它实现，不需要原作者配合。代价是插件之间出现了依赖，所以扩展 Impl 必须锁定它依赖的版本，写作 `impl "me.report/Reportable@1" { schema = "vilinko.todo/item@1", … }`：它读的是对方 `@1` 的结构，对方升到 `@2` 时，runtime 能明确知道这条 Impl 需要更新（§6.4）。**扩展 Impl 只读，这是定稿**：带写方法会被拒绝（`extension impls are read-only`）。它不拥有任何可写字段，只能根据对方已有的数据计算；扩展组件（`extend`，尚未实现）若落地也只解决挂数据，不改变这条。
+* **任何插件都能给别人的 Schema 写 Impl（学 Kotlin 扩展）：** 官方待办没有实现"可计入周报"，你的周报插件可以替它实现，不需要原作者配合。代价是插件之间出现了依赖，所以扩展 Impl 必须锁定它依赖的版本，写作 `impl "me.report/Reportable@1" { schema = "vilinko.todo/item@1", … }`：它读的是对方 `@1` 的结构，对方升到 `@2` 时，runtime 能明确知道这条 Impl 需要更新（§6.4）。**扩展 Impl 只读，这是定稿**：带写方法会被拒绝（`extension impls are read-only`）。它不拥有任何可写字段，只能根据对方已有的数据计算。要给别人已有的实体增加新数据或新能力，不往原 Schema 里塞分区，而是新建一个独立实体 B，用 `std/Attachment@1` 指回 A（§4）。
 * **同一对 `(Trait, Schema)` 出现多个 Impl 时：** Schema 所属插件写的优先。多个扩展 Impl 争同一对时，当前直接报 `AmbiguousImpl` 并拒绝安装；"由用户选一个、存成 `sys/` 数据"是设计意图，尚未实现。Rust 用孤儿规则在编译期杜绝重复，是因为它要在全世界的代码之间保持一致；这里是一个人的库，用户本人就是最终裁决者，不值得为这种少见的情况立一条全局规则。
 * **静态声明，实例动态成员：** 实现表是静态的（Schema "可能"具备某能力）；某个具体实体此刻是否具备，由 `extract` 返回值决定，返回 `nil` 即"当前不具备"。成员资格变化就是普通的 Delta（进入 `+1`，离开 `-1`），不需要新原语。
 * **两个方向都校验：** 自有 Impl 必须实现 Trait 声明的全部写方法，少一个安装就失败；`extract` 必须返回 `read` 的每个非可选字段，缺一个读取就报错。可选字段缺席补 `null`。
@@ -101,7 +101,7 @@ component "std/Text@1" {
 }
 ```
 
-组件 = **字段 + 合并策略 + Trait 实现 + 构造 + 升级**。组件**只能被组合进 Schema**，不能单独成为实体——实体和组件两个概念不重叠。
+组件 = **字段 + 合并策略 + Trait 实现 + 构造 + 升级**。组合分两层：**Schema 内部**用组件拼字段和实现；**实体之间**用 `ref` 连独立实体。前者共享同一份实体历史，后者各自有身份和历史。组件**只能被组合进 Schema**，不能单独成为实体——实体和组件两个概念不重叠。
 
 ### Schema 由组件拼成，能力委托获得
 
@@ -127,31 +127,59 @@ schema "vilinko.todo/item" {
 3. **Schema 手写的 Impl 优先于组件委托**，作为逃生口。
 4. **不用组件也合法**：纯手写 Lua Schema 永远可以，组合只是加速手段。
 
-### 可选组件：实例能力随时间生长
+组件还可以用 Lua 显式实现 Trait：
+
+```lua
+component "std/Attachment@1" {
+  fields = { subject = "ref?" },
+  merge = "lww",
+  impl = {
+    ["std/AttachedTo@1"] = {
+      extract = function(r) if r.subject then return { subject = r.subject } end end,
+      set_subject = function(r, a) r.subject = a.subject; return r end,
+      detach = function(r) r.subject = nil; return r end,
+    },
+  },
+  construct = function(a) return { subject = a.subject } end,
+}
+```
+
+`impl` 里的字符串只按同名字段委托；键值表用 Lua 写 `extract` 与写方法，函数只拿到并修改本组件分区，看不到也改不到其它组件和 Schema 自有字段。Schema 手写的 Impl 仍优先于组件实现。
+
+### 可选组件：Schema 内的分片是否出现
 
 ```lua
 schema "vilinko.note/page" {
-  compose = { title = "std/Title@1", body = "std/Text@1", check = "std/Check@1?" },
+  compose = { title = "std/Title@1", body = "std/Text@1", tags = "std/Tags@1?" },
 }
 ```
 
-给某条笔记"标记为待办"，只是一次普通写入——往实例里添上 `check` 组件。`SchemaId` 不变、`EntityId` 不变、所有引用不受影响；它以 `+1` 进入所有 Checkable 投影，去掉组件时 `-1` 离开。能挂哪些组件由 Schema 作者用代码声明，用户只是在声明过的形态之间选择。
+`?` 只表示该分区在某个实例上可以缺席；缺席时它提供的 Trait 提取为 `nil`。实例是否携带由构造或升级决定。不要用它给已有记录"长出"一项新能力：这是 Schema 内部的形状选择，不是跨实体的能力挂载。
 
-### 扩展组件：给别人的类型挂数据
+### 挂载载体：给已有实体加一项能力
 
-可选组件只能由 Schema 作者预先声明。但你常常想给不属于自己的类型加点东西，比如给官方待办加一个"预计耗时"。扩展 Impl（§3）只能根据对方已有的数据计算，存不下新数据，所以还需要扩展组件。
+给别人的记录加一项能力，不修改那条记录，而是新建一个独立实体 B，用 `std/Attachment@1` 指回 A。B 有自己的勾选状态、标题或业务字段，A 保持原样。B 具有独立身份，可以被单独完成、改挂、解除或删除；同一项能力可以挂多份，各自演进。
 
-> **状态：** v1 运行时不接受 `extend`，加载会报 `extend is not implemented by this runtime layer yet`。下面是设计意图。
+`std/Attachment@1` 是可复用组件，带 `subject: ref?` 和 `std/AttachedTo@1` 的 Lua 实现（`extract` / `set_subject` / `detach`）。Schema 只要把它写进 `compose` 就自动获得挂载能力，不必手写 `AttachedTo`；没有 `subject` 时 `extract` 返回 `nil`，不产生挂载行。写到它身上的方法只改自己这个分区。`detach` 只清掉指向，B 及其它组件不受影响。
+
+所谓"载体 Schema"就是 `std/Attachment@1` 加一项能力（组件或 Schema 自己的 Impl），再声明一个带 `provides` 的构造入口：
 
 ```lua
-extend "vilinko.todo/item@1" {
-  estimate = "me.plan/Estimate@1?",      -- 扩展组件一律可选
+schema "std/check" {
+  compose = { check = "std/Check@1", attachment = "std/Attachment@1" },
+  args = { subject = "ref" },
+  entry = { label = "添加勾选", subject = "subject", provides = "std/Checkable@1" },
+  construct = function(a) return { done = false, subject = a.subject } end,
 }
 ```
 
-* **存在实体自己身上：** payload 本来就按组件分区，扩展组件只是多出来的一个分区，字段、合并、Impl 都归扩展插件。原 Schema 不知道它存在，`SchemaId` 不变。
-* **原插件写入时原样带上：** 分区的解码与合并在 Rust 侧完成，原插件的写方法只改自己的分区，认不出的分区由 runtime 原样搬进新块。
-* **扩展插件不在了：** 数据不丢，处于休眠状态，通用视图仍能显示原始字段；插件回来后自动恢复。
+`std/check@1` 是 `std/Checkable@1` 最小的提供者：只有勾选状态和挂载关系，不复制标题或正文，`args` 只声明由运行时注入的 `subject`。`synap.workspace/todo@1` 保持原有形状：`Title + Check` 加自己的可选 `subject` 字段和显式 `AttachedTo` 实现（不组合 `std/Attachment@1`，避免改变既有 Schema）；普通入口只预填标题，不带 `provides`，所以不会成为通用 `attach` 的候选。第三方插件要提供自己的挂载能力，照同样的形状声明 `std/Attachment@1` 加自定义 Trait 即可，不需要手写 `AttachedTo`。
+
+直接 Trait 永远属于实例自己：B 指向 A 不会把 `Checkable` 转给 A，A 也不会因为被挂载而变得可勾选；C 可以再挂到 B 上，两条挂载关系各自独立，能力不转发、不继承。
+
+通用 `attach` 操作只收已声明的提供者：`entry.provides` 必须等于请求的 Trait；`entry.requires`（若有）按来源 A 的**当前实例**提取结果检查，不是只看 Schema 声明；有多个合格提供者时必须用 `schema` 指定。运行时把 A 的引用注入 `entry.subject` 参数，调用方传入的 `args` 不得包含或覆盖它；构造后还会验证 B 的 `AttachedTo.subject` 确实指向 A、且 B 确实能提取出承诺的 Trait。成功返回 B 的 ID，A 不产生新块。
+
+注意与情景成员区分：把 A 加入情景 K 是 K 的 `std/Context.members` 关系，改的是 K；给 A 挂新能力是新建 B 指向 A。前者不产生新实体，后者的能力属于 B。`sys/backlinks` 两者都能反查到，但 `std/attachments` 只列 `std/AttachedTo` 的实际挂载。
 
 ### 内嵌组件 vs 引用实体
 
@@ -159,8 +187,10 @@ extend "vilinko.todo/item@1" {
 
 | 需求 | 机制 |
 | --- | --- |
-| 这条笔记顺便要能勾选 | 可选组件 |
-| 给官方待办加"预计耗时" | 扩展组件 |
+| 笔记本身需要一个可选标签分区 | 可选组件 |
+| 给已有记录加勾选 | 挂载载体：新建 `std/check@1` 指向 A |
+| 给已有记录加自定义能力（如预计耗时） | 挂载载体：`std/Attachment@1` + 自定义 Trait |
+| 把记录加入一个情景 | `std/Context` 的成员关系，改情景实体 K |
 | 笔记里有一条独立的待办 | 引用组合：嵌入一个 todo 实体 |
 | 日记里记一笔账 | 引用组合：嵌入一个 ledger 实体 |
 
@@ -267,7 +297,7 @@ impl "me.course/Graded@1" {
 | --- | --- | --- |
 | 兼容修订 | 锁定 `@1` 的依赖自动满足 | 无影响 |
 | 大版本，依赖的是 Trait | 新版本继续实现 `Checkable@1` 即可（一个 Schema 可以同时实现同一 Trait 的多个大版本） | 无影响 |
-| 大版本，依赖的是 Schema 本身（扩展 Impl、扩展组件） | 新结构不再满足 `@1` | 该扩展暂停生效，数据休眠不丢，"需要更新"进入待处理 |
+| 大版本，依赖的是 Schema 本身（扩展 Impl） | 新结构不再满足 `@1` | 该扩展暂停生效，数据休眠不丢，"需要更新"进入待处理 |
 
 公共投影与视图只认 Trait，所以它们落在第二行；会被大版本升级影响到的，只有直接扩展这个 Schema 的插件。
 
@@ -307,7 +337,7 @@ title: 高等数学
 score: 58
 credits: 4
 tags: [必修]
-me.plan/Estimate: { minutes: 30 }   # 扩展组件、休眠的组件照样导出
+me.plan/Estimate: { minutes: 30 }   # 休眠的组件照样导出
 ---
 正文（std/Text）
 ```
@@ -356,17 +386,20 @@ schema "mem/note" {
 
 一个实体是什么类型，从创世起就定了。需要"变成另一种东西"的场景只有两类：
 
-1. **查询与组合（绝大多数情况）：** 原样保留，靠 Trait 投影聚合，靠 `ref` 嵌入。一条笔记不需要"变成"待办才能出现在待办列表里——给它挂上可选的 `check` 组件，或者在它里面嵌一条 todo。
-2. **用户明确要求时：** 就是一次普通的"基于此新建"。宿主用源实体的 Trait 值预填目标 Schema 的 `Construct` 参数，新实体带一个指回源实体的 `ref`，**源实体不动**。这是 UI 层的便利，内核不需要 `From<T>`、原地换类型或任何专门机制。
+1. **查询与组合（绝大多数情况）：** 原样保留，靠 Trait 投影聚合，靠 `ref` 嵌入。一条笔记不需要"变成"待办才能出现在待办列表里——给它挂一份 `std/check@1`，或者在它里面嵌一条 todo；挂载不会让笔记本身获得 `Checkable`。
+2. **用户明确要求时：** 新建一条独立实体。声明了挂载入口的能力用通用 `attach`（§4），新实体带指回源实体的 `ref`；普通构造器可以由宿主按 `entry` 预填参数。**源实体不动**，内核不需要 `From<T>`、原地换类型或任何专门机制。
+
+[015](015-records-and-attachments.md) 把第二种用法扩展到后来才装的工具。若新实体 B 还要在来源 A 的详情里供人操作，由 B 显式声明挂载语义：组合 `std/Attachment@1`，用 `std/AttachedTo@1` 的 `subject` 指向 A。B 有自己的 `SchemaId` 与历史，A 不需要预留组件。用户直接建 B 时可以没有 A。自由记录同样经过构造，只是由工具提供开放记录的 Schema，用户不用先选领域类型。
 
 ---
 
 ## 8. 引用：内核认得的唯一"关系"
 
-`CanonicalValue` 有一个内核认识的值类型：`ref(EntityId)`（及 `[ref]`）。任何 Trait 的读取形状里都可以出现它。
+`CanonicalValue` 有一个内核认识的值类型：`ref(EntityId)`（及 `[ref]`）。任何 Trait 的读取形状里都可以出现它。引用只建立指向关系：Trait 始终由实体自己的 Schema/组件或显式 Impl 提取，不能经引用转发或继承；C 可以指向已经指向 A 的 B，C 的 `AttachedTo` 属于 C，B 的能力不会变成 C 的，B 也不会从 A 继承能力。
 
-* **反向链接是内核常驻投影 `sys/backlinks`**：对所有 Trait 输出中的 `ref` 字段统一展开建索引，不需要任何插件配合。
-* **嵌入、图谱、"被谁引用"面板** 都建立在这一条之上。
+* **反向链接是内核常驻投影 `sys/backlinks`**：对所有 Trait 输出中的 `ref` 字段统一展开建索引，不需要任何插件配合。读取时前缀首分量可以写 `[{"$ref": A}]` 或 A 的 UUID 文本，内核把前者规范成后者；它覆盖成员、证据等所有引用，不限定业务语义。
+* **挂载只看实际挂载**：`std/attachments` 从 `std/AttachedTo@1` 投影，键前缀同样是 `[{"$ref": A}]`，只列真正具有挂载关系的 B；`synap.workspace/todos` 的覆盖值带 `subject`，待办列表可直接知道来源。情景成员按 `std/Context` 的投影读。集合读取仍只走具名投影，不提供任意图遍历或查询语言。
+* **“被谁引用”面板**用反链。反链本身不说明这条引用是挂载、成员还是证据；按关系展示的集合由相应 Trait 的投影给出。
 * 引用指向的实体被删除时，`ref` 仍然成立（指向一个 Tombstone），由视图决定如何展示。
 
 这是内核破例认识的唯一一点"语义"：它不知道待办是什么，但知道"这个值指向另一个实体"。
@@ -387,6 +420,7 @@ schema "mem/note" {
 | `std/Children` | `children: [ref]` | seq | `std/Tree` |
 | `std/Members` | `members: [ref]` | set | `std/Context` |
 | `std/Attention` | `reason: string, since: hlc, due: time?` | lww | `std/Attention` |
+| `std/Attachment` | `subject: ref?` | lww | `std/AttachedTo`（Lua 实现；无 `subject` 时不提供） |
 
 另有两个不由组件提供、而由 Schema 直接实现的 Trait（以及一个可选的检索语料 Trait）：
 
@@ -394,9 +428,10 @@ schema "mem/note" {
 * **`std/Capturable`**：统一入口的识别契约。它挂在 Schema 上而不是实例上——`capture(text) → { confidence, args }?`，返回 `nil` 表示“这段话不归我”。宿主把一段输入交给所有实现者，按置信度给出建议，用户确认后以 `args` 走 `Construct`。纯函数、确定性，不依赖 AI；接了 AI 时，AI 只是另一个给出 `args` 的来源。
 * **`std/Searchable@1`（可选）**：搜索语料契约（`read = { title = "text?", corpus = "text?", tags = "[text]?" }`）。未显式实现时，内置搜索插件自动回退到标准 `Titled` / `HasText` / `Tagged` 抽取语料；显式实现则完全以 `Searchable` 为准（返回空语料即可主动排除出搜索）。
 
-以及一个随标准库发布的 Schema：
+以及两个随标准库发布的 Schema：
 
-* **`std/context`（情景）** = `Title + Text + Time? + Members`。成员关系存在情景一侧，所以任何 Schema 的实体都能加入任何情景，被加入方零改动；“它属于哪些情景”由 `sys/backlinks` 反查。推断出的候选成员只是一条投影，用户确认后才写进 `members`。产品含义见 003 第四节。
+* **`std/check@1`（最小勾选载体）** = `std/Check@1 + std/Attachment@1`，`args = { subject = "ref" }`（由 `attach` 注入），`entry = { label = "添加勾选", subject = "subject", provides = "std/Checkable@1" }`；不复制标题或正文。
+* **`std/context`（情景）** = `Title + Text + Time? + Members`。成员关系存在情景一侧，所以任何 Schema 的实体都能加入任何情景，被加入方零改动。`sys/backlinks` 能反查引用者；要精确列出所属情景，按 `Context.members` 展开成员投影。用户确认的关系才写进 `members`。产品含义见 003 第四节。
 
 `Amount` 这类领域能力先在插件命名空间里长，等真有第二个插件要用再提进来。
 
@@ -419,16 +454,18 @@ schema "mem/note" {
 2. **更新便宜**——数据一直在变（编辑、同步），改一条不能重算一万条；
 3. **读得快**——手机上滚动列表、展开导图要丝滑。
 
-下面每一小节回答其中一个。
+**对外的集合读取只认已注册的具名投影。** 调用方选择目标（main 或一份草稿）、投影和窗口，不提交临时谓词、算子链或图路径。已知 ID 仍用 `get`。需要新集合时，先在插件中声明投影，走定义校验、版本管理和草稿审阅；首次建索引和重建时的遍历属于维护，不是读接口。没有合适的投影就明确报告，不能退回扫库。
 
 ### 10.1 写法：像迭代器链，在 Delta 上执行
 
 ```lua
 projection "todo/open_by_due" {
   from   = "std/Checkable@1",
-  filter = function(t) return not t.Checkable.done end,
-  map    = function(t) return { t.Temporal and t.Temporal.due or MAX, t.Titled.title },
-                              { title = t.Titled.title } end,
+  filter = function(t) return t.Checkable and not t.Checkable.done end,
+  map    = function(t)
+    local title = t.Titled and t.Titled.title or ""
+    return { t.Temporal and t.Temporal.due or MAX, title }, { id = t.id, title = title }
+  end,
   index  = true,
 }
 ```
@@ -437,29 +474,31 @@ projection "todo/open_by_due" {
 
 这一切只依赖一条约束：
 
-> **传给算子的闭包只看一条记录。** 可以遍历这条记录自己的字段（比如它的 `children` 列表），可以用 `get` 读它引用的实体，但不能自己去遍历集合。
+> **传给算子的闭包只处理一条输入。** 可以遍历它自己的字段（比如 `children` 列表）。跨实体依赖必须交给能追踪失效的算子，不能让闭包自由查库。
 
 满足这条约束，增量就是自动的，作者不需要知道"增量"这个词。反过来，`for t in all(...) do ... end; table.sort(...)` 这种自由迭代 runtime 看不懂，只能整段重算，所以不提供。
 
 ### 10.2 算子集
 
+当前插件可用 Trait 源、`filter`、`map` 或 `flat_map` 与 `index`。下表中跨实体 `get(ref)`、聚合、连接和以上游索引为源是设计能力，不能按现有 Lua 接口调用。关系算子的撤销规则见 [015 §4](015-records-and-attachments.md)。
+
 | 算子 | 状态 | 说明 |
 | --- | --- | --- |
-| `from(Trait \| [Trait])` | — | 数据源：具备单个 Trait 或命中列表中任意一个 Trait（OR 并集）的实体 Delta |
+| `from(Trait \| [Trait])` | — | 数据源：实例实际提取出至少一个来源 Trait（OR 并集）才调用后续算子。所有来源都返回 `nil` 时撤回旧行 |
 | `filter` / `map` / `flat_map` | 无 | 逐条处理；`map` 产出 0～1 行，`flat_map` 产出 0～N 行（用于 `by_tag`、全文倒排等一对多索引） |
-| `get(ref)`（闭包内） | 依赖追踪 | 读被引用实体的 Trait 值；它变了，重算读过它的记录。代替 join 处理跨实体条件 |
+| `get(ref)`（候选） | 依赖追踪 | 只沿输入声明的引用取目标 Trait；目标出现、改变或消失时，反向找到需要重算的源行 |
 | `group_by` + `count` / `sum` | 有 | 只提供可逆聚合，删除即减回 |
-| `join` | 有 | 两个 `index` 的有序归并连接 |
+| `join`（候选） | 有 | 两个已声明的索引按键等值连接，任一边变化都能撤回旧贡献 |
 | `index` | 物化 | 落进有序 B-Tree，成为可读取的点；也可作另一条管道的 `from` |
 
 两条纪律：
 
-* **公共投影的 `from` 只能是 Trait**，看不见 Schema，所以天然覆盖未来出现的新类型——这是池子不碎成孤岛的关键约束。**私有投影**可以 `from(Schema)`，但只有该 Schema 所属插件能定义和读取，用于内部索引与幕后数据。
+* **公共投影的实体源只能是 Trait**，看不见 Schema。若支持组合投影，公共输出也不能借上游读到私有字段。`from(Schema)` 仅为私有投影的设计预留，限定在 Schema 所属插件内。
 * **算子集里没有递归。** 树和图的遍历不进管道，交给读取侧按需驱动（§10.6）。`min/max/top-k` 这类不可逆聚合也不提供——它们要保存整个多重集合才能撤销。
 
 ### 10.3 落地：有序索引
 
-`index` 把管道输出写进 store 里这个投影自己的那棵有序树（常驻，005 §2），或内存 `BTreeMap`（临时），两者共用 `KeyCodec`：
+`index` 按 `KeyCodec` 把管道输出写进这个投影自己的有序树（005 §2）：
 
 ```
 key   = (ProjNamespace, 管道产出的 key 元组…, EntityId)   -- EntityId 收尾保证唯一
@@ -504,22 +543,19 @@ WS 上 `subscribe` 带连接内唯一 `id` 与上述 `queries`，首帧给完整
 根变化唤醒接在库线程的提交路径上（根不变不唤醒：失败写与纯草稿不动 main），
 慢连接只看到合并后的最新结果。
 
-### 10.5 维护还是只算一次：由 runtime 决定
+### 10.5 一次读取和持续订阅共用投影
 
-同一条管道，作者不区分用途：
+一次读取返回某个快照的窗口，订阅持续给出这个窗口的新状态。两者的成员、顺序、覆盖值和分页规则完全相同。取消订阅只表示读者离开，不撤销定义，也不删除实体。`watch` 是状态流，不能依赖它逐次交付业务事件。
 
-* **有人 `watch` 或被 pin 住时**，runtime 增量维护它；
-* **只是问一句时**（AI 临时查询、一次性导出），runtime 对全集跑一遍，返回结果，丢掉状态。
+投影的维护策略与读接口分开。常驻索引随提交维护；如需支持按需维护，遵循以下约束：
 
-增量是拿常驻状态换更新速度，只在"长期存在 × 每次变化小 × 要立刻看到"时划算；这个判断交给 runtime，不交给作者。维护中的投影按可达性做 GC：
-
-* **Roots** = 活跃的 `watch` + pin 住的常驻索引（含 `sys/backlinks`、全文倒排）。
-* 失去 watch 的管道进入休眠池，记下它最后对应的 heads 根；切回时把那个根和现在的 heads 根一比，变了的实体就是要补算的全部，不需要另一条到达日志。超时或内存吃紧按 LRU 回收。有状态算子的中间结果本身就是 `index`，可以落盘，不必全在内存。
+* **保活**：常驻声明、活动订阅以及被它们依赖的上游投影都要保留。`sys/backlinks` 和已启用的搜索倒排是常驻索引的例子。
+* **恢复**：若休眠时的根、依赖修订和中间状态仍可用，按差异补算；否则重建，不能从一串已失效的哈希恢复。就绪前不得把缺失的索引冒充空集合。树节点的存活另见 [014](014-gc.md)。
 * **心跳与身份：** 根的变化唤醒管道，本地写入与远端同步走同一路径：写进来一批块，就有一个新根，常驻投影的树在同一次提交里更新；按拓扑深度批处理，输出不变时早停。`ProjNamespace = 名字 + 定义哈希`（涵盖算子定义，以及它依赖的 Trait 与 Impl 各自的修订），只有这几条定义变了才切新命名空间，别处的修改不惊动它；**后台重建期间旧命名空间继续服务读取，建好后在一次提交里把新树挂上根**，用户不会看到空白页。
 
 ### 10.6 验算：思维导图
 
-导图需要的数据里，子节点及其顺序、标题、折叠角标归投影；哪些节点展开归视图实例；坐标归宿主布局；"整棵子树多少后代"需要递归，v1 只显示直接子节点数。
+导图需要的数据里，子节点及其顺序、标题、折叠角标归投影；哪些节点展开归视图实例；坐标归宿主布局。只显示直接子节点数。以下伪代码推演带依赖追踪的 `get(ref)`，不表示当前沙箱可以查库。
 
 ```lua
 projection "std/tree_children" {
@@ -527,7 +563,7 @@ projection "std/tree_children" {
   flat_map = function(parent)                  -- 遍历自己的字段：合法
     local rows = {}
     for i, ref in ipairs(parent.Tree.children) do
-      local c = get(ref)                      -- 依赖追踪
+      local c = get(ref) or {}                -- 目标暂缺时仍记录依赖
       rows[#rows + 1] = {
         key   = { parent.id, i },             -- 前缀 = 父节点
         value = { id = ref,
@@ -548,12 +584,12 @@ projection "std/tree_children" {
 
 ### 10.7 换一个出口：写回去的管线
 
-投影的出口是索引，读出来给人看。整理数据要的是另一种出口：给三百篇没有标签的笔记打上标签，从一学期的随手记里抽出待办，把一门课的成绩汇总写到学期实体上。这些都是一张声明式的表，只是终点换成写入：
+**设计稿，以下为伪代码。** 整理数据是一项显式启动的作业。输入来自已注册投影的指定窗口或已选实体 ID，按同一快照固定本次输入和来源版本。作业可以进一步筛选这批输入，不能经 `query` 提交写入，也不能让订阅刷新触发副作用。例中的投影名仅作示意：
 
 ```lua
 pipeline "untagged-notes" {
-  from   = "std/HasText@1",
-  filter = function(t) return not t.Tagged end,
+  from   = "notes/taggable",  -- 具名投影，覆盖值含 id、正文和现有标签
+  filter = function(t) return #t.tags == 0 end,
   ask    = { prompt = "给这条笔记打 1-3 个主题标签", returns = { tags = "[text]" } },
   map    = function(t, out)
     return call(t.id, "std/Tagged@1", "set_tags", { tags = out.tags })
@@ -571,8 +607,7 @@ pipeline "untagged-notes" {
 
 ```lua
 pipeline "ocr-scans" {
-  from   = "me.docs/Scanned@1",
-  filter = function(t) return not t.HasText end,
+  from   = "me.docs/awaiting_ocr", -- 具名投影，覆盖值含 id 和待处理的扫描件引用
   ask    = {
     to      = "ocr",                                        -- model、某个外部工具的名字，或 human
     sends   = function(t) return { image = t.Scanned.blob } end,  -- 只送出这些字段
@@ -584,7 +619,7 @@ pipeline "ocr-scans" {
 }
 ```
 
-管线跑到 `ask` 就停下，成为一个**作业**：每条记录经 `sends` 算出一个待办项，等外面交回结果。`to = "model"` 时 runtime 自己调模型；`to = "human"` 时交给宿主的审阅界面，由人来填；其他名字等外部客户端来领。领取和提交是几个通用接口（§12）：
+管线跑到 `ask` 就停下，成为一个**作业**：每条记录经 `sends` 算出一个待办项，等外面交回结果。`to = "model"` 由获授权的模型执行者领取，`to = "human"` 交给宿主的审阅界面，其他名字等对应客户端来领。投影求值不调用模型。领取和提交的接口设想如下（§12）：
 
 | 接口 | 作用 |
 | --- | --- |
@@ -639,14 +674,19 @@ pipeline "ocr-scans" {
 
 | 工具 | 作用 |
 | --- | --- |
-| `describe` | 有哪些 Schema、组件、Trait、方法签名、文档，以及各自的数量 |
-| `query` | 读一个已有投影，或提交一条只算一次的管道；出口是写入时，写进草稿（§10.7） |
+| `status` | 查看节点与库的状态 |
+| `describe` | 查看插件、Schema、构造参数、组件、Trait、方法签名、投影、文档与诊断 |
+| `get` | 按 ID 读实体、实际提取的 Trait 值与近期历史 |
+| `search` | 用文本检索搜索投影收录的资料，不接受任意字段条件 |
+| `query` | 只读目标中已注册投影的窗口。MCP 提供排序键前缀与条数上限，不接收管道或写入 |
 | `draft` | 开草稿、原子批量写入（`batch`）、看变更集、退回几步、应用、丢弃（§13） |
-| `jobs` | 领取、提交、放弃管线里等外面来做的待办项（§10.7） |
-| `get` / `history` | 读一个实体及其历史 |
 | `call` / `construct` | 调用 Trait 写方法，或构造新实体 |
+| `attach` | 通过已声明的能力载体给已有实体新建挂载实体 B：`{entity, trait, schema?, args?, draft?}`，`entity` 是来源 A，返回 B 的 ID；A 不变。`schema` 只用于消歧，`args` 省略时为 `{}` |
 | `plugin` | 安装一组定义：校验大版本（§6.1），在草稿里迁移（§6.2） |
-| `export` / `import` | 明文导出与按差异导入（§6.7） |
+
+App HTTP 的 `POST /v1/entities/{id}/attachments` 与 `synap-node attach` 走同一套规则；本地 FFI 的独立接口未新增 attach。批量写入支持 `op: "attach"`（§13.5）。
+
+明文导出与导入（§6.7）、独立历史读取、管线领用 `jobs`（§10.7 的设计）不在当前 MCP 工具清单里。
 
 **先分清两个问题：库里能做什么，某条数据现在是什么。** 前者读元数据：App 先取 `catalog`，再按需取 Schema、Trait、投影详情；Agent 用 `describe` 一次拿到同一批定义的详情、组件和一份可试装的插件示例。后者用 `query` 读投影的覆盖值，用 `get` 读实体实际具备的能力。不把实体逐条塞进 `describe`，也不让 App 解析给 Agent 的写作指南。
 
@@ -654,9 +694,9 @@ pipeline "ocr-scans" {
 
 对写插件的 Agent，自举的验收是能从空库拿到示例，在草稿中装上，再仅靠该草稿的 `describe` 找到构造参数、Trait 方法签名和投影名，实际创建、修改、查回一条记录。定义的发现不需要新工具；没有注册投影的实体也不会凭空得到一个查询入口。
 
-用这组工具的有三种调用方，看到的完全一样：宿主内置的 AI 面板经 FFI 调用（见 003 第八节），外部 agent 经节点的 MCP 调用，脚本经 HTTP 调用。内置的 AI 没有任何特权。Python 这类外部计算也只是又一个客户端：可以自己读投影、写回来，也可以经 `jobs` 领管线里的一步，只做那一步的计算（§10.7）。无论哪种，它都不进沙箱，Synap 也从不主动调用它。
+内置 AI 和 MCP 共享工具契约。内置 AI 可以直接访问进程内的库，也可以经 HTTP 调用，仍受只读、指定草稿和发布审阅策略约束。脚本与 App 走各自的接口，共用同一套构造、写方法和草稿语义；窗口与订阅能力见 [008 §六](008-synap-node.md#六两套网络接口app-与-ai)。
 
-对人而言，"一池数据"的感觉取决于宿主和视图的设计（见 003、007）；对 AI 而言，这一点由类型系统直接保证。
+按 [015 的设计](015-records-and-attachments.md#从同一条记录发起操作)，让 Agent 和 App 都能发现“基于 A 新建 B”，需要把来源要求、参数绑定和关联投影的读法公开给两者。它们属于插件的声明，不靠提示词补齐，也不把 A 和 B 之间的业务关系硬编码进工具。
 
 ---
 
@@ -730,7 +770,7 @@ flowchart LR
   C -->|有提醒或报错| BACK[停下，交回给 AI 或人]
 ```
 
-重放的不是差异，而是操作本身：`construct`、`call`、`delete`、`batch`、`plugin`。每一条在新的 main 上重新走一遍构造函数、写方法、兼容性检查与迁移，所以结果在语义上一定成立；草稿开出之后 main 上新建的实体，也会被重放的那次插件安装一起迁移。新实体的 id 与 `ask` 的结果沿用日志里的，时间戳重新取。
+重放的不是差异，而是操作本身：`construct`、`attach`、`call`、`delete`、`batch`、`plugin`。每一条在新的 main 上重新走一遍构造函数、写方法、兼容性检查与迁移，所以结果在语义上一定成立；草稿开出之后 main 上新建的实体，也会被重放的那次插件安装一起迁移。新实体的 id 与 `ask` 的结果沿用日志里的，时间戳重新取。
 
 重放的结果分三种：
 
@@ -749,7 +789,8 @@ flowchart LR
 ### 13.4 怎么用
 
 * **不带 `draft` 的写直接进 main。** 你在界面上勾掉一个待办，脚本写一条记录，都和以前一样。
-* **草稿 ID 是每次调用的显式目标，不是会话当前分支。** `draft {action:"open"}` 返回 `id`；`describe`、`get`、`query`、`construct`、`call` 与安装插件用 `draft: id` 指定目标。草稿自身的操作（如 `changeset`、`undo`、`batch`、`apply`、`discard`）用 `id` 指明操作哪一份。多个调用方不会替彼此切换目标。看完变更集再 `apply`；返回 `applied: false` 和提醒不是发布成功。
+* **草稿 ID 是每次调用的显式目标，不是会话当前分支。** `draft {action:"open"}` 返回 `id`；`describe`、`get`、`query`、`search`、`construct`、`attach`、`call` 与安装插件用 `draft: id` 指定目标。草稿自身的操作（如 `changeset`、`undo`、`batch`、`apply`、`discard`）用 `id` 指明操作哪一份。多个调用方不会替彼此切换目标。
+* **发布要指明审过哪一版。** 把 `changeset` 返回的草稿 `root` 原样作为 `apply` 的 `expected_root`。草稿变了要重新审阅；main 移动是另一件事，见 §13.3。`applied: false` 不是发布成功。
 * **插件检查、暂存、发布是三个意图，不是三套安装器。** 不带 `install`：在临时草稿检查后丢弃，不修改调用方的草稿。`install: true, draft: id`：只暂存进已有草稿，可以自省、试数据、撤销；`install: true` 而不带草稿：临时草稿安装成功后直接应用到 main。
 * **导入、写回去的管线同理。** `import` 写进草稿，管线的 `map` 写进草稿。
 * **外部批量写入走 `draft.batch`。** 脚本负责解析和映射；Synap 负责依赖绑定、校验和整批写入。详见 §13.5。
@@ -760,7 +801,7 @@ flowchart LR
 
 导入一段外部对话时，调用方本来要先创建会话，接住实体 ID，再逐条创建消息。只把这些请求打包发过去并不够：中途失败会留下一半对话。`batch` 是现有 `draft` 的一个操作，不另设 `stage`、导入事务或脚本执行入口。
 
-输入是一个已有的草稿 ID 和一份有大小上限（256 个操作）的有序操作列表，支持 `construct`、Trait `call` 和 `delete`。每个操作是 `{ op, schema?, entity?, trait?, method?, args?, bind? }`：`construct` 带 `schema` 与 `args`，`call` 带 `entity`、`trait`、`method` 与 `args`；`delete` 带 `entity`（实体 ID 或本批已绑定的名字）。`construct` 可用 `bind` 给新建实体起批内名，后续步骤用 `{"$batch": name}` 拿到它的实体 ID 字符串——怎么用由构造/写方法决定，通常是 `synap.ref(id)` 转成引用。名字只在本批有效，不入库，不允许重名、前向引用或跨批引用。到库里已存在实体的引用直接写 `{"$ref": id}`，与其它参数的写法一致。绑定后的参数仍按原签名校验，不绕过 Schema 或 Trait。例：先构造 `chat/session@1`，命名为 `session`，再构造八条 `chat/message@1`，每条都用 `{"session": {"$batch": "session"}}` 传会话参数，`construct` 里用 `synap.ref` 转成引用。
+输入是一个已有的草稿 ID 和一份有大小上限（256 个操作）的有序操作列表，支持 `construct`、`attach`、Trait `call` 和 `delete`。每个操作是 `{ op, schema?, entity?, trait?, method?, args?, bind? }`：`construct` 带 `schema` 与 `args`，`attach` 带 `entity`（来源 A 的 UUID 或本批已绑定的名字）、`trait`、可选 `schema` 与 `args`，`call` 带 `entity`、`trait`、`method` 与 `args`；`delete` 带 `entity`（实体 ID 或本批已绑定的名字）。`construct` 和 `attach` 可用 `bind` 给新建实体起批内名，后续步骤用 `{"$batch": name}` 拿到它的实体 ID 字符串——怎么用由构造/写方法决定，通常是 `synap.ref(id)` 转成引用。名字只在本批有效，不入库，不允许重名、前向引用或跨批引用。到库里已存在实体的引用直接写 `{"$ref": id}`，与其它参数的写法一致。绑定后的参数仍按原签名校验，不绕过 Schema 或 Trait；`attach` 同样遵守 `provides`、`requires`、`subject` 不可覆盖和承诺能力校验。例：先构造 `chat/session@1`，命名为 `session`，再构造八条 `chat/message@1`，每条都用 `{"session": {"$batch": "session"}}` 传会话参数，`construct` 里用 `synap.ref` 转成引用。
 
 Ingest 模式下，包含成功删除步骤的草稿进入人工审阅，即使同一草稿先创建再删除导致净删除计数为零。自动应用仅发布审查过的草稿根，期间草稿发生修改则交回审阅。
 
@@ -770,4 +811,4 @@ Ingest 模式下，包含成功删除步骤的草稿进入人工审阅，即使�
 * **失败：** 返回 `batch op N: 原因`，N 是失败操作的位置。草稿的根不推进，之前已有的改动保留；失败的尝试记一步 `ok: false` 的 `batch` 日志（与单个写操作的失败记录同一惯例），不会留下部分结果供后续操作引用。
 * **发布：** `batch` 不动 main，只有 `apply` 才发布。按 §13.3 重放时，沿用已分配的实体 ID，仍以整批为单位，不重新调用外部脚本。若计划依赖外部脚本对草稿快照的判断，调用方应使用 `apply { rebase = false }`；main 已移动就重新读取、计算，而不是只重放写操作。
 
-Python 通过 API 提交结构化计划；Bash 通过 CLI 从 stdin 交同形 JSON、从 stdout 取结构化结果。第一版不需要流式协议、附件、Lua 脚本或节点回调。原子性也不等于幂等：请求超时后的重试和同一来源数据的重导是两个问题，不能把再次提交同一计划当成安全重试。
+Python 通过 API 提交结构化计划；Bash 通过 CLI 从 stdin 交同形 JSON、从 stdout 取结构化结果。第一版不需要流式协议、二进制附件、Lua 脚本或节点回调。原子性也不等于幂等：请求超时后的重试和同一来源数据的重导是两个问题，不能把再次提交同一计划当成安全重试。

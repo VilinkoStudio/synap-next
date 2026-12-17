@@ -12,7 +12,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use synap_surface::{DraftCommand, Library, LibraryError, MetadataQuery};
 use synap_tools::{
-    execute::ToolCall, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost,
+    execute::ToolCall, AttachArgs, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs,
+    ToolError, ToolHost,
 };
 
 /// A [`ToolHost`] that dispatches directly to an in-process [`Library`].
@@ -127,6 +128,10 @@ impl ToolHost for LibraryToolHost {
 
     async fn construct(&self, args: ConstructArgs) -> Result<Value, ToolError> {
         self.execute(ToolCall::Construct(args)).await
+    }
+
+    async fn attach(&self, args: AttachArgs) -> Result<Value, ToolError> {
+        self.execute(ToolCall::Attach(args)).await
     }
 
     async fn call(&self, args: CallArgs) -> Result<Value, ToolError> {
@@ -248,6 +253,21 @@ mod tests {
             Ok("0193a-entity".to_owned())
         }
 
+        fn attach_in(
+            &self,
+            entity: &str,
+            trait_name: &str,
+            schema: Option<&str>,
+            _args: Value,
+            draft: Option<&str>,
+        ) -> Result<String, LibraryError> {
+            self.log
+                .lock()
+                .expect("lock poisoned")
+                .push(format!("attach:{entity}:{trait_name}:{schema:?}:{draft:?}"));
+            Ok("0193a-attached".to_owned())
+        }
+
         fn call_in(
             &self,
             entity: &str,
@@ -317,6 +337,25 @@ mod tests {
             .await
             .expect("construct");
         assert_eq!(created["id"], "0193a-entity");
+
+        let attached = host
+            .attach(AttachArgs {
+                entity: "0193a-entity".to_owned(),
+                trait_id: "std/Checkable@1".to_owned(),
+                schema: Some("std/check@1".to_owned()),
+                args: json!({}),
+                draft: Some("d1".to_owned()),
+            })
+            .await
+            .expect("attach");
+        assert_eq!(attached["id"], "0193a-attached");
+        assert!(lib
+            .log
+            .lock()
+            .expect("lock poisoned")
+            .iter()
+            .any(|line| line
+                == "attach:0193a-entity:std/Checkable@1:Some(\"std/check@1\"):Some(\"d1\")"));
 
         let called = host
             .call(CallArgs {

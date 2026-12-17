@@ -31,8 +31,11 @@ schema "demo/task" {
 
 projection "demo/open" {
   from = "std/Checkable@1",
-  filter = function(t) return not t.Checkable.done end,
-  map = function(t) return { t.Titled.title }, { id = t.id, title = t.Titled.title } end,
+  filter = function(t) return t.Checkable ~= nil and not t.Checkable.done end,
+  map = function(t)
+    local title = t.Titled and t.Titled.title or ""
+    return { title }, { id = t.id, title = title }
+  end,
   index = true,
 }
 ```
@@ -68,6 +71,31 @@ impl "demo/Priority@1" {
 
 `impl` 给自己的 schema 写时，Trait 有几个写方法就必须写几个。给**别人的** schema 写 impl（扩展 Impl）只能读，带写方法会被拒绝。
 
+## 组件用 Lua 实现能力
+
+组件里的 `impl` 可以直接写 Trait 名字，按同名字段委托；也可以写 Lua，函数只拿到并修改自己的组件分区：
+
+```lua
+trait "demo/Estimated@1" {
+  read = { minutes = "u16" },
+  write = { set_minutes = { args = { minutes = "u16" } } },
+  doc = "预计耗时（分钟）。",
+}
+
+component "demo/Minutes@1" {
+  fields = { minutes = "u16" },
+  impl = {
+    ["demo/Estimated@1"] = {
+      extract = function(r) return { minutes = r.minutes } end,
+      set_minutes = function(r, a, ctx) r.minutes = a.minutes; return r end,
+    },
+  },
+  construct = function(a) return { minutes = a.minutes or 0 } end,
+}
+```
+
+组件函数看不到也改不到其它组件或 Schema 自有字段。Schema 自己手写的 `impl` 优先于组件实现；两个组件提供同一个 Trait 时仍要 `delegate` 消歧。
+
 ## 声明速查
 
 | 声明 | 作用 | 必填 | 可选 |
@@ -75,25 +103,74 @@ impl "demo/Priority@1" {
 | `plugin "id"` | 文件身份 | `api = 1` | — |
 | `trait "id@major"` | 能力合同 | — | `read`、`write`、`doc`（至少写一个有意义的） |
 | `component "id@major"` | 可复用字段 + 能力 | `fields`、`construct` | `merge`、`impl`、`upgrade`、`doc` |
-| `schema "ns/name"` | 实体类型 | — | `compose`、`fields`、`args`、`construct`、`merge`、`delegate`、`upgrade`、`on_delete_conflict`、`doc` |
+| `schema "ns/name"` | 实体类型 | — | `compose`、`fields`、`args`、`construct`、`entry`、`merge`、`delegate`、`upgrade`、`on_delete_conflict`、`doc` |
 | `impl "trait@major"` | 一条实现 | `schema`、`extract` | 写方法（自己的 schema 必须写全；别人的 schema 只能读）、`doc` |
-| `projection "ns/name"` | 只读索引 | `from`、`map`、`index = true` | `filter` |
+| `projection "ns/name"` | 只读索引 | `from`、`map` 或 `flat_map`、`index = true` | `filter` |
 | `view "ns/name@major"` | 声明式视图 | `match`、`slot`、`density`、`render` | `label`、`doc` |
 
-内置组件：`std/Title@1`、`std/Text@1`、`std/Check@1`、`std/Time@1`、`std/Tags@1`、`std/Children@1`、`std/Members@1`、`std/Attention@1`。内置能力：`Titled`、`HasText`、`Checkable`、`Temporal`、`Tagged`、`Tree`、`Context`、`Attention`。
+内置组件：`std/Title@1`、`std/Text@1`、`std/Check@1`、`std/Time@1`、`std/Tags@1`、`std/Children@1`、`std/Members@1`、`std/Attention@1`、`std/Attachment@1`。内置能力：`Titled`、`HasText`、`Checkable`、`Temporal`、`Tagged`、`Tree`、`Context`、`Attention`、`Searchable`、`Attributes`、`AttachedTo`。内置能力载体：`std/check@1`（`std/Check@1 + std/Attachment@1`，只为已有实体提供 `Checkable`，不带标题）。
 
 ## 类型
 
-`bool`、`u8/u16/u32/u64`、`i8/i16/i32/i64`（`int` = `i64`）、`float`、`text`、`bytes`、`ref`、`blob`、`time`（`hlc`）、`any`、`[T]`、`T?`。
+`bool`、`u8/u16/u32/u64`、`i8/i16/i32/i64`（`int` = `i64`）、`float`、`text`、`bytes`、`ref`、`blob`、`time`（`hlc`）、`map`、`any`、`[T]`、`T?`。
 
 `?` 表示可为 `null`。认不出的类型在加载时报错，不会悄悄关掉校验。
+
+`map` 是字符串键的开放映射，可嵌套规范值。映射中的显式空值在 Lua 里是 `synap.null`，缺键是 `nil`。用 `synap.patch(原映射, 改动映射)` 按顶层键覆盖，保留未改动的值以及空列表、字节串和浮点数的类型。整数经过 Lua 时必须落在 ±2^53 以内。
+
+## 保存记录，基于它添加能力或创建待办
+
+1. 构造 `std/record@1`，传 `{"body":"试用感受","attributes":{"score":8.0}}`。正文和属性可只给一项，创建时至少一项非空。记下返回的 ID 为 A。
+2. 在 A 上调用 `std/Attributes@1.patch`，传 `{"values":{"score":null}}` 保留键和空值。要删键，用 `remove` 并传 `{"key":"score"}`。正文走 `std/HasText@1.set_body`。
+3. 给 A 加勾选：`synap-node attach "$A" --url "$U" --trait std/Checkable@1`，得到 B（`std/check@1`：只有勾选状态和来源，不复制标题或正文，A 不变；在草稿里加 `--draft "$D"`）。省略 `args` 时是 `{}`，不要自己传 `subject`。等价 HTTP：`POST /v1/entities/{A}/attachments[?draft={D}]`，请求体 `{"trait":"std/Checkable@1"}`，成功返回 `201 {"id":"B"}`。
+4. 要一个带标题的独立待办，构造 `synap.workspace/todo@1`，传 `{"title":"复测","subject":{"$ref":"A 的 UUID"}}`；省略 `subject` 就直接建独立待办。它保持原有形状（`Title + Check`、自己的可选 `subject` 字段和显式 `AttachedTo` 实现），入口是普通构造入口，不带 `provides`，所以通用 `attach` 不会选它。
+5. 用 `{"queries":{"items":{"projection":"std/attachments","prefix":[{"$ref":"A 的 UUID"}]}}}` 读挂载项。行里 `id` 是 B 的引用，`subject` 指向 A，带 `schema` 与可用时的 `title`/`done`。对 B 调用 `std/Checkable@1.set_done`；用 `std/AttachedTo@1.set_subject` 改挂、`detach` 解除。工作区待办投影 `synap.workspace/todos` 的覆盖值也带 `subject`。
+
+B 指向 A 不把 `Checkable` 转给 A，A 也不会变成可勾选；直接 Trait 始终是实例自己实现的。C 还可以再挂到 B 上，两条挂载关系互不转发，也不继承。
+
+构造器可声明 `entry = { label = "基于此新建待办", subject = "subject", prefill = "title" }`。`subject` 指向构造参数中的 `ref` 或 `ref?`，`prefill` 可选，指向 `text` 或 `text?`。`requires = "std/HasText@1"` 按来源 A 的**当前实例**能力筛选；`provides = "std/Checkable@1"` 才让这个 Schema 成为通用 `attach` 的候选。没有 `provides` 的入口（如工作区待办）仍可用于普通构造和预填。这些是发现信息，写入时运行时仍会校验来源存在、`requires`、`args` 不得包含或覆盖 `subject`、以及 B 的挂载指向和承诺能力。
+
+## 自定义挂载能力
+
+复用 `std/Attachment@1` 加自己的组件与 Trait，就能得到同样的挂载、改挂和解除行为，不需要手写 `std/AttachedTo@1`：
+
+```lua
+plugin "demo" { api = 1 }
+
+trait "demo/Estimated@1" {
+  read = { minutes = "u16" },
+  write = { set_minutes = { args = { minutes = "u16" } } },
+  doc = "预计耗时（分钟）。",
+}
+
+component "demo/Minutes@1" {
+  fields = { minutes = "u16" },
+  impl = {
+    ["demo/Estimated@1"] = {
+      extract = function(r) return { minutes = r.minutes } end,
+      set_minutes = function(r, a) r.minutes = a.minutes; return r end,
+    },
+  },
+  construct = function(a) return { minutes = a.minutes or 0 } end,
+}
+
+schema "demo/estimate" {
+  compose = { attachment = "std/Attachment@1", minutes = "demo/Minutes@1" },
+  args = { subject = "ref", minutes = "u16" },
+  entry = { label = "加预计耗时", subject = "subject", provides = "demo/Estimated@1" },
+  construct = function(a) return { subject = a.subject, minutes = a.minutes } end,
+}
+```
+
+调用 `synap-node attach "$A" --trait demo/Estimated@1 --args '{"minutes":30}'`。`args` 不能包含 `subject`；多个合格提供者时必须用 `--schema`（HTTP/MCP 是 `schema`）指定。`requires` 可选，例如 `requires = "std/HasText@1"`。
 
 ## 投影：只认能力，不认类型
 
 - `from` 写 **trait**，不写 schema：所有实现者都进这条投影；`extract` 返回 `nil` 的实体不在里面（成员资格是动态的）。
 - `map` 返回两个值：**key 元组**（只放标量，决定排序）和 **value 表**（覆盖索引里给列表看的字段）。
-- `filter` 可选，在 `map` 之前跑。
-- 函数里能看到的：`t.id`、`t.<Trait短名>`（如 `t.Checkable`、`t.Priority`），以及 schema 组合进来的其它能力。**看不到 schema 私有字段**——要给人看，就写进 trait 的 `read` 并在 `extract` 里交出去。
+- 一条输入要产出多行时，用 `flat_map` 代替 `map`，返回 `{ key = {...}, value = {...} }` 的列表；同一实体的多行要有不同的键。`filter` 可选，在映射之前跑。
+- 函数里能看到的：`t.id`、`t.<Trait短名>`（如 `t.Checkable`、`t.Priority`），以及 schema 组合进来的其它能力。**看不到 schema 私有字段**——要给人看，就写进 trait 的 `read` 并在 `extract` 里交出去。直接 Trait 只来自实体自己的实现，不由引用转发或继承。
+- 读挂载用 `std/attachments`（键前缀 `[{"$ref": A}]`，覆盖值含 `id`、`subject`、`schema` 以及可用时的 `title`/`done`）；`sys/backlinks` 的前缀也接受 `[{"$ref": A}]` 或 A 的 UUID，但它列出所有引用字段（包括 `std/Context` 成员），不能代替挂载投影。
 
 ## 会被当场拒绝的写法
 
@@ -107,6 +184,9 @@ impl "demo/Priority@1" {
 | `construct` 收到没声明的参数 | ``schema `…` constructor does not take `x` `` |
 | 必填字段 / 必填组件缺失 | ``schema `…` field `x` is missing`` / ``schema `…` is missing required component partition `x` `` |
 | 给别人的 schema 写 impl 且带写方法 | ``extension impls are read-only`` |
+| `attach` 的 `args` 带入口绑定的来源参数 | ``attach binds <参数名> from entity; omit it from args`` |
+| `attach` 有多个合格提供者但没给 `schema` | ``multiple attachment providers for …; specify schema: …`` |
+| 没有 `entry.provides` 匹配请求的 Trait，或来源不满足 `requires` | 没有合格提供者的错误，不会降级成普通构造 |
 
 可选 `read` 字段缺席时补 `null`；必填字段缺席直接失败，不会留到列表里变成 nil。
 
@@ -140,8 +220,9 @@ synap-node draft apply --url "$U" --id "$D"
 
 `plugins/*.lua` 是收件箱：节点每次开库会把目录里的插件装一遍。
 
+集合只读已注册的投影。临时看一次也按投影名和窗口读，`query` 不接受现写的过滤函数。需要新的组织方式时，先在草稿里装带投影的插件，读同一份草稿验证。关系投影的设计见 [015](015-records-and-attachments.md)。
+
 ## 现在还没有的
 
-- `extend`（扩展组件）：加载报 `not implemented`。
 - 多个扩展 Impl 争同一对 `(Trait, Schema)`：报 `AmbiguousImpl`，没有"用户选一个"。
-- 临时查询：只能读已注册的投影；`ask` / 写回管线还是设计稿（006 §10.7）。
+- `ask` / 写回管线还是设计稿（006 §10.7）。

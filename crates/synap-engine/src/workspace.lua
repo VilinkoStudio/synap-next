@@ -31,12 +31,13 @@ projection "synap.workspace/todos" {
   map = function(t)
     local title = t.Titled and t.Titled.title or ""
     local tags = (t.Tagged and t.Tagged.tags and #t.Tagged.tags > 0) and t.Tagged.tags or nil
-    local at_ms = (t.Temporal and t.Temporal.at) or 0
+    local at_ms = (t.Temporal and t.Temporal.at and t.Temporal.at.physical_ms) or 0
     local sort_key = (at_ms ~= 0) and (-at_ms) or 0
     return { sort_key, t.id }, {
       id = t.id,
       title = title,
       done = false,
+      subject = t.AttachedTo and t.AttachedTo.subject,
       tags = tags,
       at_ms = at_ms,
     }
@@ -169,4 +170,36 @@ projection "synap.workspace/all_pages" {
     }
   end,
   index = true,
+}
+
+-- 有标题的独立待办。保留 v1 的 subject 字段和显式实现；仅给原文加勾选用 std/check。
+schema "synap.workspace/todo" {
+  compose = { title = "std/Title@1", check = "std/Check@1" },
+  fields = { subject = "ref?" },
+  args = { title = "text", subject = "ref?" },
+  -- 从当前实体新建待办的入口元数据。宿主校验，不是命令。
+  entry = { label = "基于此新建待办", subject = "subject", prefill = "title" },
+  construct = function(a)
+    return { title = a.title, done = false, subject = a.subject }
+  end,
+  doc = "待办。标题必填，缺省未完成，可选挂载到一个来源。",
+}
+
+-- 没有来源时，待办照常进入清单，但不出现在任何挂载列表里。
+impl "std/AttachedTo@1" {
+  schema = "synap.workspace/todo@1",
+  extract = function(r)
+    if r.subject == nil then
+      return nil
+    end
+    return { subject = r.subject }
+  end,
+  set_subject = function(r, a)
+    r.subject = a.subject
+    return r
+  end,
+  detach = function(r, a)
+    r.subject = nil
+    return r
+  end,
 }

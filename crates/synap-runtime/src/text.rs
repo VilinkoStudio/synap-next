@@ -302,10 +302,7 @@ impl Engine {
 
     /// 提交一份已经算好的计划：块来自同一份已校验输入，这里不再读目录。
     /// 整个计划的块一次提交：要么全部进这个根，要么它不变。
-    pub fn apply_import_plan(
-        &mut self,
-        plan: ImportPlan,
-    ) -> Result<ImportReport, EngineError> {
+    pub fn apply_import_plan(&mut self, plan: ImportPlan) -> Result<ImportReport, EngineError> {
         let ImportPlan {
             root,
             entries,
@@ -365,12 +362,7 @@ impl Engine {
                         },
                         now_ms: crate::engine::now_ms(),
                     };
-                    target.commit_step(
-                        self.volume(),
-                        None,
-                        CommitBatch::of_blocks(batch),
-                        step,
-                    )?;
+                    target.commit_step(self.volume(), None, CommitBatch::of_blocks(batch), step)?;
                 }
                 None => {
                     target.commit(self.volume(), None, CommitBatch::of_blocks(batch))?;
@@ -459,7 +451,10 @@ impl Engine {
             if any_data {
                 out.push((
                     entity,
-                    format!("schema `{}` has no loaded plugin", schema.unwrap_or_default()),
+                    format!(
+                        "schema `{}` has no loaded plugin",
+                        schema.unwrap_or_default()
+                    ),
                 ));
             }
         }
@@ -643,6 +638,8 @@ fn from_json_at(value: &Value, path: &str) -> Result<CanonicalValue, String> {
         Value::Number(number) => {
             if let Some(int) = number.as_i64() {
                 CanonicalValue::Int(int)
+            } else if number.is_u64() {
+                return Err(format!("{path}: integer exceeds the canonical i64 range"));
             } else {
                 CanonicalValue::Float(number.as_f64().ok_or(format!("{path}: bad number"))?)
             }

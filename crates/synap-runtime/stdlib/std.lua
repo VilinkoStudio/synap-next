@@ -194,3 +194,115 @@ impl "std/Tagged@1" {
     return r
   end,
 }
+
+-- 顶层属性。显式空值是 synap.null，和缺键（nil）不是一回事。
+trait "std/Attributes@1" {
+  read = { attributes = "map" },
+  write = {
+    patch = { args = { values = "map" } },
+    remove = { args = { key = "text" } },
+  },
+  doc = "顶层属性。patch 按键并入并保留显式空值；remove 只删除一个键。",
+}
+
+-- 挂载关系只存在于被挂载的实体上。没有目标时 extract 返回 nil。
+trait "std/AttachedTo@1" {
+  read = { subject = "ref" },
+  write = {
+    set_subject = { args = { subject = "ref" } },
+    detach = { args = {} },
+  },
+  doc = "挂载到一个来源。改挂、解除只改当前实体。",
+}
+
+-- 关系由 B 自己维护。只在有来源时对外提供 AttachedTo；解除不影响同一实体的其他组件。
+component "std/Attachment@1" {
+  fields = { subject = "ref?" },
+  merge = "lww",
+  impl = {
+    ["std/AttachedTo@1"] = {
+      extract = function(r)
+        if r.subject then return { subject = r.subject } end
+      end,
+      set_subject = function(r, a)
+        r.subject = a.subject
+        return r
+      end,
+      detach = function(r)
+        r.subject = nil
+        return r
+      end,
+    },
+  },
+  construct = function(a) return { subject = a.subject } end,
+  doc = "可改挂、可解除的单一来源。与任意业务组件组合。",
+}
+
+-- 最小的勾选载体。来源保留原文；这条实体只拥有勾选状态和关系。
+schema "std/check" {
+  compose = { check = "std/Check@1", attachment = "std/Attachment@1" },
+  args = { subject = "ref" },
+  entry = { label = "添加勾选", subject = "subject", provides = "std/Checkable@1" },
+  construct = function(a) return { done = false, subject = a.subject } end,
+  doc = "为已有记录添加勾选，不复制标题或正文。",
+}
+
+-- 开放记录可以只有正文或只有属性。正文沿用 Text 的编辑和搜索契约。
+schema "std/record" {
+  compose = { body = "std/Text@1" },
+  fields = { attributes = "map" },
+  args = { body = "text?", attributes = "map?" },
+  construct = function(a)
+    local body = a.body or ""
+    local attributes = a.attributes or {}
+    local nonempty = body ~= ""
+    if not nonempty then
+      for _ in pairs(attributes) do
+        nonempty = true
+        break
+      end
+    end
+    if not nonempty then
+      error("record requires body or attributes")
+    end
+    return { body = body, attributes = attributes }
+  end,
+  doc = "随手保存正文或原有的结构化属性。创建时两者至少提供一个非空值。",
+}
+
+-- 属性没有独立组件，直接改记录上的这张 map。
+impl "std/Attributes@1" {
+  schema = "std/record@1",
+  extract = function(r)
+    return { attributes = r.attributes }
+  end,
+  patch = function(r, a)
+    r.attributes = synap.patch(r.attributes, a.values)
+    return r
+  end,
+  remove = function(r, a)
+    r.attributes[a.key] = nil
+    return r
+  end,
+}
+
+-- 按来源引用查直接挂载项。运行时在键后补上挂载项自己的 ID。
+projection "std/attachments" {
+  from = "std/AttachedTo@1",
+  map = function(t)
+    local row = {
+      id = t.id,
+      subject = t.AttachedTo.subject,
+      schema = t.schema,
+    }
+    if t.Titled then
+      row.title = t.Titled.title
+    end
+    if t.Checkable then
+      -- false 也是有效的完成状态，必须留在行里。
+      row.done = t.Checkable.done
+    end
+    return { t.AttachedTo.subject }, row
+  end,
+  index = true,
+}

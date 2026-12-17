@@ -36,6 +36,21 @@ schema "me.course/grade" {                            -- entity type, default ma
 -- With `construct`, `args` is the whole input surface: unknown keys and missing required ones fail
 -- before Lua runs, and the returned record is checked for required components and fields.
 -- Without `construct`, required components are built from args by their own constructors (permissive).
+-- `schema` can advertise an entry: subject names the ref argument the host binds to A.
+-- provides is the Trait on B; requires, when present, is a Trait on A. Example:
+--   compose = { check = "std/Check@1", attachment = "std/Attachment@1" },
+--   args = { subject = "ref" },
+--   entry = { label = "Check", subject = "subject", provides = "std/Checkable@1" },
+--   construct = function(a) return { subject = a.subject, done = false } end,
+-- Use the built-in std/check@1 for this case. Add your own carrier for different behavior.
+-- Use attach(entity, trait, args) for a new B. Never include the bound subject in args.
+-- A component can delegate by name or supply impl = { ["ns/Trait@1"] = { extract = ...,
+-- method = ... } }. Its functions receive just that component's fields.
+-- `map` is an open string-keyed map preserving canonical types and explicit null: std/record@1 has
+-- optional `body` (text) and `attributes` (map), at least one non-empty; std/Attributes@1 reads
+-- `attributes` and offers patch({values:map}) (whole top-level key upsert, explicit null kept) and
+-- remove({key:text}). Entities attach through std/AttachedTo@1 `subject` (ref); projection
+-- std/attachments has key prefix [{"$ref": A}] and cover carrying `id` = B's ref.
 trait "me.course/Graded@1" { read = { score = "float" }, write = { rescore = { args = { score = "float" } } } }
 impl "me.course/Graded@1" {                          -- the capability the record can be used as
   schema = "me.course/grade@1",                      -- which schema gets this impl
@@ -165,14 +180,18 @@ impl Engine {
             .definitions()
             .schemas()
             .map(|(plugin, def)| {
-                json!({
+                let mut row = json!({
                     "id": def.id.to_string(),
                     "plugin": plugin.id(),
                     "doc": def.doc,
                     "traits": registry.schema_traits(&def.id)
                         .into_iter().map(|t| t.to_string()).collect::<Vec<_>>(),
                     "entities": metadata.counts.get(&def.id.name.to_string()).copied().unwrap_or(0),
-                })
+                });
+                if let Some(entry) = &def.entry {
+                    row["entry"] = construct_entry_json(entry);
+                }
+                row
             })
             .collect();
         let mut projections: Vec<Value> = vec![sys_timeline_entry(), sys_backlinks_entry()];
@@ -656,6 +675,15 @@ fn schema_entry(
     def: &crate::manifest::SchemaDef,
     counts: &BTreeMap<String, usize>,
 ) -> Value {
+    let mut construct = def.construct_args.as_ref().map(|args| json!({
+        "args": types(args),
+        "returns": "flat record of component fields and own fields; required ones must be present",
+    }));
+    if let Some(entry) = &def.entry {
+        if let Some(construct) = construct.as_mut() {
+            construct["entry"] = construct_entry_json(entry);
+        }
+    }
     json!({
         "id": def.id.to_string(),
         "plugin": plugin_id,
@@ -667,14 +695,28 @@ fn schema_entry(
             }))
         }).collect::<serde_json::Map<_, _>>(),
         "fields": types(&def.fields),
-        "construct": def.construct_args.as_ref().map(|args| json!({
-            "args": types(args),
-            "returns": "flat record of component fields and own fields; required ones must be present",
-        })),
+        "construct": construct,
         "traits": registry.schema_traits(&def.id)
             .into_iter().map(|t| t.to_string()).collect::<Vec<_>>(),
         "entities": counts.get(&def.id.name.to_string()).copied().unwrap_or(0),
     })
+}
+
+/// 构造入口的公开形状：只带实际声明的可选字段。
+fn construct_entry_json(entry: &crate::manifest::ConstructEntry) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("label".to_owned(), json!(entry.label));
+    object.insert("subject".to_owned(), json!(entry.subject));
+    if let Some(prefill) = &entry.prefill {
+        object.insert("prefill".to_owned(), json!(prefill));
+    }
+    if let Some(requires) = &entry.requires {
+        object.insert("requires".to_owned(), json!(requires.to_string()));
+    }
+    if let Some(provides) = &entry.provides {
+        object.insert("provides".to_owned(), json!(provides.to_string()));
+    }
+    Value::Object(object)
 }
 
 /// Trait 完整详情：`describe` 与 `trait_info` 共用同一份形状。
@@ -701,7 +743,8 @@ fn sys_timeline_entry() -> Value {
 }
 
 fn sys_backlinks_entry() -> Value {
-    json!({"name":crate::SYS_BACKLINKS, "plugin":"sys", "from":"*", "doc":"按目标实体 ID 查询反向链接"})
+    json!({"name":crate::SYS_BACKLINKS, "plugin":"sys", "from":"*",
+        "doc":"按目标引用前缀 [{\"$ref\":\"UUID\"}] 反查所有引用者，兼容 UUID 文本。行中 id 是引用者，field 是引用字段；业务挂载查 std/attachments。"})
 }
 
 fn projection_entry(meta: crate::registry::ProjectionMeta) -> Value {

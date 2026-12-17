@@ -435,6 +435,122 @@ fn a_draft_staged_plugin_reads_back_through_its_own_metadata() {
     assert_details_match_describe(&engine, MAIN_ROOT);
 }
 
+const REVIEW: &str = r#"
+plugin "test.review" { api = 1 }
+schema "test.review/card" {
+  fields = { source = "ref?", question = "text" },
+  args = { source = "ref?", question = "text" },
+  entry = { label = "创建复习卡", subject = "source", prefill = "question", requires = "std/HasText@1" },
+  construct = function(a) return { source = a.source, question = a.question } end,
+}
+impl "std/AttachedTo@1" {
+  schema = "test.review/card@1",
+  extract = function(r)
+    if r.source then return { subject = r.source } end
+  end,
+  set_subject = function(r, a) r.source = a.subject; return r end,
+  detach = function(r) r.source = nil; return r end,
+}
+projection "test.review/scores" {
+  from = { "std/AttachedTo@1", "std/Attributes@1" },
+  map = function(t)
+    if t.AttachedTo then return { "card" }, { id = t.id } end
+    local n = t.Attributes.attributes.score
+    if type(n) == "number" and n >= 8 then return { "record" }, { id = t.id } end
+  end,
+  index = true,
+}
+"#;
+
+#[test]
+fn later_plugin_can_attach_to_an_existing_record_without_rewriting_it() {
+    let file = TempFile::new();
+    let mut e = open_engine(&file.path);
+    let source = e
+        .create(
+            &VersionedName::parse("std/record@1").unwrap(),
+            &synap_runtime::from_json(&json!({"body":"先记下来", "attributes":{"score":8.0}}))
+                .unwrap(),
+        )
+        .unwrap();
+    let before = e.get_entity(source).unwrap();
+    let draft = e.open_draft().unwrap();
+    let root = Volume::draft_root_name(&draft);
+    e.stage_plugin(&draft, REVIEW.as_bytes()).unwrap();
+    let card = "test.review/card@1";
+    assert!(find_schema(&e.catalog().unwrap(), card).is_none());
+    let catalog = e.catalog_at(&root).unwrap();
+    let entry = &find_schema(&catalog, card).unwrap()["entry"];
+    assert_eq!(
+        entry,
+        &json!({"label":"创建复习卡", "subject":"source", "prefill":"question", "requires":"std/HasText@1"})
+    );
+    assert_eq!(
+        e.schema_info_at(&root, card).unwrap()["construct"]["entry"],
+        *entry
+    );
+    assert_details_match_describe(&e, &root);
+    e.apply_draft(&draft, false).unwrap();
+    drop(e);
+    let mut e =
+        Engine::open_with_workers(Volume::open(&file.path, None).unwrap(), &[], 7, 1).unwrap();
+    let info = e.schema_info(card).unwrap();
+    assert_eq!(info["construct"]["entry"], *entry);
+    let mut args = json!({});
+    args[entry["subject"].as_str().unwrap()] = json!({"$ref":source.to_string()});
+    args[entry["prefill"].as_str().unwrap()] = json!("什么时候复习？");
+    let id = e
+        .create(
+            &VersionedName::parse(card).unwrap(),
+            &synap_runtime::from_json(&args).unwrap(),
+        )
+        .unwrap();
+    let body = json!({"queries":{
+        "attached":{"projection":"std/attachments", "prefix":[{"$ref":source.to_string()}]},
+        "scores":{"projection":"test.review/scores"}
+    }});
+    let out = synap_runtime::read_group(&e, &body).unwrap();
+    let row = &out["results"]["attached"]["rows"][0]["value"];
+    assert_eq!(row["id"]["$ref"], id.to_string());
+    assert!(row.get("done").is_none() && row.get("title").is_none());
+    let rows = out["results"]["scores"]["rows"].as_array().unwrap();
+    assert_eq!(rows[0]["value"]["id"]["$ref"], id.to_string());
+    assert_eq!(rows[1]["value"]["id"]["$ref"], source.to_string());
+    e.write(
+        id,
+        &TraitId::parse("std/AttachedTo", 1).unwrap(),
+        "detach",
+        &synap_runtime::from_json(&json!({})).unwrap(),
+    )
+    .unwrap();
+    let out = synap_runtime::read_group(&e, &body).unwrap();
+    assert_eq!(out["results"]["attached"]["rows"], json!([]));
+    assert_eq!(out["results"]["scores"]["rows"], json!([rows[1]]));
+    assert!(e.issues().is_empty(), "{:?}", e.issues());
+    assert_eq!(e.get_entity(source).unwrap(), before);
+}
+
+#[test]
+fn invalid_entry_does_not_publish_a_constructor_in_the_draft() {
+    let file = TempFile::new();
+    let mut e = open_engine(&file.path);
+    let draft = e.open_draft().unwrap();
+    let root = Volume::draft_root_name(&draft);
+    for (field, replacement) in [
+        ("subject = \"source\"", "subject = \"question\""),
+        ("prefill = \"question\"", "prefill = \"source\""),
+        ("std/HasText@1", "std/Unknown@1"),
+        ("创建复习卡", "   "),
+        ("requires =", "unknown ="),
+    ] {
+        let bad = REVIEW.replace(field, replacement);
+        assert!(
+            e.stage_plugin(&draft, bad.as_bytes()).is_err(),
+            "{replacement}"
+        );
+        assert!(find_schema(&e.catalog_at(&root).unwrap(), "test.review/card@1").is_none());
+    }
+}
 #[test]
 fn a_discarded_draft_reports_not_found_for_every_metadata_read() {
     let file = TempFile::new();

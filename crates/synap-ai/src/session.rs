@@ -142,7 +142,7 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::{json, Value};
     use synap_tools::{
-        CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost,
+        AttachArgs, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost,
     };
 
     use crate::agent::AgentConfig;
@@ -206,6 +206,9 @@ mod tests {
         }
         async fn construct(&self, _: ConstructArgs) -> Result<Value, ToolError> {
             Ok(json!({ "id": "e1" }))
+        }
+        async fn attach(&self, _: AttachArgs) -> Result<Value, ToolError> {
+            Ok(json!({ "id": "e1-attached" }))
         }
         async fn call(&self, _: CallArgs) -> Result<Value, ToolError> {
             Ok(json!({ "id": "e1" }))

@@ -91,6 +91,220 @@ fn push_at(lua: &mlua::Lua, value: &CanonicalValue, depth: usize) -> mlua::Resul
     })
 }
 
+// LuaJIT 只有一种数值类型，且 nil 会删键。只对开放映射保留容器种类和
+// 有歧义的标量类型；元表不占用属性名，也不参与 pairs 或规范编码。
+const SHAPE: &str = "__synap_shape";
+const HINTS: &str = "__synap_types";
+
+fn container(lua: &mlua::Lua, list: bool, size: usize) -> mlua::Result<Table> {
+    let table = if list {
+        lua.create_table_with_capacity(size, 0)?
+    } else {
+        lua.create_table_with_capacity(0, size)?
+    };
+    let meta = lua.create_table()?;
+    meta.raw_set(SHAPE, if list { "list" } else { "map" })?;
+    meta.raw_set("__metatable", false)?;
+    table.set_metatable(Some(meta))?;
+    Ok(table)
+}
+
+fn set_hint(lua: &mlua::Lua, meta: &Table, key: &Value, hint: Value) -> mlua::Result<()> {
+    let hints = match meta.raw_get::<Option<Table>>(HINTS)? {
+        Some(hints) => hints,
+        None if hint.is_nil() => return Ok(()),
+        None => {
+            let hints = lua.create_table()?;
+            meta.raw_set(HINTS, &hints)?;
+            hints
+        }
+    };
+    hints.raw_set(key, hint)
+}
+
+// 普通 Lua 赋值无法区分 8.0 与 8、字节串与文本。按键覆盖时同时转移来源的类型。
+pub(crate) fn patch_map(lua: &mlua::Lua, (base, changes): (Table, Table)) -> mlua::Result<Table> {
+    let meta = base
+        .metatable()
+        .ok_or_else(|| mlua::Error::runtime("patch expects a map"))?;
+    let source = changes
+        .metatable()
+        .map(|m| m.raw_get::<Option<Table>>(HINTS))
+        .transpose()?
+        .flatten();
+    for pair in changes.pairs::<mlua::LuaString, Value>() {
+        let (key, value) = pair?;
+        let key = Value::String(key);
+        let hint = match &source {
+            Some(hints) => hints.raw_get(&key)?,
+            None => Value::Nil,
+        };
+        set_hint(lua, &meta, &key, hint)?;
+        base.raw_set(key, value)?;
+    }
+    Ok(base)
+}
+
+fn push_open(lua: &mlua::Lua, value: &CanonicalValue, depth: usize) -> mlua::Result<Value> {
+    if depth > MAX_DEPTH {
+        return Err(mlua::Error::runtime("map exceeds nesting limit"));
+    }
+    let table = match value {
+        CanonicalValue::Null => return Ok(Value::NULL),
+        CanonicalValue::Map(map) => container(lua, false, map.len())?,
+        CanonicalValue::List(items) => container(lua, true, items.len())?,
+        _ => return push_at(lua, value, depth),
+    };
+    let meta = table
+        .metatable()
+        .expect("container has a protected metatable");
+    let insert = |key: Value, item: &CanonicalValue| -> mlua::Result<()> {
+        let hint = match item {
+            CanonicalValue::Float(n) if n.fract() == 0.0 => Some("float"),
+            CanonicalValue::Bytes(_) => Some("bytes"),
+            CanonicalValue::Hlc(_) => Some("hlc"),
+            _ => None,
+        };
+        if let Some(hint) = hint {
+            set_hint(lua, &meta, &key, Value::String(lua.create_string(hint)?))?;
+        }
+        table.raw_set(key, push_open(lua, item, depth + 1)?)
+    };
+    match value {
+        CanonicalValue::Map(map) => {
+            for (key, item) in map {
+                insert(Value::String(lua.create_string(key)?), item)?;
+            }
+        }
+        CanonicalValue::List(items) => {
+            for (i, item) in items.iter().enumerate() {
+                insert(Value::Integer((i + 1) as i64), item)?;
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(Value::Table(table))
+}
+
+/// 只有 map 字段使用开放值契约。记录、参数和 Trait 外壳仍以 nil 表示缺席。
+pub(crate) fn push_typed(
+    lua: &mlua::Lua,
+    value: &CanonicalValue,
+    spec: &TypeSpec,
+) -> mlua::Result<Value> {
+    match (value, spec) {
+        (_, TypeSpec::Optional(inner)) => push_typed(lua, value, inner),
+        (CanonicalValue::Map(_), TypeSpec::Map) => push_open(lua, value, 0),
+        (CanonicalValue::List(items), TypeSpec::List(inner)) if inner.contains_map() => {
+            let table = lua.create_table_with_capacity(items.len(), 0)?;
+            for (i, item) in items.iter().enumerate() {
+                table.raw_set(i + 1, push_typed(lua, item, inner)?)?;
+            }
+            Ok(Value::Table(table))
+        }
+        _ => push(lua, value),
+    }
+}
+
+pub(crate) fn push_fields<'s>(
+    lua: &mlua::Lua,
+    fields: &BTreeMap<String, CanonicalValue>,
+    spec: impl Fn(&str) -> Option<&'s TypeSpec>,
+) -> mlua::Result<Table> {
+    let table = lua.create_table_with_capacity(0, fields.len())?;
+    for (name, item) in fields {
+        let value = match spec(name) {
+            Some(ty) => push_typed(lua, item, ty)?,
+            None => push(lua, item)?,
+        };
+        table.raw_set(name.as_str(), value)?;
+    }
+    Ok(table)
+}
+
+fn check_open(value: &CanonicalValue, path: &str, depth: usize) -> Result<(), PluginError> {
+    if depth > MAX_DEPTH {
+        return Err(too_deep(path));
+    }
+    let check_int = |n: i128| {
+        if n.abs() > i128::from(MAX_SAFE_INT) {
+            return Err(PluginError::manifest(format!(
+                "{path}: integer {n} exceeds Lua's exact range"
+            )));
+        }
+        Ok(())
+    };
+    match value {
+        CanonicalValue::Int(n) => check_int(i128::from(*n))?,
+        CanonicalValue::Hlc(hlc) => check_int(i128::from(hlc.physical_ms))?,
+        CanonicalValue::Map(map) => {
+            for (key, item) in map {
+                check_open(item, &format!("{path}.{key}"), depth + 1)?;
+            }
+        }
+        CanonicalValue::List(items) => {
+            for (i, item) in items.iter().enumerate() {
+                check_open(item, &format!("{path}[{i}]"), depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn take_open(
+    table: &Table,
+    meta: &Table,
+    list: bool,
+    path: &str,
+    depth: usize,
+) -> Result<CanonicalValue, PluginError> {
+    let hints: Option<Table> = meta.raw_get(HINTS)?;
+    let item = |key: &Value, value: Value, field: &str| {
+        let hint: Option<mlua::LuaString> = match &hints {
+            Some(hints) => hints.raw_get(key)?,
+            None => None,
+        };
+        match (hint.as_ref().map(|h| h.as_bytes()), &value) {
+            (Some(h), Value::Integer(n)) if &*h == b"float" => Ok(CanonicalValue::Float(*n as f64)),
+            (Some(h), Value::String(s)) if &*h == b"bytes" => {
+                Ok(CanonicalValue::Bytes(s.as_bytes().to_vec()))
+            }
+            (Some(h), Value::Table(_)) if &*h == b"hlc" => {
+                take_at(value, &TypeSpec::Hlc, field, depth + 1)
+            }
+            _ => take_any_at(value, field, depth + 1),
+        }
+    };
+    if list {
+        let mut out = Vec::with_capacity(table.raw_len());
+        for pair in table.pairs::<Value, Value>() {
+            let (key, value) = pair?;
+            let i = out.len();
+            if key != Value::Integer((i + 1) as i64) {
+                return Err(PluginError::manifest(format!(
+                    "{path}: expected a dense list"
+                )));
+            }
+            out.push(item(&key, value, &format!("{path}[{i}]"))?);
+        }
+        return Ok(CanonicalValue::List(out));
+    }
+    let mut map = BTreeMap::new();
+    for pair in table.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        let Value::String(name) = &key else {
+            return Err(PluginError::manifest(format!(
+                "{path}: map keys must be strings"
+            )));
+        };
+        let name = name.to_str()?;
+        let value = item(&key, value, &format!("{path}.{name}"))?;
+        map.insert(name.to_owned(), value);
+    }
+    Ok(CanonicalValue::Map(map))
+}
+
 /// 按类型收一个值。
 pub(crate) fn take(
     value: Value,
@@ -118,6 +332,17 @@ fn take_at(
             }
         }
         TypeSpec::Any => take_any_at(value, path, depth),
+        TypeSpec::Map => {
+            let Value::Table(table) = value else {
+                return mismatch(path, "map", &value);
+            };
+            let value = take_table(table, path, depth)?;
+            if !matches!(value, CanonicalValue::Map(_)) {
+                return Err(type_error(path, "map", &value));
+            }
+            check_open(&value, path, depth)?;
+            Ok(value)
+        }
         TypeSpec::Bool => match value {
             Value::Boolean(value) => Ok(CanonicalValue::Bool(value)),
             other => mismatch(path, "bool", &other),
@@ -221,6 +446,7 @@ fn take_any_at(value: Value, path: &str, depth: usize) -> Result<CanonicalValue,
     }
     Ok(match value {
         Value::Nil => CanonicalValue::Null,
+        ref v if v.is_null() => CanonicalValue::Null,
         Value::Boolean(value) => CanonicalValue::Bool(value),
         Value::Integer(value) => CanonicalValue::Int(value),
         Value::Number(value) => CanonicalValue::Float(value),
@@ -239,6 +465,11 @@ fn take_any_at(value: Value, path: &str, depth: usize) -> Result<CanonicalValue,
 }
 
 fn take_table(table: Table, path: &str, depth: usize) -> Result<CanonicalValue, PluginError> {
+    if let Some(meta) = table.metatable() {
+        if let Some(kind) = meta.raw_get::<Option<mlua::LuaString>>(SHAPE)? {
+            return take_open(&table, &meta, &*kind.as_bytes() == b"list", path, depth);
+        }
+    }
     let tag: Option<String> = table.raw_get(TAG_KEY)?;
     if tag.as_deref() == Some(REF_TAG) {
         let id: String = table.raw_get("id")?;
@@ -328,6 +559,10 @@ pub(crate) fn check(
     match spec {
         TypeSpec::Optional(inner) => check(value, inner, path),
         TypeSpec::Any => Ok(()),
+        TypeSpec::Map => match value {
+            CanonicalValue::Map(_) => check_open(value, path, 0),
+            _ => Err(type_error(path, "map", value)),
+        },
         TypeSpec::Bool => matches!(value, CanonicalValue::Bool(_))
             .then_some(())
             .ok_or_else(|| type_error(path, "bool", value)),

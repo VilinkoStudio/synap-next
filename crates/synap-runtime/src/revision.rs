@@ -11,9 +11,10 @@ use synap_core::{Block, BlockHash, BlockHeader, EntityId, Hlc, SchemaId, TraitId
 use crate::error::PluginError;
 use crate::fnid::FnId;
 use crate::manifest::{
-    ComponentDef, Declarations, ImplDef, ProjectionDef, SchemaDef, TraitDef, ViewDef,
+    ComponentDef, ConstructEntry, Declarations, ImplDef, ProjectionDef, SchemaDef, TraitDef,
+    ViewDef,
 };
-use crate::types::{TypeSpec, VersionedName};
+use crate::types::{parse_trait, TypeSpec, VersionedName};
 
 /// payload 分区里记下组件修订的键。字段名不能以 `$` 开头，所以不会和用户字段相撞。
 pub const PARTITION_REV: &str = "$rev";
@@ -88,6 +89,7 @@ enum Shape {
         delegates: BTreeMap<String, String>,
         args: Option<BTreeMap<String, String>>,
         on_delete_conflict: Option<String>,
+        entry: Option<ConstructEntry>,
     },
     Impl {
         trait_id: TraitId,
@@ -186,7 +188,10 @@ impl DefinitionRecord {
                 }
             }
             Shape::Schema {
-                compose, delegates, ..
+                compose,
+                delegates,
+                entry,
+                ..
             } => {
                 for (name, _) in compose.values() {
                     if let Ok(id) = VersionedName::parse(name) {
@@ -196,6 +201,14 @@ impl DefinitionRecord {
                 for text in delegates.keys() {
                     if let Ok(id) = crate::types::parse_trait(text) {
                         found.insert(DefKey::Trait(id));
+                    }
+                }
+                if let Some(entry) = entry.as_ref() {
+                    if let Some(requires) = &entry.requires {
+                        found.insert(DefKey::Trait(requires.clone()));
+                    }
+                    if let Some(provides) = &entry.provides {
+                        found.insert(DefKey::Trait(provides.clone()));
                     }
                 }
             }
@@ -368,6 +381,31 @@ fn trait_record(owner: &str, def: &TraitDef) -> Result<DefinitionRecord, PluginE
     ))
 }
 
+fn component_behavior_key(trait_id: &TraitId, method: Option<&str>) -> String {
+    let trait_id = trait_id.to_string();
+    match method {
+        None => format!("impl:{}:{trait_id}:extract", trait_id.len()),
+        Some(method) => format!("impl:{}:{trait_id}:method:{method}", trait_id.len()),
+    }
+}
+
+fn parse_component_behavior_key(key: &str) -> Option<(TraitId, Option<String>)> {
+    let rest = key.strip_prefix("impl:")?;
+    let (len, rest) = rest.split_once(':')?;
+    let len: usize = len.parse().ok()?;
+    if len > rest.len() || !rest.is_char_boundary(len) {
+        return None;
+    }
+    let (trait_id, rest) = rest.split_at(len);
+    let rest = rest.strip_prefix(':')?;
+    let trait_id = parse_trait(trait_id).ok()?;
+    if rest == "extract" {
+        return Some((trait_id, None));
+    }
+    let method = rest.strip_prefix("method:")?;
+    Some((trait_id, Some(method.to_owned())))
+}
+
 fn component_record(
     owner: &str,
     def: &ComponentDef,
@@ -377,6 +415,27 @@ fn component_record(
     functions.insert("construct".to_owned(), body(bodies, &def.construct)?);
     if let Some(upgrade) = &def.upgrade {
         functions.insert("upgrade".to_owned(), body(bodies, upgrade)?);
+    }
+    for (trait_id, methods) in &def.behaviors {
+        let extract = methods.get("extract").ok_or_else(|| {
+            PluginError::manifest(format!(
+                "component `{}`: impl `{trait_id}` needs `extract`",
+                def.id
+            ))
+        })?;
+        functions.insert(
+            component_behavior_key(trait_id, None),
+            body(bodies, extract)?,
+        );
+        for (method, id) in methods {
+            if method == "extract" {
+                continue;
+            }
+            functions.insert(
+                component_behavior_key(trait_id, Some(method)),
+                body(bodies, id)?,
+            );
+        }
     }
     let mut traits: Vec<String> = def.traits.iter().map(ToString::to_string).collect();
     traits.sort();
@@ -433,6 +492,7 @@ fn schema_record(
                 .collect(),
             args: def.construct_args.as_ref().map(types),
             on_delete_conflict: def.on_delete_conflict.clone(),
+            entry: def.entry.clone(),
         },
         functions,
     ))
@@ -812,12 +872,52 @@ fn emit(record: &DefinitionRecord) -> String {
                 out.push_str(&format!("  merge = {},\n", lua_string(merge)));
             }
             if !traits.is_empty() {
-                let list = traits
-                    .iter()
-                    .map(|name| format!("\"{name}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                out.push_str(&format!("  impl = {{ {list} }},\n"));
+                let mut behaviors: BTreeMap<TraitId, BTreeMap<String, &str>> = BTreeMap::new();
+                for (key, source) in &record.functions {
+                    if let Some((trait_id, method)) = parse_component_behavior_key(key) {
+                        behaviors.entry(trait_id).or_default().insert(
+                            method.unwrap_or_else(|| "extract".to_owned()),
+                            source.as_str(),
+                        );
+                    }
+                }
+                if behaviors.is_empty() {
+                    let list = traits
+                        .iter()
+                        .map(|name| format!("\"{name}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!("  impl = {{ {list} }},\n"));
+                } else {
+                    out.push_str("  impl = {\n");
+                    for name in traits {
+                        let behavior = parse_trait(name)
+                            .ok()
+                            .and_then(|trait_id| behaviors.get(&trait_id));
+                        let Some(behavior) = behavior else {
+                            out.push_str(&format!("    \"{name}\",\n"));
+                            continue;
+                        };
+                        out.push_str(&format!("    [\"{name}\"] = {{\n"));
+                        if let Some(source) = behavior.get("extract") {
+                            out.push_str(&format!(
+                                "      extract = {},\n",
+                                body_of("extract", source)
+                            ));
+                        }
+                        for (method, source) in behavior {
+                            if method == "extract" {
+                                continue;
+                            }
+                            out.push_str(&format!(
+                                "      {method} = {},\n",
+                                body_of(method, source)
+                            ));
+                        }
+                        out.push_str("    },\n");
+                    }
+                    out.push_str("  },\n");
+                }
             }
             out.push_str(&format!(
                 "  construct = {},\n",
@@ -845,6 +945,7 @@ fn emit(record: &DefinitionRecord) -> String {
             delegates,
             args,
             on_delete_conflict,
+            entry,
         } => {
             let mut out = format!("schema \"{id}\" {{\n");
             if !compose.is_empty() {
@@ -891,6 +992,27 @@ fn emit(record: &DefinitionRecord) -> String {
             }
             if let Some(policy) = on_delete_conflict {
                 out.push_str(&format!("  on_delete_conflict = {},\n", lua_string(policy)));
+            }
+            if let Some(entry) = entry {
+                out.push_str("  entry = {\n");
+                out.push_str(&format!("    label = {},\n", lua_string(&entry.label)));
+                out.push_str(&format!("    subject = {},\n", lua_string(&entry.subject)));
+                if let Some(prefill) = &entry.prefill {
+                    out.push_str(&format!("    prefill = {},\n", lua_string(prefill)));
+                }
+                if let Some(requires) = &entry.requires {
+                    out.push_str(&format!(
+                        "    requires = {},\n",
+                        lua_string(&requires.to_string())
+                    ));
+                }
+                if let Some(provides) = &entry.provides {
+                    out.push_str(&format!(
+                        "    provides = {},\n",
+                        lua_string(&provides.to_string())
+                    ));
+                }
+                out.push_str("  },\n");
             }
             if !doc.is_empty() {
                 out.push_str(&format!("  doc = {},\n", lua_string(doc)));
@@ -1020,8 +1142,18 @@ fn encode(owner: &str, shape: &Shape, functions: &BTreeMap<String, String>) -> V
             delegates,
             args,
             on_delete_conflict,
+            entry,
         } => {
-            put_str(&mut buf, "schema");
+            // 没有入口声明的旧 Schema 继续用旧布局与旧标签，规范字节不变。
+            // 只有显式 `provides` 才用扩展布局与标签。
+            put_str(
+                &mut buf,
+                match entry {
+                    Some(entry) if entry.provides.is_some() => "schema-entry-provides",
+                    Some(_) => "schema-entry",
+                    None => "schema",
+                },
+            );
             put_name(&mut buf, id);
             put_str(&mut buf, doc);
             put_u32(&mut buf, compose.len() as u32);
@@ -1041,6 +1173,21 @@ fn encode(owner: &str, shape: &Shape, functions: &BTreeMap<String, String>) -> V
                 }
             }
             put_opt_str(&mut buf, on_delete_conflict.as_deref());
+            if let Some(entry) = entry {
+                put_str(&mut buf, &entry.label);
+                put_str(&mut buf, &entry.subject);
+                put_opt_str(&mut buf, entry.prefill.as_deref());
+                put_opt_str(
+                    &mut buf,
+                    entry.requires.as_ref().map(ToString::to_string).as_deref(),
+                );
+                if entry.provides.is_some() {
+                    put_opt_str(
+                        &mut buf,
+                        entry.provides.as_ref().map(ToString::to_string).as_deref(),
+                    );
+                }
+            }
         }
         Shape::Impl {
             trait_id,
@@ -1146,7 +1293,7 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
                 traits,
             }
         }
-        "schema" => {
+        kind @ ("schema" | "schema-entry" | "schema-entry-provides") => {
             let id = take_name(&mut cur)?;
             let doc = take_str(&mut cur)?;
             let count = take_u32(&mut cur)?;
@@ -1166,6 +1313,36 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
                 None
             };
             let on_delete_conflict = take_opt_str(&mut cur)?;
+            let entry = if kind != "schema" {
+                let label = take_str(&mut cur)?;
+                let subject = take_str(&mut cur)?;
+                let prefill = take_opt_str(&mut cur)?;
+                let requires = match take_opt_str(&mut cur)? {
+                    None => None,
+                    Some(text) => Some(parse_trait(&text).map_err(|_| {
+                        PluginError::manifest("definition schema entry requires is bad")
+                    })?),
+                };
+                let provides = if kind == "schema-entry-provides" {
+                    match take_opt_str(&mut cur)? {
+                        None => None,
+                        Some(text) => Some(parse_trait(&text).map_err(|_| {
+                            PluginError::manifest("definition schema entry provides is bad")
+                        })?),
+                    }
+                } else {
+                    None
+                };
+                Some(ConstructEntry {
+                    label,
+                    subject,
+                    prefill,
+                    requires,
+                    provides,
+                })
+            } else {
+                None
+            };
             Shape::Schema {
                 id,
                 doc,
@@ -1175,6 +1352,7 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
                 delegates,
                 args,
                 on_delete_conflict,
+                entry,
             }
         }
         "impl" => Shape::Impl {
@@ -1420,6 +1598,7 @@ mod tests {
             delegates: BTreeMap::new(),
             args: None,
             on_delete_conflict: None,
+            entry: None,
         };
         finish(
             "test.memo",

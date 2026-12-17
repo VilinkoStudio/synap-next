@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use synap_surface::{DraftAction, DraftCommand};
 use synap_tools::{
-    names, specs, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError, ToolHost,
-    ToolSpec,
+    names, specs, AttachArgs, CallArgs, ConstructArgs, GetArgs, PluginArgs, QueryArgs, ToolError,
+    ToolHost, ToolSpec,
 };
 
 /// The only tools a read-only harness may see.
@@ -58,13 +58,13 @@ pub enum ApplyGate {
 pub enum DraftPolicy {
     /// Writes to `main` and all draft actions pass through unchanged.
     Unrestricted,
-    /// No writes at all: read tools pass, `construct` / `call` / mutating
-    /// plugin installs are refused, and only `draft list` / `changeset` are
-    /// allowed. This is the Answer harness guarantee, enforced at the tool
-    /// seam rather than only by hiding tools from the catalog.
+    /// No writes at all: read tools pass, `construct` / `attach` / `call` /
+    /// mutating plugin installs are refused, and only `draft list` /
+    /// `changeset` are allowed. This is the Answer harness guarantee, enforced
+    /// at the tool seam rather than only by hiding tools from the catalog.
     ReadOnly,
-    /// Every write (`construct`, `call`, `plugin` with `install: true`) must
-    /// target an explicit draft, and `draft apply` goes through [`ApplyGate`].
+    /// Every write (`construct`, `attach`, `call`, `plugin` with `install: true`)
+    /// must target an explicit draft, and `draft apply` goes through [`ApplyGate`].
     RequireDraft {
         /// Gate applied to `draft apply`.
         apply: ApplyGate,
@@ -189,7 +189,8 @@ pub struct PolicyObservation {
     pub held_for_review: bool,
     /// Reason recorded when an `apply` was held by the gate.
     pub review_reason: Option<String>,
-    /// Entity ids returned by `construct` or `draft batch` during the run.
+    /// Entity ids returned by `construct`, `attach`, or `draft batch` during
+    /// the run.
     pub created_entities: Vec<String>,
     /// Entity ids modified by `call` during the run.
     pub called_entities: Vec<String>,
@@ -318,6 +319,21 @@ impl PolicyToolHost {
             ));
         }
         Ok(())
+    }
+
+    /// `attach` creates a provider entity, so its optional schema is subject
+    /// to the same schema write policy as `construct`. When this policy
+    /// reserves any schema and the call omits `schema`, the provider cannot be
+    /// checked here: require an explicit allowed schema instead of guessing.
+    fn check_attach_schema(&self, schema: Option<&str>) -> Result<(), ToolError> {
+        match schema {
+            Some(schema) => self.check_reserved_schema(schema),
+            None if !self.policy.reserved_schemas.is_empty() => Err(ToolError::status(
+                403,
+                "`attach` must name an explicit provider `schema` that this policy allows; an omitted schema cannot be checked against reserved schemas",
+            )),
+            None => Ok(()),
+        }
     }
 
     // A queue item can present one draft for review. Keep subsequent writes on
@@ -547,6 +563,23 @@ impl ToolHost for PolicyToolHost {
         Ok(out)
     }
 
+    async fn attach(&self, args: AttachArgs) -> Result<Value, ToolError> {
+        self.check_attach_schema(args.schema.as_deref())?;
+        self.check_write_draft(names::ATTACH, args.draft.as_deref())?;
+        if let Some(draft) = &args.draft {
+            self.record_draft(draft);
+        }
+        let out = self.inner.attach(args).await?;
+        if let Some(id) = out.get("id").and_then(Value::as_str) {
+            self.state
+                .lock()
+                .expect("policy state lock poisoned")
+                .created_entities
+                .push(id.to_owned());
+        }
+        Ok(out)
+    }
+
     async fn call(&self, args: CallArgs) -> Result<Value, ToolError> {
         self.check_write_draft(names::CALL, args.draft.as_deref())?;
         if let Some(draft) = &args.draft {
@@ -588,7 +621,9 @@ impl ToolHost for PolicyToolHost {
     async fn draft(&self, command: DraftCommand) -> Result<Value, ToolError> {
         if let DraftCommand::Batch { ops, .. } = &command {
             for op in ops.as_array().into_iter().flatten() {
-                if let Some(schema) = op.get("schema").and_then(Value::as_str) {
+                if op.get("op").and_then(Value::as_str) == Some("attach") {
+                    self.check_attach_schema(op.get("schema").and_then(Value::as_str))?;
+                } else if let Some(schema) = op.get("schema").and_then(Value::as_str) {
                     self.check_reserved_schema(schema)?;
                 }
             }
@@ -684,7 +719,9 @@ impl PolicyToolHost {
                             continue;
                         };
                         match op["op"].as_str() {
-                            Some("construct") => state.created_entities.push(entity.into()),
+                            Some("construct" | "attach") => {
+                                state.created_entities.push(entity.into());
+                            }
                             Some("call") => state.called_entities.push(entity.into()),
                             Some("delete") => state.deleted_entities.push(entity.into()),
                             _ => {}
@@ -766,6 +803,9 @@ mod tests {
         }
         async fn construct(&self, _: ConstructArgs) -> Result<Value, ToolError> {
             Ok(json!({ "id": "ent-1" }))
+        }
+        async fn attach(&self, _: AttachArgs) -> Result<Value, ToolError> {
+            Ok(json!({ "id": "ent-attached" }))
         }
         async fn call(&self, args: CallArgs) -> Result<Value, ToolError> {
             Ok(json!({ "id": args.entity }))
@@ -1084,6 +1124,13 @@ mod tests {
                 json!({"schema": "mem/note@1", "args": {}, "draft": "d1"}),
             ),
             (
+                "attach",
+                json!({
+                    "entity": "e", "trait": "std/Checkable@1",
+                    "schema": "std/check@1", "args": {}, "draft": "d1",
+                }),
+            ),
+            (
                 "call",
                 json!({
                     "entity": "e", "trait": "std/Titled@1", "method": "set_title",
@@ -1115,5 +1162,91 @@ mod tests {
         let observed = host.observation();
         assert!(!observed.has_writes());
         assert!(!observed.applied);
+    }
+
+    #[tokio::test]
+    async fn attach_requires_draft_and_checks_reserved_provider_schemas() {
+        let inner = Arc::new(FakeHost::with_changeset(json!({})));
+        let host = PolicyToolHost::new(inner, ToolPolicy::ingest(2));
+
+        let attach = |schema: Option<&str>, draft: Option<&str>| AttachArgs {
+            entity: "source-1".to_owned(),
+            trait_id: "std/Checkable@1".to_owned(),
+            schema: schema.map(str::to_owned),
+            args: json!({}),
+            draft: draft.map(str::to_owned),
+        };
+
+        let err = host
+            .attach(attach(Some("std/check@1"), None))
+            .await
+            .expect_err("main attach is a write");
+        assert_eq!(err.status, Some(403));
+
+        let err = host
+            .attach(attach(None, Some("d1")))
+            .await
+            .expect_err("an omitted provider cannot be checked against reserved schemas");
+        assert_eq!(err.status, Some(403));
+
+        let err = host
+            .attach(attach(Some("synap.workspace/page@1"), Some("d1")))
+            .await
+            .expect_err("reserved provider schema must be refused");
+        assert_eq!(err.status, Some(403));
+
+        let out = host
+            .attach(attach(Some("std/check@1"), Some("d1")))
+            .await
+            .expect("explicit allowed provider schema");
+        assert_eq!(out["id"], "ent-attached");
+        let obs = host.observation();
+        assert_eq!(obs.created_entities, vec!["ent-attached"]);
+        assert_eq!(obs.draft_id.as_deref(), Some("d1"));
+
+        host.draft(DraftCommand::Batch {
+            id: "d1".into(),
+            ops: json!([{
+                "op": "attach",
+                "entity": "source-1",
+                "trait": "std/Checkable@1",
+                "schema": "std/check@1",
+                "bind": "check",
+            }]),
+        })
+        .await
+        .expect("explicit allowed provider schema in a batch");
+        assert_eq!(
+            host.observation().created_entities,
+            vec!["ent-attached", "ent-batch"]
+        );
+
+        // Batch steps go through the same schema check and record creation.
+        let err = host
+            .draft(DraftCommand::Batch {
+                id: "d1".into(),
+                ops: json!([{
+                    "op": "attach",
+                    "entity": "source-1",
+                    "trait": "std/Checkable@1",
+                    "bind": "check",
+                }]),
+            })
+            .await
+            .expect_err("omitted schema cannot bypass reserved schemas in a batch");
+        assert_eq!(err.status, Some(403));
+        let err = host
+            .draft(DraftCommand::Batch {
+                id: "d1".into(),
+                ops: json!([{
+                    "op": "attach",
+                    "entity": "source-1",
+                    "trait": "std/Checkable@1",
+                    "schema": "synap.workspace/page@1",
+                }]),
+            })
+            .await
+            .expect_err("reserved schema is refused in a batch");
+        assert_eq!(err.status, Some(403));
     }
 }
