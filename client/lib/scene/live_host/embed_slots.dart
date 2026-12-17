@@ -1,134 +1,54 @@
 part of '../live_host_views.dart';
 
-/// ============================================================================
-/// `ui.embed` 的宿主入口：按同一匹配器取目标实体的 `root` 槽，带递归深度。
-/// ============================================================================
+/// Only explicit ui.embed reads a single entity. Rows never use this path.
 class _LiveEmbeddedEntity extends StatefulWidget {
   const _LiveEmbeddedEntity({
-    required this.backend,
-    required this.matcher,
+    required super.key,
+    required this.host,
     required this.ref,
     required this.density,
-    required this.onOpenEntity,
-    this.catalog,
-    this.depth = 1,
   });
-
-  final SynapBackend backend;
-  final ViewMatcher matcher;
+  final _ViewHost host;
   final String ref;
   final Density density;
-  final ValueChanged<String> onOpenEntity;
-  final Map<String, dynamic>? catalog;
-  final int depth;
 
   @override
   State<_LiveEmbeddedEntity> createState() => _LiveEmbeddedEntityState();
 }
 
 class _LiveEmbeddedEntityState extends State<_LiveEmbeddedEntity> {
-  Map<String, dynamic>? _entity;
-  String? _error;
+  late final _entity = widget.host.backend!.getEntity(widget.ref);
 
   @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  @override
-  void didUpdateWidget(_LiveEmbeddedEntity oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.ref != widget.ref) {
-      _entity = null;
-      _error = null;
-      _load();
-    }
-  }
-
-  Future<void> _load() async {
-    try {
-      final entity = await widget.backend.getEntity(widget.ref);
-      if (mounted) setState(() => _entity = entity);
-    } catch (error) {
-      if (mounted) setState(() => _error = '$error');
-    }
-  }
-
-  Widget _fallbackFrame() {
-    final t = SynapTokens.of(context);
-    return SynapFrame(
-      density: widget.density,
-      lead: Icon(Icons.link_rounded, size: 16, color: t.textMuted),
-      title: _error == null ? widget.ref : '无法加载嵌入记录',
-      meta: _error == null
-          ? const <Widget>[]
-          : [
-              Text(
-                _error!,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: t.textStyle(SynapTextRole.caption),
-              ),
-            ],
-      onTap: () => widget.onOpenEntity(widget.ref),
-    );
-  }
-
-  Widget _embedded(String ref, Density density) => _LiveEmbeddedEntity(
-    backend: widget.backend,
-    matcher: widget.matcher,
-    ref: ref,
-    density: density,
-    catalog: widget.catalog,
-    onOpenEntity: widget.onOpenEntity,
-    depth: widget.depth + 1,
+  Widget build(BuildContext context) => FutureBuilder<Map<String, dynamic>>(
+    future: _entity,
+    builder: (context, snapshot) {
+      final entity = snapshot.data;
+      final id = widget.ref;
+      if (entity == null ||
+          entity['deleted'] == true ||
+          entity['error'] != null) {
+        return SynapFrame(
+          density: widget.density,
+          title: snapshot.connectionState == ConnectionState.waiting
+              ? '正在读取记录…'
+              : '嵌入记录不可用',
+          onTap: () => widget.host.open(id),
+        );
+      }
+      return _ProjectionRowRenderer(host: widget.host, projection: null).build(
+        WindowRow(
+          key: id,
+          value: {
+            'id': {r'$ref': id},
+            'schema': entity['schema'],
+            'traits': entity['traits'],
+          },
+        ),
+        widget.density,
+      );
+    },
   );
-
-  Widget _container(
-    String projection,
-    String? lens,
-    Density itemDensity,
-    List<Object?>? prefix,
-  ) => _LiveContainerSlot(
-    backend: widget.backend,
-    matcher: widget.matcher,
-    projection: projection,
-    lens: lens,
-    prefix: prefix,
-    itemDensity: itemDensity,
-    catalog: widget.catalog,
-    onOpenEntity: widget.onOpenEntity,
-    depth: widget.depth + 1,
-  );
-
-  @override
-  Widget build(BuildContext context) {
-    final entity = _entity;
-    if (entity == null) return _fallbackFrame();
-    final traits = (entity['traits'] as Map? ?? const {}).map(
-      (k, v) => MapEntry('$k', v),
-    );
-    final target = ViewTarget(
-      id: widget.ref,
-      schema: entity['schema'] is String ? entity['schema'] as String : null,
-      traits: traits.keys.toList(),
-    );
-    return DeclarativeViewSlot(
-      backend: widget.backend,
-      matcher: widget.matcher,
-      slot: 'root',
-      density: widget.density,
-      target: target,
-      data: ViewData(entityId: widget.ref, traits: traits),
-      fallback: _fallbackFrame(),
-      catalog: widget.catalog,
-      onOpenEntity: widget.onOpenEntity,
-      onEmbed: _embedded,
-      onContainer: _container,
-      depth: widget.depth,
-    );
-  }
 }
 
 /// 前缀窗口是查询身份的一部分：分量不同就必须重建 RangeStore。
@@ -146,28 +66,19 @@ bool _samePrefix(List<Object?>? a, List<Object?>? b) {
 /// ============================================================================
 class _LiveContainerSlot extends StatefulWidget {
   const _LiveContainerSlot({
-    required this.backend,
-    required this.matcher,
+    required this.host,
     required this.projection,
     required this.itemDensity,
-    required this.onOpenEntity,
     this.lens,
     this.prefix,
-    this.catalog,
-    this.depth = 1,
+    this.preview = false,
   });
-
-  final SynapBackend backend;
-  final ViewMatcher matcher;
+  final _ViewHost host;
   final String projection;
-  final String? lens;
-
-  /// `ui.container.key_prefix` 求值后的查询前缀；`null`/空表示整条投影。
-  final List<Object?>? prefix;
   final Density itemDensity;
-  final ValueChanged<String> onOpenEntity;
-  final Map<String, dynamic>? catalog;
-  final int depth;
+  final String? lens;
+  final List<Object?>? prefix;
+  final bool preview;
 
   @override
   State<_LiveContainerSlot> createState() => _LiveContainerSlotState();
@@ -186,12 +97,10 @@ class _LiveContainerSlotState extends State<_LiveContainerSlot> {
   void _start() {
     _store =
         RangeStore(
-            backend: widget.backend,
+            backend: widget.host.backend!,
             projection: widget.projection,
             prefix: widget.prefix,
-            pageSize: 20,
-            maxRows: 40,
-            trimTo: 20,
+            pageSize: widget.preview ? 12 : 32,
           )
           ..addListener(_onChanged)
           ..start();
@@ -200,8 +109,9 @@ class _LiveContainerSlotState extends State<_LiveContainerSlot> {
   @override
   void didUpdateWidget(_LiveContainerSlot oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.backend != widget.backend ||
+    if (oldWidget.host.backend != widget.host.backend ||
         oldWidget.projection != widget.projection ||
+        oldWidget.preview != widget.preview ||
         !_samePrefix(oldWidget.prefix, widget.prefix)) {
       _store.dispose();
       _start();
@@ -222,6 +132,13 @@ class _LiveContainerSlotState extends State<_LiveContainerSlot> {
   Widget build(BuildContext context) {
     final rows = _store.rows;
     final lens = _override ?? HostLens.parse(widget.lens);
+    if (_store.error != null || (_store.disconnected && rows.isEmpty)) {
+      return SynapButton(
+        label: '集合不可用，重试',
+        compact: true,
+        onPressed: _store.refresh,
+      );
+    }
     if (rows.isEmpty && (_store.loading || lens != HostLens.kanban)) {
       return Text(
         _store.loading ? '集合加载中…' : '集合暂无记录',
@@ -229,22 +146,35 @@ class _LiveContainerSlotState extends State<_LiveContainerSlot> {
       );
     }
     final renderer = _ProjectionRowRenderer(
-      backend: widget.backend,
+      host: widget.host,
       projection: widget.projection,
-      catalog: widget.catalog,
-      onOpenEntity: widget.onOpenEntity,
-      depth: widget.depth,
     );
-    return HostContainer(
-      key: ObjectKey(_store),
-      embedded: true,
-      lens: lens,
-      rows: rows.take(12).toList(),
-      itemDensity: _override == null ? widget.itemDensity : null,
-      onLensChanged: (lens) => setState(() => _override = lens),
-      rowAction: renderer.action,
-      buildRow: (row, density) =>
-          renderer._buildRowFrame(row, density, widget.matcher),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!widget.preview &&
+            rows.length >= _store.trimTo &&
+            _store.canLoadBefore)
+          SynapButton(
+            label: '查看之前的记录',
+            compact: true,
+            onPressed: _store.loadBefore,
+          ),
+        renderer.container(
+          key: ObjectKey(_store),
+          embedded: true,
+          lens: lens,
+          rows: widget.preview && rows.length > 12 ? rows.sublist(0, 12) : rows,
+          itemDensity: _override == null ? widget.itemDensity : null,
+          onLensChanged: (lens) => setState(() => _override = lens),
+        ),
+        if (!widget.preview && _store.hasMore)
+          SynapButton(
+            label: '更多记录',
+            compact: true,
+            onPressed: _store.loadingMore ? null : _store.loadMore,
+          ),
+      ],
     );
   }
 }

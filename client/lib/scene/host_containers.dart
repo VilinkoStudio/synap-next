@@ -101,7 +101,10 @@ class HostContainer extends StatelessWidget {
 
   Widget _item(WindowRow row) => KeyedSubtree(
     key: ValueKey(row.key),
-    child: buildRow(row, itemDensity ?? lens.density),
+    // Delay dispatch until the lens has laid out this item's column/row.
+    child: LayoutBuilder(
+      builder: (_, _) => buildRow(row, itemDensity ?? lens.density),
+    ),
   );
 
   @override

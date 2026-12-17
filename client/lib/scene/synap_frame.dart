@@ -15,6 +15,7 @@ class SynapFrame extends StatelessWidget {
     required this.density,
     this.lead,
     required this.title,
+    this.titleBuilder,
     this.meta = const [],
     this.body,
     this.media,
@@ -30,6 +31,9 @@ class SynapFrame extends StatelessWidget {
   final Density density;
   final Widget? lead;
   final String title;
+  final Widget Function(Widget fallback)? titleBuilder;
+
+  Widget _title(Widget fallback) => titleBuilder?.call(fallback) ?? fallback;
   final List<Widget> meta;
   final Widget? body;
   final Widget? media;
@@ -63,21 +67,21 @@ class SynapFrame extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (lead != null) ...[
-            lead!,
-            const SizedBox(width: 6),
-          ],
+          if (lead != null) ...[lead!, const SizedBox(width: 6)],
           Flexible(
-            child: Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w500,
-                color: t.textPrimary,
-                decoration:
-                    titleStrikethrough ? TextDecoration.lineThrough : null,
+            child: _title(
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                  color: t.textPrimary,
+                  decoration: titleStrikethrough
+                      ? TextDecoration.lineThrough
+                      : null,
+                ),
               ),
             ),
           ),
@@ -102,27 +106,30 @@ class SynapFrame extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          if (lead != null) ...[
-            lead!,
-            const SizedBox(width: 10),
-          ],
+          if (lead != null) ...[lead!, const SizedBox(width: 10)],
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: t.textStyle(SynapTextRole.title).copyWith(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                        color: titleStrikethrough ? t.textMuted : t.textPrimary,
-                        decoration: titleStrikethrough
-                            ? TextDecoration.lineThrough
-                            : null,
-                      ),
+                _title(
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: t
+                        .textStyle(SynapTextRole.title)
+                        .copyWith(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500,
+                          color: titleStrikethrough
+                              ? t.textMuted
+                              : t.textPrimary,
+                          decoration: titleStrikethrough
+                              ? TextDecoration.lineThrough
+                              : null,
+                        ),
+                  ),
                 ),
                 if (visibleMeta.isNotEmpty) ...[
                   const SizedBox(height: 4),
@@ -136,10 +143,7 @@ class SynapFrame extends StatelessWidget {
               ],
             ),
           ),
-          if (trail != null) ...[
-            const SizedBox(width: 10),
-            trail!,
-          ],
+          if (trail != null) ...[const SizedBox(width: 10), trail!],
         ],
       ),
     );
@@ -163,29 +167,29 @@ class SynapFrame extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               if (lead != null) ...[
-                Padding(
-                  padding: const EdgeInsets.only(top: 1),
-                  child: lead!,
-                ),
+                Padding(padding: const EdgeInsets.only(top: 1), child: lead!),
                 const SizedBox(width: 9),
               ],
               Expanded(
-                child: Text(
-                  title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: t.textStyle(SynapTextRole.title).copyWith(
-                        color: titleStrikethrough ? t.textMuted : t.textPrimary,
-                        decoration: titleStrikethrough
-                            ? TextDecoration.lineThrough
-                            : null,
-                      ),
+                child: _title(
+                  Text(
+                    title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: t
+                        .textStyle(SynapTextRole.title)
+                        .copyWith(
+                          color: titleStrikethrough
+                              ? t.textMuted
+                              : t.textPrimary,
+                          decoration: titleStrikethrough
+                              ? TextDecoration.lineThrough
+                              : null,
+                        ),
+                  ),
                 ),
               ),
-              if (trail != null) ...[
-                const SizedBox(width: 8),
-                trail!,
-              ],
+              if (trail != null) ...[const SizedBox(width: 8), trail!],
             ],
           ),
           if (visibleMeta.isNotEmpty) ...[
@@ -197,26 +201,13 @@ class SynapFrame extends StatelessWidget {
               children: visibleMeta,
             ),
           ],
-          if (media != null) ...[
-            const SizedBox(height: 10),
-            media!,
-          ],
-          if (body != null) ...[
-            const SizedBox(height: 10),
-            body!,
-          ],
+          if (media != null) ...[const SizedBox(height: 10), media!],
+          if (body != null) ...[const SizedBox(height: 10), body!],
           if (visibleFigures.isNotEmpty) ...[
             const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: visibleFigures,
-            ),
+            Wrap(spacing: 8, runSpacing: 8, children: visibleFigures),
           ],
-          if (children != null) ...[
-            const SizedBox(height: 10),
-            children!,
-          ],
+          if (children != null) ...[const SizedBox(height: 10), children!],
         ],
       ),
     );
@@ -231,23 +222,20 @@ class SynapFrame extends StatelessWidget {
         Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            if (lead != null) ...[
-              lead!,
-              const SizedBox(width: 12),
-            ],
+            if (lead != null) ...[lead!, const SizedBox(width: 12)],
             Expanded(
-              child: Text(
-                title,
-                style: t.pageTitleStyle.copyWith(
-                  decoration:
-                      titleStrikethrough ? TextDecoration.lineThrough : null,
+              child: _title(
+                Text(
+                  title,
+                  style: t.pageTitleStyle.copyWith(
+                    decoration: titleStrikethrough
+                        ? TextDecoration.lineThrough
+                        : null,
+                  ),
                 ),
               ),
             ),
-            if (trail != null) ...[
-              const SizedBox(width: 12),
-              trail!,
-            ],
+            if (trail != null) ...[const SizedBox(width: 12), trail!],
           ],
         ),
         if (meta.isNotEmpty) ...[
@@ -259,26 +247,13 @@ class SynapFrame extends StatelessWidget {
             children: meta,
           ),
         ],
-        if (media != null) ...[
-          const SizedBox(height: 18),
-          media!,
-        ],
+        if (media != null) ...[const SizedBox(height: 18), media!],
         if (figures.isNotEmpty) ...[
           const SizedBox(height: 18),
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            children: figures,
-          ),
+          Wrap(spacing: 10, runSpacing: 10, children: figures),
         ],
-        if (body != null) ...[
-          const SizedBox(height: 18),
-          body!,
-        ],
-        if (children != null) ...[
-          const SizedBox(height: 24),
-          children!,
-        ],
+        if (body != null) ...[const SizedBox(height: 18), body!],
+        if (children != null) ...[const SizedBox(height: 24), children!],
       ],
     );
   }

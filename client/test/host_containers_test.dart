@@ -330,6 +330,169 @@ void main() {
     });
   }
 
+  testWidgets('同一来源只订阅一次；改名只改预览，写入和导航仍属于 B', (tester) async {
+    final backend = _TodoBackend();
+    final session = LiveSessionController(
+      initialNodeUrl: '',
+      initialMode: BackendMode.localFfi,
+      autoConnect: false,
+    );
+    final store = RangeStore(
+      backend: backend,
+      projection: 'synap.workspace/todos',
+    );
+    addTearDown(store.dispose);
+    addTearDown(session.dispose);
+    final opened = <String>[];
+    store.rows.addAll([
+      for (final id in ['B', 'C'])
+        _row(id, {
+          'id': {r'$ref': id},
+          'subject': {r'$ref': 'A'},
+          'done': false,
+        }),
+    ]);
+    await _pump(
+      tester,
+      LiveProjectionView(
+        session: session,
+        projection: store.projection,
+        lens: 'row',
+        store: store,
+        previewBackend: backend,
+        previewCatalog: const {
+          'projections': [
+            {'name': 'synap.workspace/previews'},
+          ],
+        },
+        onOpenEntity: opened.add,
+      ),
+      width: 320,
+    );
+    expect(backend.queries.values.single['prefix'], [
+      {r'$ref': 'A'},
+    ]);
+    backend.cover('原文第一行');
+    await tester.pumpAndSettle();
+    expect(find.text('原文第一行'), findsNWidgets(2));
+    expect(backend.readIds, isEmpty);
+    await tester.tap(find.text('打开来源').first);
+    await tester.tap(find.text('原文第一行').first);
+    expect(opened, ['A', 'B']);
+    await tester.tap(find.byTooltip('标记完成').first);
+    await tester.pumpAndSettle();
+    expect(backend.writes, [('B', 'std/Checkable@1', 'set_done', true)]);
+    backend.cover('新标题');
+    await tester.pumpAndSettle();
+    expect(find.text('新标题'), findsNWidgets(2));
+    expect(find.text('原文第一行'), findsNothing);
+    backend.cover(null);
+    await tester.pumpAndSettle();
+    expect(find.text('来源暂无预览'), findsNWidgets(2));
+    expect(find.text('打开来源'), findsNWidgets(2));
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(backend.frames.hasListener, isFalse);
+    unawaited(backend.frames.close());
+  });
+
+  testWidgets('同一份覆盖值按布局匹配，空值和同名字段不能冒充 Trait', (tester) async {
+    final backend = _ViewBackend();
+    final session = LiveSessionController(
+      initialNodeUrl: '',
+      initialMode: BackendMode.localFfi,
+      autoConnect: false,
+    );
+    final store = RangeStore(backend: backend, projection: 'example/shelf');
+    addTearDown(session.dispose);
+    addTearDown(store.dispose);
+    store.rows.addAll([
+      _row('1', {
+        'id': {r'$ref': 'A'},
+        'title': '普通标题',
+        'traits': {
+          'example/Book@1': {'name': '真正书名'},
+        },
+      }),
+      _row('2', {
+        'title': '失败行',
+        'traits': {
+          'example/Book@1': {'error': '不可用'},
+        },
+      }),
+      _row('3', {
+        'id': 'text',
+        'title': '仅同名字段',
+        'done': false,
+        'name': '伪造书名',
+      }),
+    ]);
+    final opened = <String>[];
+    Future<void> show(String lens) => _pump(
+      tester,
+      LiveProjectionView(
+        session: session,
+        projection: store.projection,
+        lens: lens,
+        store: store,
+        previewBackend: backend,
+        onOpenEntity: opened.add,
+        previewCatalog: backend.catalogValue,
+      ),
+      width: 390,
+    );
+    await show('row');
+    expect(find.text('真正书名'), findsOneWidget);
+    expect(find.text('普通标题'), findsNothing);
+    expect(find.text('失败行'), findsOneWidget);
+    expect(find.text('仅同名字段'), findsOneWidget);
+    await tester.tap(find.text('仅同名字段'));
+    expect(opened, isEmpty);
+    expect(backend.loaded, ['row-title']);
+    await show('card');
+    expect(find.text('普通标题'), findsOneWidget);
+    expect(find.text('真正书名'), findsOneWidget);
+    expect(backend.loaded, ['row-title', 'card-body']);
+    expect(backend.readIds, isEmpty);
+  });
+
+  testWidgets('两个兄弟都能展开 B，B 指回 A 只留链接', (tester) async {
+    final backend = _ViewBackend();
+    final session = LiveSessionController(
+      initialNodeUrl: '',
+      initialMode: BackendMode.localFfi,
+      autoConnect: false,
+    );
+    final store = RangeStore(backend: backend, projection: 'example/tree');
+    addTearDown(session.dispose);
+    addTearDown(store.dispose);
+    store.rows.add(
+      _row('1', {
+        'id': {r'$ref': 'A'},
+        'title': '根',
+      }),
+    );
+    final opened = <String>[];
+    await _pump(
+      tester,
+      LiveProjectionView(
+        session: session,
+        projection: store.projection,
+        lens: 'card',
+        store: store,
+        previewBackend: backend,
+        onOpenEntity: opened.add,
+        previewCatalog: backend.catalogValue,
+      ),
+      width: 390,
+    );
+    expect(find.text('子项 B'), findsNWidgets(2));
+    expect(find.text('打开已展开的记录'), findsNWidgets(2));
+    expect(backend.readIds, ['B', 'B']);
+    await tester.tap(find.text('打开已展开的记录').first);
+    expect(opened, ['A']);
+    expect(backend.loaded.where((s) => s == 'nested'), ['nested']);
+  });
+
   testWidgets('五套风格在窄屏明暗模式下均能绘制四种容器', (tester) async {
     final rows = [
       _row('甲', {'done': false}),
@@ -406,7 +569,7 @@ class _Backend extends Fake implements SynapBackend {
               {
                 'key': 'other',
                 'value': {
-                  'id': 'plain-id',
+                  'id': {r'$ref': 'plain-id'},
                   'title': '另一项',
                   'kind': '长分类名称' * 30,
                   'done': true,
@@ -432,6 +595,104 @@ class _Backend extends Fake implements SynapBackend {
             },
           },
   };
+}
+
+class _TodoBackend extends _Backend {
+  _TodoBackend() : super('row');
+  final frames = StreamController<WatchFrame>();
+  late Map<String, dynamic> queries;
+  @override
+  Stream<WatchFrame> watch(Map<String, dynamic> queries) {
+    this.queries = queries;
+    return frames.stream;
+  }
+
+  void cover(String? title) => frames.add({
+    'type': 'snapshot',
+    'results': {
+      queries.keys.single: {
+        'rows': [
+          if (title != null)
+            {
+              'key': 'opaque',
+              'value': {
+                'id': {r'$ref': 'A'},
+                'traits': {
+                  'std/Titled@1': {'title': title},
+                },
+              },
+            },
+        ],
+      },
+    },
+  });
+}
+
+class _ViewBackend extends _Backend {
+  _ViewBackend() : super('row');
+  final loaded = <String>[];
+  final catalogValue = <String, dynamic>{
+    'views': [
+      for (final (id, slot, density) in [
+        ('row-title', 'title', 'row'),
+        ('card-body', 'body', 'card'),
+        ('denied', 'body', 'row'),
+      ])
+        {
+          'id': id,
+          'slot': slot,
+          'density': [density],
+          'match': {
+            'traits': ['example/Book@1'],
+          },
+        },
+      {
+        'id': 'tree',
+        'slot': 'children',
+        'density': ['card'],
+        'match': {'projection': 'example/tree'},
+      },
+      {
+        'id': 'nested',
+        'slot': 'body',
+        'density': ['card'],
+        'match': {
+          'traits': ['std/Titled@1'],
+        },
+      },
+    ],
+  };
+  @override
+  Future<Map<String, dynamic>> getEntity(String id) async {
+    readIds.add(id);
+    return {
+      'id': id,
+      'traits': {
+        'std/Titled@1': {'title': '子项 $id'},
+      },
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> viewInfo(String id, {String? draft}) async {
+    loaded.add(id);
+    return {
+      'render': switch (id) {
+        'tree' => {
+          r'$node': 'col',
+          'children': [
+            for (var i = 0; i < 2; i++)
+              {r'$node': 'embed', 'ref': 'B', 'density': 'card'},
+          ],
+        },
+        'nested' => {r'$node': 'embed', 'ref': 'A', 'density': 'row'},
+        _ => {
+          r'$node': 'text',
+          'value': {r'$node': 'get', 'path': 'Book.name'},
+        },
+      },
+    };
+  }
 }
 
 class _PagedBackend extends Fake implements SynapBackend {

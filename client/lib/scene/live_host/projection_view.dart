@@ -106,15 +106,17 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
     }
     final matcher = _matcher ?? ViewMatcher.fromCatalog(catalog);
     final renderer = _ProjectionRowRenderer(
-      backend: widget.previewBackend ?? widget.session.backend,
-      catalog: catalog,
+      host: _ViewHost(
+        backend: widget.previewBackend ?? widget.session.backend,
+        matcher: matcher,
+        catalog: catalog,
+        open: widget.onOpenEntity ?? widget.session.openEntity,
+      ),
       projection: widget.projection,
-      onOpenEntity: widget.onOpenEntity ?? widget.session.openEntity,
       pinnedViewId: _pinnedViewId,
     );
     final lensDensity = lens.density;
     final lensMatches = matcher.match(
-      slot: 'root',
       density: lensDensity,
       projection: widget.projection,
     );
@@ -149,10 +151,11 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
                                     style: t.pageTitleStyle,
                                   ),
                                 const SizedBox(height: 4),
-                                Text(
-                                  '已加载 ${rows.length} 条',
-                                  style: t.textStyle(SynapTextRole.caption),
-                                ),
+                                if (rows.isNotEmpty)
+                                  Text(
+                                    '${rows.length} 条',
+                                    style: t.textStyle(SynapTextRole.caption),
+                                  ),
                               ],
                             ),
                           ),
@@ -205,18 +208,47 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
                     )
                   : rows.isEmpty && lens != HostLens.kanban
                   ? Center(
-                      child: Padding(
+                      child: SingleChildScrollView(
                         padding: const EdgeInsets.all(24),
-                        child: Text(
-                          todayOnly ? '今天还没有记录' : '该投影当前没有记录',
-                          style: t.textStyle(SynapTextRole.subtitle),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              widget.projection == workspaceTodos
+                                  ? Icons.task_alt
+                                  : Icons.edit_note_rounded,
+                              size: 36,
+                              color: t.accent,
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              todayOnly
+                                  ? '今天还没有记录'
+                                  : widget.projection == workspaceTodos
+                                  ? '没有未完成的待办'
+                                  : '还没有记录',
+                              style: t.textStyle(SynapTextRole.subtitle),
+                            ),
+                            if (widget.previewBackend == null &&
+                                (widget.projection == 'sys/timeline' ||
+                                    widget.projection == workspaceTodos)) ...[
+                              const SizedBox(height: 6),
+                              Text(
+                                widget.projection == workspaceTodos
+                                    ? '打开一条记录，给它添加勾选。'
+                                    : '写下一句话，按回车记下。',
+                                textAlign: TextAlign.center,
+                                style: t.textStyle(SynapTextRole.caption),
+                              ),
+                            ],
+                          ],
                         ),
                       ),
                     )
                   : Center(
                       child: ConstrainedBox(
                         constraints: BoxConstraints(maxWidth: maxWidth),
-                        child: HostContainer(
+                        child: renderer.container(
                           key: ObjectKey(store),
                           lens: lens,
                           rows: rows,
@@ -225,9 +257,6 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
                           onLensChanged: (lens) =>
                               (widget.onLensChanged ??
                               widget.session.setProjectionLens)(lens.name),
-                          rowAction: renderer.action,
-                          buildRow: (row, density) =>
-                              renderer._buildRowFrame(row, density, matcher),
                         ),
                       ),
                     ),
@@ -239,36 +268,75 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
   }
 }
 
-String? _rowId(Object? value) =>
-    refIdOf(value) ?? (value is String ? value : null);
-
-List<String> _traitIds(Object? value) => switch (value) {
-  List list => list.whereType<String>().toList(),
-  Map map => map.keys.whereType<String>().toList(),
-  _ => const [],
-};
-
 class _ProjectionRowRenderer {
   const _ProjectionRowRenderer({
-    required this.backend,
-    required this.catalog,
+    required this.host,
     required this.projection,
-    required this.onOpenEntity,
     this.pinnedViewId,
-    this.depth = 0,
   });
-  final SynapBackend? backend;
-  final Map<String, dynamic>? catalog;
-  final String projection;
-  final ValueChanged<String> onOpenEntity;
+  final _ViewHost host;
+  final String? projection;
   final String? pinnedViewId;
-  final int depth;
+
+  Widget container({
+    required Key key,
+    required HostLens lens,
+    required List<WindowRow> rows,
+    ScrollController? controller,
+    bool embedded = false,
+    Density? itemDensity,
+    VoidCallback? onLoadMore,
+    ValueChanged<HostLens>? onLensChanged,
+  }) {
+    Widget layout(_PreviewRows covers) => HostContainer(
+      key: key,
+      lens: lens,
+      rows: rows,
+      controller: controller,
+      embedded: embedded,
+      itemDensity: itemDensity,
+      onLoadMore: onLoadMore,
+      onLensChanged: onLensChanged,
+      rowAction: action,
+      buildRow: (row, density) => build(row, density, covers: covers),
+    );
+    final projections = host.catalog?['projections'];
+    final backend = host.backend;
+    final density = itemDensity ?? lens.density;
+    final needsEntity =
+        projection == _membersProjection ||
+        (projection == 'sys/timeline' &&
+            pinnedViewId != kDefaultFrameLens &&
+            host.matcher.views.any(
+              (v) =>
+                  (v.projection == null || v.projection == projection) &&
+                  v.supports(density) &&
+                  density.allows(v.slot) &&
+                  (v.traits.isNotEmpty || v.schema != null),
+            ));
+    if (backend == null ||
+        (!needsEntity && projection != workspaceTodos) ||
+        projections is! List ||
+        !projections.any((p) => p is Map && p['name'] == _previewProjection)) {
+      return layout(const {});
+    }
+    final ids = <String>{};
+    for (final row in rows) {
+      final value = row.value;
+      if (value is! Map) continue;
+      if (!needsEntity && _firstLine(value['title']) != null) continue;
+      final id = refIdOf(value[needsEntity ? 'id' : 'subject']);
+      if (id != null && !host.ancestors.contains(id)) ids.add(id);
+    }
+    if (ids.isEmpty) return layout(const {});
+    return _ReferencePreviews(backend: backend, ids: ids, builder: layout);
+  }
 
   HostRowAction? action(WindowRow row, String field) {
-    final backend = this.backend;
+    final backend = host.backend;
     final map = row.value;
     if (backend == null || map is! Map) return null;
-    final id = _rowId(map['id']);
+    final id = refIdOf(map['id']);
     final value = map[field];
     final trait = switch (field) {
       'done' when value is bool => 'std/Checkable@1',
@@ -278,14 +346,17 @@ class _ProjectionRowRenderer {
       _ => null,
     };
     if (id == null || trait == null) return null;
-    if (map['traits'] != null && !_traitIds(map['traits']).contains(trait)) {
+    final declared = map['traits'];
+    if (host.ancestors.contains(id) ||
+        !(declared is List
+            ? declared.contains(trait)
+            : _coveredTraits(projection, map).containsKey(trait)))
       return null;
-    }
     return (
       entityId: id,
       quickLabel: value is bool ? (value ? '重新打开' : '标记完成') : null,
       moveTo: (next) async {
-        // 只在用户写入时确认实际 Trait、当前值与 Heads，滚动不触碰实体。
+        // 写入前只校验行本身的 Trait、当前值与 Heads，不使用来源预览。
         final entity = await backend.getEntity(id);
         if (entity['deleted'] == true || (entity['heads'] ?? 1) != 1) {
           throw StateError('记录已删除或有冲突');
@@ -302,181 +373,183 @@ class _ProjectionRowRenderer {
     );
   }
 
-  /// 投影行 / 卡片：root 槽命中声明式 view 时整卡接管，否则回落到默认八槽卡框。
-  Widget _buildRowFrame(WindowRow row, Density density, ViewMatcher matcher) {
-    final backend = this.backend;
+  Widget build(
+    WindowRow row,
+    Density density, {
+    _PreviewRows covers = const {},
+    Widget? lead,
+    Widget? trail,
+    Future<void> Function(String, String)? beforeCall,
+  }) {
     final raw = row.value;
-    final map = raw is Map ? raw.map((k, v) => MapEntry('$k', v)) : null;
-    final id = _rowId(map?['id']);
-    final schema = map?['schema'] is String ? map!['schema'] as String : null;
-    final rawTraits = map?['traits'];
-    final traits = _traitIds(rawTraits);
+    final map = raw is Map ? raw.cast<String, dynamic>() : null;
+    final id = refIdOf(map?['id']);
+    if (id != null && host.ancestors.contains(id))
+      return host.link(id, density);
+    // Todo previews are indexed by source. A todo can itself be a source of
+    // another row; that must never replace its own projection evidence.
+    final cover = id == null || projection == workspaceTodos
+        ? null
+        : covers[id];
+    final schema = cover?['schema'] ?? map?['schema'];
+    final traits = _coveredTraits(projection, cover ?? map ?? const {});
+    final declared = map?['traits'];
     final target = ViewTarget(
       id: id,
-      schema: schema,
       projection: projection,
+      schema: schema is String ? schema : null,
+      traits: declared is List
+          ? declared.whereType<String>().toList()
+          : traits.keys.toList(),
+    );
+    final backend = host.backend;
+    Future<void> validate(String trait, String method) async {
+      final current = await backend!.getEntity(id!);
+      final values = _traitValues(current['traits']);
+      if (current['deleted'] == true ||
+          current['error'] != null ||
+          current['writable'] == false ||
+          current['stale'] == true ||
+          (current['heads'] ?? 1) != 1 ||
+          !values.containsKey(trait) ||
+          (trait == 'std/Checkable@1' &&
+              map?['done'] is bool &&
+              values[trait]['done'] != map?['done'])) {
+        throw StateError('记录已变化或不可写');
+      }
+      if (projection == 'std/attachments' &&
+          refIdOf(values['std/AttachedTo@1']?['subject']) !=
+              refIdOf(map?['subject'])) {
+        throw StateError('挂载关系已变化');
+      }
+    }
+
+    final data = ViewData(
+      entityId: id,
+      row: projection == null ? null : map,
       traits: traits,
+      beforeCall:
+          beforeCall ?? (id == null || backend == null ? null : validate),
     );
-    final data = ViewData(entityId: id, row: map);
-
-    Widget embedded(String ref, Density embedDensity) => _LiveEmbeddedEntity(
-      backend: backend!,
-      matcher: matcher,
-      ref: ref,
-      density: embedDensity,
-      catalog: catalog,
-      onOpenEntity: onOpenEntity,
-      depth: depth + 1,
+    final composition = _ViewComposition(
+      host,
+      density,
+      target,
+      data,
+      pinned: pinnedViewId,
     );
-    Widget container(
-      String projection,
-      String? lens,
-      Density itemDensity,
-      List<Object?>? prefix,
-    ) => _LiveContainerSlot(
-      backend: backend!,
-      matcher: matcher,
-      projection: projection,
-      lens: lens,
-      prefix: prefix,
-      itemDensity: itemDensity,
-      catalog: catalog,
-      onOpenEntity: onOpenEntity,
-      depth: depth + 1,
-    );
-
-    final fallback = _DefaultRowFrame(
-      key: ValueKey(row.key),
-      row: row,
-      density: density,
-      onOpenEntity: onOpenEntity,
-      matcher: matcher,
-      target: target,
-      data: data,
-      pinnedViewId: pinnedViewId,
-      catalog: catalog,
-      backendForSlots: backend,
-      onEmbed: embedded,
-      onContainer: container,
-      depth: depth,
-    );
-    if (backend == null) return fallback;
-    if (pinnedViewId == kDefaultFrameLens) return fallback;
-
-    final rootMatches = matcher.match(
-      slot: 'root',
-      density: density,
-      schema: schema,
-      projection: projection,
-      traits: traits,
-      pinnedViewId: pinnedViewId,
-    );
-    if (rootMatches.isEmpty) return fallback;
-
-    return DeclarativeViewSlot(
-      backend: backend,
-      matcher: matcher,
-      slot: 'root',
-      density: density,
-      target: target,
-      data: data,
-      fallback: fallback,
-      pinnedViewId: pinnedViewId,
-      catalog: catalog,
-      onOpenEntity: onOpenEntity,
-      onEmbed: embedded,
-      onContainer: container,
-      depth: depth,
+    final subject = projection == workspaceTodos
+        ? refIdOf(map?['subject'])
+        : null;
+    return composition.root(
+      _DefaultRowFrame(
+        composition: composition,
+        row: row,
+        cover: cover,
+        sourceLabel: subject == null ? null : _sourceLabel(covers[subject]),
+        doneAction: projection == workspaceTodos ? action(row, 'done') : null,
+        lead: lead,
+        trail: trail,
+        projection: projection,
+      ),
     );
   }
 }
 
-/// 011 + 012 零插件覆盖值行渲染器：把任意投影行的 Map 稳定映射到八槽 `SynapFrame`。
 class _DefaultRowFrame extends StatelessWidget {
   const _DefaultRowFrame({
-    super.key,
+    required this.composition,
     required this.row,
-    required this.density,
-    required this.onOpenEntity,
-    this.matcher,
-    this.target,
-    this.data,
-    this.pinnedViewId,
-    this.catalog,
-    this.onEmbed,
-    this.onContainer,
-    this.backendForSlots,
-    this.depth = 0,
+    required this.projection,
+    this.cover,
+    this.sourceLabel,
+    this.lead,
+    this.trail,
+    this.doneAction,
   });
-
+  final _ViewComposition composition;
   final WindowRow row;
-  final Density density;
-  final ValueChanged<String> onOpenEntity;
-  final ViewMatcher? matcher;
-  final ViewTarget? target;
-  final ViewData? data;
-  final String? pinnedViewId;
-  final Map<String, dynamic>? catalog;
-  final Widget Function(String ref, Density density)? onEmbed;
-  final Widget Function(
-    String projection,
-    String? lens,
-    Density itemDensity,
-    List<Object?>? prefix,
-  )?
-  onContainer;
-  final SynapBackend? backendForSlots;
-  final int depth;
+  final String? projection;
+  final Map<String, dynamic>? cover;
+  final String? sourceLabel;
+  final HostRowAction? doneAction;
+  final Widget? lead;
+  final Widget? trail;
 
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
-    final v = row.value;
+    final density = composition.density;
+    final onOpenEntity = composition.host.open;
+    final map = row.value;
+    if (map is! Map) return composition.frame(title: '${row.value}');
+    final openId = composition.data.entityId;
+    final traits = composition.data.traits;
+    final check =
+        traits['std/Checkable@1']?['done'] ??
+        (projection == 'sys/timeline' ? map['done'] : null);
+    final done = check is bool ? check : null;
+    final isTodo = projection == workspaceTodos;
+    final subject = isTodo ? refIdOf(map['subject']) : null;
 
-    if (v is! Map) {
-      return SynapFrame(
-        density: density,
-        lead: Icon(Icons.notes_rounded, size: 16, color: t.textMuted),
-        title: '$v',
-        meta: [Text(row.key, style: t.textStyle(SynapTextRole.caption))],
-      );
-    }
-
-    final map = v.map((k, val) => MapEntry('$k', val));
-    final openId = _rowId(map['id']);
-    final done = map['done'] is bool ? map['done'] as bool : null;
-
-    // 标题优先取 title / name / 正文首行 / 首个标量 / row.key
-    String? title;
-    for (final k in const ['title', 'name', 'label']) {
-      if (map[k] is String && (map[k] as String).trim().isNotEmpty) {
-        title = (map[k] as String).trim();
-        break;
-      }
-    }
-    String? excerpt;
+    String? title = _firstLine(traits['std/Titled@1']?['title']);
+    title ??=
+        _firstLine(map['title']) ??
+        _firstLine(map['name']) ??
+        _firstLine(map['label']);
+    final body = traits['std/HasText@1']?['body'] ?? cover?['excerpt'];
+    String? excerpt = body is String ? body : null;
     for (final k in const ['excerpt', 'body', 'text', 'summary']) {
-      if (map[k] is String && (map[k] as String).trim().isNotEmpty) {
-        excerpt = (map[k] as String).trim();
-        break;
-      }
+      if (excerpt != null) break;
+      final value = map[k];
+      if (value is String && value.trim().isNotEmpty) excerpt = value.trim();
     }
-    title ??= excerpt?.split('\n').first.trim();
-    if (title == null || title.isEmpty) {
-      for (final k in map.keys.toList()..sort()) {
-        final val = map[k];
-        if (val is String && val.trim().isNotEmpty) {
-          title = val.trim();
-          break;
-        }
-      }
+    title ??= _firstLine(excerpt);
+    if (isTodo) title ??= sourceLabel ?? (subject == null ? '无标题待办' : '来源暂无预览');
+    if (projection == 'std/attachments')
+      title ??= done == null ? '关联记录' : '待办事项';
+    if (projection == 'sys/timeline' ||
+        projection == _membersProjection ||
+        projection == null) {
+      title ??= done != null
+          ? (done ? '已完成的事项' : '待办事项')
+          : projection == _membersProjection && cover == null
+          ? '成员暂无预览'
+          : '记录';
     }
-    title ??= row.key;
+    if (title == null) {
+      final fields =
+          map.keys
+              .whereType<String>()
+              .where((key) => key != 'traits' && key != 'schema')
+              .toList()
+            ..sort();
+      title = fields
+          .where(
+            (key) => map[key] is String || map[key] is num || map[key] is bool,
+          )
+          .take(3)
+          .map((key) => '${prettify(key)}：${map[key]}')
+          .join(' · ');
+      if (title.isEmpty) title = '记录';
+    }
 
     // meta 槽：时间 + 稳定分类标量（kind/subject/status）+ 标签
     final meta = <Widget>[];
     final atMs = coveredTimestampMs(map);
-    if (atMs != null) {
+    if (subject != null) {
+      meta.add(
+        SynapButton(
+          label: '打开来源',
+          icon: Icons.link_rounded,
+          kind: SynapButtonKind.ghost,
+          compact: true,
+          onPressed: () => onOpenEntity(subject),
+        ),
+      );
+    }
+    // 待办投影用 0 表示没有时间。
+    if (atMs != null && !(isTodo && atMs == 0)) {
       meta.add(
         Text(formatTime(atMs), style: t.textStyle(SynapTextRole.caption)),
       );
@@ -492,7 +565,7 @@ class _DefaultRowFrame extends StatelessWidget {
         );
       }
     }
-    final tags = map['tags'];
+    final tags = traits['std/Tagged@1']?['tags'] ?? map['tags'];
     if (tags is List) {
       for (final tag in tags.whereType<String>()) {
         meta.add(SynapBadge(label: '#$tag', tone: SynapTone.neutral));
@@ -519,8 +592,12 @@ class _DefaultRowFrame extends StatelessWidget {
         'tags',
         'done',
       };
-      final extraKeys = map.keys.where((k) => !consumed.contains(k)).toList()
-        ..sort();
+      final extraKeys =
+          map.keys
+              .whereType<String>()
+              .where((k) => !consumed.contains(k))
+              .toList()
+            ..sort();
       for (final k in extraKeys.take(3)) {
         final val = map[k];
         if (val is num || val is bool) {
@@ -529,72 +606,48 @@ class _DefaultRowFrame extends StatelessWidget {
       }
     }
 
-    Widget? bodyWidget =
-        density == Density.card && excerpt != null && excerpt != title
+    final bodyWidget =
+        (density == Density.card || density == Density.page) &&
+            excerpt != null &&
+            excerpt != title
         ? Text(
             excerpt,
-            maxLines: 4,
+            maxLines: density == Density.page ? null : 4,
             overflow: TextOverflow.ellipsis,
             style: t.textStyle(SynapTextRole.body),
           )
         : null;
-    Widget? trailWidget = openId == null
-        ? null
-        : Icon(Icons.chevron_right_rounded, size: 17, color: t.textMuted);
-
-    final matcher = this.matcher;
-    final target = this.target;
-    final viewData = data;
-    if (backendForSlots != null &&
-        matcher != null &&
-        target != null &&
-        viewData != null) {
-      bool hasSlot(String slot) =>
-          pinnedViewId != kDefaultFrameLens &&
-          matcher
-              .match(
-                slot: slot,
-                density: density,
-                schema: target.schema,
-                projection: target.projection,
-                traits: target.traits,
-                pinnedViewId: pinnedViewId,
-              )
-              .isNotEmpty;
-
-      Widget slotWidget(String slot, Widget? fallback) => DeclarativeViewSlot(
-        backend: backendForSlots!,
-        depth: depth,
-        matcher: matcher,
-        slot: slot,
-        density: density,
-        target: target,
-        data: viewData,
-        fallback: fallback ?? const SizedBox.shrink(),
-        pinnedViewId: pinnedViewId,
-        catalog: catalog,
-        onOpenEntity: onOpenEntity,
-        onEmbed: onEmbed,
-        onContainer: onContainer,
-      );
-
-      if (hasSlot('body')) bodyWidget = slotWidget('body', bodyWidget);
-      if (hasSlot('trail')) trailWidget = slotWidget('trail', trailWidget);
-    }
-
-    return SynapFrame(
-      density: density,
-      lead: done != null
-          ? Icon(
-              done
-                  ? Icons.check_circle_rounded
-                  : Icons.radio_button_unchecked_rounded,
-              size: 17,
-              color: done ? t.ok : t.textMuted,
-            )
-          : Icon(Icons.article_outlined, size: 16, color: t.textMuted),
+    final trailWidget =
+        trail ??
+        (openId == null
+            ? null
+            : Icon(Icons.chevron_right_rounded, size: 17, color: t.textMuted));
+    final checkIcon = done == true
+        ? Icons.check_circle_rounded
+        : Icons.radio_button_unchecked_rounded;
+    final leading =
+        lead ??
+        switch (doneAction) {
+          final action? => _TodoCheckButton(
+            key: ValueKey((
+              ObjectKey(composition.host.backend),
+              action.entityId,
+            )),
+            action: action,
+            done: done!,
+            icon: checkIcon,
+          ),
+          null when done != null => Icon(
+            checkIcon,
+            size: 17,
+            color: done ? t.ok : t.textMuted,
+          ),
+          null => Icon(Icons.article_outlined, size: 16, color: t.textMuted),
+        };
+    return composition.frame(
       title: title,
-      titleStrikethrough: done == true,
+      lead: leading,
+      done: done == true,
       meta: meta,
       body: bodyWidget,
       figures: figures,
@@ -602,4 +655,48 @@ class _DefaultRowFrame extends StatelessWidget {
       onTap: openId == null ? null : () => onOpenEntity(openId),
     );
   }
+}
+
+class _TodoCheckButton extends StatefulWidget {
+  const _TodoCheckButton({
+    required super.key,
+    required this.action,
+    required this.done,
+    required this.icon,
+  });
+
+  final HostRowAction action;
+  final bool done;
+  final IconData icon;
+
+  @override
+  State<_TodoCheckButton> createState() => _TodoCheckButtonState();
+}
+
+class _TodoCheckButtonState extends State<_TodoCheckButton> {
+  bool _saving = false;
+
+  Future<void> _toggle() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      await widget.action.moveTo(!widget.done);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('写入失败：$error')));
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => SynapIconButton(
+    icon: _saving ? Icons.hourglass_top_rounded : widget.icon,
+    tooltip: widget.action.quickLabel,
+    active: widget.done,
+    onPressed: _toggle,
+  );
 }

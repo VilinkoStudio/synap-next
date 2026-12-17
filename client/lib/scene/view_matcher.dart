@@ -84,13 +84,15 @@ class ViewMeta {
   /// 展示名：优先作者写的 `label`，没有则退回稳定 ID。
   String get displayLabel => label.isNotEmpty ? label : id;
 
-  bool supports(Density density) => densities.isEmpty || densities.contains(density.name);
+  bool supports(Density density) =>
+      densities.isEmpty || densities.contains(density.name);
 
   bool get hasSelector =>
       schema != null || projection != null || traits.isNotEmpty;
 
   @override
-  String toString() => 'ViewMeta($id@$revision, slot=$slot, density=$densities)';
+  String toString() =>
+      'ViewMeta($id@$revision, slot=$slot, density=$densities)';
 }
 
 /// 匹配目标：实体能力（schema / traits）或投影行（projection / row 字段）。
@@ -121,7 +123,7 @@ class ViewTarget {
 
   @override
   int get hashCode =>
-      Object.hash(id, schema, projection, Object.hashAll(traits));
+      Object.hash(id, schema, projection, Object.hashAllUnordered(traits));
 }
 
 /// 一条命中候选及其阶梯级别，便于 UI 显示与单测断言。
@@ -142,11 +144,12 @@ class ViewMatch {
 /// 槽位按需拉取单条 AST，同一修订版本全进程只取一次。
 class ViewMatcher {
   ViewMatcher(Iterable<ViewMeta> views, {this.draft})
-      : views = List<ViewMeta>.unmodifiable(
-          views.where((v) => v.id.isNotEmpty),
-        );
+    : views = List<ViewMeta>.unmodifiable(views.where((v) => v.id.isNotEmpty));
 
-  factory ViewMatcher.fromCatalog(Map<String, dynamic>? catalog, {String? draft}) {
+  factory ViewMatcher.fromCatalog(
+    Map<String, dynamic>? catalog, {
+    String? draft,
+  }) {
     final raw = catalog?['views'];
     final list = <ViewMeta>[];
     if (raw is List) {
@@ -168,6 +171,7 @@ class ViewMatcher {
   /// 草稿预览 ID：与 AST 缓存键绑定，避免草稿与正式版串味。
   final String? draft;
 
+  SynapBackend? _cacheBackend;
   final Map<String, Future<Map<String, dynamic>?>> _astCache =
       <String, Future<Map<String, dynamic>?>>{};
 
@@ -183,21 +187,25 @@ class ViewMatcher {
   /// `pinnedViewId` 只在该视图本身仍满足槽位 / 密度 / 选择器时享受第 1 级；
   /// 否则自然回落到下一级，绝不把错误的视图硬塞进不兼容的槽位。
   List<ViewMatch> match({
-    required String slot,
+    String? slot,
     required Density density,
     String? schema,
     String? projection,
     Iterable<String> traits = const <String>[],
     String? pinnedViewId,
   }) {
+    if (views.isEmpty) return const [];
     final targetTraits = traits.toSet();
     final matches = <ViewMatch>[];
 
     for (final view in views) {
-      if (view.slot != slot || !view.supports(density)) continue;
+      if ((slot != null && view.slot != slot) ||
+          !density.allows(view.slot) ||
+          !view.supports(density)) {
+        continue;
+      }
       if (!view.hasSelector) continue;
-      if (view.traits.isNotEmpty &&
-          !view.traits.every(targetTraits.contains)) {
+      if (view.traits.isNotEmpty && !view.traits.every(targetTraits.contains)) {
         continue;
       }
       if (view.schema != null && view.schema != schema) continue;
@@ -238,9 +246,18 @@ class ViewMatcher {
   /// 按 `(id, revision, draft)` 缓存 AST；失败不缓存，下次滚动可重试。
   Future<Map<String, dynamic>?> loadAst(SynapBackend backend, ViewMeta meta) {
     final key = '${meta.id}\u0000${meta.revision}\u0000${draft ?? ''}';
+    if (!identical(_cacheBackend, backend)) {
+      _cacheBackend = backend;
+      clearCache();
+    }
     final cached = _astCache[key];
     if (cached != null) return cached;
-    final future = _fetchAst(backend, meta, key);
+    final future = _fetchAst(backend, meta);
+    future.then((ast) {
+      if (ast == null && identical(_astCache[key], future)) {
+        _astCache.remove(key);
+      }
+    });
     _astCache[key] = future;
     return future;
   }
@@ -248,7 +265,6 @@ class ViewMatcher {
   Future<Map<String, dynamic>?> _fetchAst(
     SynapBackend backend,
     ViewMeta meta,
-    String key,
   ) async {
     try {
       final info = await backend.viewInfo(meta.id, draft: draft);
@@ -256,10 +272,8 @@ class ViewMatcher {
       if (render is Map) {
         return render.cast<String, dynamic>();
       }
-      _astCache.remove(key);
       return null;
     } catch (_) {
-      _astCache.remove(key);
       return null;
     }
   }

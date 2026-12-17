@@ -8,3 +8,16 @@ enum Density { chip, row, card, page }
 
 /// 012 §二.2 八槽卡框 + `root` 整卡接管。
 enum ViewSlot { root, lead, title, meta, body, media, figures, trail, children }
+
+/// 槽位可见性由宿主分配的空间决定，不由视图声明扩大。
+extension SlotBudget on Density {
+  bool allows(String slot) => switch (slot) {
+    'root' || 'lead' || 'title' => true,
+    'meta' || 'trail' => this != Density.chip,
+    'body' ||
+    'media' ||
+    'figures' ||
+    'children' => this == Density.card || this == Density.page,
+    _ => false,
+  };
+}

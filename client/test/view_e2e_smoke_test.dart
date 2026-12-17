@@ -438,13 +438,15 @@ void main() {
     );
     expect(tester.takeException(), isNull);
 
-    // 3. 点第 4 颗星：arg("value") 经窄腰写回，重新加载后显示 4 星。
+    // 3. 点第 4 颗星：当前详情就应显示写回后的评分。
     await tester.tap(find.byIcon(Icons.star_outline_rounded).at(1));
     await tester.pumpAndSettle();
     expect(fake.calls, <String>['$_entityId|coffee/Brew@1|set_rating|4']);
     expect(fake.rating, 4, reason: '窄腰写入已持久化');
+    expect(find.byIcon(Icons.star_rounded), findsNWidgets(4));
+    expect(find.byIcon(Icons.star_outline_rounded), findsOneWidget);
 
-    // 刷新（离开再进入）后评分来自后端，而不是本地乐观值。
+    // 离开再进入后仍与后端一致。
     session.popToRoot();
     await tester.pumpAndSettle();
     session.openEntity(_entityId);

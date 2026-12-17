@@ -30,6 +30,8 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   String? _error;
   bool _saving = false;
   bool _showHostPanel = false;
+  String _selection = '';
+  int _loadVersion = 0;
 
   late ViewMatcher _matcher = ViewMatcher.fromCatalog(widget.catalog);
   final _choice = SavedViewChoice();
@@ -71,37 +73,63 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     if (oldWidget.catalog != widget.catalog) {
       _matcher = ViewMatcher.fromCatalog(widget.catalog);
     }
+    if (oldWidget.entityId != widget.entityId ||
+        !identical(oldWidget.backend, widget.backend) ||
+        oldWidget.catalog != widget.catalog) {
+      _entity = null;
+      _error = null;
+      _traitDefs.clear();
+      _saving = false;
+      _showHostPanel = false;
+      _load();
+    }
   }
 
   Future<void> _load() async {
+    final version = ++_loadVersion;
+    final backend = widget.backend;
+    bool current() => mounted && version == _loadVersion;
     try {
-      final entity = await widget.backend.getEntity(widget.entityId);
+      final entity = await backend.getEntity(widget.entityId);
+      if (!current()) return;
       Map<String, dynamic>? schema;
       if (entity['schema'] is String) {
         try {
-          schema = await widget.backend.schemaInfo(entity['schema'] as String);
+          schema = await backend.schemaInfo(entity['schema'] as String);
         } catch (_) {}
+        if (!current()) return;
       }
       final traits = entity['traits'];
       if (traits is Map) {
         for (final id in traits.keys.map((e) => '$e')) {
           if (_traitDefs.containsKey(id)) continue;
           try {
-            _traitDefs[id] = await widget.backend.traitInfo(id);
+            final definition = await backend.traitInfo(id);
+            if (current()) _traitDefs[id] = definition;
           } catch (_) {}
+          if (!current()) return;
         }
       }
       if (!mounted) return;
       final titled = traits is Map ? traits['std/Titled@1'] : null;
       final title = titled is Map ? titled['title'] : null;
-      if (title is String && title.isNotEmpty) widget.onTitle?.call(title);
+      if (title is String && title.isNotEmpty) {
+        widget.onTitle?.call(title);
+      } else if (traits is Map) {
+        if (traits['std/HasText@1'] is Map) {
+          widget.onTitle?.call('记录详情');
+        } else if (traits['std/Checkable@1'] is Map) {
+          widget.onTitle?.call('事项详情');
+        }
+      }
       setState(() {
         _entity = entity;
+        _selection = '';
         _schema = schema;
         _error = null;
       });
     } catch (e) {
-      if (mounted) setState(() => _error = '$e');
+      if (current()) setState(() => _error = '$e');
     }
   }
 
@@ -111,16 +139,17 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     Map<String, dynamic> args,
     String okMsg,
   ) async {
+    final source = _entity;
     setState(() => _saving = true);
     try {
       await widget.backend.callEntity(widget.entityId, trait, method, args);
-      if (!mounted) return;
+      if (!mounted || source != _entity) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(behavior: SnackBarBehavior.floating, content: Text(okMsg)),
       );
       await _load();
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || source != _entity) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(behavior: SnackBarBehavior.floating, content: Text('写入失败：$e')),
       );
@@ -132,9 +161,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   bool get _writable {
     final e = _entity;
     if (e == null) return false;
-    if (e['deleted'] == true) return false;
-    if ((e['heads'] as int? ?? 1) != 1) return false;
-    return true;
+    return _canWriteRecord(e) && _schema != null;
   }
 
   Future<void> _editDialog(
@@ -212,15 +239,15 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     final tagged = traits['std/Tagged@1'];
     final temporal = traits['std/Temporal@1'];
 
-    final titleStr =
-        (titled is Map &&
-            titled['title'] is String &&
-            (titled['title'] as String).trim().isNotEmpty)
-        ? (titled['title'] as String).trim()
-        : (hasText is Map &&
-              hasText['body'] is String &&
-              (hasText['body'] as String).trim().isNotEmpty)
-        ? (hasText['body'] as String).trim().split('\n').first
+    final title = titled is Map ? titled['title'] : null;
+    final hasTitle = title is String && title.trim().isNotEmpty;
+    final untitledText = !hasTitle && hasText is Map;
+    final titleStr = hasTitle
+        ? title.trim()
+        : untitledText
+        ? '随手记'
+        : checkable is Map
+        ? '待办事项'
         : '记录 ${shortId(widget.entityId)}…';
 
     final bodyStr = hasText is Map && hasText['body'] is String
@@ -241,10 +268,26 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       ..remove('std/Checkable@1')
       ..remove('std/Tagged@1')
       ..remove('std/Temporal@1');
+    final attributes = remainingTraits['std/Attributes@1'];
+    final properties = attributes is Map ? attributes['attributes'] : null;
+    if (properties is Map) remainingTraits.remove('std/Attributes@1');
+    final attached = remainingTraits['std/AttachedTo@1'];
+    final sourceId = attached is Map ? refIdOf(attached['subject']) : null;
+    if (sourceId != null) remainingTraits.remove('std/AttachedTo@1');
+    final history = entity['history'];
+    final latest = history is List && history.isNotEmpty ? history.first : null;
+    final updated = latest is Map ? latest['at_ms'] : null;
 
     final meta = <Widget>[
-      if (entity['schema'] is String)
-        SynapBadge(label: '${entity['schema']}', tone: SynapTone.accent),
+      if (sourceId != null)
+        SynapButton(
+          label: '打开来源',
+          icon: Icons.link_rounded,
+          compact: true,
+          onPressed: () => widget.onOpenEntity(sourceId),
+        ),
+      if (untitledText && temporal == null && updated is int)
+        Text(formatTime(updated), style: t.textStyle(SynapTextRole.caption)),
       if (temporal is Map && isHlc(temporal['at']))
         Text(
           formatTime((temporal['at'][r'$hlc'] as List).first as int),
@@ -282,45 +325,71 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     final target = ViewTarget(
       id: widget.entityId,
       schema: schemaId,
-      traits: traits.keys.toList(),
+      traits: _traitValues(traits).keys.toList(),
     );
-    final data = ViewData(entityId: widget.entityId, traits: traits);
+    final data = ViewData(
+      entityId: widget.entityId,
+      traits: traits,
+      beforeCall: (trait, _) async {
+        if (!_writable ||
+            _saving ||
+            !identical(_entity, entity) ||
+            !target.traits.contains(trait)) {
+          throw StateError('该记录不可写或已变化');
+        }
+      },
+      afterCall: () async {
+        if (mounted && identical(_entity, entity)) await _load();
+      },
+    );
     final matcher = _matcher;
 
+    final editBody = bodyStr != null && _writable && !_saving
+        ? SynapButton(
+            label: '编辑正文',
+            icon: Icons.edit_outlined,
+            kind: SynapButtonKind.ghost,
+            compact: true,
+            onPressed: () => _editDialog(
+              '编辑正文',
+              bodyStr,
+              onSave: (v) =>
+                  _call('std/HasText@1', 'set_body', {'body': v}, '正文已更新'),
+            ),
+          )
+        : null;
     final defaultBody = bodyStr == null
         ? null
         : Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                children: [
-                  Text('正文', style: t.sectionLabelStyle),
-                  const Spacer(),
-                  if (_writable && !_saving)
-                    SynapButton(
-                      label: '编辑正文',
-                      icon: Icons.edit_outlined,
-                      kind: SynapButtonKind.ghost,
-                      compact: true,
-                      onPressed: () => _editDialog(
-                        '编辑正文',
-                        bodyStr,
-                        onSave: (v) => _call('std/HasText@1', 'set_body', {
-                          'body': v,
-                        }, '正文已更新'),
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
+              if (!untitledText) ...[
+                Row(
+                  children: [
+                    Text('正文', style: t.sectionLabelStyle),
+                    const Spacer(),
+                    if (editBody != null) editBody,
+                  ],
+                ),
+                const SizedBox(height: 8),
+              ],
               SelectableText(
                 bodyStr,
-                style: t.textStyle(SynapTextRole.body).copyWith(height: 1.75),
+                onSelectionChanged: (selection, _) {
+                  _selection = selection.isValid && !selection.isCollapsed
+                      ? selection.textInside(bodyStr).trim()
+                      : '';
+                },
+                style: t
+                    .textStyle(SynapTextRole.body)
+                    .copyWith(height: 1.75, fontSize: untitledText ? 17 : null),
               ),
             ],
           );
 
-    final defaultTrail = _writable && !_saving && titled is Map
+    final defaultTrail = untitledText
+        ? editBody
+        : _writable && !_saving && titled is Map
         ? SynapIconButton(
             icon: Icons.edit_outlined,
             tooltip: '编辑标题',
@@ -335,69 +404,20 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
           )
         : null;
 
-    bool hasSlot(String slot) =>
-        _pinnedViewId != kDefaultFrameLens &&
-        matcher
-            .match(
-              slot: slot,
-              density: Density.page,
-              schema: schemaId,
-              traits: target.traits,
-              pinnedViewId: _pinnedViewId,
-            )
-            .isNotEmpty;
-
-    Widget slotWidget(String slot, Widget? fallback) => DeclarativeViewSlot(
-      backend: widget.backend,
-      matcher: matcher,
-      slot: slot,
-      density: Density.page,
-      target: target,
-      data: data,
-      fallback: fallback ?? const SizedBox.shrink(),
-      pinnedViewId: _pinnedViewId,
-      catalog: widget.catalog,
-      onOpenEntity: widget.onOpenEntity,
-      onEmbed: (ref, density) => _LiveEmbeddedEntity(
+    final composition = _ViewComposition(
+      _ViewHost(
         backend: widget.backend,
         matcher: matcher,
-        ref: ref,
-        density: density,
         catalog: widget.catalog,
-        onOpenEntity: widget.onOpenEntity,
-        depth: 1,
+        open: widget.onOpenEntity,
       ),
-      onContainer: (projection, lens, itemDensity, prefix) =>
-          _LiveContainerSlot(
-            backend: widget.backend,
-            matcher: matcher,
-            projection: projection,
-            lens: lens,
-            prefix: prefix,
-            itemDensity: itemDensity,
-            catalog: widget.catalog,
-            onOpenEntity: widget.onOpenEntity,
-            depth: 1,
-          ),
+      Density.page,
+      target,
+      data,
+      pinned: _pinnedViewId,
     );
-
-    // 同槽多候选 + 「默认八槽卡框」进入 Lens 菜单（012 §三.1）。
-    final lensMatches = <ViewMatch>[];
-    final seenLens = <String>{};
-    for (final slot in const ['root', 'body', 'trail']) {
-      for (final match in matcher.match(
-        slot: slot,
-        density: Density.page,
-        schema: schemaId,
-        traits: target.traits,
-        pinnedViewId: _pinnedViewId,
-      )) {
-        if (seenLens.add(match.meta.id)) lensMatches.add(match);
-      }
-    }
-
-    Widget pageFrame = SynapFrame(
-      density: Density.page,
+    final lensMatches = composition.matches;
+    final pageFrame = composition.frame(
       lead: done == null
           ? null
           : SynapCheckbox(
@@ -409,17 +429,52 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
                     }, next ? '已标记完成' : '已重新打开'),
             ),
       title: titleStr,
-      titleStrikethrough: done == true,
-      trail: hasSlot('trail')
-          ? slotWidget('trail', defaultTrail)
-          : defaultTrail,
+      done: done == true,
+      trail: defaultTrail,
       meta: meta,
-      body: hasSlot('body') ? slotWidget('body', defaultBody) : defaultBody,
-      children: Column(
+      body: defaultBody,
+      content: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          _RecordUses(
+            key: ObjectKey(entity),
+            host: composition.children,
+            backend: widget.backend,
+            sourceId: widget.entityId,
+            source: entity,
+            traits: traits,
+            catalog: widget.catalog,
+            writable: _writable && !_saving,
+            selection: () => _selection,
+            onOpenEntity: widget.onOpenEntity,
+          ),
+          if (properties is Map && properties.isNotEmpty) ...[
+            Text('属性', style: t.sectionLabelStyle),
+            for (final item in properties.entries)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${item.key}',
+                        style: t.textStyle(SynapTextRole.caption),
+                      ),
+                    ),
+                    Expanded(
+                      flex: 2,
+                      child: _SynapValueWidget(
+                        value: item.value,
+                        onOpenEntity: widget.onOpenEntity,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
           if (remainingTraits.isNotEmpty) ...[
-            Text('其他 Trait 能力（默认兜底展示）', style: t.sectionLabelStyle),
+            Text('更多信息', style: t.sectionLabelStyle),
             const SizedBox(height: 10),
             for (final id in remainingTraits.keys.toList()..sort()) ...[
               _LiveTraitCard(
@@ -431,16 +486,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
               const SizedBox(height: 10),
             ],
           ],
-          const SizedBox(height: 8),
-          _buildHostCheckPanel(entity),
         ],
       ),
     );
-
-    final rootTakeover = hasSlot('root');
-    if (rootTakeover) {
-      pageFrame = slotWidget('root', pageFrame);
-    }
 
     return SynapScrollCanvas(
       maxWidth: 780,
@@ -455,11 +503,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
             ),
           ),
         if (lensMatches.isNotEmpty) const SizedBox(height: 8),
-        pageFrame,
-        if (rootTakeover) ...[
-          const SizedBox(height: 16),
-          _buildHostCheckPanel(entity),
-        ],
+        composition.root(pageFrame),
+        const SizedBox(height: 16),
+        _buildHostCheckPanel(entity),
       ],
     );
   }

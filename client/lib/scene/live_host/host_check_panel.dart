@@ -26,15 +26,14 @@ extension _HostCheckPanel on _LiveEntityPageViewState {
                     color: t.textMuted,
                   ),
                   const SizedBox(width: 6),
-                  Text(
-                    '宿主原始证据检查区（fields / history / JSON）',
-                    style: t.textStyle(SynapTextRole.subtitle),
-                  ),
+                  Expanded(child: Text('版本与原始数据', style: t.textStyle(SynapTextRole.subtitle))),
                 ],
               ),
             ),
           ),
           if (_showHostPanel) ...[
+            if (entity['schema'] case final String schema)
+              SelectableText(schema, style: t.textStyle(SynapTextRole.code)),
             const SizedBox(height: 12),
             if (fields is Map && fields.isNotEmpty) ...[
               Text('FIELDS', style: t.sectionLabelStyle),

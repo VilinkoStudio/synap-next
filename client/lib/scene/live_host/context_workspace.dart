@@ -33,6 +33,9 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
   bool _loading = true;
   bool _saving = false;
   int? _knownMemberCount;
+  Map<String, dynamic>? _catalog;
+  ViewMatcher? _matcher;
+  int _loadVersion = 0;
 
   SynapBackend? get _backend => widget.session.backend;
 
@@ -41,7 +44,9 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
     super.initState();
     widget.ai?.addListener(_aiChanged);
     widget.session.addListener(_sessionChanged);
-    _knownMemberCount = widget.session.contextById(widget.contextId)?.memberCount;
+    _knownMemberCount = widget.session
+        .contextById(widget.contextId)
+        ?.memberCount;
     _rememberStatuses();
     _load();
   }
@@ -58,12 +63,13 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
       old.session.removeListener(_sessionChanged);
       widget.session.addListener(_sessionChanged);
     }
-    if (old.contextId != widget.contextId) {
+    if (old.contextId != widget.contextId || old.session != widget.session) {
       _entity = null;
       _loading = true;
       _handledApplied.clear();
-      _knownMemberCount =
-          widget.session.contextById(widget.contextId)?.memberCount;
+      _knownMemberCount = widget.session
+          .contextById(widget.contextId)
+          ?.memberCount;
       _load();
     }
   }
@@ -97,11 +103,13 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
   }
 
   Future<void> _load() async {
+    final version = ++_loadVersion;
     final backend = _backend;
     if (backend == null) return;
     try {
       final entity = await backend.getEntity(widget.contextId);
-      if (!mounted || !identical(backend, _backend)) return;
+      if (!mounted || version != _loadVersion || !identical(backend, _backend))
+        return;
       final traits = entity['traits'] is Map
           ? (entity['traits'] as Map).map((k, v) => MapEntry('$k', v))
           : const <String, dynamic>{};
@@ -123,7 +131,7 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
             : '';
       });
     } catch (error) {
-      if (mounted) {
+      if (mounted && version == _loadVersion && identical(backend, _backend)) {
         setState(() {
           _error = '$error';
           _loading = false;
@@ -251,97 +259,147 @@ class _ContextWorkspaceViewState extends State<ContextWorkspaceView> {
               if (refIdOf(ref) case final id?) id,
           ]
         : const <String>[];
-    final matcher = ViewMatcher.fromCatalog(widget.session.catalog);
+    final catalog = widget.session.catalog;
+    if (!identical(catalog, _catalog) || _matcher == null) {
+      _catalog = catalog;
+      _matcher = ViewMatcher.fromCatalog(catalog);
+    }
+    final matcher = _matcher!;
     final open = widget.onOpenEntity ?? widget.session.openEntity;
     final backend = _backend;
+    if (backend == null) return const SizedBox.shrink();
+    final host = _ViewHost(
+      backend: backend,
+      matcher: matcher,
+      catalog: catalog,
+      open: open,
+    );
+    final composition = _ViewComposition(
+      host,
+      Density.page,
+      ViewTarget(
+        id: widget.contextId,
+        schema: entity['schema'] as String?,
+        traits: _traitValues(traits).keys.toList(),
+      ),
+      ViewData(entityId: widget.contextId, traits: traits),
+    );
+    final hasMembers = widget.session.projections.contains(_membersProjection);
+    final childHost = composition.children;
 
     return SynapScrollCanvas(
       maxWidth: 780,
       children: [
-        Row(
-          children: [
-            Expanded(child: _fieldLabel('标题')),
-            if (_saving)
-              Text('保存中…', style: t.textStyle(SynapTextRole.caption)),
-          ],
-        ),
-        const SizedBox(height: 6),
-        SynapTextField(
-          controller: _title,
-          hintText: '情景标题',
-          onSubmitted: (_) {
-            if (_title.text.trim().isNotEmpty) {
-              _call('std/Titled@1', 'set_title', {
-                'title': _title.text.trim(),
-              }, '标题已更新');
-            }
-          },
-        ),
-        const SizedBox(height: 18),
-        _fieldLabel('简介'),
-        const SizedBox(height: 6),
-        SynapTextField(
-          controller: _body,
-          hintText: '这个情景在收纳什么',
-          minLines: 2,
-          maxLines: 5,
-        ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: SynapButton(
-            label: '保存简介',
-            kind: SynapButtonKind.ghost,
-            compact: true,
-            onPressed: _saving
-                ? null
-                : () => _call('std/HasText@1', 'set_body', {
-                    'body': _body.text,
-                  }, '简介已更新'),
-          ),
-        ),
-        const SizedBox(height: 12),
-        _fieldLabel('标签（逗号分隔，首个标签决定侧栏分组）'),
-        const SizedBox(height: 6),
-        SynapTextField(
-          controller: _tags,
-          hintText: '日常，工作',
-          onSubmitted: (_) =>
-              _call('std/Tagged@1', 'set_tags', {'tags': _tagsValue}, '标签已更新'),
-        ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: SynapButton(
-            label: '保存标签',
-            kind: SynapButtonKind.ghost,
-            compact: true,
-            onPressed: _saving
-                ? null
-                : () => _call('std/Tagged@1', 'set_tags', {
+        composition.root(
+          composition.frame(
+            title: _title.text.trim().isEmpty ? '情景' : _title.text,
+            body: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(child: _fieldLabel('标题')),
+                    if (_saving)
+                      Text('保存中…', style: t.textStyle(SynapTextRole.caption)),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                SynapTextField(
+                  controller: _title,
+                  hintText: '情景标题',
+                  onSubmitted: (_) {
+                    if (_title.text.trim().isNotEmpty) {
+                      _call('std/Titled@1', 'set_title', {
+                        'title': _title.text.trim(),
+                      }, '标题已更新');
+                    }
+                  },
+                ),
+                const SizedBox(height: 18),
+                _fieldLabel('简介'),
+                const SizedBox(height: 6),
+                SynapTextField(
+                  controller: _body,
+                  hintText: '这个情景在收纳什么',
+                  minLines: 2,
+                  maxLines: 5,
+                ),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: SynapButton(
+                    label: '保存简介',
+                    kind: SynapButtonKind.ghost,
+                    compact: true,
+                    onPressed: _saving
+                        ? null
+                        : () => _call('std/HasText@1', 'set_body', {
+                            'body': _body.text,
+                          }, '简介已更新'),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                _fieldLabel('标签（逗号分隔，首个标签决定侧栏分组）'),
+                const SizedBox(height: 6),
+                SynapTextField(
+                  controller: _tags,
+                  hintText: '日常，工作',
+                  onSubmitted: (_) => _call('std/Tagged@1', 'set_tags', {
                     'tags': _tagsValue,
                   }, '标签已更新'),
+                ),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: SynapButton(
+                    label: '保存标签',
+                    kind: SynapButtonKind.ghost,
+                    compact: true,
+                    onPressed: _saving
+                        ? null
+                        : () => _call('std/Tagged@1', 'set_tags', {
+                            'tags': _tagsValue,
+                          }, '标签已更新'),
+                  ),
+                ),
+              ],
+            ),
+            content: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _fieldLabel('成员 · ${members.length}'),
+                const SizedBox(height: 8),
+                if (hasMembers)
+                  _LiveContainerSlot(
+                    host: childHost,
+                    projection: _membersProjection,
+                    prefix: [
+                      {r'$ref': widget.contextId},
+                    ],
+                    itemDensity: Density.row,
+                  )
+                else if (members.isNotEmpty)
+                  // Old catalogs expose only the relation, never fabricate a projection.
+                  HostContainer(
+                    lens: HostLens.row,
+                    embedded: true,
+                    rows: [
+                      for (final id in members)
+                        WindowRow(key: id, value: {r'$ref': id}),
+                    ],
+                    buildRow: (row, density) {
+                      final id = refIdOf(row.value)!;
+                      return SynapFrame(
+                        density: density,
+                        title: '打开成员 ${shortId(id)}',
+                        onTap: () => open(id),
+                      );
+                    },
+                  )
+                else
+                  Text('还没有成员。', style: t.textStyle(SynapTextRole.caption)),
+              ],
+            ),
           ),
         ),
-        const SizedBox(height: 20),
-        _fieldLabel('成员 · ${members.length}'),
-        const SizedBox(height: 8),
-        if (members.isEmpty)
-          Text(
-            '还没有成员。用底部终端往这个情景里记一条，应用后会自动加入。',
-            style: t.textStyle(SynapTextRole.caption),
-          )
-        else if (backend != null)
-          for (final id in members)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: _LiveEmbeddedEntity(
-                backend: backend,
-                matcher: matcher,
-                ref: id,
-                density: Density.row,
-                catalog: widget.session.catalog,
-                onOpenEntity: open,
-              ),
-            ),
       ],
     );
   }

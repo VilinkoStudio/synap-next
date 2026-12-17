@@ -24,15 +24,23 @@ part 'declarative/style.dart';
 class ViewData {
   const ViewData({
     this.entityId,
+    this.beforeCall,
+    this.afterCall,
     this.row,
     this.traits = const <String, dynamic>{},
     this.params = const <String, dynamic>{},
   });
 
   final String? entityId;
+
+  /// 投影行写入前按当前目标复核，不能从所属页面继承权限。
+  final Future<void> Function(String trait, String method)? beforeCall;
+
+  /// 详情页写入成功后重读快照；投影行由窗口订阅更新。
+  final Future<void> Function()? afterCall;
   final Map<String, dynamic>? row;
 
-  /// 完整 Trait ID → 该 Trait 当前值（`getEntity` 的 `traits` 子表）。
+  /// 完整 Trait ID → 实例成功抽取或投影明确覆盖的值。
   final Map<String, dynamic> traits;
   final Map<String, dynamic> params;
 }

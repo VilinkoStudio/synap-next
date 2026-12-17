@@ -66,7 +66,20 @@ extension _RendererActions on _DeclarativeViewRendererState {
 
     _update(() => _busy = true);
     try {
-      await widget.backend.callEntity(entityId, trait, method, args);
+      final data = widget.data;
+      final backend = widget.backend;
+      final guard = data.beforeCall;
+      if (guard != null) {
+        await guard(trait, method);
+        if (!mounted ||
+            !identical(backend, widget.backend) ||
+            widget.data.entityId != entityId) {
+          return;
+        }
+      }
+      await backend.callEntity(entityId, trait, method, args);
+      final refresh = data.afterCall;
+      if (refresh != null) await refresh();
       if (!mounted) return;
       _snack('已更新');
     } catch (error) {
