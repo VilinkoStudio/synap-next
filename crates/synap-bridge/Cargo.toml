@@ -1,0 +1,24 @@
+[package]
+name = "synap-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+synap-core = { path = "../synap-core" }
+synap-store = { path = "../synap-store" }
+synap-runtime = { path = "../synap-runtime" }
+synap-engine = { path = "../synap-engine" }
+synap-net = { path = "../synap-net" }
+synap-surface = { path = "../synap-surface" }
+synap-tools = { path = "../synap-tools" }
+synap-ai = { path = "../synap-ai" }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros"] }
+flutter_rust_bridge = "=2.13.0"

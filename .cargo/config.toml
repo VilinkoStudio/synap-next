@@ -1,0 +1,8 @@
+[env]
+# Flutter Linux 的 libflutter_linux_gtk.so 全局导出了 LLVM libunwind 的
+# _Unwind_RaiseException，与 LuaJIT 的 DWARF 异常展开（lj_err_unwind_dwarf）
+# ABI 不兼容，会导致进程内任意 Lua 报错（含 pcall / 语法错误 / 预算中断）直接 SIGSEGV。
+# 放在仓库根 .cargo/config.toml 以同时覆盖从 client/（Flutter hook）与仓库根发起的 cargo 构建；
+# 通过 TARGET_CFLAGS 强制 LuaJIT 走内部展开（luajit2 Makefile 会经 TARGET_TESTARCH
+# 同步给 buildvm、DynASM 与全部 C 目标文件）。
+TARGET_CFLAGS = "-DLUAJIT_NO_UNWIND"
