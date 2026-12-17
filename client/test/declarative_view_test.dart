@@ -286,6 +286,14 @@ void main() {
     expect(find.text('16.5'), findsOneWidget);
     expect(find.text('92 °C'), findsOneWidget);
     expect(find.text('28 s'), findsOneWidget);
+    final chart = find.descendant(
+      of: find.byType(DeclarativeViewRenderer),
+      matching: find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter != null,
+      ),
+    );
+    expect(chart, findsOneWidget);
+    expect(tester.getSize(chart).isEmpty, isFalse);
     expect(tester.takeException(), isNull);
   });
 

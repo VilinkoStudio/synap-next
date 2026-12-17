@@ -397,13 +397,14 @@ extension _RendererNodes on _DeclarativeViewRendererState {
   ]) {
     final t = tokens ?? SynapTokens.of(context);
     final spacing = t.gap(gap);
-    final visible = children.where((child) => child is! SizedBox).toList();
-    if (visible.isEmpty) return const SizedBox.shrink();
     final laid = <Widget>[];
-    for (var i = 0; i < visible.length; i++) {
-      if (i > 0) laid.add(SizedBox(height: spacing));
-      laid.add(visible[i]);
+    for (final child in children) {
+      // Only empty branches disappear. Charts also use SizedBox for sizing.
+      if (child is SizedBox && child.child == null) continue;
+      if (laid.isNotEmpty) laid.add(SizedBox(height: spacing));
+      laid.add(child);
     }
+    if (laid.isEmpty) return const SizedBox.shrink();
     return Column(
       crossAxisAlignment: align,
       mainAxisSize: MainAxisSize.min,
