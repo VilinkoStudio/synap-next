@@ -25,6 +25,12 @@ void main() {
           expect(request.url.queryParameters['limit'], '5');
           expect(request.url.queryParameters['draft'], 'd1');
           return http.Response('{"results":[{"title":"lunch"}]}', 200);
+        case '/v1/entities/e1/attachments':
+          expect(request.url.queryParameters['draft'], 'd1');
+          expect(body, {
+            'trait': 'std/Checkable@1', 'schema': 'std/check@1', 'args': {},
+          });
+          return http.Response('{"id":"b1"}', 201);
         case '/v1/entities/e1':
           expect(request.method, 'DELETE');
           return http.Response('{"id":"e1","deleted":true}', 200);
@@ -43,6 +49,10 @@ void main() {
     expect(snapshot['snapshot'], 's1');
     final hits = await backend.search('lunch', limit: 5, draft: 'd1');
     expect((hits.single as Map)['title'], 'lunch');
+    final carrier = await backend.attachEntity(
+      'e1', 'std/Checkable@1', 'std/check@1', {}, draft: 'd1',
+    );
+    expect(carrier, 'b1');
     await backend.deleteEntity('e1');
     final capabilities = await backend.capabilities();
     expect((capabilities['operations'] as List).single['hosts'], contains('http'));

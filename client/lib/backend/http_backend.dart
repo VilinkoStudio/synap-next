@@ -11,7 +11,8 @@ import 'synap_backend.dart';
 /// 对应 `crates/synap-http/src/api.rs` 的路由表。读取原语是 `read`（HTTP，
 /// 一次性整组快照）与 `watch`（`WS /v1/watch`，首帧与后续帧同形）。
 /// Web 端（kIsWeb）与手机连节点模式（007 §一 RemoteBackend）都走这里。
-class HttpBackend extends SynapBackend with ContextCapture implements PluginManagement {
+class HttpBackend extends SynapBackend with ContextCapture
+    implements PluginManagement, AttachmentWriter {
   HttpBackend({required this.baseUrl, http.Client? client})
       : _client = client ?? http.Client();
 
@@ -171,6 +172,27 @@ class HttpBackend extends SynapBackend with ContextCapture implements PluginMana
     final res = await _client.get(Uri.parse('$_base/v1/capabilities'));
     _check(res);
     return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  @override
+  Future<String> attachEntity(
+    String sourceId,
+    String trait,
+    String schema,
+    Map<String, dynamic> args, {
+    String? draft,
+  }) async {
+    final uri = Uri.parse('$_base/v1/entities/${Uri.encodeComponent(sourceId)}/attachments')
+        .replace(queryParameters: draft == null ? null : {'draft': draft});
+    final response = await _client.post(
+      uri,
+      headers: {'content-type': 'application/json'},
+      body: jsonEncode({'trait': trait, 'schema': schema, 'args': args}),
+    );
+    _check(response);
+    final body = jsonDecode(response.body);
+    if (body case {'id': String id}) return id;
+    throw StateError('节点未返回新建项的标识');
   }
 
   @override

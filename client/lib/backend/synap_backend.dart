@@ -54,7 +54,7 @@ abstract class SynapBackend {
     Map<String, dynamic> args,
   );
 
-  /// 唯一写入口：按 Schema 构造。
+  /// 按 Schema 构造实体。
   Future<String> createEntity(String schema, Map<String, dynamic> args);
 
   /// Search user text on main or one explicit draft. An error (unknown draft,
@@ -95,6 +95,17 @@ abstract interface class PluginManagement {
   // The root comes from the same review response as [draft]; a caller without
   // one must not publish the draft's current contents.
   Future<Map<String, dynamic>> applyReviewedDraft(String draft, String root);
+}
+
+/// Native attach validates the provider and binds the source on the host.
+abstract interface class AttachmentWriter {
+  Future<String> attachEntity(
+    String sourceId,
+    String trait,
+    String schema,
+    Map<String, dynamic> args, {
+    String? draft,
+  });
 }
 
 /// Commit the record and its context membership as a single draft.

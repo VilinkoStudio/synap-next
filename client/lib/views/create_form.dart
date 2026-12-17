@@ -81,6 +81,42 @@ Future<String?> openCreateForm(
   );
 }
 
+/// Entry parameters already exclude the source. Neither it nor the target
+/// schema can be changed in this dialog.
+Future<String?> openEntryForm(
+  BuildContext context,
+  SynapBackend backend, {
+  required String label,
+  required String schema,
+  required Map<String, dynamic> parameters,
+  required String? prefill,
+  required String selection,
+  required Future<String> Function(Map<String, dynamic>) create,
+}) => showDialog<String>(
+  context: context,
+  useRootNavigator: false,
+  builder: (ctx) => AlertDialog(
+    title: Text(label),
+    content: SizedBox(
+      width: 480,
+      child: SingleChildScrollView(
+        child: _ArgForm(
+          backend: backend,
+          schema: schema,
+          parameters: parameters,
+          prefill: prefill,
+          initialText: selection,
+          create: (_, values) => create(values),
+          onCreated: (id) => Navigator.pop(ctx, id),
+        ),
+      ),
+    ),
+    actions: [
+      TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+    ],
+  ),
+);
+
 class _ArgType {
   _ArgType({required this.optional, required this.base, this.item});
 
@@ -125,12 +161,16 @@ class _ArgForm extends StatefulWidget {
       required this.backend,
       required this.schema,
       required this.initialText,
+      this.parameters,
+      this.prefill,
       required this.create,
       required this.onCreated});
 
   final SynapBackend backend;
   final String schema;
   final String initialText;
+  final Map<String, dynamic>? parameters;
+  final String? prefill;
   final Future<String> Function(String, Map<String,dynamic>) create;
   final void Function(String id) onCreated;
 
@@ -163,13 +203,18 @@ class _ArgFormState extends State<_ArgForm> {
 
   Future<void> _load() async {
     try {
-      final info = await widget.backend.schemaInfo(widget.schema);
+      final info = widget.parameters == null
+          ? await widget.backend.schemaInfo(widget.schema)
+          : const <String, dynamic>{};
       if (!mounted) return;
       setState(() => _info = info);
       _checkSupport();
       final args = _args;
       if (args != null && widget.initialText.isNotEmpty) {
-        final field = ['title', 'text', 'body', ...args.keys].where(
+        final candidates = widget.parameters == null
+            ? ['title', 'text', 'body', ...args.keys]
+            : [if (widget.prefill != null) widget.prefill!];
+        final field = candidates.where(
           (name) => args.containsKey(name) && _ArgType.parse('${args[name]}').isText,
         ).firstOrNull;
         if (field != null) {
@@ -182,6 +227,7 @@ class _ArgFormState extends State<_ArgForm> {
   }
 
   Map<String, dynamic>? get _args {
+    if (widget.parameters != null) return widget.parameters;
     final construct = _info?['construct'];
     if (construct is Map && construct['args'] is Map) {
       return (construct['args'] as Map).cast<String, dynamic>();
@@ -257,9 +303,10 @@ class _ArgFormState extends State<_ArgForm> {
         out[name] = _encode(name, type, text);
       }
       final id = await widget.create(widget.schema, out);
-      if(!mounted)return;
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       widget.onCreated(id);
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _error = '$e';
         _submitting = false;
@@ -347,8 +394,9 @@ class _ArgFormState extends State<_ArgForm> {
   Widget _field(String name, String rawType) {
     final type = _ArgType.parse(rawType);
     final kind = _supported(name, type);
-    final label =
-        '$name（$rawType${type.optional ? '' : ' · 必填'}）';
+    final label = widget.parameters != null && name == 'title'
+        ? '标题'
+        : '$name（$rawType${type.optional ? '' : ' · 必填'}）';
     if (kind == 'omit') {
       return Padding(
         padding: const EdgeInsets.only(bottom: 8),
