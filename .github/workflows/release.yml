@@ -156,11 +156,18 @@ jobs:
           cache: true
 
       - name: 构建 Windows 客户端
+        env:
+          CARGO_BUILD_WARNINGS: warn
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --manifest-path crates/synap-bridge/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cd client
           flutter pub get
-          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath "..\synap-client-${env:GITHUB_REF_NAME}-windows-x86_64.zip" -Force
 
       - uses: actions/upload-artifact@v4
@@ -175,10 +182,15 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: 安装 32 位宿主编译依赖（LuaJIT armv7 需要）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib
 
       - name: Android NDK 28.2
         run: |
@@ -205,6 +217,8 @@ jobs:
           cache: true
 
       - name: 构建 Android APK
+        env:
+          CARGO_BUILD_WARNINGS: warn
         run: |
           cd client
           flutter pub get

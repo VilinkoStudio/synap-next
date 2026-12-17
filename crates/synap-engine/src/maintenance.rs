@@ -66,6 +66,7 @@ pub fn restore(source: &Path, destination: &Path) -> Result<Value, String> {
 }
 
 fn create_destination(dir: &Path) -> Result<(), String> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
