@@ -1136,12 +1136,13 @@ projection "test.targets/notes" {
             .as_str()
             .unwrap()
             .to_owned();
-        lib.create_in(
-            "test.targets/note@1",
-            serde_json::json!({"text": "draft"}),
-            Some(&draft),
-        )
-        .unwrap();
+        let staged = lib
+            .create_in(
+                "test.targets/note@1",
+                serde_json::json!({"text": "draft"}),
+                Some(&draft),
+            )
+            .unwrap();
         let router = build_app_router(Arc::new(
             NodeState::new("contract".into(), dir.display().to_string()).with_library(lib.clone()),
         ));
@@ -1168,7 +1169,34 @@ projection "test.targets/notes" {
             serde_json::json!(["http", "ffi", "node"]),
             "the AI tools never delete outside a reviewed draft batch"
         );
+        assert_eq!(find("get_many")["hosts"], serde_json::json!(["http", "ai"]));
         assert_eq!(find("draft.apply")["targets"], serde_json::json!(["draft"]));
+
+        // A stale comparison must not expose the changed text, or fall back to main.
+        let (status, body) = send_json(
+            router.clone(),
+            "POST",
+            "/v1/read/entities",
+            Some(serde_json::json!({
+                "draft": draft, "entities": [staged, main_id],
+                "expected_heads": { (main_id.clone()): ["00".repeat(32)] }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let checked = json(&body);
+        assert_eq!(checked["results"][0]["entity"]["fields"]["text"], "draft");
+        assert_eq!(checked["results"][1]["status"], "changed");
+        assert!(checked["results"][1].get("entity").is_none());
+        let (status, body) = send_json(
+            router.clone(),
+            "POST",
+            "/v1/read/entities",
+            Some(serde_json::json!({"draft":"", "entities":[main_id]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(json(&body)["error"]["code"], "invalid_query");
 
         // A group read can land on one draft root; the same body shape is the
         // FFI `bridge_read` input.

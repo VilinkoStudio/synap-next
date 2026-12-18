@@ -1,0 +1,22 @@
+[package]
+name = "synap-recall"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Bounded, read-only evidence retrieval for Synap nodes"
+
+[dependencies]
+async-trait = "0.1"
+reqwest = "0.13"
+serde.workspace = true
+serde_json.workspace = true
+synap-core.workspace = true
+synap-engine = { path = "../synap-engine" }
+synap-runtime.workspace = true
+synap-tools = { path = "../synap-tools" }
+tokio.workspace = true
+
+[dev-dependencies]
+axum = "0.8"
+synap-surface = { path = "../synap-surface" }
+tempfile = "3"

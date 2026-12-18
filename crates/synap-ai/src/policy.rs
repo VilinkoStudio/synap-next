@@ -532,16 +532,26 @@ impl ToolHost for PolicyToolHost {
         let main = args.draft.is_none();
         let result = self.inner.get(args).await?;
         if main {
-            let title = result
-                .pointer("/traits/std~1Titled@1/title")
-                .and_then(Value::as_str)
-                .or_else(|| result.pointer("/fields/title").and_then(Value::as_str))
-                .unwrap_or("相关记录");
-            self.state
-                .lock()
-                .expect("policy state lock poisoned")
-                .sources
-                .insert(id, title.into());
+            let mut state = self.state.lock().expect("policy state lock poisoned");
+            let mut record = |id: String, entity: &Value| {
+                let title = entity
+                    .pointer("/traits/std~1Titled@1/title")
+                    .and_then(Value::as_str)
+                    .or_else(|| entity.pointer("/fields/title").and_then(Value::as_str))
+                    .unwrap_or("相关记录");
+                state.sources.insert(id, title.into());
+            };
+            if let Some(id) = id {
+                record(id, &result);
+            } else if let Some(rows) = result["results"].as_array() {
+                for row in rows {
+                    if row["status"] == "ok" {
+                        if let (Some(id), Some(entity)) = (row["id"].as_str(), row.get("entity")) {
+                            record(id.to_owned(), entity);
+                        }
+                    }
+                }
+            }
         }
         Ok(result)
     }

@@ -1,13 +1,18 @@
 //! 组合投影。注册时把具名声明编译成无环的执行顺序，提交时只在变化的行上跑 Lua。
-//! 连接复用两侧有序树，去重只多写一棵计数树。所有状态随目标根一起提交。
+//! 连接复用两侧有序树，去重只多写一棵计数树。求和把有符号贡献折进投影自己的覆盖行。
+//! 所有状态随目标根一起提交。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use synap_core::{CanonicalValue, EntityId, IndexKey, KeyComponent, KeyScalar, ProjNamespace};
+use synap_core::{
+    encode_prefix, CanonicalValue, EntityId, IndexKey, KeyComponent, KeyScalar, ProjNamespace,
+};
 use synap_store::{NamespaceWrite, ProjChange, ProjRow, StoreError, World};
 
 use crate::engine::{note, Issue};
+use crate::manifest::Aggregate;
+use crate::membership;
 use crate::registry::{Definitions, ProjectionMeta, Registry};
 use crate::{resolve, PluginError, Pool};
 
@@ -45,6 +50,9 @@ pub(crate) struct Stage {
     input: Input,
     materialized: bool,
     counts: Option<ProjNamespace>,
+    aggregate: Option<Aggregate>,
+    /// 公开投影的成员反查伴随树（聚合投影保持空树，成员判定仍只看覆盖值）。
+    membership: Option<ProjNamespace>,
 }
 
 impl Stage {
@@ -52,12 +60,21 @@ impl Stage {
         self.materialized
             .then_some(&self.namespace)
             .into_iter()
+            .chain(&self.membership)
             .chain(&self.counts)
+    }
+
+    pub fn is_aggregate(&self) -> bool {
+        self.aggregate.is_some()
     }
 
     pub fn can_recover_by_entity(&self) -> bool {
         // 私有流的 flat_map 后缀可能是展开槽位，去重后的后缀是覆盖值摘要。
-        self.materialized && self.counts.is_none() && !self.namespace.proj_id.starts_with(INTERNAL)
+        // 求和行的后缀是逻辑键摘要，不是来源实体，不能按实体把旧行领回去。
+        self.materialized
+            && self.counts.is_none()
+            && !self.is_aggregate()
+            && !self.namespace.proj_id.starts_with(INTERNAL)
     }
 }
 
@@ -130,6 +147,7 @@ pub(crate) fn compile(
         };
         let slot = stages.len();
         slots.insert(name.clone(), slot);
+        let member_index = def.index.then(|| membership::companion(&namespace));
         stages.push(Stage {
             slot,
             meta,
@@ -140,14 +158,20 @@ pub(crate) fn compile(
                 proj_id: format!("{INTERNAL}counts/{name}"),
                 def_hash,
             }),
+            aggregate: def.aggregate,
+            membership: member_index,
         });
     }
     // 不为无人消费的私有流建树。只有连接的输入需要按前缀取回未变的另一侧。
+    // 被用到的求和要把上一组状态留在自己的行里，所以即使私有也得落盘。
     let mut needed: Vec<_> = stages.iter().map(|s| s.materialized).collect();
     for i in (0..stages.len()).rev() {
         if !needed[i] {
             stages[i].counts = None;
             continue;
+        }
+        if stages[i].aggregate.is_some() {
+            stages[i].materialized = true;
         }
         let input = stages[i].input;
         for parent in input.parents() {
@@ -310,6 +334,9 @@ pub(crate) fn plan(
             if let Some(counts) = &stage.counts {
                 output = distinct(world, counts, output, build, writes)?;
             }
+            if stage.aggregate.is_some() {
+                output = sum_groups(world, &stage.namespace, output, build)?;
+            }
             Ok::<_, StoreError>(output)
         };
         let d = demand[i];
@@ -327,18 +354,99 @@ pub(crate) fn plan(
         }
         deltas.push(delta);
     }
-    for (i, (stage, delta)) in stages.iter().zip(deltas).enumerate() {
-        if stage.materialized {
-            let build = !demand[i].stored;
-            let output = if build {
-                std::mem::take(&mut full[i])
-            } else {
-                delta
-            };
-            output.write(&stage.namespace, build, writes);
+    for (i, stage) in stages.iter().enumerate() {
+        if !stage.materialized {
+            continue;
+        }
+        let delta = std::mem::take(&mut deltas[i]);
+        let build = !demand[i].stored;
+        let output = if build {
+            std::mem::take(&mut full[i])
+        } else {
+            delta
+        };
+        let complete = if build {
+            None
+        } else {
+            full.get(i).map(|snapshot| &snapshot.added)
+        };
+        let companion = if let Some(namespace) = &stage.membership {
+            Some((
+                namespace,
+                companion_changes(world, namespace, &output, build, complete)?,
+            ))
+        } else {
+            None
+        };
+        output.write(&stage.namespace, build, writes);
+        if let Some((namespace, (changes, build_index))) = companion {
+            changes.write(namespace, build_index, writes);
         }
     }
     Ok(())
+}
+
+fn companion_rows(rows: &Rows) -> Rows {
+    rows.iter()
+        .filter_map(|(key, value)| {
+            membership::covering_id(value)
+                .map(|member| (membership::entry(key, member), Vec::new()))
+        })
+        .collect()
+}
+
+fn companion_delta(public: &Delta) -> Delta {
+    let before: Rows = public
+        .removed
+        .iter()
+        .filter_map(|(key, value)| {
+            membership::covering_id(value)
+                .map(|member| (membership::entry(key, member), Vec::new()))
+        })
+        .collect();
+    let after: Rows = public
+        .added
+        .iter()
+        .filter_map(|(key, value)| {
+            membership::covering_id(value)
+                .map(|member| (membership::entry(key, member), Vec::new()))
+        })
+        .collect();
+    let mut delta = Delta::default();
+    delta.extend(before, after);
+    delta
+}
+
+/// 公开投影缺伴随树时从它现有的整组行一次性补建；已有伴随树时只跟随差分。
+fn companion_changes(
+    world: &World<'_>,
+    namespace: &ProjNamespace,
+    public: &Delta,
+    build_public: bool,
+    complete: Option<&Rows>,
+) -> Result<(Delta, bool), StoreError> {
+    let existing = world.has(namespace);
+    let mut delta = Delta::default();
+    if build_public || !existing {
+        let after = if build_public {
+            companion_rows(&public.added)
+        } else {
+            companion_rows(complete.ok_or(StoreError::CorruptValue)?)
+        };
+        let before = if build_public && existing {
+            world
+                .rows(namespace)?
+                .into_iter()
+                .map(|row| (row.key, row.value))
+                .collect()
+        } else {
+            Rows::new()
+        };
+        delta.extend(before, after);
+    } else {
+        delta = companion_delta(public);
+    }
+    Ok((delta, !existing))
 }
 
 fn distinct(
@@ -402,6 +510,116 @@ fn distinct(
         });
     }
     Ok(result)
+}
+
+/// 把映射出的有符号整数按完整逻辑键折进一行 `{ count, sum }`。
+///
+/// 上一组直接点查本投影的覆盖行，后缀由命名空间和逻辑键决定。
+/// 同一批里先用更宽的中间和折贡献，再和旧组相加，最后才收窄到 `i64`。
+fn sum_groups(
+    world: &World<'_>,
+    namespace: &ProjNamespace,
+    input: Delta,
+    build: bool,
+) -> Result<Delta, StoreError> {
+    let reject =
+        |detail: &str| StoreError::Worker(format!("{}: aggregate sum {detail}", namespace.proj_id));
+    let mut groups: BTreeMap<Vec<KeyComponent>, (i64, i128)> = BTreeMap::new();
+    for (rows, sign) in [(input.removed, -1i64), (input.added, 1)] {
+        for (key, value) in rows {
+            let CanonicalValue::Int(contribution) = CanonicalValue::decode(&value)? else {
+                return Err(StoreError::CorruptValue);
+            };
+            let slot = groups.entry(key.parts).or_default();
+            slot.0 = slot.0.checked_add(sign).ok_or_else(|| reject("overflow"))?;
+            let delta = i128::from(contribution) * i128::from(sign);
+            slot.1 = slot
+                .1
+                .checked_add(delta)
+                .ok_or_else(|| reject("overflow"))?;
+        }
+    }
+
+    let mut result = Delta::default();
+    for (parts, (count_delta, sum_delta)) in groups {
+        if count_delta == 0 && sum_delta == 0 {
+            continue;
+        }
+        let key = sum_key(namespace, parts)?;
+        let (before_bytes, before_count, before_sum) = if build {
+            (None, 0i64, 0i128)
+        } else {
+            match world.row(namespace, &key)? {
+                None => (None, 0, 0),
+                Some(bytes) => {
+                    let (count, sum) = decode_cover(&bytes)?;
+                    (Some(bytes), count, i128::from(sum))
+                }
+            }
+        };
+        let after_count = before_count
+            .checked_add(count_delta)
+            .ok_or_else(|| reject("overflow"))?;
+        let after_sum = before_sum
+            .checked_add(sum_delta)
+            .ok_or_else(|| reject("overflow"))?;
+        if after_count < 0 || (after_count == 0 && after_sum != 0) {
+            return Err(reject("state diverged"));
+        }
+        let after_bytes = if after_count == 0 {
+            None
+        } else {
+            let sum = i64::try_from(after_sum).map_err(|_| reject("overflow"))?;
+            Some(cover_bytes(after_count, sum))
+        };
+        if before_bytes == after_bytes {
+            continue;
+        }
+        if let Some(bytes) = before_bytes {
+            result.removed.insert(key.clone(), bytes);
+        }
+        if let Some(bytes) = after_bytes {
+            result.added.insert(key, bytes);
+        }
+    }
+    Ok(result)
+}
+
+fn cover_bytes(count: i64, sum: i64) -> Vec<u8> {
+    CanonicalValue::Map(BTreeMap::from([
+        ("count".to_owned(), CanonicalValue::Int(count)),
+        ("sum".to_owned(), CanonicalValue::Int(sum)),
+    ]))
+    .encode()
+}
+
+pub(crate) fn decode_cover(bytes: &[u8]) -> Result<(i64, i64), StoreError> {
+    let CanonicalValue::Map(map) =
+        CanonicalValue::decode(bytes).map_err(|_| StoreError::CorruptValue)?
+    else {
+        return Err(StoreError::CorruptValue);
+    };
+    if map.len() != 2 {
+        return Err(StoreError::CorruptValue);
+    }
+    let count = match map.get("count") {
+        Some(CanonicalValue::Int(n)) if *n > 0 => *n,
+        _ => return Err(StoreError::CorruptValue),
+    };
+    let sum = match map.get("sum") {
+        Some(CanonicalValue::Int(n)) => *n,
+        _ => return Err(StoreError::CorruptValue),
+    };
+    Ok((count, sum))
+}
+
+/// 与普通索引共用有序键编码；组没有唯一来源实体，因此需要一个稳定的物理后缀。
+pub(crate) fn sum_key(
+    namespace: &ProjNamespace,
+    parts: Vec<KeyComponent>,
+) -> Result<IndexKey, StoreError> {
+    let id = suffix(b"synap-sum", &encode_prefix(namespace, &parts)?, &[]);
+    Ok(IndexKey::new(parts, id))
 }
 
 /// 只在宿主侧保留物理身份。单个输入参与多次配对时共用解码结果。
@@ -629,6 +847,12 @@ impl<'a> Mapper<'a> {
             match rows {
                 Ok(rows) if remove => self.output.removed.extend(rows),
                 Ok(rows) => self.output.added.extend(rows),
+                Err(error) if self.stage.is_aggregate() => {
+                    return Err(StoreError::Worker(format!(
+                        "{}: aggregate sum left out a contribution: {error}",
+                        self.stage.meta.name
+                    )));
+                }
                 Err(error) => note(
                     self.notes,
                     format!("projection {}", self.stage.meta.name),

@@ -115,7 +115,7 @@ synap-node draft apply --id "$D"
 有了带结构的对象模型和草稿机制，AI 不必被做成占据整个屏幕的聊天主页：
 
 - **场景底部的常驻终端**：确定性的输入（命令、填表）立刻落库；自由的一句话、随手贴进来的资料直接入队保存，不等待网络，离线也不会丢失。AI 在后台按场景慢慢消化，整理结果先进草稿，确认后再进入主库。
-- **内置与外接走同一套工具**：客户端带一个可以关闭的 AI 面板，模型和密钥由用户自己选；如果你已经有顺手的 Agent，也可以通过 MCP 直接连上无头节点。两者调用的是完全相同的 8 个通用工具（`describe / query / get / construct / call / plugin / draft / status`），内核里不写一行大模型代码，也不给谁留后门。
+- **内置与外接走同一套工具**：客户端带一个可以关闭的 AI 面板，模型和密钥由用户自己选；如果你已经有顺手的 Agent，也可以通过 MCP 直接连上无头节点。两者共用读写工具和草稿契约。节点 MCP 还可用 `recall` 从关联记录中寻找原文，默认不调用模型。模型调用不进内核。
 - **按情景划清范围**：一个情景本身就是一份现成的上下文，不必每次手动复制粘贴材料；也可以只授权 AI 读取某一个情景，而不开放整个库。
 
 ---
@@ -162,7 +162,7 @@ flowchart LR
 
 ```text
 ┌─ 桌面 / 手机 ────┐  ┌─ 浏览器 ─────────┐  ┌─ AI Agent ───────┐  ┌─ 命令行 / 脚本 ──┐
-│ Flutter 原生     │  │ Flutter Web      │  │ MCP 8 个工具     │  │ CLI · 导入导出   │
+│ Flutter 原生     │  │ Flutter Web      │  │ MCP 检索与读写     │  │ CLI · 导入导出   │
 │ 本地嵌入 (FFI)   │  │ HTTP / WebSocket │  │ 自省发现能力     │  │ 明文 Markdown    │
 └─────────┬────────┘  └─────────┬────────┘  └─────────┬────────┘  └─────────┬────────┘
           └─────────────────────┴──────────┬──────────┴─────────────────────┘
@@ -228,7 +228,7 @@ synap-node serve --data-dir ./data
 
 ### 2. 接入你的 AI Agent（MCP）
 
-任何支持 Streamable HTTP MCP 的客户端都可以直接连接 `http://127.0.0.1:8791/mcp`；只支持 stdio 的客户端可以用仓库里的 `synap-cli` 做转发。节点只暴露 8 个固定工具（`describe / query / get / construct / call / plugin / draft / status`），Agent 通过 `describe` 自省库里的全部类型、索引与插件语法，工具列表不会随着插件增多而膨胀。
+任何支持 Streamable HTTP MCP 的客户端都可以直接连接 `http://127.0.0.1:8791/mcp`；只支持 stdio 的客户端可以用仓库里的 `synap-cli` 做转发。节点提供固定工具（`describe / search / recall / query / get / construct / attach / call / plugin / draft / status`），Agent 通过 `describe` 自省库里的全部类型、索引与插件语法，工具列表不会随着插件增多而膨胀。
 
 ### 3. 多端客户端（预览）
 
@@ -302,6 +302,7 @@ Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重�
 | [013](docs/013-scene-terminal.md) | 场景终端与异步 AI 输入队列（设计稿） |
 | [014](docs/014-gc.md) | 回收：根的生命周期、空间诊断与离线压实 |
 | [015](docs/015-records-and-attachments.md) | 开放记录、独立挂载与关系投影（设计决策与待选方案） |
+| [016](docs/016-search-and-recall.md) | 搜索与回忆：语料契约、BM25、关系扩展与可选决策评分 |
 
 ---
 

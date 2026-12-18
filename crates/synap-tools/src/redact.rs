@@ -55,6 +55,18 @@ static SENSITIVE: &[SensitiveRecord] = &[
         shape: None,
         anchor: "base_url",
     },
+    SensitiveRecord {
+        id: "synap.settings/decision_service@1",
+        fields: &["api_key"],
+        shape: Some(&["endpoint", "model", "api_key", "revision"]),
+        anchor: "endpoint",
+    },
+    SensitiveRecord {
+        id: "synap.settings/DecisionService@1",
+        fields: &["api_key"],
+        shape: None,
+        anchor: "endpoint",
+    },
 ];
 
 /// Match the declared name, so a later major of the same schema or trait keeps
@@ -396,5 +408,233 @@ mod tests {
         redact_arguments("draft", &mut batch);
         assert!(!batch.to_string().contains(SENTINEL), "{batch}");
         assert_eq!(batch["ops"][0]["args"]["api_key"], REDACTED);
+    }
+
+    #[test]
+    fn decision_service_key_is_projected_and_ordinary_fields_stay() {
+        let mut value = json!({
+            "id": "0193a-dec",
+            "schema_id": "synap.settings/decision_service@1",
+            "deleted": false,
+            "fields": {
+                "endpoint": "https://system-one.example/v1",
+                "model": "planner",
+                "api_key": SENTINEL,
+                "revision": 3,
+            },
+            "traits": {
+                "synap.settings/DecisionService@1": {
+                    "endpoint": "https://system-one.example/v1",
+                    "model": "planner",
+                    "api_key": SENTINEL,
+                    "revision": 3,
+                }
+            },
+        });
+        redact_result("get", &mut value);
+        assert_eq!(value["fields"]["api_key"], REDACTED);
+        assert_eq!(value["fields"]["endpoint"], "https://system-one.example/v1");
+        assert_eq!(value["fields"]["model"], "planner");
+        assert_eq!(value["fields"]["revision"], 3);
+        assert_eq!(
+            value["traits"]["synap.settings/DecisionService@1"]["api_key"],
+            REDACTED
+        );
+        assert_eq!(
+            value["traits"]["synap.settings/DecisionService@1"]["model"],
+            "planner"
+        );
+        assert!(!value.to_string().contains(SENTINEL));
+
+        let mut sample = json!({
+            "entities": { "sample": [{
+                "after": { "$self": {
+                    "endpoint": "https://system-one.example/v1",
+                    "model": "planner",
+                    "api_key": SENTINEL,
+                    "revision": 3,
+                }},
+            }]},
+            "steps": [{ "migration": { "failed": [{
+                "error": "api_key: expected text",
+                "record": { "$self": {
+                    "endpoint": "https://system-one.example/v1",
+                    "model": "planner",
+                    "api_key": SENTINEL,
+                    "revision": 1,
+                }},
+            }]}}],
+        });
+        redact_result("draft", &mut sample);
+        assert!(!sample.to_string().contains(SENTINEL), "{sample}");
+        assert_eq!(
+            sample["entities"]["sample"][0]["after"]["$self"]["api_key"],
+            REDACTED
+        );
+        assert_eq!(
+            sample["entities"]["sample"][0]["after"]["$self"]["endpoint"],
+            "https://system-one.example/v1"
+        );
+        assert_eq!(
+            sample["entities"]["sample"][0]["after"]["$self"]["model"],
+            "planner"
+        );
+        assert_eq!(
+            sample["steps"][0]["migration"]["failed"][0]["record"]["$self"]["api_key"],
+            REDACTED
+        );
+        assert_eq!(
+            sample["steps"][0]["migration"]["failed"][0]["record"]["$self"]["revision"],
+            1
+        );
+        assert_eq!(
+            sample["steps"][0]["migration"]["failed"][0]["error"],
+            "api_key: expected text"
+        );
+
+        // A dropped non-anchor field is still this record; a foreign key is not.
+        let mut partial = json!({
+            "record": { "$self": {
+                "endpoint": "https://system-one.example/v1",
+                "api_key": SENTINEL,
+            }},
+        });
+        redact_result("draft", &mut partial);
+        assert_eq!(partial["record"]["$self"]["api_key"], REDACTED);
+        assert_eq!(
+            partial["record"]["$self"]["endpoint"],
+            "https://system-one.example/v1"
+        );
+
+        let mut unrelated = json!({
+            "schema_id": "me.vault/credential_note@1",
+            "fields": { "title": "note", "endpoint": "https://x.example", "api_key": "kept" },
+            "after": { "$self": {
+                "title": "note",
+                "endpoint": "https://x.example",
+                "api_key": "kept",
+            }},
+        });
+        redact_result("get", &mut unrelated);
+        assert_eq!(unrelated["fields"]["api_key"], "kept");
+        assert_eq!(unrelated["after"]["$self"]["api_key"], "kept");
+
+        let mut construct = json!({
+            "schema": "synap.settings/decision_service@1",
+            "args": {
+                "endpoint": "https://system-one.example/v1",
+                "model": "planner",
+                "api_key": SENTINEL,
+            },
+        });
+        redact_arguments("construct", &mut construct);
+        assert_eq!(construct["args"]["api_key"], REDACTED);
+        assert_eq!(
+            construct["args"]["endpoint"],
+            "https://system-one.example/v1"
+        );
+        assert_eq!(construct["args"]["model"], "planner");
+
+        let mut batch = json!({
+            "action": "batch",
+            "ops": [{
+                "op": "batch",
+                "ops": [
+                    { "op": "construct", "schema": "synap.settings/decision_service@1",
+                      "args": {
+                          "endpoint": "https://system-one.example/v1",
+                          "model": "planner",
+                          "api_key": SENTINEL,
+                      } },
+                    { "op": "call", "trait": "synap.settings/DecisionService@1",
+                      "method": "configure",
+                      "args": {
+                          "endpoint": "https://system-one.example/v1",
+                          "model": "planner",
+                          "api_key": SENTINEL,
+                      } },
+                    { "op": "call", "trait": "synap.settings/DecisionService@1",
+                      "method": "configure",
+                      "args": {
+                          "endpoint": "https://system-one.example/v1",
+                          "model": "planner",
+                      } },
+                    { "op": "construct", "schema": "me.vault/credential_note@1",
+                      "args": { "api_key": "kept", "endpoint": "https://x.example" } },
+                ],
+            }],
+        });
+        redact_arguments("draft", &mut batch);
+        let nested = &batch["ops"][0]["ops"];
+        assert!(!batch.to_string().contains(SENTINEL), "{batch}");
+        assert_eq!(nested[0]["args"]["api_key"], REDACTED);
+        assert_eq!(nested[0]["args"]["model"], "planner");
+        assert_eq!(nested[1]["args"]["api_key"], REDACTED);
+        assert_eq!(
+            nested[1]["args"]["endpoint"],
+            "https://system-one.example/v1"
+        );
+        assert_eq!(
+            nested[2]["args"]["endpoint"],
+            "https://system-one.example/v1"
+        );
+        assert_eq!(nested[2]["args"]["model"], "planner");
+        assert!(nested[2]["args"].get("api_key").is_none());
+        assert_eq!(nested[3]["args"]["api_key"], "kept");
+    }
+
+    #[test]
+    fn nested_batch_and_window_responses_are_projected() {
+        let mut batch = json!({
+            "snapshot": "snap-1",
+            "results": [
+                {
+                    "id": "0193a-set",
+                    "status": "ok",
+                    "entity": settings_get(),
+                },
+                {
+                    "id": "0193a-missing",
+                    "status": "missing",
+                },
+            ],
+        });
+        redact_result("get", &mut batch);
+        assert!(!batch.to_string().contains(SENTINEL), "{batch}");
+        assert_eq!(batch["results"][0]["entity"]["fields"]["api_key"], REDACTED);
+        assert_eq!(
+            batch["results"][0]["entity"]["fields"]["base_url"],
+            "https://a.example"
+        );
+        assert_eq!(batch["results"][1]["status"], "missing");
+
+        let mut window = json!({
+            "snapshot": "snap-1",
+            "definition": "def-1",
+            "rows": [{
+                "key": "cursor-1",
+                "value": {
+                    "id": "0193a-set",
+                    "schema_id": "synap.settings/model_service@1",
+                    "fields": { "api_key": SENTINEL, "model": "first" },
+                    "traits": { "synap.settings/ModelService@1": { "api_key": SENTINEL } },
+                },
+            }, {
+                "key": "cursor-2",
+                "value": { "$self": {
+                    "base_url": "https://a.example",
+                    "model": "first",
+                    "api_key": SENTINEL,
+                    "revision": 1,
+                }},
+            }],
+            "next": "cursor-2",
+        });
+        redact_result("query", &mut window);
+        assert!(!window.to_string().contains(SENTINEL), "{window}");
+        assert_eq!(window["rows"][0]["value"]["fields"]["api_key"], REDACTED);
+        assert_eq!(window["rows"][1]["value"]["$self"]["api_key"], REDACTED);
+        assert_eq!(window["rows"][1]["value"]["$self"]["model"], "first");
+        assert_eq!(window["next"], "cursor-2");
     }
 }

@@ -21,7 +21,7 @@ use synap_core::{
 };
 use synap_store::{
     CommitBatch, CommitReport, DraftDep, DraftStep, DraftStepCommit, KeyWindow, NamespaceWrite,
-    ProjChange, ProjectionDriver, RootHash, ScanDir, StoreError, Volume, World, MAIN_ROOT,
+    ProjChange, ProjectionDriver, RootHash, ScanDir, StoreError, View, Volume, World, MAIN_ROOT,
 };
 
 use crate::error::PluginError;
@@ -30,10 +30,11 @@ use crate::pool::{Pool, PoolError};
 use crate::projection::{self, Delta, Stage};
 use crate::registry::{Definitions, Registry};
 use crate::revision::{self, DefKey, DefinitionRecord};
+use crate::text::to_json;
 use crate::types::VersionedName;
 use crate::SEARCH_PROJECTION;
 
-type Row = (IndexKey, Vec<u8>);
+pub(crate) type Row = (IndexKey, Vec<u8>);
 
 /// 系统内置用户实体时间流投影名：按实体最新写入 HLC 倒序，
 /// 作为全新空库的默认初始页面兜底（不依赖任何插件或 `std/Temporal@1`）。
@@ -148,6 +149,12 @@ pub enum EngineError {
     /// 草稿重放遇到日志里没有的工具，或参数对不上。
     #[error("draft: {0}")]
     Draft(String),
+    /// 调用参数不合法，例如空的批量读取。
+    #[error("{0}")]
+    InvalidInput(String),
+    /// 请求数量或结果大小超过上限。
+    #[error("{0}")]
+    TooLarge(String),
     /// 旧版本的记录不能直接按新版 Trait 写：先显式迁移，或修好插件的 `upgrade` 再重试。
     ///
     /// 旧 head 保留，原因随错误返回；迁移块只由父块和目标定义决定。
@@ -337,6 +344,50 @@ fn rows_digest(rows: &[serde_json::Value]) -> String {
     digest_json(&json!({ "rows": rows }))
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serialized JSON byte length of one value, without keeping the bytes.
+fn json_encoded_len<T: Serialize>(value: &T) -> Result<usize, EngineError> {
+    let mut sink = CountingWriter(0);
+    serde_json::to_writer(&mut sink, value).map_err(|err| EngineError::Io(err.to_string()))?;
+    Ok(sink.0)
+}
+
+fn batch_get_too_large() -> EngineError {
+    EngineError::TooLarge(format!(
+        "batch get result exceeds {} bytes",
+        crate::read::MAX_RESULT_BYTES
+    ))
+}
+
+fn push_batch_result(
+    results: &mut Vec<serde_json::Value>,
+    total: &mut usize,
+    item: serde_json::Value,
+) -> Result<(), EngineError> {
+    let next = json_encoded_len(&item)?
+        .checked_add(usize::from(!results.is_empty()))
+        .and_then(|bytes| total.checked_add(bytes))
+        .ok_or_else(batch_get_too_large)?;
+    if next > crate::read::MAX_RESULT_BYTES {
+        return Err(batch_get_too_large());
+    }
+    *total = next;
+    results.push(item);
+    Ok(())
+}
+
 /// `rows` 接口的排序键分量进日志的形状：和 `VaultFacts::rows` 的输入一致。
 fn key_scalar_json(scalar: &KeyScalar) -> serde_json::Value {
     match scalar {
@@ -440,6 +491,9 @@ fn migration_summary(steps: &[DraftStep]) -> serde_json::Value {
 /// `draft.batch` 单次接受的操作上限。批量是把循环搬进运行时，
 /// 不是放大单次写入；超限就拆成多批。
 pub const BATCH_OP_LIMIT: usize = 256;
+
+/// 一次批量实体读取最多接受的实体 id 数；与 surface 的契约同值。
+pub const MAX_BATCH_ENTITIES: usize = 32;
 
 /// A draft batch instruction. Entity strings on the wire may name earlier bindings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1833,6 +1887,30 @@ impl Engine {
         )
     }
 
+    /// `get_many` 记进日志：同一步记下所有读取实体，重放时按它们核对 main。
+    pub fn note_read_many(&self, draft: &str, entities: &[EntityId]) -> Result<(), EngineError> {
+        let ok: Result<(), EngineError> = Ok(());
+        let deps = self.draft_definition_dep(draft)?;
+        let mut reads = Vec::with_capacity(entities.len());
+        for entity in entities {
+            let text = entity.to_string();
+            if !reads.contains(&text) {
+                reads.push(text);
+            }
+        }
+        self.record_step(
+            draft,
+            "get",
+            json!({ "entities": &reads }),
+            &ok,
+            Vec::new(),
+            reads,
+            Vec::new(),
+            Vec::new(),
+            deps,
+        )
+    }
+
     /// `query` 记进日志：重放时如果这个投影的行变了，要提醒。
     ///
     /// 只记了投影名，没有窗口和结果：重放按整棵投影树比对，比记录窗口更保守。
@@ -2401,6 +2479,181 @@ impl Engine {
             now_ms(),
         )?;
         Ok(())
+    }
+
+    /// 读一个实体在某个视图上的完整形状。调用方保证视图和注册表属于同一份快照；
+    /// 单条 get 与批量 get 共用这份渲染，形状只有一份。
+    pub(crate) fn entity_doc(
+        &self,
+        view: &View,
+        registry: &Registry,
+        root: &str,
+        entity: EntityId,
+        head_hashes: &[BlockHash],
+    ) -> Result<serde_json::Value, EngineError> {
+        let mut heads = Vec::with_capacity(head_hashes.len());
+        for hash in head_hashes {
+            if let Some(block) = view.block(hash)? {
+                heads.push(block);
+            }
+        }
+        let latest = heads
+            .iter()
+            .max_by_key(|block| block.header.hlc)
+            .ok_or(EngineError::EntityNotFound(entity))?
+            .clone();
+        let mut history = Vec::new();
+        let mut cursor = Some(latest.clone());
+        while let Some(block) = cursor.take() {
+            if history.len() >= 50 {
+                break;
+            }
+            history.push(json!({
+                "block": block.hash()?.to_string(),
+                "at_ms": block.header.hlc.physical_ms,
+                "deleted": block.header.is_tombstone,
+            }));
+            if let Some(parent) = block.header.parents.first() {
+                cursor = view.block(parent)?;
+            }
+        }
+        let schema = if root == MAIN_ROOT {
+            self.schema_of(&latest)?
+        } else {
+            registry.sole_schema(&latest.header.schema_id)
+        };
+        let mut out = json!({
+            "id": entity.to_string(),
+            "schema_id": latest.header.schema_id.to_string(),
+            "deleted": latest.header.is_tombstone,
+            "heads": heads.len(),
+            "history": history,
+        });
+        if latest.header.is_tombstone {
+            return Ok(out);
+        }
+        let Some(schema) = schema else {
+            out["error"] = json!("its plugin is not loaded");
+            return Ok(out);
+        };
+        out["schema"] = json!(schema.to_string());
+        let payload = CanonicalValue::decode(&latest.payload)?;
+        let fields = registry.fields(&schema, &payload)?;
+        out["fields"] = to_json(&CanonicalValue::Map(fields));
+        let mut traits = serde_json::Map::new();
+        for trait_id in registry.schema_traits(&schema) {
+            match registry.extract(&schema, &trait_id, &payload) {
+                Ok(Some(value)) => {
+                    traits.insert(trait_id.to_string(), to_json(&value));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    traits.insert(trait_id.to_string(), json!({ "error": error.to_string() }));
+                }
+            }
+        }
+        out["traits"] = serde_json::Value::Object(traits);
+        Ok(out)
+    }
+
+    /// 在同一份快照里按顺序读一批实体：成功项保持单条 `get` 的形状，
+    /// 缺失、head 集合与预期不符或读不出时分别标成 `missing` / `changed` / `error`。
+    ///
+    /// `expected_heads` 是实体到预期 head 集合的比较基准；只有集合完全相同才返回正文，
+    /// 不符时只给当前 head 列表，不泄漏新文本。结果超过 1 MiB 或实体数超过上限时整批拒绝。
+    pub fn get_many_at(
+        &self,
+        root: &str,
+        entities: &[EntityId],
+        expected_heads: &BTreeMap<EntityId, BTreeSet<BlockHash>>,
+    ) -> Result<serde_json::Value, EngineError> {
+        if entities.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "batch get needs at least one entity id".to_owned(),
+            ));
+        }
+        if entities.len() > MAX_BATCH_ENTITIES {
+            return Err(EngineError::TooLarge(format!(
+                "batch get accepts at most {MAX_BATCH_ENTITIES} entities"
+            )));
+        }
+        let draft_registry = self.registry_on(root)?;
+        let registry = draft_registry.as_ref().unwrap_or_else(|| self.registry());
+        let view = self.volume().view(root)?;
+        let snapshot = view.root().hex();
+        // `{"snapshot":` + snapshot + `,"results":[` + items + `]}`
+        let mut total = 26usize
+            .checked_add(json_encoded_len(&snapshot)?)
+            .ok_or_else(batch_get_too_large)?;
+        if total > crate::read::MAX_RESULT_BYTES {
+            return Err(batch_get_too_large());
+        }
+        let mut results = Vec::with_capacity(entities.len());
+        for &entity in entities {
+            let id = entity.to_string();
+            let heads = match view.heads(&entity) {
+                Ok(heads) => heads,
+                Err(_) => {
+                    push_batch_result(
+                        &mut results,
+                        &mut total,
+                        json!({
+                            "id": id,
+                            "status": "error",
+                            "message": "entity could not be read",
+                        }),
+                    )?;
+                    continue;
+                }
+            };
+            if heads.is_empty() {
+                push_batch_result(
+                    &mut results,
+                    &mut total,
+                    json!({ "id": id, "status": "missing" }),
+                )?;
+                continue;
+            }
+            if let Some(expected) = expected_heads.get(&entity) {
+                let actual: BTreeSet<BlockHash> = heads.iter().copied().collect();
+                if &actual != expected {
+                    let mut current: Vec<String> =
+                        heads.iter().map(|hash| hash.to_string()).collect();
+                    current.sort();
+                    push_batch_result(
+                        &mut results,
+                        &mut total,
+                        json!({
+                            "id": id,
+                            "status": "changed",
+                            "heads": current,
+                        }),
+                    )?;
+                    continue;
+                }
+            }
+            match self.entity_doc(&view, registry, root, entity, &heads) {
+                Ok(entity_value) => push_batch_result(
+                    &mut results,
+                    &mut total,
+                    json!({
+                        "id": id,
+                        "status": "ok",
+                        "entity": entity_value,
+                    }),
+                )?,
+                Err(_) => push_batch_result(
+                    &mut results,
+                    &mut total,
+                    json!({
+                        "id": id,
+                        "status": "error",
+                        "message": "entity could not be read",
+                    }),
+                )?,
+            }
+        }
+        Ok(json!({ "snapshot": snapshot, "results": results }))
     }
 
     fn replay_step(&mut self, root: &str, step: &DraftStep) -> Result<(), EngineError> {
@@ -3461,11 +3714,14 @@ impl Engine {
     }
 
     pub(crate) fn registry_at(&self, root: &str) -> Result<Registry, EngineError> {
-        self.registry_in(&self.volume.view(root)?.record().clone())
+        self.registry_in(self.volume.view(root)?.record())
     }
 
     /// 按一份根记录上的定义建注册表。块表是全局的，视图只用来取定义块。
-    fn registry_in(&self, record: &synap_store::RootRecord) -> Result<Registry, EngineError> {
+    pub(crate) fn registry_in(
+        &self,
+        record: &synap_store::RootRecord,
+    ) -> Result<Registry, EngineError> {
         let view = self.volume.view(MAIN_ROOT)?;
         let mut records = Vec::new();
         for (key, hash) in self.volume.defs_in(record)? {
@@ -3835,6 +4091,12 @@ impl EngineDriver {
             let (entity, rows) = result.map_err(|error| StoreError::Worker(error.to_string()))?;
             match rows {
                 Ok(rows) => output.added.extend(rows),
+                Err(message) if stage.is_aggregate() => {
+                    return Err(StoreError::Worker(format!(
+                        "{}: cannot aggregate entity {entity}: {message}",
+                        stage.meta.name
+                    )));
+                }
                 Err(message) => note(
                     &self.notes,
                     format!("entity {entity}"),
@@ -3874,6 +4136,13 @@ impl EngineDriver {
             let (entity, sides) = result.map_err(|error| StoreError::Worker(error.to_string()))?;
             match sides {
                 (Ok(before), Ok(after)) => output.extend(before, after),
+                // 聚合行已没有来源实体的标识，不能把算不出的增减量当作零。
+                (Err(message), _) | (_, Err(message)) if stage.is_aggregate() => {
+                    return Err(StoreError::Worker(format!(
+                        "{}: cannot aggregate entity {entity}: {message}",
+                        stage.meta.name
+                    )));
+                }
                 (before, after) => {
                     let mut why = Vec::new();
                     let mut side = |result: SideRows, label: &str| match result {
@@ -3999,7 +4268,10 @@ impl IndexedEntity {
     }
 }
 
-fn sys_backlinks_rows(entity: EntityId, blocks: &[Block]) -> BTreeMap<IndexKey, Vec<u8>> {
+pub(crate) fn entity_references(
+    entity: EntityId,
+    doc: &IndexedEntity,
+) -> BTreeSet<(EntityId, String)> {
     fn refs(value: &CanonicalValue, field: &str, hits: &mut BTreeSet<(EntityId, String)>) {
         match value {
             CanonicalValue::Ref(target) => {
@@ -4018,15 +4290,23 @@ fn sys_backlinks_rows(entity: EntityId, blocks: &[Block]) -> BTreeMap<IndexKey, 
             _ => {}
         }
     }
-    let Some(doc) = IndexedEntity::read(entity, blocks) else {
-        return BTreeMap::new();
-    };
     let mut hits = BTreeSet::new();
     for (field, value) in &doc.fields {
         refs(value, field, &mut hits);
     }
-    hits.into_iter()
-        .filter(|(target, _)| *target != entity)
+    hits.retain(|(target, _)| *target != entity);
+    hits
+}
+
+pub(crate) fn sys_backlinks_rows(
+    entity: EntityId,
+    blocks: &[Block],
+) -> BTreeMap<IndexKey, Vec<u8>> {
+    let Some(doc) = IndexedEntity::read(entity, blocks) else {
+        return BTreeMap::new();
+    };
+    entity_references(entity, &doc)
+        .into_iter()
         .map(|(target, field)| {
             let key = IndexKey::new(
                 vec![
@@ -4046,7 +4326,7 @@ fn sys_backlinks_rows(entity: EntityId, blocks: &[Block]) -> BTreeMap<IndexKey, 
 /// 为 `sys/timeline` 生成单条覆盖索引行：
 /// 按最新头块的 `hlc.physical_ms` 取负作为升序键（新到旧），覆盖值携带 id/schema/at_ms
 /// 以及从负载里安全摘取的常见展示字段（title/excerpt/tags/done/kind/subject）。
-fn sys_timeline_row(entity: EntityId, blocks: &[Block]) -> Option<Row> {
+pub(crate) fn sys_timeline_row(entity: EntityId, blocks: &[Block]) -> Option<Row> {
     let block = blocks.iter().max_by_key(|b| b.header.hlc)?;
     if !is_user_entity_block(block) {
         return None;

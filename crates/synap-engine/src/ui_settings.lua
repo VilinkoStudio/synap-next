@@ -39,6 +39,57 @@ projection "synap.settings/model_services" {
   index = true,
 }
 
+trait "synap.settings/DecisionService@1" {
+  read = { endpoint = "text", model = "text", revision = "i64" },
+  write = { configure = { args = { endpoint = "text", model = "text", api_key = "text?" } } },
+}
+
+schema "synap.settings/decision_service" {
+  fields = { endpoint = "text", model = "text", api_key = "text", revision = "i64" },
+  args = { endpoint = "text", model = "text", api_key = "text?" },
+  construct = function(a)
+    if not a.endpoint:match("%S") or not a.model:match("%S") then
+      error("decision service requires endpoint and model")
+    end
+    if a.api_key ~= nil and a.api_key ~= "" and not a.api_key:match("%S") then
+      error("decision API key is invalid")
+    end
+    return { endpoint = a.endpoint, model = a.model, api_key = a.api_key or "", revision = 1 }
+  end,
+  doc = "当前库的决策评分服务。API Key 作为普通库数据同步和导出，不进投影或搜索。",
+}
+
+impl "synap.settings/DecisionService@1" {
+  schema = "synap.settings/decision_service@1",
+  extract = function(r)
+    return { endpoint = r.endpoint, model = r.model, revision = r.revision }
+  end,
+  configure = function(r, a)
+    if not a.endpoint:match("%S") or not a.model:match("%S") then
+      error("decision service requires endpoint and model")
+    end
+    if a.api_key ~= nil and a.api_key ~= "" and not a.api_key:match("%S") then
+      error("decision API key is invalid")
+    end
+    if a.api_key == nil and r.api_key ~= "" and r.endpoint ~= a.endpoint then
+      error("changing the endpoint requires a new API key or an explicit empty key")
+    end
+    r.endpoint = a.endpoint
+    r.model = a.model
+    if a.api_key ~= nil then r.api_key = a.api_key end
+    r.revision = r.revision + 1
+    return r
+  end,
+}
+
+projection "synap.settings/decision_services" {
+  from = "synap.settings/DecisionService@1",
+  map = function(t)
+    return { 0 }, { id = t.id, model = t.DecisionService.model, revision = t.DecisionService.revision }
+  end,
+  index = true,
+}
+
 trait "synap.settings/ViewPreference@1" {
   read = { scope = "text", choice = "text" },
   write = { select = { args = { choice = "text" } } },

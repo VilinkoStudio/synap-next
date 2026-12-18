@@ -23,7 +23,7 @@ async fn mcp_status_tool_round_trip() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, build_router(state)).await;
+        let _ = axum::serve(listener, build_router(state, None)).await;
     });
 
     let transport = StreamableHttpClientTransport::from_config(
@@ -86,6 +86,47 @@ async fn mcp_status_tool_round_trip() {
     assert!(properties.contains_key("trait"), "{properties:?}");
     assert!(properties.contains_key("schema"));
     assert!(properties.contains_key("args"));
+
+    let get = tools
+        .tools
+        .iter()
+        .find(|t| t.name == "get")
+        .expect("get tool listed");
+    let get_properties = get.input_schema["properties"]
+        .as_object()
+        .expect("get properties");
+    for field in ["entity", "entities", "expected_heads", "draft"] {
+        assert!(get_properties.contains_key(field), "get misses `{field}`");
+    }
+
+    let query = tools
+        .tools
+        .iter()
+        .find(|t| t.name == "query")
+        .expect("query tool listed");
+    let query_properties = query.input_schema["properties"]
+        .as_object()
+        .expect("query properties");
+    for field in [
+        "projection",
+        "key",
+        "window",
+        "direction",
+        "range",
+        "text_prefix",
+    ] {
+        assert!(
+            query_properties.contains_key(field),
+            "query misses `{field}`"
+        );
+    }
+    assert!(
+        query
+            .description
+            .as_ref()
+            .is_some_and(|text| text.contains("window")),
+        "query description explains the window"
+    );
 
     let closed = client
         .call_tool(CallToolRequestParams::new("describe"))
@@ -295,11 +336,27 @@ impl Library for StubVault {
         Ok(())
     }
 
-    fn read_group_in(&self, queries: Value, _: Option<&str>) -> Result<Value, LibraryError> {
-        Ok(json!({ "results": { "q": {
-            "queries": queries,
-            "rows": [{ "value": { "id": "row-1" } }],
-        } } }))
+    fn read_group_in(&self, queries: Value, draft: Option<&str>) -> Result<Value, LibraryError> {
+        Ok(json!({
+            "snapshot": format!("snap-{draft:?}"),
+            "results": { "q": {
+                "definition": "def-1",
+                "rows": [
+                    { "key": "cursor-1", "value": {
+                        "id": "row-1",
+                        "draft": draft,
+                        "query": queries,
+                    }},
+                    { "key": "cursor-2", "value": { "$self": {
+                        "base_url": "https://a.example",
+                        "model": "first",
+                        "api_key": SENTINEL,
+                        "revision": 1,
+                    }}},
+                ],
+                "next": "cursor-2",
+            } }
+        }))
     }
 
     fn rows_in(
@@ -322,6 +379,59 @@ impl Library for StubVault {
             NOTE_ID => Ok(note_entity()),
             other => Err(LibraryError::not_found(format!("no entity `{other}`"))),
         }
+    }
+
+    fn get_many(
+        &self,
+        entities: &[String],
+        expected_heads: &std::collections::BTreeMap<String, Vec<String>>,
+        draft: Option<&str>,
+    ) -> Result<Value, LibraryError> {
+        let current_heads = |id: &str| -> Option<Vec<String>> {
+            match id {
+                SETTINGS_ID => Some(vec!["aa11".to_owned()]),
+                NOTE_ID => Some(vec!["bb01".to_owned()]),
+                _ => None,
+            }
+        };
+        let results: Vec<Value> = entities
+            .iter()
+            .map(|id| {
+                if let Some(expected) = expected_heads.get(id) {
+                    let heads = current_heads(id);
+                    if heads.as_ref() != Some(expected) {
+                        return json!({
+                            "id": id,
+                            "status": "changed",
+                            "expected_heads": expected,
+                            "heads": heads,
+                        });
+                    }
+                }
+                match id.as_str() {
+                    SETTINGS_ID => json!({
+                        "id": id,
+                        "status": "ok",
+                        "entity": settings_entity(),
+                    }),
+                    NOTE_ID => json!({
+                        "id": id,
+                        "status": "ok",
+                        "entity": note_entity(),
+                    }),
+                    "broken-id" => json!({
+                        "id": id,
+                        "status": "error",
+                        "message": "entity could not be read",
+                    }),
+                    _ => json!({ "id": id, "status": "missing" }),
+                }
+            })
+            .collect();
+        Ok(json!({
+            "snapshot": format!("snap-{draft:?}"),
+            "results": results,
+        }))
     }
 
     fn draft(&self, command: DraftCommand) -> Result<Value, LibraryError> {
@@ -360,7 +470,7 @@ async fn mcp_tool_results_project_the_settings_key() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, build_router(state)).await;
+        let _ = axum::serve(listener, build_router(state, None)).await;
     });
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")),
@@ -449,7 +559,7 @@ async fn mcp_business_payloads_match_the_shared_execution() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, build_router(state)).await;
+        let _ = axum::serve(listener, build_router(state, None)).await;
     });
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")),
@@ -495,6 +605,51 @@ async fn mcp_business_payloads_match_the_shared_execution() {
         (
             "query",
             json!({ "projection": "mem/recent", "limit": 2, "draft": "d1" }),
+        ),
+        (
+            "query",
+            json!({
+                "projection": "mem/recent",
+                "window": { "kind": "page", "limit": 2, "after": "cursor-1" },
+                "draft": "d1",
+            }),
+        ),
+        (
+            "query",
+            json!({
+                "projection": "mem/recent",
+                "window": { "kind": "span", "lower": "a", "upper": "z" },
+                "direction": "backward",
+                "range": { "start": 1, "end": 9 },
+            }),
+        ),
+        (
+            "query",
+            json!({
+                "projection": "mem/recent",
+                "window": {
+                    "kind": "around",
+                    "anchor": { "$ref": NOTE_ID },
+                    "before": 1,
+                    "after": 2,
+                },
+                "text_prefix": "no",
+            }),
+        ),
+        (
+            "get",
+            json!({
+                "entities": [SETTINGS_ID, NOTE_ID, "missing"],
+                "expected_heads": { NOTE_ID: ["bb01"] },
+                "draft": "d1",
+            }),
+        ),
+        (
+            "get",
+            json!({
+                "entities": [SETTINGS_ID],
+                "expected_heads": { SETTINGS_ID: ["stale"] },
+            }),
         ),
         (
             "draft",
@@ -572,6 +727,133 @@ async fn mcp_business_payloads_match_the_shared_execution() {
         .unwrap();
     assert_eq!(out.is_error, Some(true));
     assert!(result_text(&out).contains("main moved"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn mcp_window_and_batch_get_honor_draft_redact_nested_values_and_reject_bad_options() {
+    let state = Arc::new(
+        NodeState::new("mcp-test".to_string(), "/tmp/synap-mcp-test".to_string())
+            .with_library(Arc::new(StubVault)),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state, None)).await;
+    });
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")),
+    );
+    let client = ClientConfig::default().serve(transport).await.unwrap();
+
+    // Window mode returns the shared snapshot shape for one projection; the
+    // draft is read out-of-band on the target root, and nested rows redact.
+    let out = client
+        .call_tool(
+            CallToolRequestParams::new("query").with_arguments(arguments(json!({
+                "projection": "mem/recent",
+                "window": { "kind": "around", "anchor": "cursor-1", "before": 1, "after": 2 },
+                "draft": "d1",
+            }))),
+        )
+        .await
+        .unwrap();
+    assert_ne!(out.is_error, Some(true), "{}", result_text(&out));
+    let text = result_text(&out);
+    assert!(!text.contains(SENTINEL), "window leaked: {text}");
+    let window: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(window["snapshot"], "snap-Some(\"d1\")");
+    assert_eq!(window["definition"], "def-1");
+    assert_eq!(window["next"], "cursor-2");
+    assert_eq!(window["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(window["rows"][0]["value"]["draft"], "d1");
+    assert_eq!(
+        window["rows"][0]["value"]["query"]["q"]["window"]["kind"],
+        "around"
+    );
+    assert!(
+        window["rows"][0]["value"]["query"]["q"]
+            .get("draft")
+            .is_none()
+            && window["rows"][0]["value"]["query"].get("draft").is_none(),
+        "draft must travel beside the query body: {window}"
+    );
+    assert_eq!(
+        window["rows"][1]["value"]["$self"]["api_key"],
+        synap_tools::redact::REDACTED
+    );
+
+    // Batch get: one snapshot/root, nested entities redacted, missing and
+    // changed rows reported in order.
+    let out = client
+        .call_tool(
+            CallToolRequestParams::new("get").with_arguments(arguments(json!({
+                "entities": [SETTINGS_ID, NOTE_ID, "missing"],
+                "expected_heads": { SETTINGS_ID: ["aa11"], NOTE_ID: ["stale"] },
+                "draft": "d1",
+            }))),
+        )
+        .await
+        .unwrap();
+    assert_ne!(out.is_error, Some(true), "{}", result_text(&out));
+    let text = result_text(&out);
+    assert!(!text.contains(SENTINEL), "batch leaked: {text}");
+    let batch: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(batch["snapshot"], "snap-Some(\"d1\")");
+    let results = batch["results"].as_array().unwrap();
+    assert_eq!(results[0]["status"], "ok");
+    assert_eq!(
+        results[0]["entity"]["fields"]["api_key"],
+        synap_tools::redact::REDACTED
+    );
+    assert_eq!(results[0]["entity"]["fields"]["model"], "first");
+    assert_eq!(results[1]["status"], "changed");
+    assert_eq!(results[2]["status"], "missing");
+
+    // Single get keeps its original shape.
+    let out = client
+        .call_tool(
+            CallToolRequestParams::new("get")
+                .with_arguments(arguments(json!({ "entity": NOTE_ID }))),
+        )
+        .await
+        .unwrap();
+    assert_ne!(out.is_error, Some(true), "{}", result_text(&out));
+    let single: Value = serde_json::from_str(&result_text(&out)).unwrap();
+    assert_eq!(single["id"], NOTE_ID);
+    assert_eq!(single["fields"]["api_key"], "kept-value");
+
+    // Bad shapes and ambiguous options are tool errors, not silent fallbacks.
+    for (name, args) in [
+        (
+            "query",
+            json!({ "projection": "p", "limit": 2, "window": { "kind": "page", "limit": 2 } }),
+        ),
+        (
+            "query",
+            json!({ "projection": "p", "window": { "kind": "page" }, "key": ["k"], "text_prefix": "t" }),
+        ),
+        (
+            "query",
+            json!({ "projection": "p", "window": { "kind": "around", "anchor": { "id": "x" } } }),
+        ),
+        (
+            "get",
+            json!({ "entity": SETTINGS_ID, "entities": [NOTE_ID] }),
+        ),
+        (
+            "get",
+            json!({ "entity": SETTINGS_ID, "expected_heads": {} }),
+        ),
+        ("get", json!({ "entities": [] })),
+    ] {
+        let out = client
+            .call_tool(CallToolRequestParams::new(name).with_arguments(arguments(args)))
+            .await
+            .unwrap();
+        assert_eq!(out.is_error, Some(true), "{name} must reject");
+    }
 
     server.abort();
 }
