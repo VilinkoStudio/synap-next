@@ -35,6 +35,14 @@ synap-store = { path = "crates/synap-store" }
 synap-runtime = { path = "crates/synap-runtime" }
 
 # 测试与开发期对第三方依赖（加解密、纯 Rust Zstd、redb 等）开启优化；
-# 本工作区 crate 保持默认 opt-level = 0，避免拖慢增量编译。
+# 开发构建里的工作区 crate 保持默认 opt-level = 0，避免拖慢增量编译。
 [profile.dev.package."*"]
 opt-level = 2
+
+# 编解码和加密的泛型在调用方实例化，第三方依赖的优化不覆盖这部分。
+# 只在测试构建中优化这两处，保留调试断言和溢出检查。
+[profile.test.package.synap-core]
+opt-level = 1
+
+[profile.test.package.synap-store]
+opt-level = 1
