@@ -202,19 +202,20 @@ impl ToolHost for RecallHost {
 
     async fn get(&self, args: GetArgs) -> Result<Value, ToolError> {
         refuse_draft(names::GET, args.draft.as_deref())?;
-        // The HTTP host builds the entity URL from this string. Accept only
-        // the UUID shape, so this read cannot add URL path or query components.
-        let id = args.entity.as_bytes();
-        if id.len() != 36
-            || !id.iter().enumerate().all(|(i, byte)| {
-                if matches!(i, 8 | 13 | 18 | 23) {
-                    *byte == b'-'
-                } else {
-                    byte.is_ascii_hexdigit()
-                }
-            })
-        {
-            return Err(ToolError::new("`get` expects an entity UUID"));
+        // Apply the same UUID shape check to every id, including batch reads.
+        for entity in args.entity.iter().chain(args.entities.iter().flatten()) {
+            let id = entity.as_bytes();
+            if id.len() != 36
+                || !id.iter().enumerate().all(|(i, byte)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        *byte == b'-'
+                    } else {
+                        byte.is_ascii_hexdigit()
+                    }
+                })
+            {
+                return Err(ToolError::new("`get` expects an entity UUID"));
+            }
         }
         self.inner.get(args).await
     }

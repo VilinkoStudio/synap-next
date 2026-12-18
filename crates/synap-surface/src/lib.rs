@@ -249,6 +249,8 @@ pub const DEFAULT_SEARCH_LIMIT: usize = 20;
 pub const DEFAULT_CHANGESET_LIMIT: usize = 20;
 /// Upper bound for one query window (same value the runtime enforces).
 pub const MAX_PAGE_LIMIT: usize = 1000;
+/// Maximum number of entity ids one batch entity lookup accepts.
+pub const MAX_BATCH_ENTITIES: usize = 32;
 
 /// Resolve one `limit` argument with the shared default and upper bound.
 ///
@@ -342,13 +344,14 @@ const fn capability(
 /// Every operation the application contract exposes, with its real targets
 /// and hosts. Keep this table and the call sites in sync; the surfaces test
 /// the rows they own against actual calls.
-pub const CAPABILITIES: [Capability; 22] = [
+pub const CAPABILITIES: [Capability; 23] = [
     capability("status", true, false, [true, true, true, true]),
     capability("read", true, true, [true, true, false, false]),
     capability("watch", true, false, [true, true, false, false]),
     capability("search", true, true, [true, true, false, true]),
     capability("rows", true, true, [true, true, true, true]),
     capability("get", true, true, [true, true, true, true]),
+    capability("get_many", true, true, [true, false, false, true]),
     capability("create", true, true, [true, true, true, true]),
     capability("attach", true, true, [true, false, true, true]),
     capability("call", true, true, [true, true, true, true]),
@@ -506,6 +509,37 @@ pub trait Library: VaultFacts {
 
     /// 读一条实体。
     fn get_in(&self, entity: &str, draft: Option<&str>) -> Result<serde_json::Value, LibraryError>;
+
+    /// Batch read one to [`MAX_BATCH_ENTITIES`] entities from one snapshot.
+    ///
+    /// `entities` are UUIDv7 strings, returned in the same order (duplicates
+    /// included). `expected_heads`, when present, maps an id in this request
+    /// to the exact set of head hashes (64-character hex, as in recall
+    /// `heads`). A non-empty map key outside `entities`, a malformed id or
+    /// head hash rejects the whole call as invalid input.
+    ///
+    /// Returns `{"snapshot": "<root hex>", "results": [...]}`:
+    /// - `{"id", "status": "ok", "entity": <get shape>}`
+    /// - `{"id", "status": "missing"}`
+    /// - `{"id", "status": "changed", "heads": [<hex>, ...]}` without the
+    ///   entity text when the current head set differs from `expected_heads`
+    /// - `{"id", "status": "error", "message": "entity could not be read"}`
+    ///
+    /// An unknown `draft` is `draft_missing`; more than
+    /// [`MAX_BATCH_ENTITIES`] ids or a result over 1 MiB is rejected. The
+    /// default rejects implementations that cannot pin one snapshot; there is
+    /// no per-entity fallback.
+    fn get_many(
+        &self,
+        entities: &[String],
+        expected_heads: &std::collections::BTreeMap<String, Vec<String>>,
+        draft: Option<&str>,
+    ) -> Result<serde_json::Value, LibraryError> {
+        let _ = (entities, expected_heads, draft);
+        Err(LibraryError::forbidden(
+            "batch entity lookup is not supported by this library",
+        ))
+    }
 
     /// 草稿生命周期：开、列、变更集、退回、应用、丢弃、批量写入。
     ///

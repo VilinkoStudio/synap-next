@@ -358,7 +358,7 @@ fn prefix_intersection_scans_all_posting_pages_before_applying_limit() {
 }
 
 #[test]
-fn token_budget_prioritizes_title_and_skips_uuid_strings() {
+fn segments_keep_late_terms_and_skip_uuid_strings() {
     let vault = Vault::new();
     let mut e = vault.create(&[SEARCH_PLUGIN.as_bytes()]);
     let words = (0..300)
@@ -370,10 +370,144 @@ fn token_budget_prioritizes_title_and_skips_uuid_strings() {
         "e8becc98-a50c-4f37-9384-e0d133d1ec65 titleterm",
         &words,
     );
-    assert_eq!(e.search("titleterm token254", 20).unwrap().len(), 1);
-    for absent in ["token255", "e8becc98", "!!!"] {
+    let hits = e.search("titleterm token254 token299", 20).unwrap();
+    assert_eq!(hits.len(), 1);
+    let tail = &e.search("token299", 20).unwrap()[0];
+    assert!(tail["excerpt"].as_str().unwrap().contains("token299"));
+    assert!(tail["start"].as_u64().unwrap() > 0);
+    assert_eq!(tail["field"], "corpus");
+    for absent in ["e8becc98", "!!!"] {
         assert!(e.search(absent, 20).unwrap().is_empty());
     }
+}
+
+#[test]
+fn lexical_statistics_retract_and_only_the_searchable_corpus_is_exposed() {
+    let vault = Vault::new();
+    let mut e = vault.create(&[SEARCH_PLUGIN.as_bytes()]);
+    let once = create(&mut e, "", "orchid table garden");
+    let twice = create(&mut e, "", "orchid orchid garden");
+    let rows =
+        |e: &Engine, name, key: Option<&[KeyScalar]>| e.rows_at(MAIN_ROOT, name, key, 20).unwrap();
+    let df = [KeyScalar::Text("orchid".into())];
+    assert_eq!(
+        rows(&e, "synap.search/statistics", None),
+        [json!({"count":2,"sum":6})]
+    );
+    assert_eq!(
+        rows(&e, "synap.search/df", Some(&df)),
+        [json!({"count":2,"sum":2})]
+    );
+    assert_eq!(e.search("orchid", 1).unwrap()[0]["id"], twice.to_string());
+    let old = e.search_snapshot(MAIN_ROOT).unwrap();
+    e.write(
+        twice,
+        &TraitId::parse("std/HasText", 1).unwrap(),
+        "set_body",
+        &from_json(&json!({"body":"lilac"})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&e, "synap.search/statistics", None),
+        [json!({"count":2,"sum":4})]
+    );
+    tombstone(&e, once);
+    assert!(rows(&e, "synap.search/df", Some(&df)).is_empty());
+    assert_eq!(
+        rows(&e, "synap.search/statistics", None),
+        [json!({"count":1,"sum":1})]
+    );
+    e.rebuild_projections(MAIN_ROOT).unwrap();
+    assert!(e.search("orchid", 5).unwrap().is_empty());
+    assert_eq!(
+        old.candidates("orchid", &Default::default(), 2).unwrap()[0]
+            .0
+            .id
+            .entity,
+        twice
+    );
+}
+
+#[test]
+fn a_failed_segment_budget_retracts_the_whole_old_document_and_recovers() {
+    let vault = Vault::new();
+    let mut e = vault.create(&[SEARCH_PLUGIN.as_bytes()]);
+    let id = create(&mut e, "tulip", "orchid");
+    let text = TraitId::parse("std/HasText", 1).unwrap();
+    let oversized = format!("lavender {}", "x".repeat(4097));
+    e.write(
+        id,
+        &text,
+        "set_body",
+        &from_json(&json!({"body": oversized})).unwrap(),
+    )
+    .unwrap();
+    assert!(e
+        .issues()
+        .iter()
+        .any(|issue| issue.message.contains("synap.search/segments")));
+    assert!(e
+        .rows_at(MAIN_ROOT, "synap.search/statistics", None, 1)
+        .unwrap()
+        .is_empty());
+    for term in ["tulip", "orchid", "lavender"] {
+        assert!(e.search(term, 1).unwrap().is_empty());
+    }
+    e.write(
+        id,
+        &text,
+        "set_body",
+        &from_json(&json!({"body": "lavender"})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        e.search("tulip lavender", 1).unwrap()[0]["id"],
+        id.to_string()
+    );
+    assert_eq!(
+        e.rows_at(MAIN_ROOT, "synap.search/statistics", None, 1)
+            .unwrap(),
+        [json!({"count":2,"sum":2})]
+    );
+}
+
+#[test]
+fn chinese_boundary_bigrams_and_masked_sources_survive_segmentation() {
+    let vault = Vault::new();
+    let masked = br#"
+plugin "test.mask" { api = 1 }
+schema "test.mask/note" { compose = { title = "std/Title@1" } }
+impl "std/Searchable@1" {
+  schema = "test.mask/note@1",
+  extract = function(r) return nil end,
+}
+trait "test.mask/HasText@1" { read = { body = "text" } }
+schema "test.mask/other" { compose = { title = "std/Title@1" } }
+impl "test.mask/HasText@1" {
+  schema = "test.mask/other@1",
+  extract = function(r) return { body = "maskedtext" } end,
+}
+"#;
+    let mut e = vault.create(&[SEARCH_PLUGIN.as_bytes(), masked]);
+    let body = format!("{}京都{}", "米".repeat(255), "茶".repeat(300));
+    create(&mut e, "", &body);
+    let hit = &e.search("京都", 1).unwrap()[0];
+    let at = hit["start"].as_u64().unwrap() as usize;
+    let end = hit["end"].as_u64().unwrap() as usize;
+    assert_eq!(hit["excerpt"], &body[at..end]);
+    assert!(body[at..end].contains("京都"));
+    for (schema, title) in [
+        ("test.mask/note@1", "maskedtitle"),
+        ("test.mask/other@1", "visible"),
+    ] {
+        e.create(
+            &VersionedName::parse(schema).unwrap(),
+            &from_json(&json!({"title":title})).unwrap(),
+        )
+        .unwrap();
+    }
+    assert!(e.search("masked", 20).unwrap().is_empty());
+    assert_eq!(e.search("visible", 1).unwrap()[0]["title"], "visible");
 }
 
 #[test]
@@ -541,13 +675,10 @@ fn search_install_on_existing_corpus_collects_bounded_garbage() {
 
     // main 换成仅按标题建索引的修订。裁掉全部旧 main 根，不让它们替草稿保活。
     let titles_only = br#"
-plugin "synap.search" { api = 1 }
-projection "synap.search/terms" {
-  from = "std/Titled@1",
-  map = function(t)
-    return { t.Titled.title }, { title = t.Titled.title, in_title = true }
-  end,
-  index = true,
+plugin "test.titles" { api = 1 }
+impl "std/Searchable@1" {
+  schema = "std/context@1",
+  extract = function(r) return { title = r.title } end,
 }
 "#;
     e.plugin_via_draft(titles_only, true).unwrap();

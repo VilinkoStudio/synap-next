@@ -126,7 +126,9 @@ impl Library for StubVault {
     }
 
     fn read_group_in(&self, _: Value, _: Option<&str>) -> Result<Value, LibraryError> {
-        Ok(json!({ "results": { "q": { "rows": [{ "value": { "id": "row-1" } }] } } }))
+        Ok(
+            json!({ "snapshot": "root", "results": { "q": { "definition": "rev", "rows": [{ "key":"cursor", "value": { "id": "row-1" } }], "next": "cursor" } } }),
+        )
     }
 
     fn rows_in(
@@ -154,6 +156,19 @@ impl Library for StubVault {
             "fields": { "api_key": SENTINEL, "model": "first" },
             "traits": {},
         }))
+    }
+
+    fn get_many(
+        &self,
+        entities: &[String],
+        _: &std::collections::BTreeMap<String, Vec<String>>,
+        draft: Option<&str>,
+    ) -> Result<Value, LibraryError> {
+        let value = self.get_in(&entities[0], draft)?;
+        Ok(json!({"snapshot":"root", "results":[
+            {"id":entities[0], "status":"ok", "entity":value},
+            {"id":entities[1], "status":"changed", "heads":["new"]}
+        ]}))
     }
 
     fn draft(&self, command: DraftCommand) -> Result<Value, LibraryError> {
@@ -225,6 +240,21 @@ async fn compare(name: &str, args: Value, status: u16, node_body: Value) {
 }
 
 #[tokio::test]
+async fn only_verified_main_entities_are_answer_sources() {
+    let inner = Arc::new(LibraryToolHost::new(Arc::new(StubVault)));
+    let policy = synap_ai::PolicyToolHost::new(inner, synap_ai::ToolPolicy::unrestricted());
+    let mut args = json!({"entities":["ok-id","stale-id"], "draft":"d1"});
+    policy.dispatch("get", args.clone()).await.unwrap();
+    assert!(policy.observation().sources.is_empty());
+    args.as_object_mut().unwrap().remove("draft");
+    policy.dispatch("get", args).await.unwrap();
+    assert_eq!(
+        policy.observation().sources.keys().collect::<Vec<_>>(),
+        ["ok-id"]
+    );
+}
+
+#[tokio::test]
 async fn local_and_http_agree_on_every_tool_payload() {
     // construct: one id, not a wrapped object.
     compare(
@@ -268,6 +298,28 @@ async fn local_and_http_agree_on_every_tool_payload() {
         }),
         200,
         json!({ "id": NOTE_ID }),
+    )
+    .await;
+
+    // A window preserves opaque keys and the continuation, even on a draft.
+    compare(
+        "query",
+        json!({"projection":"notes", "draft":"d1", "window":{"kind":"page", "limit":1}}),
+        200,
+        json!({"snapshot":"root", "results":{"q":{"definition":"rev", "rows":[{"key":"cursor","value":{"id":"row-1"}}], "next":"cursor"}}}),
+    ).await;
+    // Nested entity payloads are redacted, and a stale item stays body-free.
+    compare(
+        "get",
+        json!({"entities":["item-1","item-2"], "expected_heads":{"item-2":["old"]}, "draft":"d1"}),
+        200,
+        json!({"snapshot":"root", "results":[
+            {"id":"item-1", "status":"ok", "entity":{
+                "id":"item-1", "schema_id":"synap.settings/model_service@1",
+                "fields":{"api_key":SENTINEL,"model":"first"}, "traits":{}
+            }},
+            {"id":"item-2", "status":"changed", "heads":["new"]}
+        ]}),
     )
     .await;
 

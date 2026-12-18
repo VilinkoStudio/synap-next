@@ -126,9 +126,17 @@ flowchart LR
 | App HTTP / WS | `catalog` 和定义详情；`read` 在 main 或指定草稿上读同一快照的多个窗口，可续页；`watch` 只订阅 main | 实体构造、挂载 `POST /v1/entities/{id}/attachments`、方法调用、删除；`POST /v1/drafts/{id}/batch` 提交整批，应用时传审核根 |
 | 本地 FFI | `bridge_metadata`、`bridge_read` 与 main 的订阅；桥支持的目标未必都已在 Dart 方法上开放 | 独立 FFI 接口不变，不新增 attach；`bridge_draft` 可接操作列表和审核根；[App 的情景录入](007-synap-app.md) 当前分步暂存 |
 | `synap-node` 在线命令 | `describe`、`get`、`rows`，`rows` 按键前缀和条数读，不持续订阅 | `create`、`call`、`attach <id> --trait <trait> [--schema <schema>] [--args <json>] [--draft <id>]`；`draft batch` 可从 stdin 读计划；`draft apply` 自行读取最新变更集再提交 |
-| MCP 与内置 AI | `describe`、`get`、`search`；`query` 按投影名、可选键前缀和条数读覆盖值 | `construct`、`call`、`attach`、`draft`；`attach` 参数 `{entity, trait, schema?, args?, draft?}`；删除只能放进 `draft.batch`，其中支持 `op: "attach"` 与 `bind`。内置只读模式拒绝写入 |
+| MCP 与内置 AI | `describe`、`get` 单读或批读、`search`；`query` 按前缀读覆盖值或按窗口读有序行 | `construct`、`call`、`attach`、`draft`；`attach` 参数 `{entity, trait, schema?, args?, draft?}`；删除只能放进 `draft.batch`，其中支持 `op: "attach"` 与 `bind`。内置只读模式拒绝写入 |
 
-**窗口与目标。** `rows` 和 `query` 没有 `after`，也不返回整组快照。读满上限时无法断言已经读完，更不能把多次请求当成同一时刻的结果。需要续页或同根比较时用 `read`。草稿预览显式指定同一个 `draft`，修改后重读；把草稿 ID 交给只支持 main 的订阅无法预览草稿。客户端应在发送前拒绝这种组合。
+**仅 MCP 的检索实验。** `recall` 在单个快照上用问题或来源实体寻找相关原文，默认在本地完成。显式请求决策评分时用 main 保存的决策服务，节点启动参数可整组覆盖；不共用聊天配置。普通 `search` 仍是确定性的全词查询。参数、预算与外发边界见 [016](016-search-and-recall.md)。
+
+**窗口与目标。** `rows` 和不带 `window` 的 `query` 只返回覆盖值。MCP 单个投影需要续页时传 `{"projection":"sys/timeline","window":{"kind":"page","limit":50}}`。返回 `snapshot`、`definition`、带键的 `rows` 与 `next`。下一页用相同条件，将非空 `next` 原样传给 `window.after`。游标定位行，不固定版本。多个窗口同根比较用 `read`。草稿预览每次都指定同一个 `draft`，修改后重读；订阅只支持 main。
+
+**看命中前后。** 在需要的投影上调用 `query`，例如 `{"projection":"sys/timeline","window":{"kind":"around","anchor":{"$ref":"实体 UUID"},"before":2,"after":2}}`。前后按输出方向解释，结果包含锚点。一个实体占多行时，用目标行的完整 `key` 字符串作为 `anchor`。导入时间和原事件时间不同，回看事件要选按原时间排序的投影。
+
+**核对出处。** 单条 `get` 传 `entity`。批量用 `{"entities":["A","B"],"expected_heads":{"A":["预览里的版本哈希"]}}`，将 A、B 换成实体 UUID，`expected_heads` 取自 [Recall](016-search-and-recall.md) 命中。每批 1～32 个 ID，回包不超过 1 MiB。`snapshot` 标明这一次读取的根，`results` 按请求顺序逐项返回：`ok` 的 `entity` 和单读形状相同；`missing` 表示缺失；`changed` 只带当前 `heads`，不附新正文；`error` 表示这一项读取失败。未列出预期版本的项直接读当前值。指定版本时比较完整的头集合，不依赖顺序。多次调用即使实体版本相符，投影和其他资料也可能已有变化。
+
+HTTP 用 `POST /v1/read/entities`，请求体与批量 `get` 相同。读取草稿时，把 `draft` 写在请求体顶层。草稿批读与单读一样记录读取依赖。
 
 **出错时保留原意。** 省略目标才读 main。空白草稿 ID（`invalid_query`）须改参数，草稿不存在（`draft_missing`）须重新选择。缺少投影、读取失败或接口不支持应各自说明；只有成功读到零行才可把这个窗口显示为空。不要换库、改读 main 或过滤另一页作为替代。
 

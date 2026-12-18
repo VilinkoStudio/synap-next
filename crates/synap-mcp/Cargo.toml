@@ -12,6 +12,7 @@ serde.workspace = true
 serde_json.workspace = true
 synap-surface = { path = "../synap-surface" }
 synap-tools = { path = "../synap-tools" }
+synap-recall = { path = "../synap-recall" }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]

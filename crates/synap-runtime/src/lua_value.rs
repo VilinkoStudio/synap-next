@@ -22,7 +22,7 @@ const TAG_KEY: &str = "__synap";
 pub(crate) const MAX_DEPTH: usize = 64;
 
 /// LuaJIT 的数字是 double，超出这个范围的整数进出 Lua 会悄悄变值。
-const MAX_SAFE_INT: i64 = 1 << 53;
+pub(crate) const MAX_SAFE_INT: i64 = 1 << 53;
 
 #[allow(clippy::useless_conversion)]
 pub(crate) fn lua_to_i64(value: mlua::Integer) -> i64 {

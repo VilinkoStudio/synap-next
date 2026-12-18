@@ -7,9 +7,9 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{json, Value};
-use synap_core::{IndexKey, KeyComponent, KeyScalar, ProjNamespace};
-use synap_store::{KeyBound, KeyWindow, ScanDir, View, MAIN_ROOT};
+use serde_json::{json, Map, Value};
+use synap_core::{Direction, EntityId, IndexKey, KeyComponent, KeyScalar, ProjNamespace};
+use synap_store::{KeyBound, KeyWindow, ProjRow, ScanDir, View, MAIN_ROOT};
 
 use crate::engine::Engine;
 use crate::text::to_json;
@@ -106,6 +106,18 @@ enum Window {
         lower: Option<DecodedKey>,
         upper: Option<DecodedKey>,
     },
+    Around {
+        anchor: Anchor,
+        before: usize,
+        after: usize,
+    },
+}
+
+/// Around 的锚点：不透明精确游标，或实体引用（按查询前缀定位唯一行）。
+#[derive(Debug, Clone)]
+enum Anchor {
+    Key(DecodedKey),
+    Ref(EntityId),
 }
 
 /// 解出来的不透明键：逻辑键 + 完整编码字节（字节序比较用它）。
@@ -200,7 +212,7 @@ fn scalar_of(value: &Value, what: &str) -> Result<KeyScalar, QueryError> {
     }
 }
 
-fn parse_prefix(value: Option<&Value>) -> Result<Vec<KeyComponent>, QueryError> {
+pub(crate) fn parse_prefix(value: Option<&Value>) -> Result<Vec<KeyComponent>, QueryError> {
     let Some(value) = value else {
         return Ok(Vec::new());
     };
@@ -265,6 +277,58 @@ fn parse_range(value: Option<&Value>) -> Result<Option<(i64, i64)>, QueryError> 
     Ok(Some((start, end)))
 }
 
+fn parse_anchor(
+    value: Option<&Value>,
+    ns: &ProjNamespace,
+    projection: &str,
+) -> Result<Anchor, QueryError> {
+    match value {
+        None | Some(Value::Null) => Err(QueryError::invalid(
+            "around.anchor must be a key string or {\"$ref\": \"<uuid>\"}",
+        )),
+        Some(Value::String(text)) => Ok(Anchor::Key(decode_cursor(ns, projection, text)?)),
+        Some(Value::Object(map)) => {
+            if map.len() == 1 {
+                if let Some(Value::String(id)) = map.get("$ref") {
+                    let entity = id
+                        .parse::<EntityId>()
+                        .map_err(|_| QueryError::invalid("around.anchor has a bad $ref"))?;
+                    return Ok(Anchor::Ref(entity));
+                }
+            }
+            Err(QueryError::invalid(
+                "around.anchor must be a key string or {\"$ref\": \"<uuid>\"}",
+            ))
+        }
+        Some(_) => Err(QueryError::invalid(
+            "around.anchor must be a key string or {\"$ref\": \"<uuid>\"}",
+        )),
+    }
+}
+
+fn parse_around_count(obj: &Map<String, Value>, field: &str) -> Result<usize, QueryError> {
+    let name = format!("around.{field}");
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(n)) => {
+            let Some(value) = n.as_u64() else {
+                return Err(QueryError::invalid(format!(
+                    "{name} must be a non-negative integer"
+                )));
+            };
+            if value > MAX_WINDOW_ROWS as u64 {
+                return Err(QueryError::too_large(format!(
+                    "{name} exceeds {MAX_WINDOW_ROWS}"
+                )));
+            }
+            Ok(value as usize)
+        }
+        Some(_) => Err(QueryError::invalid(format!(
+            "{name} must be a non-negative integer"
+        ))),
+    }
+}
+
 /// `window` 的解码：不透明键需要当前命名空间校验身份与修订。
 fn parse_window_with_ns(
     value: Option<&Value>,
@@ -325,9 +389,51 @@ fn parse_window_with_ns(
             }
             Ok(Window::Span { lower, upper })
         }
+        Some("around") => {
+            let anchor = parse_anchor(obj.get("anchor"), ns, projection)?;
+            let before = parse_around_count(obj, "before")?;
+            let after = parse_around_count(obj, "after")?;
+            let total = before
+                .checked_add(after)
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| {
+                    QueryError::too_large(format!("around window exceeds {MAX_WINDOW_ROWS} rows"))
+                })?;
+            if total > MAX_WINDOW_ROWS {
+                return Err(QueryError::too_large(format!(
+                    "around window exceeds {MAX_WINDOW_ROWS} rows"
+                )));
+            }
+            Ok(Window::Around {
+                anchor,
+                before,
+                after,
+            })
+        }
         _ => Err(QueryError::invalid(
-            "window.kind must be \"page\" or \"span\"",
+            "window.kind must be \"page\", \"span\", or \"around\"",
         )),
+    }
+}
+
+fn key_in_query_window(window: &KeyWindow, key: &IndexKey) -> bool {
+    match window {
+        KeyWindow::All => true,
+        KeyWindow::Prefix(prefix) => key.parts.starts_with(prefix),
+        KeyWindow::TextPrefix(text) => key.parts.first().is_some_and(|part| {
+            part.direction == Direction::Ascending
+                && matches!(&part.scalar, KeyScalar::Text(value) if value.starts_with(text))
+        }),
+        KeyWindow::Range { prefix, start, end } => {
+            key.parts.starts_with(prefix)
+                && key.parts.first().is_some_and(|part| {
+                    part.direction == Direction::Ascending
+                        && matches!(
+                            &part.scalar,
+                            KeyScalar::Int(value) if *value >= *start && *value < *end
+                        )
+                })
+        }
     }
 }
 
@@ -502,6 +608,13 @@ fn key_window(query: &SingleQuery) -> KeyWindow {
     }
 }
 
+fn row_json(namespace: &ProjNamespace, row: &ProjRow) -> Result<Value, QueryError> {
+    let cursor = encode_cursor(namespace, &row.key)?;
+    let value = synap_core::CanonicalValue::decode(&row.value)
+        .map_err(|err| QueryError::internal(err.to_string()))?;
+    Ok(json!({ "key": cursor, "value": to_json(&value) }))
+}
+
 fn read_one(view: &View, query: &SingleQuery) -> Result<(Vec<Value>, Value), QueryError> {
     match &query.window {
         Window::Page { limit, after } => {
@@ -593,6 +706,89 @@ fn read_one(view: &View, query: &SingleQuery) -> Result<(Vec<Value>, Value), Que
                 rows.reverse();
             }
             Ok((rows, Value::Null))
+        }
+        Window::Around {
+            anchor,
+            before,
+            after,
+        } => {
+            let window = key_window(query);
+            let anchor_key = match anchor {
+                Anchor::Key(anchor) => anchor.key.clone(),
+                Anchor::Ref(entity) => {
+                    let keys =
+                        crate::membership::locate(view, &query.namespace, &query.prefix, *entity)
+                            .map_err(|err| match err {
+                            crate::EngineError::EntityNotFound(_) => QueryError::invalid(format!(
+                                "anchor entity `{entity}` does not exist"
+                            )),
+                            other => QueryError::internal(other.to_string()),
+                        })?;
+                    let mut matching: Vec<IndexKey> = keys
+                        .into_iter()
+                        .filter(|key| key_in_query_window(&window, key))
+                        .collect();
+                    match matching.len() {
+                        0 => {
+                            return Err(QueryError::invalid(format!(
+                                "anchor entity `{entity}` has no row in the query window"
+                            )));
+                        }
+                        1 => matching.remove(0),
+                        count => {
+                            return Err(QueryError::invalid(format!(
+                                "anchor entity `{entity}` matches {count} rows"
+                            )));
+                        }
+                    }
+                }
+            };
+            if !key_in_query_window(&window, &anchor_key) {
+                return Err(QueryError::invalid("anchor is outside the query window"));
+            }
+            // 锚点与显示方向上的后续行。多取一行用来判断 `next`，
+            // 同时首行必须恰好是锚点，借此确认锚点行存在且未被过滤掉。
+            let after_page = view
+                .projection_range(
+                    &query.namespace,
+                    &window,
+                    query.direction,
+                    Some(&KeyBound::Inclusive(anchor_key.clone())),
+                    after + 1,
+                )
+                .map_err(|err| QueryError::internal(err.to_string()))?;
+            if after_page.rows.first().map(|row| &row.key) != Some(&anchor_key) {
+                return Err(QueryError::invalid(
+                    "anchor row is missing or outside the query window",
+                ));
+            }
+            let mut rows = Vec::with_capacity(before + after_page.rows.len());
+            if *before > 0 {
+                let behind = match query.direction {
+                    ScanDir::Forward => ScanDir::Backward,
+                    ScanDir::Backward => ScanDir::Forward,
+                };
+                let before_page = view
+                    .projection_range(
+                        &query.namespace,
+                        &window,
+                        behind,
+                        Some(&KeyBound::Exclusive(anchor_key)),
+                        *before,
+                    )
+                    .map_err(|err| QueryError::internal(err.to_string()))?;
+                for row in before_page.rows.iter().rev() {
+                    rows.push(row_json(&query.namespace, row)?);
+                }
+            }
+            for row in &after_page.rows {
+                rows.push(row_json(&query.namespace, row)?);
+            }
+            let next = match (after_page.resume.as_ref(), after_page.rows.last()) {
+                (Some(_), Some(last)) => Value::String(encode_cursor(&query.namespace, &last.key)?),
+                _ => Value::Null,
+            };
+            Ok((rows, next))
         }
     }
 }

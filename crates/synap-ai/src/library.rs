@@ -374,6 +374,10 @@ mod tests {
                 projection: "mem/recent".to_owned(),
                 limit: Some(10),
                 key: None,
+                window: None,
+                direction: None,
+                range: None,
+                text_prefix: None,
                 draft: Some("d1".to_owned()),
             })
             .await
@@ -394,6 +398,10 @@ mod tests {
                 projection: "mem/recent".to_owned(),
                 limit: Some(1001),
                 key: None,
+                window: None,
+                direction: None,
+                range: None,
+                text_prefix: None,
                 draft: None,
             })
             .await

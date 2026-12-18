@@ -397,7 +397,7 @@ schema "mem/note" {
 
 `CanonicalValue` 有一个内核认识的值类型：`ref(EntityId)`（及 `[ref]`）。任何 Trait 的读取形状里都可以出现它。引用只建立指向关系：Trait 始终由实体自己的 Schema/组件或显式 Impl 提取，不能经引用转发或继承；C 可以指向已经指向 A 的 B，C 的 `AttachedTo` 属于 C，B 的能力不会变成 C 的，B 也不会从 A 继承能力。
 
-* **反向链接是内核常驻投影 `sys/backlinks`**：对所有 Trait 输出中的 `ref` 字段统一展开建索引，不需要任何插件配合。读取时前缀首分量可以写 `[{"$ref": A}]` 或 A 的 UUID 文本，内核把前者规范成后者；它覆盖成员、证据等所有引用，不限定业务语义。
+* **反向链接是内核常驻投影 `sys/backlinks`**：从用户实体当前可见版本的存储字段里取有类型的 `ref`，包括列表和嵌套 map 中的引用，跳过指向自己的引用。UUID 文本、只在 Trait 提取结果或投影覆盖值里临时构造的引用，不会因此产生反链。读取时前缀首分量可以写 `[{"$ref": A}]` 或 A 的 UUID 文本。反链不限定业务语义。
 * **挂载只看实际挂载**：`std/attachments` 从 `std/AttachedTo@1` 投影，键前缀同样是 `[{"$ref": A}]`，只列真正具有挂载关系的 B；`synap.workspace/todos` 的覆盖值带 `subject`，待办列表可直接知道来源。情景成员按 `std/Context` 的投影读。集合读取仍只走具名投影，不提供任意图遍历或查询语言。
 * **“被谁引用”面板**用反链。反链本身不说明这条引用是挂载、成员还是证据；按关系展示的集合由相应 Trait 的投影给出。
 * 引用指向的实体被删除时，`ref` 仍然成立（指向一个 Tombstone），由视图决定如何展示。
@@ -489,7 +489,10 @@ projection "todo/open_by_due" {
 | `filter` / `map` / `flat_map` | `filter` 在 `map`/`flat_map` 之前跑。`map` 返回 `key, value` 产出 0～1 行；`flat_map` 返回 `{ key = {...}, value = {...} }` 列表展开为 0～N 行。撤销输入时撤销它原来产生的行 |
 | `join = { projection = "ns/right", on = N }` | 只和上游 `from` 搭配。`N` 必须是正整数；按两侧前 N 个**带类型的逻辑键分量**相等配对（如 `ref` 与同文本不相等），不比较未列出的后续分量或隐藏的物理后缀。两侧暂未匹配的行也保留；每一对作为输入交给下游，`t.left` / `t.right` 各有 `key` 与 `value` |
 | `distinct = true` | 对 `map`/`flat_map` 产出的相同**映射逻辑键与覆盖值**保存贡献数；只在 `0 → 正数` 发出新增、`正数 → 0` 发出撤销，正数之间的变化不改变输出 |
+| `aggregate = "sum"` | 按完整逻辑键分组，输出 `{count, sum}`。每份贡献须为 Lua 能精确表达的整数（±2⁵³ 以内）。同一批先抵消，再检查计数与和是否在 `i64` 范围内；越界或坏贡献使提交失败。和为零仍留行，撤销最后一份贡献才删行；与 `distinct` 互斥 |
 | `index` | `true` 是公开投影，物化为有序索引，可被读取、订阅、`view` 匹配，也可作其他插件的上游；`false` 是插件私有流，只能供本插件下游消费，不能读取、不能被 `view` 引用、不能跨插件作上游。纯变换的私有流可以不物化，连接所需的未变一侧会保留以便回查 |
+
+实体源可用 `t["std/Titled@1"]` 精确读取 `from` 声明的能力。若 Schema 没有这个实现，取到 `nil`；有实现但此实例没有提取值，取到 `false`。这让插件能区分“没有指定语料规则”和“本条记录不参与检索”，也不受同名业务 Trait 影响。`t.Titled` 等短名仍按原顺序解析。
 
 实际写法（节选自 `workspace.lua`，闭包参数名可自取）：
 
@@ -499,7 +502,7 @@ projection "synap.workspace/contexts_by_member" {
   map = function(t)
     return { t.value.id }, { context = t.value.context }
   end,
-  index = false,
+  index = true,
 }
 
 projection "synap.workspace/todo_contexts" {
@@ -517,7 +520,7 @@ projection "synap.workspace/todo_contexts" {
 
 [015 §4](015-records-and-attachments.md#跨实体哪些问题值得增加算子) 用情景待办推演两边同时变化时怎么算，并给出工作区插件的实际声明。连接键、结果身份和排序键分别由 `key` 元组、`map` 与 `distinct` 表达。中间步骤可以共用索引或不物化；只有 `index = true` 的具名结果能从外部读取。
 
-沿引用只取存在的目标，可以与按 ID 组织的目标流等值连接。目标缺席时仍保留源行的 `get(ref)`（§10.6）还需要另一种语义，当前不提供；合并独立流的 `union`、按组输出 `count` 或 `sum` 也另行设计。`distinct` 内部的计数只用来判断行是否存在。
+沿引用只取存在的目标，可以与按 ID 组织的目标流等值连接。目标缺席时仍保留源行的 `get(ref)`（§10.6）还需要另一种语义，当前不提供；合并独立流的 `union` 也另行设计。`distinct` 内部的计数只用来判断行是否存在。需要读出计数时用整数聚合，例子见 [016 搜索与回忆](016-search-and-recall.md)。
 
 两条纪律：
 
@@ -556,14 +559,14 @@ B-Tree 擅长两件事：按 key 定位（`O(log n)`）和从当前位置顺着�
 * **快照读。** 每次 `range` 读的是某一个根下面的那棵投影树（005 §2）。树的节点只增不改，后台同步写入再多也不阻塞滚动，也读不到半新半旧；带上草稿，读到的就是草稿里的样子。
 * **`watch` 判定很便宜。** 每次写入产生一个新根，新旧两棵投影树一比，就是这次的 Delta；比较只走变了的路径。每个命名空间按 key 有序维护活跃区间，一个 Delta 只需对数时间查它落在哪些区间里；没人 watch 的区间什么都不做。Delta 合批后推送。
 
-所有前台形态都是这三个原语的组合：无限滚动 = 连续 `range` + `watch` 已加载区间；按日期跳转 = 从日期 key 开始 `range`；反向链接 = 对 `sys/backlinks` 按目标 ID 前缀 `range`；搜索 = 内置 Lua 搜索插件（`synap.search`）用 `from = { "std/Searchable@1", "std/Titled@1", "std/HasText@1", "std/Tagged@1" }` + `flat_map`（调沙箱内置纯函数 `tokenize(text)`）维护常驻倒排投影 `synap.search/terms`，对外 `search` 接口只是对这张投影做几次 `range`（含 `text_prefix` 文本前缀扫描）后在内存求交排序的薄转发——内核不硬编码任何搜索专用存储或字段扫描规则。宿主侧怎么用它们拼出丝滑滚动，见 007。
+无限滚动是连续 `range` 加 `watch` 已加载区间；按日期跳转从日期 key 开始 `range`；反向链接对 `sys/backlinks` 按目标 ID 前缀 `range`。搜索插件 `synap.search` 用 `flat_map` 和整数聚合维护片段、倒排与词频统计；Rust 的 `search` 在同一快照求交、按 BM25 排序。独立的 `recall` 还会读关系投影，见 [016](016-search-and-recall.md)。两者都不在存储层增加专表。宿主侧怎么用窗口拼出丝滑滚动，见 007。
 
 HTTP 上的落定形状（task1）：`POST /v1/read` 与 `WS /v1/watch` 共用同一套语义，
 实现只有一处（`synap_runtime::read_group`），HTTP 只做 JSON/WS 翻译。
 请求体是命名查询组，一个组只开一个 `View`。回包带整组的 `snapshot`（该视图的根哈希）
 与每项的 `definition`（投影修订，`def_hash` 的 hex）、有序 `rows`（`{key, value}`）
-和 `next`。窗口两种：`page`（`limit` 1～1000，`after` 为完整键之后，删掉的行也能用；
-`next` 是还有后续时最后一行的完整键）与 `span`（`lower`/`upper` 皆包含、可省略，
+和 `next`。`page` 用于分页（`limit` 1～1000，`after` 为完整键之后，删掉的行也能用；
+`next` 是还有后续时最后一行的完整键）。`span` 读取固定区间（`lower`/`upper` 皆包含、可省略，
 始终按索引正向定界，与输出方向无关；`next` 恒为 `null`，不补位、不截断，超 1000 行
 直接 `query_too_large`）。与 `window` 并列的 `range` 是 `{start, end}`，两个 `i64`，约束第一个升序整数键分量，半开区间 `[start, end)`。
 `start >= end` 是 `invalid_query`。范围与 `prefix` 和所选窗口取交集。`text_prefix` 只匹配首个升序文本分量，与整数区间的交集为空。
@@ -579,6 +582,12 @@ WS 上 `subscribe` 带连接内唯一 `id` 与上述 `queries`，首帧给完整
 之后只在整组结果（含定义与续页信息）变化时推送新的完整结果；错误只终止该订阅。
 根变化唤醒接在库线程的提交路径上（根不变不唤醒：失败写与纯草稿不动 main），
 慢连接只看到合并后的最新结果。
+
+`around` 从已知行向前后各读一段，包含锚点。`anchor` 是目标行的完整游标，或者 `{"$ref":"实体 UUID"}`。实体定位按覆盖值顶层的 `id` 引用找行，先应用查询前缀；没有匹配行或匹配多行时返回 `invalid_query`。一个实体出现多次，可收窄前缀或传确切游标。`before` 和 `after` 都默认 0，连锚点共计最多 1000 行。两者按输出方向计数，`direction: "backward"` 时一起反转。到边界便停，不从另一端补。`next` 与 `page` 含义相同，可接着用 `page.after` 续读。
+
+同一条记录在不同投影里的位置可以不同。成员看覆盖值，不看谁生成了这行：例如 `synap.workspace/members` 的行来自情景，`id` 却指向成员。只有字符串 ID、其他引用列或合计数的行仍可用游标定位，不能凭这些值授予成员资格。`recall.scope` 遵守同一规则。
+
+插件投影的成员位置由同根的私有索引维护。旧库第一次打开时在 main 补建，不会改写已有草稿。如果旧草稿还没有成员索引，可用完整行游标定位；需要按成员限定范围时在新草稿里读。
 
 ### 10.5 一次读取和持续订阅共用投影
 
@@ -715,9 +724,10 @@ pipeline "ocr-scans" {
 | --- | --- |
 | `status` | 查看节点与库的状态 |
 | `describe` | 查看插件、Schema、构造参数、组件、Trait、方法签名、投影、文档与诊断 |
-| `get` | 按 ID 读实体、实际提取的 Trait 值与近期历史 |
+| `get` | 读单个实体，或同根批读一组实体并对照预期版本 |
 | `search` | 用文本检索搜索投影收录的资料，不接受任意字段条件 |
-| `query` | 只读目标中已注册投影的窗口。MCP 提供排序键前缀与条数上限，不接收管道或写入 |
+| `recall`（仅节点 MCP 实验） | 用问题或来源实体找相关证据，返回原文及发现路径。可选决策评分，不执行写入，不参与草稿重放 |
+| `query` | 只读已注册投影。按前缀读覆盖值，或指定 `window` 分页、读区间、看前后文（§10.4） |
 | `draft` | 开草稿、原子批量写入（`batch`）、看变更集、退回几步、应用、丢弃（§13） |
 | `call` / `construct` | 调用 Trait 写方法，或构造新实体 |
 | `attach` | 通过已声明的能力载体给已有实体新建挂载实体 B：`{entity, trait, schema?, args?, draft?}`，`entity` 是来源 A，返回 B 的 ID；A 不变。`schema` 只用于消歧，`args` 省略时为 `{}` |
@@ -828,7 +838,7 @@ flowchart LR
 ### 13.4 怎么用
 
 * **不带 `draft` 的写直接进 main。** 你在界面上勾掉一个待办，脚本写一条记录，都和以前一样。
-* **草稿 ID 是每次调用的显式目标，不是会话当前分支。** `draft {action:"open"}` 返回 `id`；`describe`、`get`、`query`、`search`、`construct`、`attach`、`call` 与安装插件用 `draft: id` 指定目标。草稿自身的操作（如 `changeset`、`undo`、`batch`、`apply`、`discard`）用 `id` 指明操作哪一份。多个调用方不会替彼此切换目标。
+* **草稿 ID 是每次调用的显式目标，不是会话当前分支。** `draft {action:"open"}` 返回 `id`；`describe`、`get`、`query`、`search`、节点上的 `recall`、`construct`、`attach`、`call` 与安装插件用 `draft: id` 指定目标。草稿自身的操作（如 `changeset`、`undo`、`batch`、`apply`、`discard`）用 `id` 指明操作哪一份。多个调用方不会替彼此切换目标。
 * **发布要指明审过哪一版。** 把 `changeset` 返回的草稿 `root` 原样作为 `apply` 的 `expected_root`。草稿变了要重新审阅；main 移动是另一件事，见 §13.3。`applied: false` 不是发布成功。
 * **插件检查、暂存、发布是三个意图，不是三套安装器。** 不带 `install`：在临时草稿检查后丢弃，不修改调用方的草稿。`install: true, draft: id`：只暂存进已有草稿，可以自省、试数据、撤销；`install: true` 而不带草稿：临时草稿安装成功后直接应用到 main。
 * **导入、写回去的管线同理。** `import` 写进草稿，管线的 `map` 写进草稿。
