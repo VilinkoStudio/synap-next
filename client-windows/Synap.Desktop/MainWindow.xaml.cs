@@ -107,6 +107,13 @@ public sealed partial class MainWindow : Window
         if (Pages.BackStack.Count > 50) Pages.BackStack.RemoveAt(0);
     }
 
+    internal void OpenPlugins()
+    {
+        _searchDelay.Stop();
+        SearchBox.Text = "";
+        Navigate(typeof(PluginsView), null, new DrillInNavigationTransitionInfo());
+    }
+
     private async void NavInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
     {
         if (!Model.Connected || _dialogOpen) return;
@@ -131,10 +138,10 @@ public sealed partial class MainWindow : Window
         var page = ((Destination)args.Parameter).Page;
         TitleBack.IsEnabled = Pages.CanGoBack;
         var docs = args.Content is DocumentationView;
-        SearchBox.PlaceholderText = docs ? "搜索文档" : "搜索笔记";
+        SearchBox.PlaceholderText = docs ? "搜索文档" : args.Content is PluginsView ? "搜索插件" : "搜索笔记";
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(SearchBox, SearchBox.PlaceholderText);
         ToolTipService.SetToolTip(SearchBox, $"{SearchBox.PlaceholderText} (Ctrl+K)");
-        SearchBox.IsEnabled = docs || Nav.MenuItems.Count > 0;
+        SearchBox.IsEnabled = docs || args.Content is PluginsView || Nav.MenuItems.Count > 0;
         if (SearchBox.IsEnabled && FocusManager.FindFirstFocusableElement(SearchBox) is TextBox editor)
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(editor, SearchBox.PlaceholderText);
         Nav.SelectedItem = docs ? DocsMenu : page == null ? Nav.SettingsItem :
@@ -173,6 +180,11 @@ public sealed partial class MainWindow : Window
         _searchDelay.Stop();
         if (_closed) return;
         var query = SearchBox.Text.Trim();
+        if (Pages.Content is PluginsView plugins)
+        {
+            plugins.Filter(query);
+            return;
+        }
         if (Pages.Content is DocumentationView docs)
         {
             docs.Search(query);
