@@ -37,6 +37,27 @@ pub trait MainWatcher: Send + Sync {
     fn subscribe_main(&self) -> tokio::sync::watch::Receiver<Option<String>>;
 }
 
+/// Decision scoring service published in the vault settings.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DecisionService {
+    /// Complete System One endpoint URL.
+    pub endpoint: String,
+    /// Model name sent to the endpoint.
+    pub model: String,
+    /// Bearer API key; empty means no key.
+    pub api_key: String,
+}
+
+impl std::fmt::Debug for DecisionService {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // At this boundary the URL has not been parsed or checked for credentials yet.
+        formatter
+            .debug_struct("DecisionService")
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
 /// 节点哈希配密文帧：同步对账里搬运的最小单位。
 type NodeBlobs = Vec<(NodeHash, Vec<u8>)>;
 /// 同步身份配密文帧：中继与对端之间交换的最小单位。
@@ -83,7 +104,10 @@ enum Job {
     },
     SearchSnapshot {
         draft: Option<String>,
-        reply: mpsc::Sender<Result<synap_runtime::SearchSnapshot, LibraryError>>,
+        with_decision: bool,
+        reply: mpsc::Sender<
+            Result<(synap_runtime::SearchSnapshot, Option<DecisionService>), LibraryError>,
+        >,
     },
     Search {
         query: String,
@@ -418,9 +442,24 @@ fn engine_thread(
                     broadcast_main(&engine, &watch_tx);
                 }
             }
-            Job::SearchSnapshot { draft, reply } => {
+            Job::SearchSnapshot {
+                draft,
+                with_decision,
+                reply,
+            } => {
                 let root = root_name(draft.as_deref());
-                let _ = reply.send(engine.search_snapshot(&root).map_err(engine_error));
+                let result = engine
+                    .search_snapshot(&root)
+                    .map_err(engine_error)
+                    .and_then(|snapshot| {
+                        let decision = if with_decision {
+                            read_decision_service(&engine)?
+                        } else {
+                            None
+                        };
+                        Ok((snapshot, decision))
+                    });
+                let _ = reply.send(result);
             }
             Job::Search {
                 query,
@@ -1124,6 +1163,84 @@ fn root_name(draft: Option<&str>) -> Cow<'static, str> {
     }
 }
 
+const DECISION_SERVICE_SCHEMA: &str = "synap.settings/decision_service@1";
+const DECISION_SERVICES_PROJECTION: &str = "synap.settings/decision_services";
+
+fn invalid_decision_config() -> LibraryError {
+    LibraryError::invalid("decision service configuration is invalid")
+}
+
+fn read_decision_service(engine: &Engine) -> Result<Option<DecisionService>, LibraryError> {
+    let rows = engine
+        .rows_at(
+            synap_store::MAIN_ROOT,
+            DECISION_SERVICES_PROJECTION,
+            None,
+            1,
+        )
+        .map_err(engine_error)?;
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    let entity = row
+        .get("id")
+        .and_then(|id| id.get("$ref"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|text| text.parse::<EntityId>().ok())
+        .ok_or_else(invalid_decision_config)?;
+    let schema =
+        VersionedName::parse(DECISION_SERVICE_SCHEMA).map_err(|_| invalid_decision_config())?;
+    let revision = engine
+        .registry()
+        .schema_revision(&schema)
+        .ok_or_else(invalid_decision_config)?;
+    let view = engine
+        .volume()
+        .view(synap_store::MAIN_ROOT)
+        .map_err(|err| engine_error(err.into()))?;
+    let heads = view
+        .heads(&entity)
+        .map_err(|err| engine_error(err.into()))?;
+    let [head] = heads.as_slice() else {
+        return Err(invalid_decision_config());
+    };
+    let block = view
+        .block(head)
+        .map_err(|err| engine_error(err.into()))?
+        .ok_or_else(invalid_decision_config)?;
+    if block.header.is_tombstone
+        || block.header.entity_id != entity
+        || block.header.schema_id.as_str() != schema.name.as_str()
+        || block.header.schema_version != revision
+    {
+        return Err(invalid_decision_config());
+    }
+    let payload = CanonicalValue::decode(&block.payload).map_err(|_| invalid_decision_config())?;
+    let fields = engine
+        .registry()
+        .fields(&schema, &payload)
+        .map_err(|_| invalid_decision_config())?;
+    let text = |name: &str| match fields.get(name) {
+        Some(CanonicalValue::String(value)) => Some(value.as_str()),
+        _ => None,
+    };
+    let endpoint = text("endpoint").ok_or_else(invalid_decision_config)?;
+    let model = text("model").ok_or_else(invalid_decision_config)?;
+    let api_key = text("api_key").ok_or_else(invalid_decision_config)?;
+    if endpoint.trim().is_empty()
+        || model.trim().is_empty()
+        || (!api_key.is_empty() && api_key.trim().is_empty())
+        || !matches!(fields.get("revision"), Some(CanonicalValue::Int(_)))
+    {
+        return Err(invalid_decision_config());
+    }
+    Ok(Some(DecisionService {
+        endpoint: endpoint.to_owned(),
+        model: model.to_owned(),
+        api_key: api_key.to_owned(),
+    }))
+}
+
 fn read_rows(
     engine: &Engine,
     projection: &str,
@@ -1263,15 +1380,17 @@ impl EngineLibrary {
         )
     }
 
-    /// 仅把只读快照交给检索器。网络请求不进库线程，草稿不记模型结果。
-    pub fn search_snapshot(
+    /// Pin one retrieval snapshot and optionally its published decision service.
+    pub fn recall_snapshot(
         &self,
         draft: Option<&str>,
-    ) -> Result<synap_runtime::SearchSnapshot, LibraryError> {
+        with_decision: bool,
+    ) -> Result<(synap_runtime::SearchSnapshot, Option<DecisionService>), LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(
             Job::SearchSnapshot {
                 draft: draft_target(draft)?,
+                with_decision,
                 reply,
             },
             rx,
@@ -2605,6 +2724,146 @@ projection "synap.workspace/pages" {
         let entity = library.get_entity(&id).unwrap();
         assert_eq!(entity["fields"]["model"], "second");
         assert_eq!(entity["fields"]["api_key"], "test-value");
+    }
+
+    #[test]
+    fn decision_service_survives_reopen_and_stays_separate_from_chat() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let library = open_session(&dir.0, "test").unwrap().library;
+        library
+            .create_entity(
+                "synap.settings/model_service@1",
+                json!({"base_url":"https://chat.example","model":"chat","api_key":"chat-value"}),
+            )
+            .unwrap();
+        let (_, decision) = library.recall_snapshot(None, true).unwrap();
+        assert!(
+            decision.is_none(),
+            "chat settings are not decision settings"
+        );
+        let id = library
+            .create_entity(
+                "synap.settings/decision_service@1",
+                json!({
+                    "endpoint":"https://decision.example/v1/score",
+                    "model":"first",
+                    "api_key":"test-value"
+                }),
+            )
+            .unwrap();
+        drop(library);
+        let library = open_session(&dir.0, "test").unwrap().library;
+        let (_, decision) = library.recall_snapshot(None, true).unwrap();
+        let decision = decision.unwrap();
+        assert_eq!(decision.endpoint, "https://decision.example/v1/score");
+        assert_eq!(decision.model, "first");
+        assert_eq!(decision.api_key, "test-value");
+        let (_, decision) = library.recall_snapshot(None, false).unwrap();
+        assert!(decision.is_none());
+        let rows = library
+            .rows("synap.settings/decision_services", None, 1)
+            .unwrap();
+        assert_eq!(rows[0]["id"]["$ref"], id);
+        assert_eq!(rows[0]["model"], "first");
+        assert_eq!(rows[0]["revision"], json!(1));
+        assert!(rows[0].get("endpoint").is_none());
+        assert!(rows[0].get("api_key").is_none());
+        let chat = library
+            .rows("synap.settings/model_services", None, 1)
+            .unwrap();
+        assert_eq!(chat[0]["model"], "chat");
+
+        let draft = library.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        library
+            .create_in(
+                "synap.settings/decision_service@1",
+                json!({
+                    "endpoint":"https://draft.example/v1/score",
+                    "model":"draft",
+                    "api_key":"draft-value"
+                }),
+                Some(&draft),
+            )
+            .unwrap();
+        let (_, decision) = library.recall_snapshot(Some(&draft), true).unwrap();
+        assert_eq!(
+            decision.unwrap().endpoint,
+            "https://decision.example/v1/score",
+            "decision settings always come from main"
+        );
+    }
+
+    #[test]
+    fn decision_service_binds_key_to_endpoint_and_tracks_revision() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let library = open_session(&dir.0, "test").unwrap().library;
+        assert!(library
+            .create_entity(
+                "synap.settings/decision_service@1",
+                json!({"endpoint":"   ","model":"m","api_key":"test-value"}),
+            )
+            .is_err());
+        assert!(library
+            .create_entity(
+                "synap.settings/decision_service@1",
+                json!({"endpoint":"https://a.example/v1","model":" "}),
+            )
+            .is_err());
+        let id = library
+            .create_entity(
+                "synap.settings/decision_service@1",
+                json!({"endpoint":"https://a.example/v1","model":"first","api_key":"test-value"}),
+            )
+            .unwrap();
+        let configure =
+            |args| library.call_entity(&id, "synap.settings/DecisionService@1", "configure", args);
+        configure(json!({"endpoint":"https://a.example/v1","model":"second"})).unwrap();
+        let (_, decision) = library.recall_snapshot(None, true).unwrap();
+        let decision = decision.unwrap();
+        assert_eq!(decision.model, "second");
+        assert_eq!(decision.api_key, "test-value");
+        let rows = library
+            .rows("synap.settings/decision_services", None, 1)
+            .unwrap();
+        assert_eq!(rows[0]["revision"], json!(2));
+
+        let rejected =
+            configure(json!({"endpoint":"https://b.example/v1","model":"second"})).unwrap_err();
+        assert!(!rejected.message.contains("test-value"));
+        let (_, decision) = library.recall_snapshot(None, true).unwrap();
+        assert_eq!(decision.unwrap().endpoint, "https://a.example/v1");
+
+        configure(json!({
+            "endpoint":"https://b.example/v1",
+            "model":"third",
+            "api_key":"other-value"
+        }))
+        .unwrap();
+        configure(json!({
+            "endpoint":"https://c.example/v1",
+            "model":"third",
+            "api_key":""
+        }))
+        .unwrap();
+        let (_, decision) = library.recall_snapshot(None, true).unwrap();
+        let decision = decision.unwrap();
+        assert_eq!(decision.endpoint, "https://c.example/v1");
+        assert_eq!(decision.model, "third");
+        assert_eq!(decision.api_key, "");
+        let rows = library
+            .rows("synap.settings/decision_services", None, 1)
+            .unwrap();
+        assert_eq!(rows[0]["revision"], json!(4));
+        let entity = library.get_entity(&id).unwrap();
+        assert_eq!(entity["fields"]["api_key"], "");
+        let traits = &entity["traits"]["synap.settings/DecisionService@1"];
+        assert_eq!(traits["endpoint"], "https://c.example/v1");
+        assert!(traits.get("api_key").is_none());
     }
 
     #[test]

@@ -45,9 +45,17 @@
 
 ## 五、节点配置与验收
 
-默认只在本机计算。只有节点明确配置 `SYNAP_DECISION_ENDPOINT`（完整的 [System One](https://docs.typesafe.ai/api/system-one) 推理地址）和 `SYNAP_DECISION_MODEL`，且本次 `recall` 明确传 `decision: true`，才把问题、已选证据和候选文字送去判断。可选凭据只取进程环境 `SYNAP_DECISION_API_KEY`。不借用聊天服务的地址或密钥，不从插件、工具参数或库内记录指定目的地。不要把不可信的 MCP 客户端接到已授权外发的节点。
+默认只在本机计算。只有当次 `recall` 明确传 `decision: true`，才把问题、已选证据和候选文字送去判断。未配置时显式请求评分会报错，不会借用聊天服务。`search` 始终不调用模型。
 
-同一问题先本地运行，再在已配置的节点上加 `decision: true` 对照。没有配置时显式请求评分会报错，不会换到别的服务。
+**随库保存。** 和聊天服务一样，先查 `synap.settings/decision_services` 的第一行（按实体 ID 排序）。没有就构造 `synap.settings/decision_service@1`，有就对该 ID 调 `synap.settings/DecisionService@1.configure`。两者都接受 `endpoint`（完整推理地址）、`model` 和可选的 `api_key`。例如 [OpenRouter Decisions](https://openrouter.ai/docs/guides/features/decisions-schema) 用 `https://openrouter.ai/api/v1/decisions`，不是聊天的基础地址；也可用兼容的 [System One](https://docs.typesafe.ai/api/system-one) 服务。改模型时省略密钥会沿用原值；改地址时不能带走旧密钥，须重新提供，或传空字符串清除。
+
+设置投影只列 ID、模型和修订号。MCP 与模型轨迹对密钥脱敏，但它和聊天密钥一样是库里的普通数据，**随库同步，明文导出也会包含它**。只把读写权限交给受信任的设备和客户端；能发布设置的人也能改变以后评分的目的地。
+
+**每次读取的边界。** 评分始终用请求开始时已发布到 main 的配置，即使证据来自草稿。两轮评分使用同一份配置，变更发布后下一次请求生效，不用重启。工具参数不能传端点或密钥。
+
+**临时覆盖。** 启动节点时成对给出 `--decision-endpoint`、`--decision-model`（或 `SYNAP_DECISION_ENDPOINT`、`SYNAP_DECISION_MODEL`）可整组覆盖库内设置。此时只用 `SYNAP_DECISION_API_KEY`，不设就不带凭据。单独设置该环境密钥不会把它发到库里指定的地址。
+
+同一问题先本地运行，再在已配置的节点上加 `decision: true` 对照。
 
 ```json
 {"query":"最初为什么选 Merkle Tree？","limit":8}

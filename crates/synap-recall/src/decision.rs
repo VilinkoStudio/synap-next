@@ -1,16 +1,16 @@
-//! TypeSafe System One scores for recall candidates.
-//!
-//! The node configures the full endpoint URL. Requests are posted to that URL
-//! as given: this client does not append a path, follow redirects, or use a proxy.
+//! System One and compatible Decisions endpoints accept the same `noul` questions.
+//! Use the complete configured URL without appending a path, redirects or proxies.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::header::{HeaderValue, CONTENT_TYPE};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use synap_engine::library::DecisionService;
 
 use crate::EvidenceScorer;
 
@@ -23,7 +23,11 @@ const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 /// document into memory or into an error.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// One TypeSafe System One client for scoring recall candidates.
+/// Cache only the connection pool. The destination and bearer token belong to a single
+/// published configuration, not to the pool or to an MCP session.
+pub(super) type Transport = OnceLock<Result<reqwest::Client, &'static str>>;
+
+/// One decision service for scoring recall candidates.
 ///
 /// `Debug` redacts the API key and any query string on the endpoint.
 #[derive(Clone)]
@@ -38,27 +42,52 @@ impl Decision {
     /// `endpoint` is the complete System One URL. `api_key` is sent as a bearer
     /// token when present; `None` sends no `Authorization` header.
     pub fn new(endpoint: &str, model: &str, api_key: Option<&str>) -> Result<Self, String> {
+        Self::bind(
+            endpoint,
+            model.to_owned(),
+            api_key.map(str::to_owned),
+            &Transport::new(),
+        )
+    }
+
+    pub(super) fn from_service(
+        service: DecisionService,
+        transport: &Transport,
+    ) -> Result<Self, String> {
+        let key = (!service.api_key.is_empty()).then_some(service.api_key);
+        Self::bind(&service.endpoint, service.model, key, transport)
+    }
+
+    fn bind(
+        endpoint: &str,
+        model: String,
+        api_key: Option<String>,
+        transport: &Transport,
+    ) -> Result<Self, String> {
         let endpoint = parse_endpoint(endpoint)?;
         if model.trim().is_empty() {
             return Err("decision model is empty".to_owned());
         }
-        let api_key = match api_key {
-            None => None,
-            Some(key) if !key.is_empty() && HeaderValue::from_str(key).is_ok() => {
-                Some(key.to_owned())
-            }
-            Some(_) => return Err("decision api key is invalid".to_owned()),
-        };
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(REQUEST_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .map_err(|_| "decision client could not be built".to_owned())?;
+        if api_key
+            .as_deref()
+            .is_some_and(|key| key.is_empty() || HeaderValue::from_str(key).is_err())
+        {
+            return Err("decision api key is invalid".to_owned());
+        }
+        let client = transport
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .timeout(REQUEST_TIMEOUT)
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .build()
+                    .map_err(|_| "decision client could not be built")
+            })
+            .clone()?;
         Ok(Self {
             endpoint,
-            model: model.to_owned(),
+            model,
             api_key,
             client,
         })

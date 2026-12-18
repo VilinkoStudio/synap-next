@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -22,6 +22,8 @@ const EXCLUDED_TEXT: &str = "merkle zephyr excludedmarker";
 const OPTOUT_TITLE: &str = "merkle zephyr optoutmarker";
 const MIDROUND_TEXT: &str = "merkle zephyr midroundmarker";
 const LEAKED_MARKERS: &[&str] = &["excludedmarker", "optoutmarker", "midroundmarker"];
+const DECISION_SCHEMA: &str = "synap.settings/decision_service@1";
+const DECISION_TRAIT: &str = "synap.settings/DecisionService@1";
 
 enum Reply {
     Scores(Vec<f64>),
@@ -30,15 +32,20 @@ enum Reply {
 
 type Handler = Arc<dyn Fn(usize, &Value) -> Reply + Send + Sync>;
 
+struct Seen {
+    body: Value,
+    authorization: Option<String>,
+}
+
 #[derive(Clone)]
 struct EndpointState {
-    requests: Arc<Mutex<Vec<Value>>>,
+    requests: Arc<Mutex<Vec<Seen>>>,
     handler: Handler,
 }
 
 struct Endpoint {
     url: String,
-    requests: Arc<Mutex<Vec<Value>>>,
+    requests: Arc<Mutex<Vec<Seen>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -47,7 +54,18 @@ impl Endpoint {
         self.requests
             .lock()
             .expect("requests lock poisoned")
-            .clone()
+            .iter()
+            .map(|seen| seen.body.clone())
+            .collect()
+    }
+
+    fn authorizations(&self) -> Vec<Option<String>> {
+        self.requests
+            .lock()
+            .expect("requests lock poisoned")
+            .iter()
+            .map(|seen| seen.authorization.clone())
+            .collect()
     }
 }
 
@@ -57,10 +75,21 @@ impl Drop for Endpoint {
     }
 }
 
-async fn answer(State(state): State<EndpointState>, Json(body): Json<Value>) -> Response {
+async fn answer(
+    State(state): State<EndpointState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let authorization = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let index = {
         let mut requests = state.requests.lock().expect("requests lock poisoned");
-        requests.push(body.clone());
+        requests.push(Seen {
+            body: body.clone(),
+            authorization,
+        });
         requests.len() - 1
     };
     match (state.handler)(index, &body) {
@@ -111,6 +140,45 @@ fn record(library: &EngineLibrary, body: &str) -> String {
     library
         .create_entity("std/record@1", json!({"body": body}))
         .expect("create indexed record")
+}
+
+fn flat_scores(body: &Value, score: f64) -> Reply {
+    let candidates = body["state"]["candidates"].as_object().map_or(0, Map::len);
+    Reply::Scores(vec![score; candidates])
+}
+
+fn create_decision_service(
+    library: &EngineLibrary,
+    endpoint: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> String {
+    let mut args = json!({"endpoint": endpoint, "model": model});
+    if let Some(key) = api_key {
+        args["api_key"] = json!(key);
+    }
+    library
+        .create_entity(DECISION_SCHEMA, args)
+        .expect("create decision service")
+}
+
+fn configure_decision(
+    library: &EngineLibrary,
+    id: &str,
+    endpoint: &str,
+    model: &str,
+    api_key: Option<&str>,
+    draft: Option<&str>,
+) {
+    let mut args = json!({"endpoint": endpoint, "model": model});
+    if let Some(key) = api_key {
+        args["api_key"] = json!(key);
+    }
+    let result = match draft {
+        Some(draft) => library.call_in(id, DECISION_TRAIT, "configure", args, Some(draft)),
+        None => library.call_entity(id, DECISION_TRAIT, "configure", args),
+    };
+    result.expect("configure decision service");
 }
 
 fn assert_absent(value: &Value, markers: &[&str]) {
@@ -466,4 +534,328 @@ async fn failed_second_round_falls_back_to_local_ranking_without_model_scores() 
     assert_eq!(results[0]["path"]["kind"], json!("bm25"));
     assert_eq!(results[1]["id"], json!(second.as_str()));
     assert_eq!(results[1]["score"], json!(0.75));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_decision_config_uses_changes_and_survives_reopen() {
+    const KEY: &str = "synthetic-persisted-key";
+    let (temp, session) = open_vault("decision-persist");
+    let path = temp.path().join("decision-persist");
+    let first_ep = serve(|_, body| flat_scores(body, 0.75)).await;
+    let second_ep = serve(|_, body| flat_scores(body, 0.75)).await;
+    let seed = record(&session.library, SEED_TEXT);
+    let service = create_decision_service(&session.library, &first_ep.url, "first-model", None);
+
+    let recall = Recall::new(session.library.clone(), None);
+    let args = |decision: bool| RecallArgs {
+        query: Some(QUERY.to_owned()),
+        decision,
+        ..RecallArgs::default()
+    };
+    let local = recall
+        .run(args(false))
+        .await
+        .expect("local recall succeeds");
+    assert_eq!(local["scoring"], json!("local"));
+    assert!(
+        first_ep.requests().is_empty(),
+        "decision: false must not contact the persisted endpoint"
+    );
+
+    let selected = recall
+        .run(args(true))
+        .await
+        .expect("persisted decision recall succeeds");
+    assert_eq!(selected["scoring"], json!("decision"));
+    assert_eq!(selected["results"][0]["id"], json!(seed.as_str()));
+    assert_eq!(first_ep.requests().len(), 1);
+    assert_eq!(first_ep.requests()[0]["model"], json!("first-model"));
+    assert_eq!(first_ep.authorizations(), vec![None]);
+
+    configure_decision(
+        &session.library,
+        &service,
+        &second_ep.url,
+        "second-model",
+        Some(KEY),
+        None,
+    );
+    let updated = recall
+        .run(args(true))
+        .await
+        .expect("updated decision recall succeeds");
+    assert_eq!(updated["scoring"], json!("decision"));
+    assert_eq!(
+        first_ep.requests().len(),
+        1,
+        "the old endpoint is not reused after a config change"
+    );
+    assert_eq!(second_ep.requests().len(), 1);
+    assert_eq!(second_ep.requests()[0]["model"], json!("second-model"));
+    assert_eq!(
+        second_ep.authorizations(),
+        vec![Some(format!("Bearer {KEY}"))]
+    );
+
+    drop(recall);
+    drop(session);
+    let reopened = open_session(&path, "decision-persist").expect("reopen session");
+    let recall = Recall::new(reopened.library.clone(), None);
+    let persisted = recall
+        .run(args(true))
+        .await
+        .expect("reopened decision recall succeeds");
+    assert_eq!(persisted["scoring"], json!("decision"));
+    assert_eq!(persisted["results"][0]["id"], json!(seed.as_str()));
+    assert_eq!(first_ep.requests().len(), 1);
+    assert_eq!(
+        second_ep.requests().len(),
+        2,
+        "the saved endpoint survives reopen"
+    );
+    assert!(second_ep
+        .requests()
+        .iter()
+        .all(|body| body["model"] == json!("second-model")));
+    assert_eq!(
+        second_ep.authorizations(),
+        vec![Some(format!("Bearer {KEY}")); 2]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn draft_query_uses_published_main_decision_config() {
+    const MAIN_KEY: &str = "synthetic-main-key";
+    const DRAFT_KEY: &str = "synthetic-draft-key";
+    let (_temp, session) = open_vault("decision-draft");
+    let library = session.library.clone();
+    let seed = record(&library, SEED_TEXT);
+    let main_ep = serve(|_, body| flat_scores(body, 0.75)).await;
+    let draft_ep = serve(|_, body| flat_scores(body, 0.75)).await;
+    let service = create_decision_service(&library, &main_ep.url, "main-model", Some(MAIN_KEY));
+    let draft = library.draft(DraftCommand::Open).expect("open draft")["id"]
+        .as_str()
+        .expect("draft id")
+        .to_owned();
+    configure_decision(
+        &library,
+        &service,
+        &draft_ep.url,
+        "draft-model",
+        Some(DRAFT_KEY),
+        Some(&draft),
+    );
+    assert_eq!(
+        library
+            .get_in(&service, Some(&draft))
+            .expect("draft service")["fields"]["model"],
+        json!("draft-model")
+    );
+    assert_eq!(
+        library.get_entity(&service).expect("main service")["fields"]["model"],
+        json!("main-model")
+    );
+
+    let recall = Recall::new(library.clone(), None);
+    let result = recall
+        .run(RecallArgs {
+            query: Some(QUERY.to_owned()),
+            draft: Some(draft),
+            decision: true,
+            ..RecallArgs::default()
+        })
+        .await
+        .expect("draft decision recall succeeds");
+    assert_eq!(result["scoring"], json!("decision"));
+    assert_eq!(result["results"][0]["id"], json!(seed.as_str()));
+    assert_eq!(main_ep.requests().len(), 1);
+    assert_eq!(main_ep.requests()[0]["model"], json!("main-model"));
+    assert_eq!(
+        main_ep.authorizations(),
+        vec![Some(format!("Bearer {MAIN_KEY}"))]
+    );
+    assert!(
+        draft_ep.requests().is_empty(),
+        "a draft's decision service must not configure recall"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_call_decision_config_change_keeps_the_second_round_on_the_selected_service() {
+    const FIRST_KEY: &str = "synthetic-first-key";
+    const SECOND_KEY: &str = "synthetic-second-key";
+    let (_temp, session) = open_vault("decision-midcall");
+    let library = session.library.clone();
+    record(&library, SEED_TEXT);
+    record(&library, SECOND_TEXT);
+    let next = serve(|_, body| flat_scores(body, 0.5)).await;
+    let service = create_decision_service(
+        &library,
+        "http://127.0.0.1:1/unused",
+        "first-model",
+        Some(FIRST_KEY),
+    );
+    let writer = library.clone();
+    let service_id = service.clone();
+    let next_url = next.url.clone();
+    let current = serve(move |index, body| {
+        if index == 0 {
+            configure_decision(
+                &writer,
+                &service_id,
+                &next_url,
+                "second-model",
+                Some(SECOND_KEY),
+                None,
+            );
+        }
+        flat_scores(body, 0.5)
+    })
+    .await;
+    configure_decision(
+        &library,
+        &service,
+        &current.url,
+        "first-model",
+        Some(FIRST_KEY),
+        None,
+    );
+
+    let recall = Recall::new(library.clone(), None);
+    let args = || RecallArgs {
+        query: Some(QUERY.to_owned()),
+        decision: true,
+        ..RecallArgs::default()
+    };
+    let first = recall.run(args()).await.expect("decision recall succeeds");
+    assert_eq!(first["scoring"], json!("decision"));
+    assert_eq!(
+        current.requests().len(),
+        2,
+        "the two rounds keep the call's selected service"
+    );
+    assert!(current
+        .requests()
+        .iter()
+        .all(|body| body["model"] == json!("first-model")));
+    assert_eq!(
+        current.authorizations(),
+        vec![Some(format!("Bearer {FIRST_KEY}")); 2]
+    );
+    assert!(
+        next.requests().is_empty(),
+        "an update during the first round must not redirect it"
+    );
+
+    let second = recall
+        .run(args())
+        .await
+        .expect("updated decision recall succeeds");
+    assert_eq!(second["scoring"], json!("decision"));
+    assert_eq!(current.requests().len(), 2);
+    assert!(
+        !next.requests().is_empty(),
+        "the next call uses the updated configuration"
+    );
+    assert!(next
+        .requests()
+        .iter()
+        .all(|body| body["model"] == json!("second-model")));
+    let second_auth = format!("Bearer {SECOND_KEY}");
+    assert!(next
+        .authorizations()
+        .iter()
+        .all(|auth| auth.as_deref() == Some(second_auth.as_str())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_scorer_overrides_persisted_decision_config() {
+    const OVERRIDE_KEY: &str = "synthetic-override-key";
+    const PERSISTED_KEY: &str = "synthetic-persisted-key";
+    let (_temp, session) = open_vault("decision-override");
+    let library = session.library.clone();
+    let seed = record(&library, SEED_TEXT);
+    let persisted = serve(|_, body| flat_scores(body, 0.5)).await;
+    let override_ep = serve(|_, body| flat_scores(body, 0.25)).await;
+    create_decision_service(
+        &library,
+        &persisted.url,
+        "persisted-model",
+        Some(PERSISTED_KEY),
+    );
+    let decision = Decision::new(&override_ep.url, "override-model", Some(OVERRIDE_KEY))
+        .expect("configure override decision client");
+    let recall = Recall::new(library.clone(), Some(Arc::new(decision)));
+    let result = recall
+        .run(RecallArgs {
+            query: Some(QUERY.to_owned()),
+            decision: true,
+            ..RecallArgs::default()
+        })
+        .await
+        .expect("override decision recall succeeds");
+
+    assert_eq!(result["scoring"], json!("decision"));
+    assert_eq!(result["results"][0]["id"], json!(seed.as_str()));
+    assert_eq!(override_ep.requests().len(), 1);
+    assert_eq!(override_ep.requests()[0]["model"], json!("override-model"));
+    assert_eq!(
+        override_ep.authorizations(),
+        vec![Some(format!("Bearer {OVERRIDE_KEY}"))]
+    );
+    assert!(
+        persisted.requests().is_empty(),
+        "an explicit scorer wins over persisted config"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_decision_config_and_chat_service_alone_do_not_score_or_leak() {
+    const CHAT_KEY: &str = "synthetic-chat-key";
+    let (_temp, session) = open_vault("decision-missing");
+    let library = session.library.clone();
+    record(&library, SEED_TEXT);
+    let chat_ep = serve(|_, _| Reply::Status(StatusCode::INTERNAL_SERVER_ERROR)).await;
+    let recall = Recall::new(library.clone(), None);
+    let args = || RecallArgs {
+        query: Some(QUERY.to_owned()),
+        decision: true,
+        ..RecallArgs::default()
+    };
+    let missing = recall
+        .run(args())
+        .await
+        .expect_err("decision scoring needs a configured service");
+    assert!(
+        missing.contains("decision") && missing.contains("configured"),
+        "unexpected error: {missing}"
+    );
+    assert!(chat_ep.requests().is_empty());
+
+    library
+        .create_entity(
+            "synap.settings/model_service@1",
+            json!({
+                "base_url": chat_ep.url.clone(),
+                "model": "chat-model",
+                "api_key": CHAT_KEY,
+            }),
+        )
+        .expect("create chat model service");
+    let chat_only = recall
+        .run(args())
+        .await
+        .expect_err("chat service alone cannot enable decision scoring");
+    assert!(
+        chat_only.contains("decision") && chat_only.contains("configured"),
+        "unexpected error: {chat_only}"
+    );
+    assert!(
+        !chat_only.contains(CHAT_KEY),
+        "chat key leaked into error: {chat_only}"
+    );
+    assert!(
+        chat_ep.requests().is_empty(),
+        "decision recall must not borrow the chat endpoint"
+    );
 }

@@ -33,14 +33,15 @@ pub trait EvidenceScorer: Send + Sync {
 #[derive(Clone)]
 pub struct Recall {
     library: Arc<EngineLibrary>,
-    decision: Option<Arc<dyn EvidenceScorer>>,
+    decision_override: Option<Arc<dyn EvidenceScorer>>,
+    transport: Arc<decision::Transport>,
     slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for Recall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Recall")
-            .field("decision", &self.decision.is_some())
+            .field("decision_override", &self.decision_override.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -237,11 +238,16 @@ impl Scoring<'_> {
 }
 
 impl Recall {
-    /// Limit concurrent pinned snapshots across all MCP sessions on this node.
-    pub fn new(library: Arc<EngineLibrary>, decision: Option<Arc<dyn EvidenceScorer>>) -> Self {
+    /// An explicit scorer replaces the entire vault configuration, including credentials.
+    /// Without one, only requests opting into scoring read the published service.
+    pub fn new(
+        library: Arc<EngineLibrary>,
+        decision_override: Option<Arc<dyn EvidenceScorer>>,
+    ) -> Self {
         Self {
             library,
-            decision,
+            decision_override,
+            transport: Arc::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
@@ -250,35 +256,39 @@ impl Recall {
     /// reported with the local ranking, never by reissuing a query against another root.
     pub async fn run(&self, args: RecallArgs) -> Result<Value, String> {
         let question = Question::parse(&args)?;
-        let model = if args.decision {
-            Some(
-                self.decision
-                    .as_deref()
-                    .ok_or("decision scoring is not configured on this node")?,
-            )
-        } else {
-            None
-        };
-        let mut scoring = Scoring {
-            model,
-            judgments: 0,
-            warning: None,
-        };
+        let model = self.decision_override.as_deref().filter(|_| args.decision);
+        let use_saved = args.decision && model.is_none();
         let permit = self
             .slots
             .clone()
             .try_acquire_owned()
             .map_err(|_| "recall is busy")?;
         let library = self.library.clone();
-        let (view, question, mut items, permit) = spawn_blocking(move || {
-            let view = library
-                .search_snapshot(args.draft.as_deref())
+        let transport = use_saved.then(|| self.transport.clone());
+        // Take the service from main in the same worker job that pins the evidence.
+        // Even if a setting changes between the two judgments, neither round can switch hosts.
+        let (view, saved, question, mut items, permit) = spawn_blocking(move || {
+            let (view, service) = library
+                .recall_snapshot(args.draft.as_deref(), use_saved)
                 .map_err(|e| e.message)?;
+            let saved = match transport {
+                Some(pool) => {
+                    let service =
+                        service.ok_or("decision scoring is not configured on this node")?;
+                    Some(Decision::from_service(service, &pool)?)
+                }
+                None => None,
+            };
             let items = question.initial(&view).map_err(|e| e.to_string())?;
-            Ok::<_, String>((view, question, items, permit))
+            Ok::<_, String>((view, saved, question, items, permit))
         })
         .await
         .map_err(|e| e.to_string())??;
+        let mut scoring = Scoring {
+            model: model.or_else(|| saved.as_ref().map(|s| s as &dyn EvidenceScorer)),
+            judgments: 0,
+            warning: None,
+        };
         let root = view.root();
         let initial = items.len();
         let mut added = 0;

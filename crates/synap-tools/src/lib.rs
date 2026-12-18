@@ -42,7 +42,7 @@ pub mod descriptions {
     /// `search`.
     pub const SEARCH: &str = "Local search on main or a draft. All query terms must match the same entity, possibly in different passages. BM25 ranking with a title boost. No model calls.";
     /// Node-only MCP experiment, not part of the in-process agent's catalog.
-    pub const RECALL: &str = "Find related evidence by query OR source UUID on one snapshot. Returns passages with version and discovery path, not an answer. Read only; re-read evidence in a draft before editing. Local unless decision=true explicitly permits sending question and candidate text to the configured decision service.";
+    pub const RECALL: &str = "Find related evidence by query OR source UUID on one snapshot. Returns passages with version and discovery path, not an answer. Read only; re-read evidence in a draft before editing. Local unless decision=true explicitly permits sending the question, evidence and candidate text to the decision service on main or the node override. Drafts cannot change the destination.";
     /// `query`.
     pub const QUERY: &str = "Rows of a projection in key order, optionally restricted to a sort-key prefix. Each row is the projection's covering value.";
     /// `construct`.
@@ -141,7 +141,7 @@ pub struct RecallArgs {
     pub exclude: Vec<String>,
     /// Return 1 to 20 passages. Defaults to 8.
     pub limit: Option<usize>,
-    /// Permit sending evidence to the node's explicitly configured scorer for this request only.
+    /// Permit sending this request's evidence to the saved decision service or node override.
     #[serde(default)]
     pub decision: bool,
 }

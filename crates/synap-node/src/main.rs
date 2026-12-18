@@ -139,10 +139,10 @@ struct ServeArgs {
     /// AI-facing MCP listener. Separate from the App REST listener.
     #[arg(long, env = "SYNAP_NODE_MCP_LISTEN", default_value = "127.0.0.1:8791")]
     mcp_listen: SocketAddr,
-    /// 可选：为 MCP recall 授权的 System One 完整推理地址。仍须每次显式请求评分。
+    /// 覆盖库内的决策服务：完整的 Decisions 推理地址。仅用于显式启用评分的 MCP recall。
     #[arg(long, env = "SYNAP_DECISION_ENDPOINT", requires = "decision_model")]
     decision_endpoint: Option<String>,
-    /// 决策服务的模型名；可选凭据只从 SYNAP_DECISION_API_KEY 读取。
+    /// 覆盖时的模型名。覆盖凭据只取 SYNAP_DECISION_API_KEY，不借用库内密钥。
     #[arg(long, env = "SYNAP_DECISION_MODEL", requires = "decision_endpoint")]
     decision_model: Option<String>,
     /// relay 的 WS 地址，例如 `ws://127.0.0.1:8800/v1/sync/ws`。不给就不连。
