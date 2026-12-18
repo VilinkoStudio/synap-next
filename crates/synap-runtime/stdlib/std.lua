@@ -146,7 +146,7 @@ schema "std/context" {
     tags = "std/Tags@1?",
     members = "std/Members@1",
   },
-  doc = "情景：标题 + 正文 + 可选时间 + 可选分组标签 + 成员",
+  doc = "情景：标题 + 正文 + 可选时间 + 可选标签 + 成员",
 }
 
 -- 成员增删需要去重，显式实现覆盖组件委托。
@@ -183,7 +183,7 @@ impl "std/Context@1" {
   end,
 }
 
--- 允许对未携带初始标签的旧情景随时打标签（例如归入侧栏分组）。
+-- 允许对未携带初始标签的旧情景随时打标签。
 impl "std/Tagged@1" {
   schema = "std/context@1",
   extract = function(r)

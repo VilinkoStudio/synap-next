@@ -13,7 +13,7 @@
 ## 0. 概念总览
 
 ```
-L4 视图        卡框 × 四档密度 · View 选择器 · 视图实例（本身是实体） ← 见 007、012
+L4 视图        卡框 × 四档密度 · View 选择器 · 只递归页面内容（壳不递归） ← 见 007、012
 L3 投影        公共投影只吃 Trait  ·  私有投影可吃 Schema
 L2 领域 Schema todo / note / ledger …  = 组件组合 + 少量自有字段
 L1 标准组件    Title  Text  Check  Time  Tags  Children …（字段 + 合并 + 实现 + 构造）
@@ -439,10 +439,10 @@ schema "mem/note" {
 
 * **思维导图不是数据类型**，是 bound 为 `Tree + HasText` 的视图；大纲笔记同样满足，于是同一棵树能在导图和大纲之间切换视角。它的数据怎么算出来，见 §10 末尾。
 * **“待处理”入口**：一条以 `std/Attention` 为源的公共投影。记账的“待核实”、学习的“待复习”各自用可选的 `Attention` 组件声明，宿主不认识其中任何一个。
-* **日本旅行**：一个 `std/context`，成员里有待办、`ledger/entry`、日记。情景页的时间线按成员的 `Temporal` 排开；“本次花费”是记账插件对这组成员给出的摘要。
-* **“今天”聚合页**：只认 `Temporal`，不认识任何 Schema；新类型只要实现 `Temporal` 就自动出现。
+* **日本旅行**：一个 `std/context`，成员里有待办、`ledger/entry`、日记。页面引用它，`synap.workspace/members` 以情景 ID 和成员位置为键，按成员列表的顺序展示。“本次花费”可以是记账插件对这组成员给出的摘要。
+* **「最近」和「今日」**：都读内核投影 `sys/timeline`，不按 Schema 挑选。每条用户实体一行，时间取最新头块的 HLC，后来的修改会把它排到前面。键的第一个升序整数是 `-at_ms`。最近不带 `range`。今日把本地自然日 `[startLocalMs, endLocalMs)` 换算成这个键上的半开区间 `[1 - endLocalMs, 1 - startLocalMs)`，随读取一起交给 `range`。没有 `Temporal` 的记录也会出现。情景成员的排列则与最近修改时间无关。
 
-后三条都落在“投影”上——词汇有了，接下来是怎么在这些词汇上做计算。
+待处理、情景成员和时间流都落在投影上——词汇有了，接下来是怎么在这些词汇上做计算。今日不另建按日历切开的索引，也不是把整条时间流取回来再按行过滤。
 
 ---
 
@@ -568,7 +568,12 @@ HTTP 上的落定形状（task1）：`POST /v1/read` 与 `WS /v1/watch` 共用�
 和 `next`。`page` 用于分页（`limit` 1～1000，`after` 为完整键之后，删掉的行也能用；
 `next` 是还有后续时最后一行的完整键）。`span` 读取固定区间（`lower`/`upper` 皆包含、可省略，
 始终按索引正向定界，与输出方向无关；`next` 恒为 `null`，不补位、不截断，超 1000 行
-直接 `query_too_large`）。行的 `key` 是不透明游标（含投影身份与修订）：
+直接 `query_too_large`）。与 `window` 并列的 `range` 是 `{start, end}`，两个 `i64`，约束第一个升序整数键分量，半开区间 `[start, end)`。
+`start >= end` 是 `invalid_query`。范围与 `prefix` 和所选窗口取交集。`text_prefix` 只匹配首个升序文本分量，与整数区间的交集为空。
+第一个升序分量不是整数时，交集为空。`sys/timeline` 的这个分量是 `-at_ms`（最新头，含后来的修改）：
+本地时间 `[startLocalMs, endLocalMs)` 要写成 `[1 - endLocalMs, 1 - startLocalMs)`。
+
+行的 `key` 是不透明游标（含投影身份与修订）：
 客户端只管存、比、原样传；修订变了而用旧键即 `stale_cursor`（409）。
 错误形状统一为 `{"error":{"code","message"}}`：`invalid_query`（400）、
 `unknown_projection`（404）、`stale_cursor`（409）、`query_too_large`（413）。

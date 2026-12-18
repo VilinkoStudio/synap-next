@@ -6,8 +6,8 @@
 use std::ops::Bound;
 
 use synap_core::{
-    encode_prefix, exclusive_prefix_end, namespace_prefix, tree, CoreError, IndexKey, KeyComponent,
-    NodeHash, ProjNamespace,
+    encode_prefix, exclusive_prefix_end, namespace_prefix, tree, CoreError, Direction, IndexKey,
+    KeyComponent, KeyScalar, NodeHash, ProjNamespace,
 };
 
 use std::collections::BTreeSet;
@@ -51,6 +51,16 @@ pub enum KeyWindow {
     Prefix(Vec<KeyComponent>),
     /// Prefix within the first ascending text component.
     TextPrefix(String),
+    /// First ascending integer component in `[start, end)`, optionally also
+    /// constrained to a key `prefix`. Intersections with non-integer keys are empty.
+    Range {
+        /// Additional key prefix, empty for the whole projection.
+        prefix: Vec<KeyComponent>,
+        /// Inclusive lower bound of the first ascending integer component.
+        start: i64,
+        /// Exclusive upper bound of the first ascending integer component.
+        end: i64,
+    },
 }
 
 /// 这一页从哪个键开始。
@@ -176,25 +186,43 @@ impl View {
         };
         let store = self.sealed_nodes();
         let reverse = direction == ScanDir::Backward;
-        let fetch = limit.saturating_add(1);
-        let mut raw = tree::range(
-            &store,
-            Some(root),
-            borrowed(&lower),
-            borrowed(&upper),
-            reverse,
-            fetch,
-        )?;
-        let more = raw.len() > limit;
-        if more {
-            raw.pop();
+        let want = limit.saturating_add(1);
+        let mut lower = lower;
+        let mut upper = upper;
+        let mut rows = Vec::new();
+        loop {
+            let remaining = want - rows.len();
+            let raw = tree::range(
+                &store,
+                Some(root),
+                borrowed(&lower),
+                borrowed(&upper),
+                reverse,
+                remaining,
+            )?;
+            let mut last_raw = None;
+            for (index, (key_bytes, value)) in raw.into_iter().enumerate() {
+                let key = decode_stored(&key_bytes, namespace)?;
+                if key_matches_window(window, &key) {
+                    rows.push(ProjRow { key, value });
+                }
+                // Only a full scan with false positives needs another seek.
+                if index + 1 == remaining && rows.len() < want {
+                    last_raw = Some(key_bytes);
+                }
+            }
+            let Some(last) = last_raw else {
+                break;
+            };
+            if reverse {
+                upper = Bound::Excluded(last);
+            } else {
+                lower = Bound::Excluded(last);
+            }
         }
-        let mut rows = Vec::with_capacity(raw.len());
-        for (key_bytes, value) in raw {
-            rows.push(ProjRow {
-                key: decode_stored(&key_bytes, namespace)?,
-                value,
-            });
+        let more = rows.len() > limit;
+        if more {
+            rows.pop();
         }
         let resume = if more {
             rows.last().map(|row| row.key.clone())
@@ -295,12 +323,37 @@ pub(crate) fn decode_stored(
     Ok(key)
 }
 
+fn key_matches_window(window: &KeyWindow, key: &IndexKey) -> bool {
+    let KeyWindow::Range { prefix, start, end } = window else {
+        return true;
+    };
+    if !key.parts.starts_with(prefix) {
+        return false;
+    }
+    let Some(first) = key.parts.first() else {
+        return false;
+    };
+    if first.direction != Direction::Ascending {
+        return false;
+    }
+    match &first.scalar {
+        KeyScalar::Int(value) => *start <= *value && *value < *end,
+        _ => false,
+    }
+}
+
 pub(crate) fn key_in_window(
     namespace: &ProjNamespace,
     window: &KeyWindow,
     key: &IndexKey,
 ) -> Result<bool, StoreError> {
+    if !key_matches_window(window, key) {
+        return Ok(false);
+    }
     let (lower, upper) = window_edges(namespace, window)?;
+    if upper.as_ref().is_some_and(|end| end <= &lower) {
+        return Ok(false);
+    }
     let encoded = key.encode(namespace)?;
     if encoded.as_slice() < lower.as_slice() {
         return Ok(false);
@@ -443,12 +496,23 @@ fn window_edges(
     namespace: &ProjNamespace,
     window: &KeyWindow,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), CoreError> {
-    let prefix = match window {
-        KeyWindow::TextPrefix(text) => synap_core::encode_text_prefix(namespace, text)?,
-        KeyWindow::All => namespace_prefix(namespace)?,
-        KeyWindow::Prefix(parts) => encode_prefix(namespace, parts)?,
-    };
-    clip_to_namespace(namespace, prefix)
+    match window {
+        KeyWindow::TextPrefix(text) => {
+            clip_to_namespace(namespace, synap_core::encode_text_prefix(namespace, text)?)
+        }
+        KeyWindow::All => clip_to_namespace(namespace, namespace_prefix(namespace)?),
+        KeyWindow::Prefix(parts) => clip_to_namespace(namespace, encode_prefix(namespace, parts)?),
+        KeyWindow::Range { prefix, start, end } => {
+            let lower = encode_prefix(namespace, &[KeyComponent::asc(KeyScalar::Int(*start))])?;
+            let upper = encode_prefix(namespace, &[KeyComponent::asc(KeyScalar::Int(*end))])?;
+            if prefix.is_empty() {
+                return Ok((lower, Some(upper)));
+            }
+            let base = encode_prefix(namespace, prefix)?;
+            let end = tighter(exclusive_prefix_end(&base), Some(upper));
+            Ok((base.max(lower), end))
+        }
+    }
 }
 
 fn clip_to_namespace(
@@ -477,6 +541,9 @@ fn clip(
     from: Option<&KeyBound>,
 ) -> Result<Option<KeyBounds>, StoreError> {
     let (lo, hi) = window_edges(namespace, window)?;
+    if hi.as_ref().is_some_and(|end| end <= &lo) {
+        return Ok(None);
+    }
     let mut lower = Bound::Included(lo.clone());
     let mut upper = match hi.clone() {
         Some(bytes) => Bound::Excluded(bytes),
@@ -688,6 +755,206 @@ mod tests {
             .projection_range(&namespace, &KeyWindow::All, ScanDir::Forward, None, 10)
             .unwrap();
         assert_eq!(page.rows.len(), 2);
+    }
+
+    #[test]
+    fn range_window_bounds_first_ascending_integer_and_paginates() {
+        struct SeedRows {
+            namespace: ProjNamespace,
+            rows: Vec<(IndexKey, Vec<u8>)>,
+        }
+
+        impl ProjectionDriver for SeedRows {
+            fn namespaces(&self) -> BTreeSet<ProjNamespace> {
+                BTreeSet::from([self.namespace.clone()])
+            }
+
+            fn plan(&self, _: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+                let ops = self
+                    .rows
+                    .iter()
+                    .map(|(key, value)| ProjChange::Put {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect();
+                Ok(vec![NamespaceWrite {
+                    namespace: self.namespace.clone(),
+                    ops,
+                }])
+            }
+        }
+
+        let dir = TempDir::new("proj-int-range");
+        let volume = dir.volume();
+        let namespace = ns("notes");
+        let row = |key: IndexKey, value: &[u8]| (key, value.to_vec());
+        // Empty-parts key whose entity bytes start like an ascending Int
+        // component for 0x70_0080; it must not be mistaken for a range row.
+        let mut decoy_bytes = [0u8; 16];
+        decoy_bytes[0] = 0x03;
+        decoy_bytes[1] = 0x80;
+        decoy_bytes[6] = 0x70;
+        decoy_bytes[8] = 0x80;
+        decoy_bytes[15] = 9;
+        let decoy = synap_core::EntityId::try_from_bytes(decoy_bytes).unwrap();
+        let rows = vec![
+            row(key(eid(1), -5), b"-5"),
+            row(key(eid(2), -1), b"-1"),
+            row(key(eid(3), 0), b"0"),
+            row(key(eid(4), 1), b"1"),
+            row(key(eid(5), 2), b"2"),
+            row(key(eid(6), 3), b"3"),
+            row(
+                IndexKey::new(vec![KeyComponent::desc(KeyScalar::Int(1))], eid(7)),
+                b"desc",
+            ),
+            row(
+                IndexKey::new(vec![KeyComponent::asc(KeyScalar::Text("1".into()))], eid(8)),
+                b"text",
+            ),
+            row(IndexKey::new(Vec::new(), decoy), b"decoy-int"),
+        ];
+        volume
+            .set_driver(Some(Arc::new(SeedRows {
+                namespace: namespace.clone(),
+                rows,
+            })))
+            .unwrap();
+        volume
+            .commit(MAIN_ROOT, None, CommitBatch::default())
+            .unwrap();
+        let view = volume.view(MAIN_ROOT).unwrap();
+        let window = |prefix: Vec<KeyComponent>, start: i64, end: i64| KeyWindow::Range {
+            prefix,
+            start,
+            end,
+        };
+
+        let all = view
+            .projection_range(
+                &namespace,
+                &window(vec![], -1, 3),
+                ScanDir::Forward,
+                None,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            values(&all.rows),
+            [&b"-1"[..], &b"0"[..], &b"1"[..], &b"2"[..]]
+        );
+        assert!(all.resume.is_none());
+
+        let back = view
+            .projection_range(
+                &namespace,
+                &window(vec![], -1, 3),
+                ScanDir::Backward,
+                None,
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            values(&back.rows),
+            [&b"2"[..], &b"1"[..], &b"0"[..], &b"-1"[..]]
+        );
+
+        // Range applies before page pagination, forward and backward; cursors
+        // are still the ordinary full keys returned in rows.
+        let first = view
+            .projection_range(
+                &namespace,
+                &window(vec![], -1, 3),
+                ScanDir::Forward,
+                None,
+                2,
+            )
+            .unwrap();
+        assert_eq!(values(&first.rows), [&b"-1"[..], &b"0"[..]]);
+        let resume = first.resume.clone().expect("more rows in range");
+        let second = view
+            .projection_range(
+                &namespace,
+                &window(vec![], -1, 3),
+                ScanDir::Forward,
+                Some(&KeyBound::Exclusive(resume)),
+                2,
+            )
+            .unwrap();
+        assert_eq!(values(&second.rows), [&b"1"[..], &b"2"[..]]);
+        assert!(second.resume.is_none());
+
+        let first_back = view
+            .projection_range(
+                &namespace,
+                &window(vec![], -1, 3),
+                ScanDir::Backward,
+                None,
+                2,
+            )
+            .unwrap();
+        assert_eq!(values(&first_back.rows), [&b"2"[..], &b"1"[..]]);
+        let resume = first_back.resume.clone().expect("more backward rows");
+        let second_back = view
+            .projection_range(
+                &namespace,
+                &window(vec![], -1, 3),
+                ScanDir::Backward,
+                Some(&KeyBound::Exclusive(resume)),
+                2,
+            )
+            .unwrap();
+        assert_eq!(values(&second_back.rows), [&b"0"[..], &b"-1"[..]]);
+        assert!(second_back.resume.is_none());
+
+        // Prefix intersects with the range; a disjoint prefix is empty.
+        let narrowed = view
+            .projection_range(
+                &namespace,
+                &window(vec![KeyComponent::asc(KeyScalar::Int(1))], -1, 3),
+                ScanDir::Forward,
+                None,
+                10,
+            )
+            .unwrap();
+        assert_eq!(values(&narrowed.rows), [&b"1"[..]]);
+        let disjoint = view
+            .projection_range(
+                &namespace,
+                &window(vec![KeyComponent::asc(KeyScalar::Text("x".into()))], -1, 3),
+                ScanDir::Forward,
+                None,
+                10,
+            )
+            .unwrap();
+        assert!(disjoint.rows.is_empty());
+        let decoy_only = view
+            .projection_range(
+                &namespace,
+                &window(vec![], 0x70_0080, 0x70_0081),
+                ScanDir::Forward,
+                None,
+                10,
+            )
+            .unwrap();
+        assert!(
+            decoy_only.rows.is_empty(),
+            "empty-parts key must not impersonate an integer range row"
+        );
+        // Empty/inverted bounds are empty pages, not errors or whole-tree scans.
+        for (start, end) in [(2, 2), (3, 1)] {
+            let empty = view
+                .projection_range(
+                    &namespace,
+                    &window(vec![], start, end),
+                    ScanDir::Forward,
+                    None,
+                    10,
+                )
+                .unwrap();
+            assert!(empty.rows.is_empty(), "{start}..{end}");
+        }
     }
 
     #[test]

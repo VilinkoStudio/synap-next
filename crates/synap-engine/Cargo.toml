@@ -8,6 +8,7 @@ description = "Opened-vault session: EngineLibrary holder shared by synap-node a
 
 [dependencies]
 synap-core.workspace = true
+blake3.workspace = true
 synap-runtime.workspace = true
 synap-store.workspace = true
 synap-surface = { path = "../synap-surface" }

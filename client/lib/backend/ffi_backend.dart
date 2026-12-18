@@ -15,7 +15,7 @@ import 'vault_security_io.dart';
 /// 完全无感底层是本地 FFI 还是远端 HTTP。
 /// Web 构建永不 import 本文件（见 `backend_factory.dart` 条件导出）。
 class FfiBackend extends SynapBackend
-    with ContextCapture
+    with DraftWrites
     implements PluginManagement, SyncPeerHost, SyncPoolHost {
   FfiBackend({String? dataDir, this.serverName = 'synap-local'})
     : dataDir = dataDir ?? defaultLocalVaultDir();

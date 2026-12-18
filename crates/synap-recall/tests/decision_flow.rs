@@ -216,7 +216,7 @@ async fn decision_flow_expands_shared_rare_word_on_pinned_snapshot() {
     let excluded = record(&library, EXCLUDED_TEXT);
     library
         .create_entity(
-            "synap.workspace/page@1",
+            "synap.workspace/page@2",
             json!({"title": OPTOUT_TITLE, "projection": "sys/timeline"}),
         )
         .expect("create opted-out page");
@@ -325,7 +325,7 @@ async fn source_follows_draft_links_without_exporting_hidden_or_excluded_neighbo
     let library = session.library;
     let hidden = library
         .create_entity(
-            "synap.workspace/page@1",
+            "synap.workspace/page@2",
             json!({
                 "title": "optoutmarker", "projection": "sys/timeline"
             }),

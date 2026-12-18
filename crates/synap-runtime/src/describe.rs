@@ -73,9 +73,11 @@ projection "me.course/failing" {
 -- synap.segments(text) returns {start, text, length} rows. synap.frequencies(segment.text) returns {term, count} pairs.
 -- index = false declares a plugin-local intermediate, not a query or view source.
 -- A `view` is pure UI data: `render` must be a ui.* tree, never a Lua function.
--- To publish a workspace page when synap.workspace/page@1 is installed, construct it in the
--- same draft with { title, projection, position?, view_id? }. Query synap.workspace/pages to
--- find existing entries and verify registration. Internal projections need no page.
+-- To publish a workspace page when synap.workspace/page@2 is installed, construct it in the
+-- same draft with title and exactly one source: projection (optionally prefix), or entity (a ref).
+-- position orders entries; listed=false keeps the page in synap.workspace/all_pages only.
+-- Query all_pages to reuse existing IDs; verify pinned entries via synap.workspace/pages.
+-- A public projection is not a page. Do not register intermediate results or settings.
 -- Clients list views from `catalog.views` and fetch one by id (`/v1/views`).
 -- view "me.course/failing_card@1" {
 --   match   = { projection = "me.course/failing" }, -- at least one of schema/projection/traits
