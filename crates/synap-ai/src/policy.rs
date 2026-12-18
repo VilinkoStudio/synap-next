@@ -844,7 +844,7 @@ mod tests {
             Arc::new(FakeHost::with_changeset(json!({}))),
             ToolPolicy::unrestricted(),
         );
-        assert!(open.construct(page("synap.workspace/page@1")).await.is_ok());
+        assert!(open.construct(page("synap.workspace/page@2")).await.is_ok());
 
         // 宿主保留自己的 Schema 时同样被拒：命中的是策略，不是具体名字。
         let reserved = PolicyToolHost::new(
@@ -865,7 +865,7 @@ mod tests {
             ToolPolicy::ingest(4),
         );
         let entry = ConstructArgs {
-            schema: "synap.workspace/page@1".into(),
+            schema: "synap.workspace/page@2".into(),
             args: json!({}),
             draft: Some("d1".into()),
         };
@@ -873,7 +873,7 @@ mod tests {
         assert!(host
             .draft(DraftCommand::Batch {
                 id: "d1".into(),
-                ops: json!([{"op":"construct","schema":"synap.workspace/page@1","args":{}}]),
+                ops: json!([{"op":"construct","schema":"synap.workspace/page@2","args":{}}]),
             })
             .await
             .is_err());
@@ -1190,7 +1190,7 @@ mod tests {
         assert_eq!(err.status, Some(403));
 
         let err = host
-            .attach(attach(Some("synap.workspace/page@1"), Some("d1")))
+            .attach(attach(Some("synap.workspace/page@2"), Some("d1")))
             .await
             .expect_err("reserved provider schema must be refused");
         assert_eq!(err.status, Some(403));
@@ -1242,7 +1242,7 @@ mod tests {
                     "op": "attach",
                     "entity": "source-1",
                     "trait": "std/Checkable@1",
-                    "schema": "synap.workspace/page@1",
+                    "schema": "synap.workspace/page@2",
                 }]),
             })
             .await

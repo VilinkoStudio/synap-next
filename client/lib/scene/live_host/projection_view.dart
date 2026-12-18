@@ -6,27 +6,22 @@ part of '../live_host_views.dart';
 class LiveProjectionView extends StatefulWidget {
   const LiveProjectionView({
     super.key,
-    this.store,
+    required this.store,
+    required this.onOpenEntity,
+    required this.lens,
     this.page,
-    this.previewBackend,
-    this.previewCatalog,
-    this.onOpenEntity,
+    this.catalog,
     this.showHeading = true,
     this.onLensChanged,
-    required this.session,
-    required this.projection,
-    required this.lens,
+    this.preview = false,
   });
 
-  final RangeStore? store;
+  final RangeStore store;
   final WorkspacePage? page;
-  final SynapBackend? previewBackend;
-  final Map<String, dynamic>? previewCatalog;
-  final ValueChanged<String>? onOpenEntity;
-  final bool showHeading;
+  final Map<String, dynamic>? catalog;
+  final ValueChanged<String> onOpenEntity;
+  final bool showHeading, preview;
   final ValueChanged<String>? onLensChanged;
-  final LiveSessionController session;
-  final String projection;
   final String lens;
 
   @override
@@ -38,7 +33,13 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
   ViewMatcher? _matcher;
   Map<String, dynamic>? _catalogRef;
   final _choice = SavedViewChoice();
-  String? get _pinnedViewId => _choice.value ?? widget.page?.viewId;
+  String? get _pinnedViewId {
+    final saved = _choice.value;
+    if (saved != null) return saved;
+    final pinned = widget.page?.viewId;
+    return pinned == null || pinned.isEmpty ? null : pinned;
+  }
+
   void _choiceChanged() => setState(() {});
 
   @override
@@ -50,23 +51,19 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
   }
 
   void _bindChoice() => _choice.bind(
-    widget.previewBackend == null &&
-            widget.session.projections.contains(
-              'synap.settings/view_preferences',
+    !widget.preview &&
+            (widget.catalog?['projections'] as List? ?? const []).any(
+              (p) => p['name'] == 'synap.settings/view_preferences',
             )
-        ? widget.session.backend
+        ? widget.store.backend
         : null,
-    'projection/${widget.page?.id ?? widget.projection}',
+    'projection/${widget.page?.id ?? widget.store.projection}',
   );
 
   @override
   void didUpdateWidget(LiveProjectionView oldWidget) {
     super.didUpdateWidget(oldWidget);
     _bindChoice();
-    if (oldWidget.projection != widget.projection) {
-      _matcher = null;
-      _catalogRef = null;
-    }
   }
 
   @override
@@ -78,8 +75,8 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
   }
 
   void _onScroll() {
-    final s = widget.store ?? widget.session.store;
-    if (s == null || s.loadingMore || !_scroll.hasClients) return;
+    final s = widget.store;
+    if (s.loadingMore || !_scroll.hasClients) return;
     if (s.hasMore && _scroll.position.extentAfter < 600) s.loadMore();
     if (s.canLoadBefore && _scroll.position.extentBefore < 300) s.loadBefore();
   }
@@ -87,38 +84,28 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
-    final store = widget.store ?? widget.session.store;
-    final allRows = store?.rows ?? const <WindowRow>[];
-    final todayOnly =
-        widget.page?.window == 'today' && widget.projection == 'sys/timeline';
-    final rows = todayOnly
-        ? [
-            for (final row in allRows)
-              if (row.value is Map && isRowToday(row.value as Map)) row,
-          ]
-        : allRows;
+    final store = widget.store;
+    final rows = store.rows;
+    final projection = store.projection;
+    final todayOnly = widget.page?.window == 'today';
     final lens = HostLens.parse(widget.lens);
 
-    final catalog = (widget.previewCatalog ?? widget.session.catalog);
-    if (_catalogRef != catalog) {
+    final catalog = widget.catalog;
+    if (_matcher == null || _catalogRef != catalog) {
       _catalogRef = catalog;
       _matcher = ViewMatcher.fromCatalog(catalog);
     }
-    final matcher = _matcher ?? ViewMatcher.fromCatalog(catalog);
-    final renderer = _ProjectionRowRenderer(
-      host: _ViewHost(
-        backend: widget.previewBackend ?? widget.session.backend,
-        matcher: matcher,
-        catalog: catalog,
-        open: widget.onOpenEntity ?? widget.session.openEntity,
-      ),
-      projection: widget.projection,
-      pinnedViewId: _pinnedViewId,
+    final matcher = _matcher!;
+    final host = _ViewHost(
+      backend: store.backend,
+      matcher: matcher,
+      catalog: catalog,
+      open: widget.onOpenEntity,
     );
     final lensDensity = lens.density;
     final lensMatches = matcher.match(
       density: lensDensity,
-      projection: widget.projection,
+      projection: projection,
     );
 
     return LayoutBuilder(
@@ -147,7 +134,7 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
                               children: [
                                 if (widget.showHeading)
                                   Text(
-                                    widget.page?.title ?? widget.projection,
+                                    widget.page?.title ?? projection,
                                     style: t.pageTitleStyle,
                                   ),
                                 const SizedBox(height: 4),
@@ -159,20 +146,20 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
                               ],
                             ),
                           ),
-                          if (store?.disconnected == true) ...[
+                          if (store.disconnected == true) ...[
                             SynapButton(
                               label: '重连',
                               icon: Icons.sync_problem_rounded,
                               kind: SynapButtonKind.danger,
                               compact: true,
-                              onPressed: store?.reconnect,
+                              onPressed: store.reconnect,
                             ),
                             const SizedBox(width: 6),
                           ],
                           SynapIconButton(
                             icon: Icons.refresh_rounded,
                             tooltip: '刷新窗口',
-                            onPressed: store?.refresh,
+                            onPressed: store.refresh,
                           ),
                           if (lensMatches.isNotEmpty) ...[
                             const SizedBox(width: 6),
@@ -184,10 +171,10 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
                           ],
                         ],
                       ),
-                      if (store?.error != null) ...[
+                      if (store.error != null) ...[
                         const SizedBox(height: 8),
                         SynapBadge(
-                          label: '读取/订阅异常：${store!.error}',
+                          label: '读取/订阅异常：${store.error}',
                           tone: SynapTone.danger,
                         ),
                       ],
@@ -199,7 +186,7 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
 
             // 投影行内容区
             Expanded(
-              child: store == null || (store.loading && rows.isEmpty)
+              child: store.loading && rows.isEmpty
                   ? Center(
                       child: CircularProgressIndicator(
                         strokeWidth: 2.5,
@@ -214,7 +201,7 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Icon(
-                              widget.projection == workspaceTodos
+                              projection == workspaceTodos
                                   ? Icons.task_alt
                                   : Icons.edit_note_rounded,
                               size: 36,
@@ -224,17 +211,17 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
                             Text(
                               todayOnly
                                   ? '今天还没有记录'
-                                  : widget.projection == workspaceTodos
+                                  : projection == workspaceTodos
                                   ? '没有未完成的待办'
                                   : '还没有记录',
                               style: t.textStyle(SynapTextRole.subtitle),
                             ),
-                            if (widget.previewBackend == null &&
-                                (widget.projection == 'sys/timeline' ||
-                                    widget.projection == workspaceTodos)) ...[
+                            if (!widget.preview &&
+                                (projection == 'sys/timeline' ||
+                                    projection == workspaceTodos)) ...[
                               const SizedBox(height: 6),
                               Text(
-                                widget.projection == workspaceTodos
+                                projection == workspaceTodos
                                     ? '打开一条记录，给它添加勾选。'
                                     : '写下一句话，按回车记下。',
                                 textAlign: TextAlign.center,
@@ -248,15 +235,18 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
                   : Center(
                       child: ConstrainedBox(
                         constraints: BoxConstraints(maxWidth: maxWidth),
-                        child: renderer.container(
-                          key: ObjectKey(store),
+                        child: _ProjectionRows(
+                          host: host,
+                          projection: projection,
+                          pinnedViewId: _pinnedViewId,
+                          storeKey: ObjectKey(store),
                           lens: lens,
                           rows: rows,
                           controller: _scroll,
                           onLoadMore: store.hasMore ? store.loadMore : null,
-                          onLensChanged: (lens) =>
-                              (widget.onLensChanged ??
-                              widget.session.setProjectionLens)(lens.name),
+                          onLensChanged: widget.onLensChanged == null
+                              ? null
+                              : (lens) => widget.onLensChanged!(lens.name),
                         ),
                       ),
                     ),

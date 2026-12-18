@@ -2283,6 +2283,46 @@ impl Engine {
         Ok(())
     }
 
+    /// Replace or retire a host preset whose exact head the host recognized.
+    /// Like schema upgrades, use the parent clock so replicas converge. A
+    /// replacement must pass the current constructor for the same schema.
+    pub fn migrate_preset(
+        &mut self,
+        entity: EntityId,
+        expected: BlockHash,
+        schema: &VersionedName,
+        replacement: Option<&CanonicalValue>,
+    ) -> Result<(), EngineError> {
+        let root = self.volume.root(MAIN_ROOT)?;
+        let (parent, head) = head_block(&self.volume, MAIN_ROOT, entity)?;
+        if parent != expected
+            || head.header.schema_id != schema.name
+            || is_runtime_block(&schema.name)
+        {
+            return Err(EngineError::MigrationRequired {
+                schema: schema.to_string(),
+                reason: "preset head or schema changed".into(),
+            });
+        }
+        let block = if let Some(args) = replacement {
+            let payload = self.registry.construct_at(schema, args, head.header.hlc)?;
+            migration_block(&self.registry, parent, &head, schema, &payload)?
+        } else {
+            Block {
+                header: BlockHeader {
+                    parents: vec![parent],
+                    author: None,
+                    is_tombstone: true,
+                    ..head.header
+                },
+                payload: Vec::new(),
+            }
+        };
+        self.main_target()
+            .commit(self.volume(), root, CommitBatch::of_blocks(vec![block]))?;
+        Ok(())
+    }
+
     fn insert_new(
         &mut self,
         entity: EntityId,

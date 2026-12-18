@@ -14,7 +14,7 @@ fn a_workspace_page_is_listed_in_the_sidebar_but_absent_from_search() {
     let page = session
         .library
         .create_entity(
-            "synap.workspace/page@1",
+            "synap.workspace/page@2",
             json!({ "title": "咖啡页面", "projection": "sys/timeline" }),
         )
         .unwrap();

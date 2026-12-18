@@ -11,19 +11,22 @@
 
 ```
 client/
-  lib/main.dart                    # 统一入口：接线 + SynapAppShell + 浏览/设置
+  lib/main.dart                    # 统一入口：接线 + SynapAppShell + 设置
   lib/backend/
     synap_backend.dart             # 窄腰抽象（007 §一 6 类）
     http_backend.dart              # 远端实现：HTTP read + WS watch（web/升级，
                                    #   dart:html → web_socket_channel）
     ffi_backend.dart               # 本地实现：转调 bridge_generated
+    live_session.dart              # 连接、切库和元数据
+    workspace_controller.dart      # 页面目录、当前页、详情栈和工作区操作
+    workspace_pages.dart           # 页面来源、前缀与本地日窗口
     backend_factory{,_io,_web}.dart # 条件装配 + initBundledBackend
   lib/store/range_store.dart       # 通用行窗口（web WindowController 升级）
   lib/views/view.dart              # View 契约（007 §二.2）
   lib/views/generic_trait_view.dart # 通用 Trait 视图（web fallback_view 转正，011）
   lib/views/create_form.dart       # 按 construct.args 的新建表单
   lib/views/lab_pages.dart         # 查询/订阅/目录检查器（调试入口）
-  lib/shell/                       # 应用壳、共享投影目录、移动导航和录入、连接页/检查器/终端
+  lib/shell/                       # 应用壳、页面导航、录入、连接页/检查器/终端
   lib/bridge_generated/            # FRB 产物（`just gen-client` 再生）
   hook/build.dart                  # 原生端随构建编 ../crates/synap-bridge
 ```
@@ -35,9 +38,13 @@ client/
 
 ## 导航
 
-桌面侧栏列出当前库可浏览的页面，每个页面由对应投影提供数据。Linux 的 GTK3 标题栏、macOS 工具栏和 Windows 标题栏都可以打开目录搜索。Web 将投影与记录路径写入地址栏，支持刷新、前进和后退。
+桌面、手机和浏览器共用同一份页面目录，没有「今天 / 情景 / 浏览」三套入口，也不按标签分组。壳自己画侧栏或窄屏上的页面列表；这一层不进入视图递归。点开一页，只渲染这一页的内容：一个投影窗口，或钉住的那一条实体。内容里的嵌入和集合仍按密度递归匹配。打开记录走详情栈，与当前选中的页面不是同一件事。
 
-iOS 和 Android 共用「今天」「情景」「浏览」三个入口，每个入口保留自己的返回路径。投影从「浏览」进入。「记一条」允许只为本次录入选择情景。记录与情景成员关系在同一草稿中提交。页面和投影渲染器由桌面、移动端共用。
+`synap.workspace/pages` 只含列出的页，按 `position` 排列；`all_pages` 是同一行形状的全部页面，`id` 都是引用，都不带分组标签。草稿预览读 `all_pages`，未列出的页也能打开。情景要出现在导航里，就登记成实体页，不另走一套目录。Linux 的 GTK3 标题栏、macOS 工具栏和 Windows 标题栏仍可打开搜索；搜的是记录，不是第二套页面目录。Web 把当前页面和打开的记录写进地址栏，支持刷新、前进和后退。
+
+新库默认列出「最近」「今日」「待办」。「待处理」会写进库，默认不列出。「最近」读 `sys/timeline` 的最新头，后来的修改会把这条记录排到前面。「今日」仍是这条投影：页面标记 `window = today`，读取在翻页窗口旁边带半开键区间。本地日是当天 0 点含、次日 0 点不含；时间流的第一个键是 `-at_ms`，所以区间写成 `[1 - endLocalMs, 1 - startLocalMs)`。旧库把已有页面升到 `synap.workspace/page@2`，保留用户改过的入口和原 ID。升级时为已有情景一次性登记实体页，不复制成员。预设调整和冲突处理见 [007 页面导航](../docs/007-synap-app.md#4-页面导航)。
+
+「记一条」在情景页里把记录和成员关系放进同一草稿；在其他页面不自动挂到当前实体。页面内容由桌面、移动端和浏览器共用同一套渲染。
 
 ## 构建
 

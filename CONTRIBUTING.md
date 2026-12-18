@@ -2,7 +2,7 @@
 
 从旧 Synap 的 `CONTRIBUTING.md` 留下还能用的部分。平台 tag、分端发版、`core → ffi → 各端` 的提交顺序都绑在旧 monorepo 上，不搬过来。旧仓库的 ADR、桌面设计稿、构建说明留在 [旧 Synap 仓库](https://github.com/VilinkoStudio/Synap)。
 
-`main` 的提交历史就是发布说明：GitHub Release 的正文由 `main` 上的提交生成，每条是一个功能级提交。日常开发在各自的开发线上随意提交，要进 `main` 时再挑出来、整理成这样的提交。下面的提交格式管的是进 `main` 的那些；开发线上能照着写更好，写不到也不要紧。
+`main` 的提交历史就是发布说明：GitHub Release 的正文由 `main` 上的提交生成，每条是一个功能级提交。日常提交可以随意，开 PR 时再整理标题和正文。下面的提交格式管的是进 `main` 的那些；开发线上能照着写更好，写不到也不要紧。
 
 ## 提交
 
@@ -56,11 +56,12 @@ feat(core): 帧格式改为按 SyncId 分片
 | 分支 | 用途 | 规则 |
 |---|---|---|
 | `main` | 默认分支、发布线 | 只通过 PR 前进，每个 PR squash 成一条功能级提交；tag 打在这里 |
-| 开发线（`dev/<名字>`，或自己 fork 里的任意分支） | 每人自己的日常开发 | 怎么提交都行：粗粒度、WIP、修修补补、merge commit 都可以 |
-| `pick/*` | 往 `main` 送一件事 | 从 `main` 开，cherry-pick 整理好之后开 PR，合并后删掉 |
+| `feat/*` | 独立功能 | 从 `origin/main` 开，直接用原分支提 PR |
+| `dev/<名字>` | 个人探索和集成试用 | 可以合入多个功能一起用，允许 WIP 和合并提交 |
+| `pick/*` | 从混合历史拆出一件事 | 从 `origin/main` 开，只挑这次要送审的改动 |
 | `release/x.y` | 旧版本维护 | 需要同时支持两条已发布版本线时才建 |
 
-没有公用的 `dev`：每件事都从 `main` 直接送进去，不需要先汇到一条集成分支上再整理。开发线只属于它的主人，别人不往上面推，它的历史也不进发布说明，所以不用为它整理。`main` 的历史是一条直线，每条都会出现在发布说明里，不往 `main` 直接推提交。
+没有公用的 `dev`，别人不往你的开发线上推。试用时把功能合进自己的 `dev`，不要把整条 `dev` 合进功能分支。功能间有依赖时，从前置分支继续做，在 PR 里注明合并顺序；前置 PR squash 后，把后续提交移到最新的 `origin/main` 上。
 
 ## 开发
 
@@ -73,24 +74,19 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 git push origin dev/alice
 ```
 
-CI 在推到 `main`、开发线和每个到 `main` 的 PR 上跑：
+推到 `main` 或开发线时跑全量检查；到 `main` 的 PR 按改动路径选检查。启用 GitHub 合并队列后，PR 入队前仍要通过标题和代码检查，队列再对包含前序 PR 的合并结果跑全量检查：
 
-- `cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`（`Cargo.toml` 存在时）；
-- `flutter analyze`、`flutter test`（`client/pubspec.yaml` 存在时）；
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo nextest run --workspace --all-targets`（`Cargo.toml` 存在时）；
+- `flutter analyze`（`client/pubspec.yaml` 存在时）；
 - `design/source/*.py` 语法校验与 `synap_logo_2d.py --all` 产物一致性检查（`design/source/synap_logo_2d.py` 存在时）。
 
-纯文档改动不跑构建。依赖真实 redis 的 relay 集成测试默认跳过，设了 `SYNAP_RELAY_TEST_REDIS` 才跑。
+纯文档 push 和 PR 不跑构建。依赖真实 redis 的 relay 集成测试默认跳过，设了 `SYNAP_RELAY_TEST_REDIS` 才跑。
 
 ## 送进 main
 
-一件事做完了，就从 `main` 开一个 `pick/*` 分支，把开发线上属于它的提交挑过来，开 PR 到 `main`：
+在功能 worktree 里直接开 PR。只有改动已经混在开发线上时，才另开 `pick/*` worktree，用 `git cherry-pick` 挑出相关提交，单独检查、推送后再开 PR。
 
 ```bash
-git fetch origin
-git switch -c pick/store-syncid-index origin/main
-git cherry-pick <shaA> <shaB>             # 开发线上属于这件事的提交
-cargo test --workspace                    # 只带这几条，main 上也要能构建
-git push -u origin HEAD
 gh pr create --base main --title "feat(store): 块表加 SyncId 索引"
 ```
 
@@ -102,10 +98,15 @@ gh pr merge --squash --delete-branch
 
 一个 PR 只送一件事。开发线上一条提交混了几件事时，用 `git cherry-pick -n` 只暂存改动，再按事分开提交，或者干脆手工整理；分不开的（改一处必须连带另一处）就作为一件事送，标题写主功能。
 
-`main` 上的提交是挑出来再压缩的，sha 和开发线上的不一样，开发线不会自动认出哪些已经送过了。送完以后把 `main` 合回自己的开发线，保持两边内容一致，下一次 cherry-pick 也不会冲突；别人送进 `main` 的改动也是这样拿到的：
+批量送审前，在开发线上用 `snapshot=$(git rev-parse HEAD)` 记下提交号。在临时 worktree 里从同一个 `origin/main` 起步，按顺序逐个 `git merge --squash`，每次解决冲突后提交。用 `git diff "$snapshot" HEAD` 核对整棵文件树，尤其留意只在合并时改过的代码。逐项说明留在开发线的工作和送审后的修复；有解释不了的差异就先补齐。
+
+实际合并后，在个人开发线的 worktree 里先比较再回合。回合成功不代表没有漏挑：只在开发线上存在的改动可能原样留在那里。
 
 ```bash
-git switch dev/alice && git fetch origin && git merge origin/main
+git fetch origin
+git diff "$snapshot" origin/main  # snapshot 是送审前记下的开发线提交号
+# 核对差异后，在自己的 dev 分支执行
+git merge origin/main
 ```
 
 ## 发布

@@ -117,7 +117,13 @@ Stream<List<T>> watchProjectionRows<T>(
             if (frame['type'] != 'snapshot' && frame['type'] != 'local') return;
             final result = _resultOf(frame, queryKey);
             if (result == null) return;
-            final rows = _rowsOf(result, fromRow);
+            final List<T> rows;
+            try {
+              rows = _rowsOf(result, fromRow);
+            } on FormatException catch (error, stack) {
+              output.addError(error, stack);
+              return;
+            }
             if (windows.length == index) {
               windows.add(rows);
             } else {

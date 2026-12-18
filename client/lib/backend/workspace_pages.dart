@@ -1,4 +1,7 @@
+import 'package:flutter/foundation.dart';
+
 import '../store/projection_rows.dart';
+import '../store/range_store.dart';
 import 'synap_backend.dart';
 
 const workspacePages = 'synap.workspace/pages';
@@ -6,117 +9,125 @@ const workspaceAllPages = 'synap.workspace/all_pages';
 const workspaceContexts = 'synap.workspace/contexts';
 const workspaceTodos = 'synap.workspace/todos';
 const workspaceContextSchema = 'std/context@1';
-const workspacePageSchema = 'synap.workspace/page@1';
+const workspacePageSchema = 'synap.workspace/page@2';
+const workspacePageTrait = 'synap.workspace/Page@2';
 
-typedef WorkspacePage = ({
-  String id,
-  String title,
-  String projection,
-  String? viewId,
-  String? window,
-  List<String> tags,
-  int position,
-  bool listed,
-});
+/// An entry has its own identity. Neither the target nor its tags own navigation.
+@immutable
+class WorkspacePage {
+  const WorkspacePage({
+    required this.id,
+    required this.title,
+    this.projection,
+    this.entityId,
+    this.prefix,
+    this.window,
+    this.viewId,
+    this.icon,
+    this.position = 0,
+    this.listed = true,
+  }) : assert((projection == null) != (entityId == null));
 
-const builtinPageTitles = {
-  'sys/timeline': '时间线',
-  'synap.workspace/attention': '待处理',
-};
+  final String id, title;
+  final String? projection, entityId, window, viewId, icon;
+  final List<Object?>? prefix;
+  final int position;
+  final bool listed;
+
+  RangeStore? openStore(SynapBackend backend) {
+    final name = projection;
+    if (name == null) return null;
+    return RangeStore(
+      backend: backend,
+      projection: name,
+      prefix: prefix,
+      range: window == 'today' ? timelineToday : null,
+    )..start();
+  }
+
+  bool sameSource(WorkspacePage other) =>
+      projection == other.projection &&
+      entityId == other.entityId &&
+      window == other.window &&
+      sameKeyPrefix(prefix, other.prefix);
+
+  @override
+  bool operator ==(Object other) =>
+      other is WorkspacePage &&
+      id == other.id &&
+      title == other.title &&
+      icon == other.icon &&
+      position == other.position &&
+      listed == other.listed &&
+      viewId == other.viewId &&
+      sameSource(other);
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    title,
+    projection,
+    entityId,
+    window,
+    viewId,
+    icon,
+    position,
+    listed,
+  );
+}
+
+// A key component is a scalar or a tagged scalar such as {$ref: ...}.
+bool sameKeyPrefix(List<Object?>? a, List<Object?>? b) {
+  if (identical(a, b)) return true;
+  if (a == null || b == null || a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    final x = a[i], y = b[i];
+    if (x != y && !(x is Map && y is Map && mapEquals(x, y))) return false;
+  }
+  return true;
+}
+
+/// Timeline keys start with -HLC.physical_ms. Use local calendar boundaries,
+/// not 24-hour offsets (DST); negating reverses both endpoint inclusions.
+KeyRange timelineToday(DateTime now) {
+  final start = DateTime(now.year, now.month, now.day);
+  final end = DateTime(now.year, now.month, now.day + 1);
+  return (
+    start: 1 - end.millisecondsSinceEpoch,
+    end: 1 - start.millisecondsSinceEpoch,
+    expires: end,
+  );
+}
 
 WorkspacePage pageFromRow(Map row) {
-  final idRef = row['id'];
-  final tags = row['tags'];
-  return (
-    id: idRef is Map ? idRef[r'$ref'] as String : idRef as String,
+  final id = row['id'];
+  final target = row['entity'];
+  final name = row['projection'];
+  final prefix = row['prefix'];
+  final window = row['window'];
+  if ((target == null) == (name == null) ||
+      (name != null && (name is! String || name.trim().isEmpty)) ||
+      (prefix != null && prefix is! List) ||
+      (target != null &&
+          (target is! Map || target[r'$ref'] is! String || prefix != null)) ||
+      (window != null &&
+          (window != 'today' || name != 'sys/timeline' || prefix != null))) {
+    throw FormatException('页面「${row['title']}」的数据来源无效');
+  }
+  return WorkspacePage(
+    id: id[r'$ref'] as String,
     title: row['title'] as String,
-    projection: row['projection'] as String,
+    projection: name,
+    entityId: target?[r'$ref'] as String?,
+    prefix: prefix,
+    window: window,
     viewId: row['view_id'] as String?,
-    window: row['window'] as String?,
-    tags: tags is List
-        ? [
-            for (final tag in tags)
-              if (tag is String) tag,
-          ]
-        : const [],
-    position: row['position'] is int ? row['position'] as int : 0,
-    listed: row['listed'] is bool ? row['listed'] as bool : true,
+    icon: row['icon'] as String?,
+    position: row['position'] as int? ?? 0,
+    listed: row['listed'] as bool? ?? true,
   );
 }
 
-typedef WorkspaceContext = ({
-  String id,
-  String title,
-  String body,
-  List<String> tags,
-  int memberCount,
-});
-
-WorkspaceContext contextFromRow(Map row) {
-  final idRef = row['id'];
-  final tags = row['tags'];
-  final body = row['body'];
-  final memberCount = row['member_count'];
-  return (
-    id: idRef is Map ? idRef[r'$ref'] as String : idRef as String,
-    title: row['title'] is String ? row['title'] as String : '',
-    body: body is String ? body : '',
-    tags: tags is List
-        ? [
-            for (final tag in tags)
-              if (tag is String) tag,
-          ]
-        : const [],
-    memberCount: memberCount is int ? memberCount : 0,
-  );
-}
-
-/// 目录行带 List 字段，记录本身按引用比较；订阅去重需要按值比较。
-bool sameWorkspacePages(List<WorkspacePage> a, List<WorkspacePage> b) {
-  if (identical(a, b)) return true;
-  if (a.length != b.length) return false;
-  for (var i = 0; i < a.length; i++) {
-    final x = a[i], y = b[i];
-    if (x.id != y.id ||
-        x.title != y.title ||
-        x.projection != y.projection ||
-        x.viewId != y.viewId ||
-        x.window != y.window ||
-        x.position != y.position ||
-        x.listed != y.listed ||
-        x.tags.length != y.tags.length) {
-      return false;
-    }
-    for (var t = 0; t < x.tags.length; t++) {
-      if (x.tags[t] != y.tags[t]) return false;
-    }
-  }
-  return true;
-}
-
-/// 情景行同理：标签列表按内容比较。
-bool sameWorkspaceContexts(List<WorkspaceContext> a, List<WorkspaceContext> b) {
-  if (identical(a, b)) return true;
-  if (a.length != b.length) return false;
-  for (var i = 0; i < a.length; i++) {
-    final x = a[i], y = b[i];
-    if (x.id != y.id ||
-        x.title != y.title ||
-        x.body != y.body ||
-        x.memberCount != y.memberCount ||
-        x.tags.length != y.tags.length) {
-      return false;
-    }
-    for (var t = 0; t < x.tags.length; t++) {
-      if (x.tags[t] != y.tags[t]) return false;
-    }
-  }
-  return true;
-}
-
-/// 整份页面目录：跨页拉完 [workspacePages]。
-///
-/// 查询键保持历史值 `pages`（真后端忽略键名，但测试 fake 按键分发）。
 Future<List<WorkspacePage>> readWorkspacePages(
   SynapBackend backend, {
   String projection = workspacePages,
@@ -128,8 +139,6 @@ Future<List<WorkspacePage>> readWorkspacePages(
   queryKey: queryKey,
 );
 
-/// 订阅页面目录：每页一个窗口订阅；页边界移动时先重锚后续窗口，
-/// 再发布新目录。
 Stream<List<WorkspacePage>> watchWorkspacePages(
   SynapBackend backend, {
   String projection = workspacePages,

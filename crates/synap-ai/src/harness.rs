@@ -70,7 +70,9 @@ impl HarnessProfile {
                      - When the scene context already includes a catalog summary with constructor \
                        arguments and attach entries (`entry.provides` / `subject` / `requires`), \
                        skip calling `describe` unless you need details not listed.\n\
-                     - If the scene is a context entity (`std/Context@1`), add a new or selected \
+                     - A workspace scene_id identifies a Page, not a membership target. Read the \
+                       Page and follow its explicit entity ref. Only if that target actually \
+                       exposes `std/Context@1`, add a new or selected \
                        entity as a member by calling `std/Context@1.add_member` on the context \
                        entity; never use `attach` to add context members. `attach` creates an \
                        independent capability entity B pointing at an existing record A (for \
@@ -107,12 +109,13 @@ impl HarnessProfile {
                      - Stage the plugin in your draft with `plugin` (`install: true`, `draft: id`), \
                        describe that draft again, construct the user's input as a real sample \
                        entity inside the same draft, and verify with `query`.\n\
-                     - For a user-facing tool/page, query synap.workspace/pages in that draft. \
-                       Reuse the requested existing page by entity id, or construct synap.workspace/page@1 \
-                       with a human title and source projection. Optional position orders the page; optional \
-                       view_id selects a compatible row view. Verify the page entry AND query its source \
-                       before handing off for preview. On revision, update the same entry; internal indexes \
-                       and standalone visual changes do not need a navigation entry.\n\
+                     - For a user-facing tool, query synap.workspace/all_pages in that draft. \
+                       Reuse the existing page ID or construct synap.workspace/page@2 with a human \
+                       title and exactly one source: a public projection (optional typed prefix) \
+                       or an entity ref. position orders pages, view_id prefers a compatible view, \
+                       listed=false keeps a page off the sidebar. Verify the target and check pinned \
+                       entries in synap.workspace/pages. Intermediate results and standalone visual \
+                       changes do not need a page.\n\
                      - Leave the draft staged for human review (do not expect auto-apply). \
                        Provide a declarative view when useful. Summarize the tool and sample in the user's language.\n",
                 );

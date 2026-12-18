@@ -60,7 +60,7 @@ class _WorkspaceSearchState extends State<WorkspaceSearch> {
               },
               decoration: InputDecoration(
                 prefixIcon: const Icon(Icons.search),
-                hintText: '搜索场景或投影名称…',
+                hintText: '搜索页面…',
                 suffixIcon: IconButton(
                   tooltip: '关闭搜索',
                   icon: const Icon(Icons.close),
@@ -68,7 +68,7 @@ class _WorkspaceSearchState extends State<WorkspaceSearch> {
                 ),
               ),
             ),
-            if (results.isEmpty) const ListTile(title: Text('没有匹配的场景或投影')),
+            if (results.isEmpty) const ListTile(title: Text('没有匹配的页面')),
             for (final e in results)
               ListTile(
                 dense: true,
@@ -78,6 +78,7 @@ class _WorkspaceSearchState extends State<WorkspaceSearch> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
+                subtitle: e.listed ? null : const Text('未在侧栏列出'),
                 onTap: () => widget.onOpen(e.id),
               ),
           ],

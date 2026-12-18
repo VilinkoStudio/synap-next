@@ -42,19 +42,23 @@ void main() {
         final msg = jsonDecode(raw as String) as Map<String, dynamic>;
         messages.add('${msg['type']}:${msg['id']}');
         if (msg['type'] == 'subscribe') {
-          socket.add(jsonEncode({
-            'type': 'snapshot',
-            'id': msg['id'],
-            'snapshot': 's1',
-            'results': <String, dynamic>{},
-          }));
+          socket.add(
+            jsonEncode({
+              'type': 'snapshot',
+              'id': msg['id'],
+              'snapshot': 's1',
+              'results': <String, dynamic>{},
+            }),
+          );
         }
       });
     });
 
     final backend = HttpBackend(baseUrl: 'http://127.0.0.1:${server.port}');
     final first = <WatchFrame>[];
-    final firstSub = backend.watch({'a': <String, dynamic>{}}).listen(first.add);
+    final firstSub = backend
+        .watch({'a': <String, dynamic>{}})
+        .listen(first.add);
     await _until(() => first.isNotEmpty, reason: '首帧没有到达');
     expect(first.single['type'], 'snapshot');
     expect(first.single['snapshot'], 's1');
@@ -117,7 +121,9 @@ void main() {
 
     final rest = <WatchFrame>[];
     final ended = Completer<void>();
-    final restSub = backend.watch(query).listen(rest.add, onDone: ended.complete);
+    final restSub = backend
+        .watch(query)
+        .listen(rest.add, onDone: ended.complete);
     await _until(() => rest.isNotEmpty);
     await backend.close();
     await ended.future.timeout(const Duration(seconds: 10));
@@ -133,17 +139,22 @@ void main() {
     final draftId = (await backend.captureDraft('open'))['id'] as String;
     final draft = await aiDraftBackend(draftId);
     final frames = <WatchFrame>[];
-    final sub = draft.watch({
-      'svc': {
-        'projection': 'synap.settings/model_services',
-        'direction': 'forward',
-        'window': {'kind': 'page', 'limit': 10},
-      },
-    }).listen(frames.add);
+    final sub = draft
+        .watch({
+          'svc': {
+            'projection': 'synap.settings/model_services',
+            'direction': 'forward',
+            'window': {'kind': 'page', 'limit': 10},
+          },
+        })
+        .listen(frames.add);
     await _until(() => frames.isNotEmpty, reason: '草稿读没有首帧');
     expect(frames.first['type'], 'local');
-    expect(frames.first.containsKey('snapshot'), isFalse,
-        reason: '本地通知不得伪装成远端根快照');
+    expect(
+      frames.first.containsKey('snapshot'),
+      isFalse,
+      reason: '本地通知不得伪装成远端根快照',
+    );
 
     await draft.createEntity('synap.settings/model_service@1', {
       'base_url': 'https://example.test',
@@ -174,11 +185,7 @@ void main() {
       await _until(() => store.rows.length == 10);
       expect(backend.watches.length, 1);
 
-      backend.emitError(
-        'internal',
-        retryable: true,
-        message: 'transient',
-      );
+      backend.emitError('internal', retryable: true, message: 'transient');
       await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(store.error, isNull, reason: '可重试错误不应把窗口标成失败');
       expect(store.rows.length, 10);
@@ -222,6 +229,45 @@ void main() {
       store.dispose();
     });
 
+    testWidgets('跨日后丢弃旧窗口并重新订阅，翻页与重连都沿用本日边界', (tester) async {
+      final backend = _RangeBackend(rows: 10);
+      var day = 0;
+      final store = RangeStore(
+        backend: backend,
+        projection: 'p',
+        pageSize: 5,
+        range: (now) {
+          final start = day++ * 10;
+          return (
+            start: start,
+            end: start + 10,
+            expires: now.add(const Duration(seconds: 1)),
+          );
+        },
+      )..start();
+      try {
+        await tester.pump();
+        await store.loadMore();
+        await tester.pump();
+        store.reconnect();
+        await tester.pump();
+        expect(backend.queries.last['window']['kind'], 'span');
+        expect(
+          backend.queries.map((q) => q['range']),
+          everyElement({'start': 0, 'end': 10}),
+        );
+        await tester.pump(const Duration(seconds: 1));
+        expect(backend.queries.last['range'], {'start': 10, 'end': 20});
+        expect(backend.queries.last['window']['kind'], 'page');
+        expect(
+          backend.watches.where((w) => !w.closed).single.query,
+          backend.queries.last,
+        );
+      } finally {
+        store.dispose();
+      }
+    });
+
     test('local 帧按窗口结果刷新，不标记断线', () async {
       final backend = _RangeBackend(rows: 3)..local = true;
       final store = RangeStore(
@@ -252,7 +298,9 @@ void main() {
       backend.readGate = gate.future;
       final late = store.loadMore();
       store.switchProjection('other');
-      await _until(() => backend.queries.any((q) => q['projection'] == 'other'));
+      await _until(
+        () => backend.queries.any((q) => q['projection'] == 'other'),
+      );
       gate.complete();
       await late;
       await Future<void>.delayed(const Duration(milliseconds: 50));
@@ -330,7 +378,9 @@ class _RangeBackend implements SynapBackend {
     if (window['kind'] == 'page') {
       final limit = window['limit'] as int;
       rows = rows.take(limit).toList();
-      next = _dataset().length > rows.length ? rows.last['key'] as String : null;
+      next = _dataset().length > rows.length
+          ? rows.last['key'] as String
+          : null;
     } else {
       final lower = window['lower'] as String?;
       final upper = window['upper'] as String?;
@@ -348,7 +398,8 @@ class _RangeBackend implements SynapBackend {
   WatchFrame _frame(Map<String, dynamic> query, {String? type}) {
     final rows = _result(query);
     final kind = (query['window'] as Map)['kind'] as String;
-    final over = failSpanOver != null &&
+    final over =
+        failSpanOver != null &&
         kind == 'span' &&
         (rows['rows'] as List).length > failSpanOver!;
     if (over) {
@@ -393,7 +444,11 @@ class _RangeBackend implements SynapBackend {
     }
   }
 
-  void emitError(String code, {required bool retryable, required String message}) {
+  void emitError(
+    String code, {
+    required bool retryable,
+    required String message,
+  }) {
     for (final watch in watches) {
       if (watch.closed) continue;
       watch.controller.add({
@@ -421,7 +476,10 @@ class _RangeBackend implements SynapBackend {
   Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async {
     if (readGate != null) await readGate;
     final query = (queries['main'] as Map).cast<String, dynamic>();
-    return {'snapshot': 's1', 'results': {'main': _result(query)}};
+    return {
+      'snapshot': 's1',
+      'results': {'main': _result(query)},
+    };
   }
 
   @override
