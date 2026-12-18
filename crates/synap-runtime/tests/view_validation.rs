@@ -288,7 +288,22 @@ fn accepts_public_system_projections() {
             &format!("match = {{ projection = {projection:?} }}"),
             1,
         );
-        load(&[&source]).expect("built-in projection");
+        let registry = load(&[&source]).expect("built-in projection");
+        for (_, view) in registry.views() {
+            let key = synap_runtime::DefKey::View(view.id.clone());
+            let references = registry.record(&key).unwrap().references();
+            if view.id.to_string() == "reading/shelf_row@1" {
+                assert!(
+                    references.is_empty(),
+                    "{projection} needs no plugin provider"
+                );
+            } else {
+                assert_eq!(
+                    references,
+                    [synap_runtime::DefKey::Projection("reading/shelf".into())]
+                );
+            }
+        }
     }
 }
 
