@@ -4255,6 +4255,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "synap-native"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "synap-engine",
+ "synap-runtime",
+ "synap-surface",
+ "tokio",
+]
+
+[[package]]
 name = "synap-net"
 version = "0.1.0"
 dependencies = [
