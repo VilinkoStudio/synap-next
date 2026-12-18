@@ -40,7 +40,9 @@ pub mod descriptions {
     pub const GET: &str =
         "One entity: schema, flat fields, the value of every trait it has, and recent history.";
     /// `search`.
-    pub const SEARCH: &str = "Search user text on main or a draft. All query terms must match. Title matches rank first.";
+    pub const SEARCH: &str = "Local search on main or a draft. All query terms must match the same entity, possibly in different passages. BM25 ranking with a title boost. No model calls.";
+    /// Node-only MCP experiment, not part of the in-process agent's catalog.
+    pub const RECALL: &str = "Find related evidence by query OR source UUID on one snapshot. Returns passages with version and discovery path, not an answer. Read only; re-read evidence in a draft before editing. Local unless decision=true explicitly permits sending question and candidate text to the configured decision service.";
     /// `query`.
     pub const QUERY: &str = "Rows of a projection in key order, optionally restricted to a sort-key prefix. Each row is the projection's covering value.";
     /// `construct`.
@@ -122,6 +124,26 @@ pub struct SearchArgs {
     pub query: String,
     pub limit: Option<usize>,
     pub draft: Option<String>,
+}
+
+/// Arguments of the node's read-only MCP retrieval experiment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecallArgs {
+    /// A question, mutually exclusive with source.
+    pub query: Option<String>,
+    /// Use this entity's indexed passages as seeds; omit query.
+    pub source: Option<String>,
+    /// Read only this draft instead of main.
+    pub draft: Option<String>,
+    /// Entity UUIDs to exclude from seeds, paths, model inputs and results (at most 64).
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Return 1 to 20 passages. Defaults to 8.
+    pub limit: Option<usize>,
+    /// Permit sending evidence to the node's explicitly configured scorer for this request only.
+    #[serde(default)]
+    pub decision: bool,
 }
 
 /// Arguments of `query`.

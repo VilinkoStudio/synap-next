@@ -139,6 +139,12 @@ struct ServeArgs {
     /// AI-facing MCP listener. Separate from the App REST listener.
     #[arg(long, env = "SYNAP_NODE_MCP_LISTEN", default_value = "127.0.0.1:8791")]
     mcp_listen: SocketAddr,
+    /// 可选：为 MCP recall 授权的 System One 完整推理地址。仍须每次显式请求评分。
+    #[arg(long, env = "SYNAP_DECISION_ENDPOINT", requires = "decision_model")]
+    decision_endpoint: Option<String>,
+    /// 决策服务的模型名；可选凭据只从 SYNAP_DECISION_API_KEY 读取。
+    #[arg(long, env = "SYNAP_DECISION_MODEL", requires = "decision_endpoint")]
+    decision_model: Option<String>,
     /// relay 的 WS 地址，例如 `ws://127.0.0.1:8800/v1/sync/ws`。不给就不连。
     #[arg(long, env = "SYNAP_NODE_RELAY")]
     relay: Option<String>,
@@ -663,7 +669,18 @@ fn encode_query(text: &str) -> String {
 }
 
 async fn serve(args: ServeArgs) -> anyhow::Result<()> {
+    let decision = args
+        .decision_endpoint
+        .as_deref()
+        .zip(args.decision_model.as_deref())
+        .map(|(endpoint, model)| {
+            let key = std::env::var("SYNAP_DECISION_API_KEY").ok();
+            synap_recall::Decision::new(endpoint, model, key.as_deref())
+                .map(|client| Arc::new(client) as Arc<dyn synap_recall::EvidenceScorer>)
+        })
+        .transpose()?;
     let session = library::open_session(&args.data_dir, &args.server_name)?;
+    let recall = synap_recall::Recall::new(session.library.clone(), decision);
     let data_dir = args
         .data_dir
         .to_str()
@@ -724,7 +741,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         build_app_router_with_watch(state.clone(), Some(watch_rx)),
     )
     .with_graceful_shutdown(wait_stop(stop_rx.clone()));
-    let mcp = axum::serve(mcp_listener, build_mcp_router(state))
+    let mcp = axum::serve(mcp_listener, build_mcp_router(state, Some(recall)))
         .with_graceful_shutdown(wait_stop(stop_rx));
     tokio::try_join!(app, mcp).map_err(|err| err.to_string())?;
     Ok(())

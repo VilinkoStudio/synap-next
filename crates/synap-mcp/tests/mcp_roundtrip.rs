@@ -23,7 +23,7 @@ async fn mcp_status_tool_round_trip() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, build_router(state)).await;
+        let _ = axum::serve(listener, build_router(state, None)).await;
     });
 
     let transport = StreamableHttpClientTransport::from_config(
@@ -360,7 +360,7 @@ async fn mcp_tool_results_project_the_settings_key() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, build_router(state)).await;
+        let _ = axum::serve(listener, build_router(state, None)).await;
     });
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")),
@@ -449,7 +449,7 @@ async fn mcp_business_payloads_match_the_shared_execution() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, build_router(state)).await;
+        let _ = axum::serve(listener, build_router(state, None)).await;
     });
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")),

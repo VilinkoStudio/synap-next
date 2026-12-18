@@ -128,6 +128,8 @@ flowchart LR
 | `synap-node` 在线命令 | `describe`、`get`、`rows`，`rows` 按键前缀和条数读，不持续订阅 | `create`、`call`、`attach <id> --trait <trait> [--schema <schema>] [--args <json>] [--draft <id>]`；`draft batch` 可从 stdin 读计划；`draft apply` 自行读取最新变更集再提交 |
 | MCP 与内置 AI | `describe`、`get`、`search`；`query` 按投影名、可选键前缀和条数读覆盖值 | `construct`、`call`、`attach`、`draft`；`attach` 参数 `{entity, trait, schema?, args?, draft?}`；删除只能放进 `draft.batch`，其中支持 `op: "attach"` 与 `bind`。内置只读模式拒绝写入 |
 
+**仅 MCP 的检索实验。** `recall` 在单个快照上用问题或来源实体寻找相关原文，默认在本地完成。可选决策评分须节点与调用方分别启用，不共用聊天配置。普通 `search` 仍是确定性的全词查询。参数、预算与外发边界见 [016](016-search-and-recall.md)。
+
 **窗口与目标。** `rows` 和 `query` 没有 `after`，也不返回整组快照。读满上限时无法断言已经读完，更不能把多次请求当成同一时刻的结果。需要续页或同根比较时用 `read`。草稿预览显式指定同一个 `draft`，修改后重读；把草稿 ID 交给只支持 main 的订阅无法预览草稿。客户端应在发送前拒绝这种组合。
 
 **出错时保留原意。** 省略目标才读 main。空白草稿 ID（`invalid_query`）须改参数，草稿不存在（`draft_missing`）须重新选择。缺少投影、读取失败或接口不支持应各自说明；只有成功读到零行才可把这个窗口显示为空。不要换库、改读 main 或过滤另一页作为替代。

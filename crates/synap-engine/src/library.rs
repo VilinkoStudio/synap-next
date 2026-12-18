@@ -81,6 +81,10 @@ enum Job {
         draft: Option<String>,
         reply: mpsc::Sender<Result<(), LibraryError>>,
     },
+    SearchSnapshot {
+        draft: Option<String>,
+        reply: mpsc::Sender<Result<synap_runtime::SearchSnapshot, LibraryError>>,
+    },
     Search {
         query: String,
         limit: usize,
@@ -413,6 +417,10 @@ fn engine_thread(
                 if is_main {
                     broadcast_main(&engine, &watch_tx);
                 }
+            }
+            Job::SearchSnapshot { draft, reply } => {
+                let root = root_name(draft.as_deref());
+                let _ = reply.send(engine.search_snapshot(&root).map_err(engine_error));
             }
             Job::Search {
                 query,
@@ -1249,6 +1257,21 @@ impl EngineLibrary {
         self.ask(
             Job::IngestFrames {
                 frames: frames.to_vec(),
+                reply,
+            },
+            rx,
+        )
+    }
+
+    /// 仅把只读快照交给检索器。网络请求不进库线程，草稿不记模型结果。
+    pub fn search_snapshot(
+        &self,
+        draft: Option<&str>,
+    ) -> Result<synap_runtime::SearchSnapshot, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::SearchSnapshot {
+                draft: draft_target(draft)?,
                 reply,
             },
             rx,

@@ -2780,6 +2780,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "synap-recall",
  "synap-surface",
  "synap-tools",
  "tokio",
@@ -2821,12 +2822,31 @@ dependencies = [
  "synap-http",
  "synap-mcp",
  "synap-net",
+ "synap-recall",
  "synap-runtime",
  "synap-store",
  "synap-surface",
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.29.0",
+]
+
+[[package]]
+name = "synap-recall"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "synap-core",
+ "synap-engine",
+ "synap-runtime",
+ "synap-surface",
+ "synap-tools",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
