@@ -64,6 +64,45 @@ function Select-GuideItem([string]$class, [string]$name) {
     if ($class -eq 'ComboBoxItem') { Start-Sleep -Milliseconds 450 }
 }
 
+function Test-ControlSamples {
+    Select-GuideItem ListViewItem '密度与八个槽位'
+    $density = Wait-SynapElement ComboBox '布局示意密度'
+    $null = Wait-SynapElement TextBlock 'figures'
+    $density.GetCurrentPattern([ExpandCollapsePattern]::Pattern).Expand()
+    Select-GuideItem ComboBoxItem 'chip'
+    $null = Wait-SynapElement TextBlock 'lead'
+    $chapters = [ordered]@{
+        '横排、纵排和分区' = 'col','row','section'
+        '集合和嵌套' = 'container','container','embed'
+        '文字、徽标与标签' = 'text','markdown','badge','tag_list'
+        '指标、图表和媒体' = 'metric','progress','bar_chart','sparkline','media'
+        '数据与表达式' = 'text','when'
+        '条件与重复' = 'when','switch','each'
+        '打开、写入和创建' = 'when','button','button'
+        '按钮、开关与选择' = 'button','toggle','stars','select'
+    }
+    foreach ($chapter in $chapters.Keys) {
+        Select-GuideItem ListViewItem $chapter
+        foreach ($kind in $chapters[$chapter]) {
+            $null = Wait-SynapElement TextBlock '' "Sample.$kind"
+        }
+        $root = [AutomationElement]::FromHandle($app.MainWindowHandle)
+        $samples = $root.FindAll([TreeScope]::Descendants, [Condition]::TrueCondition) |
+            Where-Object { $_.Current.AutomationId -like 'Sample.*' }
+        if ($samples.Count -ne $chapters[$chapter].Count) { throw "Incomplete preview set for $chapter" }
+    }
+    $kindPicker = Wait-SynapElement ComboBox '预览 kind'
+    $kindPicker.GetCurrentPattern([ExpandCollapsePattern]::Pattern).Expand()
+    Select-GuideItem ComboBoxItem 'primary'
+    Invoke-SynapButton '查看 Lua 代码'
+    $source = Wait-SynapElement TextBlock '' Source
+    if (!$source.Current.Name.Contains('kind = "primary"')) { throw 'Button source did not follow preview' }
+    $toggle = Wait-SynapElement ToggleSwitch '完成'
+    $toggle.GetCurrentPattern([TogglePattern]::Pattern).Toggle()
+    $null = Wait-SynapElement TextBlock '已完成' Feedback
+    $null = Wait-SynapElement ComboBox '阅读状态'
+}
+
 function Test-SynapGuide {
     Select-SynapPage '文档'
     $null = Wait-SynapElement TextBlock '写下第一条笔记'
@@ -87,6 +126,7 @@ function Test-SynapGuide {
     Select-GuideItem Microsoft.UI.Xaml.Controls.SelectorBarItem '控件与布局'
     Select-GuideItem ListViewItem 'Windows 支持范围'
     $null = Wait-SynapElement TextBlock '当前 WinUI 3 映射'
+    Test-ControlSamples
     Invoke-SynapButton '返回'
     $null = Wait-SynapElement TextBox '搜索笔记'
 }

@@ -46,6 +46,8 @@ Synap.Client 的 MSBuild 目标自动构建 crates/synap-native 并复制 synap_
 
 「插件开发 → 待办视图示例」通过 `synap_preview` 在内存中用标准库校验 Lua，预览只操作样例值。工作区通过 `catalog` 选择 row 密度的 root 或 title 视图，按 ID 和修订读取 `view`，与预览共用 ViewRenderer。支持的声明和限制见「控件与布局 → Windows 支持范围」。未实现的节点回退为内置行。示例安装方法见「插件开发 → 在 Windows 试用」。
 
+「控件与布局」中的每个 Lua 表达式由 ControlSample 包装为独立视图并交给 Rust 解析。修改手册示例时，请同时检查 SampleVisuals 中的数据字段。仅文档可用的样式通过预览专用回调绘制，工作区没有这个回调。样式下拉框会同步更新可复制的源代码。密度和槽位示意图由 SlotPreview 提供。
+
 内容更新后，从仓库根目录运行 `cargo test --locked -p synap-native --test guide` 校验手册中的完整 Lua 文件和控件表达式。重新构建 Debug 客户端后，运行 `./client-windows/Synap.Tests/WindowSmoke.ps1` 检查搜索、预览和测试库中的待办与笔记视图。
 
 ## 模块

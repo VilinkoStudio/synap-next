@@ -87,7 +87,7 @@ public sealed partial class DocumentationView : Page
         if (index >= 0) SelectChapter(index);
     }
 
-    private void SelectChapter(int index)
+    private async void SelectChapter(int index)
     {
         _changing = true;
         Chapters.SelectedIndex = Picker.SelectedIndex = index;
@@ -98,6 +98,7 @@ public sealed partial class DocumentationView : Page
         Article.Children.Add(Label(_current.Title, "SubtitleTextBlockStyle"));
         var chapter = _current;
         var parts = chapter.Body.Split("```");
+        var previews = new List<Task>();
         FrameworkElement? match = null;
         for (var i = 0; i < parts.Length; i++)
         {
@@ -105,6 +106,14 @@ public sealed partial class DocumentationView : Page
             {
                 var firstLine = parts[i].IndexOf('\n');
                 var code = parts[i][(firstLine + 1)..].TrimEnd();
+                if (chapter.Category == "控件与布局" && parts[i][..firstLine] == "lua")
+                {
+                    var sample = new ControlSample();
+                    Article.Children.Add(sample);
+                    previews.Add(sample.ShowAsync(code, Matches(code) && match == null));
+                    if (Matches(code)) match ??= sample;
+                    continue;
+                }
                 if (code.StartsWith("plugin \"guide.tasks\"", StringComparison.Ordinal))
                     Article.Children.Add(new Border
                     {
@@ -120,6 +129,8 @@ public sealed partial class DocumentationView : Page
             {
                 var heading = line.StartsWith("### ");
                 var text = heading ? line[4..] : line;
+                if (heading && chapter.Category == "控件与布局" && text == "四档密度")
+                    Article.Children.Add(new SlotPreview());
                 var block = Label("", heading ? "BodyStrongTextBlockStyle" : "BodyTextBlockStyle");
                 if (heading) block.Margin = new Thickness(0, 12, 0, 0);
                 var runs = text.Split('`');
@@ -142,6 +153,9 @@ public sealed partial class DocumentationView : Page
         Reader.ChangeView(null, 0, null, true);
         if (match != null && !Matches(chapter.Title))
         {
+            await Task.WhenAll(previews);
+            if (_current != chapter || match.Parent != Article) return;
+            Article.UpdateLayout();
             match.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0.05, AnimationDesired = false });
         }
     }
