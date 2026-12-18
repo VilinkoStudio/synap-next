@@ -1,0 +1,35 @@
+[package]
+name = "synap-pool"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Device membership and direct synchronization for a Synap vault"
+
+[dependencies]
+base64 = "0.22"
+blake3.workspace = true
+chacha20poly1305.workspace = true
+coset = "0.4.2"
+ed25519-dalek.workspace = true
+iroh.workspace = true
+iroh-mdns-address-lookup = "0.6.1"
+postcard.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+synap-core.workspace = true
+synap-engine = { path = "../synap-engine" }
+synap-runtime.workspace = true
+synap-store.workspace = true
+synap-sync = { path = "../synap-sync" }
+tempfile = "3"
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+synap-surface = { path = "../synap-surface" }

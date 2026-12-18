@@ -13,6 +13,7 @@ synap-store = { path = "../synap-store" }
 synap-runtime = { path = "../synap-runtime" }
 synap-engine = { path = "../synap-engine" }
 synap-net = { path = "../synap-net" }
+synap-pool = { path = "../synap-pool" }
 synap-surface = { path = "../synap-surface" }
 synap-tools = { path = "../synap-tools" }
 synap-ai = { path = "../synap-ai" }

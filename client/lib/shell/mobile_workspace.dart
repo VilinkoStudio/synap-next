@@ -14,6 +14,7 @@ import '../store/range_store.dart';
 import '../store/ui_settings.dart';
 import '../views/generic_trait_view.dart';
 import 'live_terminal.dart';
+import 'sync_presence.dart';
 import 'workspace_directory.dart';
 
 enum _Tab {
@@ -43,11 +44,13 @@ class MobileWorkspace extends StatefulWidget {
     required this.apple,
     required this.onSettings,
     required this.onAiSettings,
+    this.onSyncSettings,
   });
   final LiveSessionController session;
   final AiController ai;
   final bool apple;
   final VoidCallback onSettings, onAiSettings;
+  final VoidCallback? onSyncSettings;
   @override
   State<MobileWorkspace> createState() => _MobileWorkspaceState();
 }
@@ -430,6 +433,8 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     }
   }
 
+  void _openSyncSettings() => (widget.onSyncSettings ?? widget.onSettings)();
+
   Widget _browse() {
     final query = search.text.trim().toLowerCase();
     final all = directory
@@ -475,6 +480,14 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
                 ),
               ),
       ),
+      if (query.isEmpty)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+          child: SyncPresenceEntry.browse(
+            session: live,
+            onOpenSync: _openSyncSettings,
+          ),
+        ),
       if (query.isEmpty && favorites.isNotEmpty) ...[
         _section('已固定'),
         ...favorites.map(tile),
