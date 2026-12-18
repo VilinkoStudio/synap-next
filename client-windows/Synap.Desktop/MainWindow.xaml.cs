@@ -111,7 +111,9 @@ public sealed partial class MainWindow : Window
     {
         if (!Model.Connected || _dialogOpen) return;
         var page = args.InvokedItemContainer?.Tag as WorkspacePage;
-        if (!args.IsSettingsInvoked && page == null) return;
+        var docs = args.InvokedItemContainer == DocsMenu;
+        if (!docs && !args.IsSettingsInvoked && page == null) return;
+        if (docs && Pages.Content is DocumentationView) return;
         SearchBox.Text = "";
         _searchDelay.Stop();
         if (page != null && page == Model.Current && Pages.Content is WorkspaceView)
@@ -120,7 +122,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (args.IsSettingsInvoked && Pages.Content is SettingsView) return;
-        Navigate(args.IsSettingsInvoked ? typeof(SettingsView) : typeof(WorkspaceView),
+        Navigate(docs ? typeof(DocumentationView) : args.IsSettingsInvoked ? typeof(SettingsView) : typeof(WorkspaceView),
             page, args.RecommendedNavigationTransitionInfo);
     }
 
@@ -128,13 +130,14 @@ public sealed partial class MainWindow : Window
     {
         var page = ((Destination)args.Parameter).Page;
         TitleBack.IsEnabled = Pages.CanGoBack;
-        SearchBox.PlaceholderText = "搜索笔记";
+        var docs = args.Content is DocumentationView;
+        SearchBox.PlaceholderText = docs ? "搜索文档" : "搜索笔记";
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(SearchBox, SearchBox.PlaceholderText);
         ToolTipService.SetToolTip(SearchBox, $"{SearchBox.PlaceholderText} (Ctrl+K)");
-        SearchBox.IsEnabled = Nav.MenuItems.Count > 0;
+        SearchBox.IsEnabled = docs || Nav.MenuItems.Count > 0;
         if (SearchBox.IsEnabled && FocusManager.FindFirstFocusableElement(SearchBox) is TextBox editor)
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(editor, SearchBox.PlaceholderText);
-        Nav.SelectedItem = page == null ? Nav.SettingsItem :
+        Nav.SelectedItem = docs ? DocsMenu : page == null ? Nav.SettingsItem :
             Nav.MenuItems.OfType<NavigationViewItem>().First(item => page.Equals(item.Tag));
         if (page != null) await Model.DisplayAsync(page, SearchBox.Text.Trim());
     }
@@ -170,6 +173,11 @@ public sealed partial class MainWindow : Window
         _searchDelay.Stop();
         if (_closed) return;
         var query = SearchBox.Text.Trim();
+        if (Pages.Content is DocumentationView docs)
+        {
+            docs.Search(query);
+            return;
+        }
         if (Model.Current is not { } page) return;
         if (Pages.Content is SettingsView)
         {

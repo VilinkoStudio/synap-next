@@ -40,6 +40,14 @@ Synap.Client 的 MSBuild 目标自动构建 crates/synap-native 并复制 synap_
 - 打开库后先用 synap_watch 订阅当前会话的 MainWatcher，再读取页面。后台线程通过 synap_wait 等待主根变化，按原页面和搜索条件刷新结果与资料库状态。连续提交可合并成一次刷新。退出时 synap_cancel_watch 唤醒等待者，再释放订阅和会话。
 - 设置显示本机主题、内核版本和插件目录。跨设备同步与图形化插件安装向导尚未接入。
 
+## 内置文档和列表视图
+
+选择「文档」可离线阅读[使用指南](Synap.Desktop/Guide/Usage.md)、[插件开发](Synap.Desktop/Guide/Plugins.md)和[控件与布局](Synap.Desktop/Guide/Controls.md)。这些 Markdown 文件作为程序集资源嵌入。一级标题为分类，二级标题为章节，三级标题为小节，行内代码和围栏代码块由 WinUI 控件显示。文档页顶部搜索限定在手册内。
+
+「插件开发 → 待办视图示例」通过 `synap_preview` 在内存中用标准库校验 Lua，预览只操作样例值。工作区通过 `catalog` 选择 row 密度的 root 或 title 视图，按 ID 和修订读取 `view`，与预览共用 ViewRenderer。支持的声明和限制见「控件与布局 → Windows 支持范围」。未实现的节点回退为内置行。示例安装方法见「插件开发 → 在 Windows 试用」。
+
+内容更新后，从仓库根目录运行 `cargo test --locked -p synap-native --test guide` 校验手册中的完整 Lua 文件和控件表达式。重新构建 Debug 客户端后，运行 `./client-windows/Synap.Tests/WindowSmoke.ps1` 检查搜索、预览和测试库中的待办与笔记视图。
+
 ## 模块
 
 - Synap.Desktop 使用 AppWindow 和 SetTitleBar 管理系统标题栏。NavigationView 负责响应式导航，Frame 管理工作区与设置页的过渡、返回栈。
