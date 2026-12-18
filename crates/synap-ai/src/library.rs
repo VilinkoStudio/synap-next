@@ -119,7 +119,7 @@ impl ToolHost for LibraryToolHost {
     }
 
     async fn query(&self, args: QueryArgs) -> Result<Value, ToolError> {
-        self.execute(ToolCall::Query(args)).await
+        self.execute(ToolCall::Query(Box::new(args))).await
     }
 
     async fn get(&self, args: GetArgs) -> Result<Value, ToolError> {

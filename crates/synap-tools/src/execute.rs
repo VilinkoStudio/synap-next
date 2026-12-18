@@ -46,7 +46,7 @@ pub enum ToolCall {
     /// Search indexed user text.
     Search(SearchArgs),
     /// Read one projection window.
-    Query(QueryArgs),
+    Query(Box<QueryArgs>),
     /// Read one entity.
     Get(GetArgs),
     /// Create an entity.
@@ -164,7 +164,7 @@ fn dispatch(library: &dyn Library, call: ToolCall) -> Result<Value, ToolError> {
                 .map(Value::Array)
                 .map_err(ToolError::from_library)
         }
-        ToolCall::Query(args) => query(library, args),
+        ToolCall::Query(args) => query(library, *args),
         ToolCall::Get(args) => get(library, args),
         ToolCall::Construct(args) => {
             let id = library

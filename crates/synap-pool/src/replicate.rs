@@ -539,7 +539,7 @@ fn decode_ids(bytes: &[u8], limit: usize) -> Result<Vec<SyncId>, String> {
 }
 
 fn decode_keys(bytes: &[u8], limit: usize) -> Result<Vec<[u8; 32]>, String> {
-    if bytes.is_empty() || bytes.len() % 32 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(32) {
         return Err("pool sync malformed id list".to_owned());
     }
     let count = bytes.len() / 32;
@@ -548,7 +548,7 @@ fn decode_keys(bytes: &[u8], limit: usize) -> Result<Vec<[u8; 32]>, String> {
     }
     let mut out = Vec::with_capacity(count);
     let mut seen = HashSet::with_capacity(count);
-    for chunk in bytes.chunks_exact(32) {
+    for chunk in bytes.as_chunks::<32>().0 {
         let mut raw = [0u8; 32];
         raw.copy_from_slice(chunk);
         if !seen.insert(raw) {

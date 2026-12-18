@@ -212,7 +212,7 @@ impl CryptoHeader {
             return Err(CryptoError::Corrupt);
         }
         let content = device.open_pool_key(peer, context, sealed)?;
-        self.wrapped_content = super::keys::seal_secret(master.as_bytes(), AAD_CONTENT, &*content);
+        self.wrapped_content = super::keys::seal_secret(master.as_bytes(), AAD_CONTENT, &content);
         Ok(())
     }
 

@@ -201,7 +201,7 @@ impl Coordinator {
     }
 
     fn restart(&self, state: &mut State) {
-        state.stop_network();
+        state.stop_network(&self.rt);
         if let Some(id) = &state.local {
             if !id.paused && !state.closed {
                 state.worker = Some(self.rt.spawn(network(
@@ -301,7 +301,7 @@ impl Drop for Coordinator {
         let mut s = self.shared.lock();
         s.closed = true;
         s.pairing.take();
-        s.stop_network();
+        s.stop_network(&self.rt);
         self.shared.notify();
     }
 }
@@ -316,9 +316,8 @@ impl State {
         }
         Ok(())
     }
-    fn stop_network(&mut self) {
+    fn stop_network(&mut self, rt: &Handle) {
         self.generation += 1;
-        self.endpoint = None;
         self.error = None;
         if let Some(worker) = self.worker.take() {
             worker.abort();
@@ -331,6 +330,11 @@ impl State {
                 last_sync: link.last_sync,
                 ..Link::default()
             };
+        }
+        // Aborting the worker alone can drop the socket before QUIC delivers
+        // CONNECTION_CLOSE. Drain independently of the worker and the vault.
+        if let Some(endpoint) = self.endpoint.take() {
+            rt.spawn(async move { endpoint.close().await });
         }
     }
     fn response(&self, invitation: Option<String>) -> String {
@@ -552,6 +556,13 @@ async fn greet(
     Ok(peers)
 }
 
+// Use the endpoint-id tie-break only for competing dials to the same listener.
+// A restarted peer can authenticate from a new port before the old QUIC link
+// times out. Empty address lists don't establish that the listener changed.
+fn same_listener(previous: &[SocketAddr], current: &[SocketAddr]) -> bool {
+    previous.is_empty() || current.is_empty() || previous.iter().any(|addr| current.contains(addr))
+}
+
 async fn session(shared: &Shared, generation: u64, conn: Connection, outgoing: bool) {
     let id = conn.remote_id();
     let greeting = timeout(CONNECT, greet(shared, generation, &conn)).await;
@@ -571,7 +582,16 @@ async fn session(shared: &Shared, generation: u64, conn: Connection, outgoing: b
             .endpoint
             .as_ref()
             .is_some_and(|ep| (ep.id() < id) == outgoing);
-        if !preferred && s.links.get(&id).is_some_and(|l| l.connection.is_some()) {
+        if !preferred
+            && s.links
+                .get(&id)
+                .and_then(|link| link.connection.as_ref())
+                .is_some_and(|old| old.close_reason().is_none())
+            && s.local
+                .as_ref()
+                .and_then(|local| local.peers.get(&id))
+                .is_some_and(|old| same_listener(&old.addresses, &peer.addresses))
+        {
             return;
         }
         if shared.remember(&mut s, peer, hints).is_err() {
@@ -616,4 +636,21 @@ async fn session(shared: &Shared, generation: u64, conn: Connection, outgoing: b
     } else {
         "offline"
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_listener;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn restart_on_new_port_is_not_a_simultaneous_dial() {
+        let old = SocketAddr::from(([127, 0, 0, 1], 41000));
+        let other = SocketAddr::from(([10, 0, 0, 1], 41000));
+        let reopened = SocketAddr::from(([127, 0, 0, 1], 41001));
+        assert!(!same_listener(&[old, other], &[reopened]));
+        assert!(same_listener(&[old, other], &[other, old]));
+        assert!(same_listener(&[old, other], &[other]));
+        assert!(same_listener(&[old], &[]));
+    }
 }

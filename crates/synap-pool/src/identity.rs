@@ -73,7 +73,7 @@ struct StoredPeer {
 pub(crate) fn signing_key() -> SigningKey {
     let mut seed = Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng.fill_bytes(seed.as_mut());
-    SigningKey::from_bytes(&*seed)
+    SigningKey::from_bytes(&seed)
 }
 
 pub(crate) fn name(input: &str) -> Result<String, String> {

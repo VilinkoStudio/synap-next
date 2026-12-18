@@ -129,7 +129,7 @@ impl NodeMcp {
             draft,
         }): Parameters<QueryArgs>,
     ) -> Result<String, String> {
-        self.with_call(ToolCall::Query(QueryArgs {
+        self.with_call(ToolCall::Query(Box::new(QueryArgs {
             projection,
             limit,
             key,
@@ -138,7 +138,7 @@ impl NodeMcp {
             range,
             text_prefix,
             draft,
-        }))
+        })))
         .await
     }
 
