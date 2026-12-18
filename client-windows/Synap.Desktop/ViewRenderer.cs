@@ -10,7 +10,7 @@ namespace Synap.Desktop;
 
 // Both the live list and the guide consume Rust's validated data tree.
 // The caller supplies the only supported write operation, or none for read-only rows.
-internal sealed class ViewRenderer(string density, JsonElement row, string? entityId,
+internal sealed partial class ViewRenderer(string density, JsonElement row, string? entityId,
     Func<bool, Task>? changeDone, string toggleName,
     Func<JsonElement, Func<string, object?>, FrameworkElement>? reference = null)
 {
@@ -136,7 +136,7 @@ internal sealed class ViewRenderer(string density, JsonElement row, string? enti
                 foreach (var child in node.GetProperty("children").EnumerateArray())
                 {
                     if (Build(child) is not { } element) continue;
-                    if (kind == "col" && element is not StackPanel) element.HorizontalAlignment = Field(node, "align") switch
+                    if (kind == "col" && element is not StackPanel && Field(node, "align") != null) element.HorizontalAlignment = Field(node, "align") switch
                     {
                         "center" => HorizontalAlignment.Center, "end" => HorizontalAlignment.Right,
                         "stretch" => HorizontalAlignment.Stretch, _ => HorizontalAlignment.Left
@@ -182,6 +182,12 @@ internal sealed class ViewRenderer(string density, JsonElement row, string? enti
             case "tag_list":
                 if (Value("value") is not JsonElement { ValueKind: JsonValueKind.Array } tags) return null;
                 return Text(string.Join("  ·  ", tags.EnumerateArray().Select(t => t.ToString())), "caption");
+            case "bar_chart":
+                return Bars(Value("items"), Field(node, "label")!, Field(node, "value")!);
+            case "sparkline":
+                return Trend(Value("points"));
+            case "media":
+                return Media(Value("blob"));
             case "metric":
                 return Text($"{Field(node, "label")}  {Value("value")} {Field(node, "unit")}");
             case "progress":

@@ -3,9 +3,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
-using Microsoft.UI.Xaml.Shapes;
-using Windows.Foundation;
 
 namespace Synap.Desktop;
 
@@ -89,14 +86,6 @@ internal static class SampleVisuals
                     else Explain(action == "call" ? "示例待办已标记完成" : "已模拟另存为笔记，未写入资料库");
                 };
                 return button;
-            case "bar_chart":
-                return Bars((JsonElement)read("items")!, Field("label")!, Field("value")!);
-            case "sparkline":
-                return Trend((JsonElement)read("points")!);
-            case "media":
-                var image = new Image { Source = new SvgImageSource(new Uri((string)read("blob")!)), Stretch = Stretch.Uniform };
-                AutomationProperties.SetName(image, "湖畔日落插画");
-                return image;
             case "container":
                 return Collection(Field("lens")!, Field("projection") == "std/attachments");
             case "embed":
@@ -122,48 +111,6 @@ internal static class SampleVisuals
     {
         Grid.SetColumn(element, index);
         grid.Children.Add(element);
-    }
-
-    private static Grid Bars(JsonElement data, string label, string value)
-    {
-        var grid = Columns(data.GetArrayLength());
-        var max = data.EnumerateArray().Max(item => item.GetProperty(value).GetDouble());
-        int index = 0;
-        foreach (var item in data.EnumerateArray())
-        {
-            var count = item.GetProperty(value).GetDouble();
-            var bar = new Border
-            {
-                Background = Brush("AccentFillColorDefaultBrush"), Height = 84 * count / max,
-                MaxWidth = 42, CornerRadius = new CornerRadius(4, 4, 0, 0)
-            };
-            var amount = Text(count.ToString(), "CaptionTextBlockStyle");
-            var day = Text(item.GetProperty(label).GetString()!, "CaptionTextBlockStyle");
-            amount.HorizontalAlignment = day.HorizontalAlignment = HorizontalAlignment.Center;
-            Add(grid, index++, new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Bottom,
-                Children = { amount, bar, day } });
-        }
-        return grid;
-    }
-
-    private static Grid Trend(JsonElement data)
-    {
-        var values = data.EnumerateArray().Select(item => item.GetDouble()).ToArray();
-        var low = values.Min();
-        var range = Math.Max(1, values.Max() - low);
-        var line = new Polyline { Stroke = Brush("AccentFillColorDefaultBrush"), StrokeThickness = 2.5,
-            StrokeLineJoin = PenLineJoin.Round, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
-        var chart = new Grid { Height = 78, Children = { line } };
-        AutomationProperties.SetName(chart, "趋势线 " + string.Join("、", values));
-        chart.SizeChanged += (_, args) =>
-        {
-            var points = new PointCollection();
-            for (int i = 0; i < values.Length; i++)
-                points.Add(new Point(3 + i * (args.NewSize.Width - 6) / (values.Length - 1),
-                    72 - 66 * (values[i] - low) / range));
-            line.Points = points;
-        };
-        return chart;
     }
 
     private static FrameworkElement Note(string title, string body, string density)
