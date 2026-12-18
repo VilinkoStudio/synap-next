@@ -45,7 +45,7 @@ Synap.Client 的 MSBuild 目标自动构建 crates/synap-native 并复制 synap_
 
 选择「文档」可离线阅读[使用指南](Synap.Desktop/Guide/Usage.md)、[插件开发](Synap.Desktop/Guide/Plugins.md)和[控件与布局](Synap.Desktop/Guide/Controls.md)。这些 Markdown 文件作为程序集资源嵌入。一级标题为分类，二级标题为章节，三级标题为小节，行内代码和围栏代码块由 WinUI 控件显示。文档页顶部搜索限定在手册内。
 
-「插件开发 → 待办视图示例」通过 `synap_preview` 在内存中用标准库校验 Lua，预览只操作样例值。工作区通过 `catalog` 选择 row 密度的 root 或 title 视图，按 ID 和修订读取 `view`，与预览共用 ViewRenderer。支持的声明和限制见「控件与布局 → Windows 支持范围」。未实现的节点回退为内置行。示例安装方法见「插件开发 → 在 Windows 试用」。
+「插件开发 → 待办视图示例」通过 `synap_preview` 在内存中用标准库校验 Lua，预览只操作样例值。工作区通过 `catalog` 选择 row 密度的 root、title 和 trail 视图，按 ID 和修订读取 `view`。有实体引用的行可通过 `get_many` 批量获取能力，通过 `schema` 读取新建表单。支持的声明和限制见「控件与布局 → Windows 支持范围」。示例安装方法见「插件开发 → 在 Windows 试用」。
 
 「控件与布局」中的每个 Lua 表达式由 ControlSample 包装为独立视图并交给 Rust 解析。修改手册示例时，请同时检查 SampleVisuals 中的数据字段。仅文档可用的样式通过预览专用回调绘制，工作区没有这个回调。样式下拉框会同步更新可复制的源代码。密度和槽位示意图由 SlotPreview 提供。
 

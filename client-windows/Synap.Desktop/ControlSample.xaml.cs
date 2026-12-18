@@ -111,7 +111,7 @@ public sealed partial class ControlSample : UserControl
                     return Task.CompletedTask;
                 }, "完成", Reference);
             Example.Content = renderer.Build(node) ?? throw new InvalidOperationException("缺少示例数据");
-            var label = reference ? "样式参考 · 仅文档" : "效果预览";
+            var label = reference ? "交互示例 · 模拟数据" : "效果预览";
             Caption.Text = choice == null ? label : $"{label}  ·  {choice.Key}";
             AutomationProperties.SetAutomationId(Caption, "Sample." + node.GetProperty("$node").GetString());
         }

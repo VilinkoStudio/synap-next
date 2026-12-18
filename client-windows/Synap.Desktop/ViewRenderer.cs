@@ -207,6 +207,8 @@ internal sealed partial class ViewRenderer(string density, JsonElement row, stri
                     },
                     Message = Value("value")?.ToString()
                 };
+            case "embed" or "container" when window != null:
+                return Nested(node, Value);
             case "button" or "stars" or "select" or "toggle" when window != null:
                 return Interactive(node, Value);
             case "toggle":

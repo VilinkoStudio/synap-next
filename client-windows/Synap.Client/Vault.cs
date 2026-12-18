@@ -105,9 +105,9 @@ public sealed partial class Vault : IDisposable
             catalog.GetProperty("issues").GetArrayLength());
     });
 
-    private JsonElement ReadWindow(string projection, JsonElement? prefix, bool today, string? after = null)
+    private JsonElement ReadWindow(string projection, JsonElement? prefix, bool today, string? after = null, int limit = 100)
     {
-        var window = new Dictionary<string, object> { ["kind"] = "page", ["limit"] = 100 };
+        var window = new Dictionary<string, object> { ["kind"] = "page", ["limit"] = limit };
         if (after != null) window["after"] = after;
         var query = new Dictionary<string, object> { ["projection"] = projection, ["window"] = window };
         if (prefix.HasValue) query["prefix"] = prefix.Value;
@@ -143,11 +143,17 @@ public sealed partial class Vault : IDisposable
         return pages.ToArray();
     });
 
-    public Task<Entry[]> ReadAsync(WorkspacePage page) => Task.Run(() =>
+    public Task<Entry[]> ReadAsync(WorkspacePage page) => ReadRowsAsync(page, false);
+
+    public Task<Entry[]> ChildrenAsync(string projection, JsonElement? prefix) =>
+        ReadRowsAsync(new WorkspacePage("", "", null, projection, null, prefix, false), true);
+
+    private Task<Entry[]> ReadRowsAsync(WorkspacePage page, bool nested) => Task.Run(() =>
     {
         if (page.EntityId != null) return new[] { Get(page.EntityId) };
-        var result = ReadWindow(page.Projection!, page.Prefix, page.Today);
-        var views = _views;
+        var result = ReadWindow(page.Projection!, page.Prefix, page.Today, limit: nested ? 12 : 100);
+        // Use plain entries for children. A self-referencing collection cannot expand indefinitely.
+        var views = nested ? ViewCatalog.Empty : _views;
         var rows = result.GetProperty("rows").EnumerateArray().Select(r => r.GetProperty("value")).ToArray();
         var entities = new Dictionary<string, JsonElement>();
         if (views.NeedsEntities(page.Projection!))

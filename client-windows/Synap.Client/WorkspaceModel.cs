@@ -115,6 +115,8 @@ public sealed partial class WorkspaceModel(string path) : ObservableObject, IDis
     public Task DeleteAsync(Entry entry) => _vault!.DeleteAsync(entry);
     public Task SetDoneAsync(string id, bool done) => _vault!.SetDoneAsync(id, done);
     public Task<Entry> GetAsync(string id) => _vault!.GetAsync(id);
+    public Task<Entry[]> ChildrenAsync(string projection, System.Text.Json.JsonElement? prefix) =>
+        _vault!.ChildrenAsync(projection, prefix);
     public Task<System.Text.Json.JsonElement> SchemaAsync(string id) => _vault!.SchemaAsync(id);
     public Task<string> ConstructAsync(string schema, Dictionary<string, object?> args) => _vault!.ConstructAsync(schema, args);
     public Task CallAsync(string id, string facet, string method, Dictionary<string, object?> args) =>
