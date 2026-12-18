@@ -124,6 +124,7 @@ impl NodeMcp {
             key,
             window,
             direction,
+            range,
             text_prefix,
             draft,
         }): Parameters<QueryArgs>,
@@ -134,6 +135,7 @@ impl NodeMcp {
             key,
             window,
             direction,
+            range,
             text_prefix,
             draft,
         }))

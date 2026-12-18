@@ -107,7 +107,14 @@ async fn mcp_status_tool_round_trip() {
     let query_properties = query.input_schema["properties"]
         .as_object()
         .expect("query properties");
-    for field in ["projection", "key", "window", "direction", "text_prefix"] {
+    for field in [
+        "projection",
+        "key",
+        "window",
+        "direction",
+        "range",
+        "text_prefix",
+    ] {
         assert!(
             query_properties.contains_key(field),
             "query misses `{field}`"
@@ -613,6 +620,7 @@ async fn mcp_business_payloads_match_the_shared_execution() {
                 "projection": "mem/recent",
                 "window": { "kind": "span", "lower": "a", "upper": "z" },
                 "direction": "backward",
+                "range": { "start": 1, "end": 9 },
             }),
         ),
         (

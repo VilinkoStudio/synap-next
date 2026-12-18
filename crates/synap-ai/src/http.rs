@@ -145,7 +145,11 @@ impl ToolHost for HttpToolHost {
     }
 
     async fn query(&self, args: QueryArgs) -> Result<Value, ToolError> {
-        if args.window.is_some() || args.direction.is_some() || args.text_prefix.is_some() {
+        if args.window.is_some()
+            || args.direction.is_some()
+            || args.range.is_some()
+            || args.text_prefix.is_some()
+        {
             let draft = args.draft.clone();
             let queries = synap_tools::execute::window_query(args)?;
             let body = serde_json::json!({"queries": queries, "draft": draft});

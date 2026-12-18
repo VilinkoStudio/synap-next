@@ -339,13 +339,14 @@ fn around_returns_before_anchor_after_in_display_order_and_next_continues() {
 }
 
 #[test]
-fn around_respects_prefix_and_text_prefix() {
+fn around_respects_prefix_text_prefix_and_range() {
     let file = TempFile::new("filters");
     let mut engine = open_engine(&file.path);
     seed5(&mut engine);
     let rows = all_rows(&engine, BY_DUE, "forward");
     let anchor = rows[2]["key"].clone();
     let t2 = rows[2]["value"]["id"]["$ref"].as_str().unwrap().to_owned();
+    let t4 = rows[4]["value"]["id"]["$ref"].as_str().unwrap().to_owned();
     let t2_ref = json!({ "$ref": t2 });
 
     // Prefix: count only rows matching the prefix; the anchor must be inside it.
@@ -375,10 +376,34 @@ fn around_respects_prefix_and_text_prefix() {
     spec["text_prefix"] = json!("t3");
     let err = read_query_err(&engine, spec);
     assert_eq!((err.status, err.code), (400, "invalid_query"), "{err}");
-    let mut spec = around_spec(BY_TITLE, "forward", t2_ref, 1, 1);
+    let mut spec = around_spec(BY_TITLE, "forward", t2_ref.clone(), 1, 1);
     spec["text_prefix"] = json!("t");
     let out = read_query(&engine, spec);
     assert_eq!(titles(&out), ["t1", "t2", "t3"]);
+    let mut spec = around_spec(BY_TITLE, "forward", title_rows[2]["key"].clone(), 0, 0);
+    spec["text_prefix"] = json!("t");
+    spec["range"] = json!({ "start": 1, "end": 2 });
+    let err = read_query_err(&engine, spec);
+    assert_eq!((err.status, err.code), (400, "invalid_query"), "{err}");
+
+    // Range intersects both bounded reads; outside anchors (cursor and ref) fail.
+    let mut spec = around_spec(BY_DUE, "forward", anchor.clone(), 5, 5);
+    spec["range"] = json!({ "start": 110, "end": 140 });
+    let out = read_query(&engine, spec);
+    assert_eq!(titles(&out), ["t1", "t2", "t3"]);
+    assert_eq!(out["results"]["main"]["next"], Value::Null);
+    let mut spec = around_spec(BY_DUE, "forward", t2_ref, 2, 2);
+    spec["range"] = json!({ "start": 110, "end": 140 });
+    let out = read_query(&engine, spec);
+    assert_eq!(titles(&out), ["t1", "t2", "t3"]);
+    let mut spec = around_spec(BY_DUE, "forward", json!({ "$ref": t4 }), 0, 0);
+    spec["range"] = json!({ "start": 110, "end": 140 });
+    let err = read_query_err(&engine, spec);
+    assert_eq!((err.status, err.code), (400, "invalid_query"), "{err}");
+    let mut spec = around_spec(BY_DUE, "forward", rows[0]["key"].clone(), 0, 0);
+    spec["range"] = json!({ "start": 110, "end": 140 });
+    let err = read_query_err(&engine, spec);
+    assert_eq!((err.status, err.code), (400, "invalid_query"), "{err}");
 
     // Backward display order inside a text prefix.
     let mut spec = around_spec(BY_TITLE, "backward", title_rows[3]["key"].clone(), 1, 1);
@@ -442,6 +467,14 @@ fn around_rejects_missing_outside_and_ambiguous_anchors_and_bounds() {
     let out = read_query(&engine, spec);
     assert_eq!(main_rows(&out).len(), 1);
     assert_eq!(main_rows(&out)[0]["value"]["slot"], 1);
+    let mut spec = around_spec(DUPS, "forward", t2_ref.clone(), 1, 1);
+    spec["range"] = json!({ "start": 1, "end": 2 });
+    let out = read_query(&engine, spec);
+    assert_eq!(titles(&out), ["t1", "t2", "t3"]);
+    let mut spec = around_spec(DUPS, "forward", t2_ref.clone(), 0, 0);
+    spec["range"] = json!({ "start": 1, "end": 3 });
+    let err = read_query_err(&engine, spec);
+    assert_eq!((err.status, err.code), (400, "invalid_query"), "{err}");
     // An exact cursor is unambiguous even when the entity has several rows.
     let dups_rows = all_rows(&engine, DUPS, "forward");
     let out = read_query(

@@ -35,7 +35,7 @@ use synap_surface::{page_limit, DraftCommand, Library, DEFAULT_ROWS_LIMIT, DEFAU
 
 use crate::{
     names, AttachArgs, CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs, PluginArgs,
-    QueryArgs, QueryDirection, QueryWindow, QueryWindowKind, SearchArgs, ToolError,
+    QueryArgs, QueryDirection, QueryRange, QueryWindow, QueryWindowKind, SearchArgs, ToolError,
 };
 
 /// One decoded tool call, ready to run against a [`Library`].
@@ -214,20 +214,29 @@ fn query(library: &dyn Library, args: QueryArgs) -> Result<Value, ToolError> {
         key,
         window,
         direction,
+        range,
         text_prefix,
         draft,
     } = args;
     let Some(window) = window else {
-        if direction.is_some() || text_prefix.is_some() {
+        if direction.is_some() || range.is_some() || text_prefix.is_some() {
             return Err(ToolError::status(
                 400,
-                "`direction` and `text_prefix` require `window`",
+                "`direction`, `range`, and `text_prefix` require `window`",
             ));
         }
         return simple_query(library, projection, limit, key, draft).map(Value::Array);
     };
 
-    let queries = build_window_query(projection, limit, key, window, direction, text_prefix)?;
+    let queries = build_window_query(
+        projection,
+        limit,
+        key,
+        window,
+        direction,
+        range,
+        text_prefix,
+    )?;
     // `draft` travels beside the query body, never inside it, and decides
     // which root the whole snapshot is read from.
     let out = match draft.as_deref() {
@@ -253,11 +262,20 @@ pub fn window_query(args: QueryArgs) -> Result<Value, ToolError> {
         key,
         window,
         direction,
+        range,
         text_prefix,
         draft: _,
     } = args;
     let window = window.ok_or_else(|| ToolError::status(400, "`window` is required"))?;
-    build_window_query(projection, limit, key, window, direction, text_prefix)
+    build_window_query(
+        projection,
+        limit,
+        key,
+        window,
+        direction,
+        range,
+        text_prefix,
+    )
 }
 
 fn build_window_query(
@@ -266,6 +284,7 @@ fn build_window_query(
     key: Option<Value>,
     window: QueryWindow,
     direction: Option<QueryDirection>,
+    range: Option<QueryRange>,
     text_prefix: Option<String>,
 ) -> Result<Value, ToolError> {
     if limit.is_some() {
@@ -280,6 +299,20 @@ fn build_window_query(
             "`key` and `text_prefix` are mutually exclusive",
         ));
     }
+    if range.is_some() && text_prefix.is_some() {
+        return Err(ToolError::status(
+            400,
+            "`range` and `text_prefix` are mutually exclusive",
+        ));
+    }
+    if let Some(range) = &range {
+        if range.start >= range.end {
+            return Err(ToolError::status(
+                400,
+                "range.start must be below range.end",
+            ));
+        }
+    }
     let window = validate_window(window)?;
     let mut spec = serde_json::Map::new();
     spec.insert("projection".to_owned(), Value::String(projection));
@@ -289,6 +322,12 @@ fn build_window_query(
         spec.insert(
             "direction".to_owned(),
             serde_json::to_value(direction).map_err(|err| ToolError::new(err.to_string()))?,
+        );
+    }
+    if let Some(range) = range {
+        spec.insert(
+            "range".to_owned(),
+            serde_json::to_value(range).map_err(|err| ToolError::new(err.to_string()))?,
         );
     }
     if let Some(text_prefix) = text_prefix {
@@ -969,6 +1008,7 @@ mod tests {
                 "key": ["fact"],
                 "window": { "kind": "around", "anchor": { "$ref": "0193a-anchor" }, "before": 2, "after": 3 },
                 "direction": "backward",
+                "range": { "start": 10, "end": 20 },
                 "draft": "d1",
             }),
         )
@@ -995,6 +1035,10 @@ mod tests {
         assert!(call.contains("\"before\":2"), "{call}");
         assert!(call.contains("\"after\":3"), "{call}");
         assert!(call.contains("\"direction\":\"backward\""), "{call}");
+        assert!(
+            call.contains("\"range\":{\"start\":10,\"end\":20}"),
+            "{call}"
+        );
         assert!(call.contains("\"prefix\":[\"fact\"]"), "{call}");
         assert!(
             !call.contains("\"draft\""),
@@ -1027,7 +1071,10 @@ mod tests {
         let cases = [
             json!({ "projection": "p", "limit": 2, "window": { "kind": "page", "limit": 2 } }),
             json!({ "projection": "p", "window": { "kind": "page" }, "key": ["a"], "text_prefix": "b" }),
+            json!({ "projection": "p", "window": { "kind": "page" }, "range": { "start": 1, "end": 2 }, "text_prefix": "b" }),
+            json!({ "projection": "p", "window": { "kind": "page" }, "range": { "start": 2, "end": 2 } }),
             json!({ "projection": "p", "direction": "backward" }),
+            json!({ "projection": "p", "range": { "start": 1, "end": 2 } }),
             json!({ "projection": "p", "text_prefix": "x" }),
             json!({ "projection": "p", "window": { "kind": "page", "lower": "x" } }),
             json!({ "projection": "p", "window": { "kind": "span", "after": "x" } }),

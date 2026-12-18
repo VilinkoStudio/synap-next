@@ -376,6 +376,7 @@ mod tests {
                 key: None,
                 window: None,
                 direction: None,
+                range: None,
                 text_prefix: None,
                 draft: Some("d1".to_owned()),
             })
@@ -399,6 +400,7 @@ mod tests {
                 key: None,
                 window: None,
                 direction: None,
+                range: None,
                 text_prefix: None,
                 draft: None,
             })

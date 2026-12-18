@@ -1042,6 +1042,7 @@ async fn collect_notes(host: &dyn ToolHost, attempt: &Attempt) -> Vec<CollectedN
                     key: Some(serde_json::json!([kind])),
                     window: None,
                     direction: None,
+                    range: None,
                     text_prefix: None,
                     draft: scope.clone(),
                 })

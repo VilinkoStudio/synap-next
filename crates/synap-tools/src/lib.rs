@@ -45,7 +45,7 @@ pub mod descriptions {
     /// Node-only MCP experiment, not part of the in-process agent's catalog.
     pub const RECALL: &str = "Find passages by query (optional local hints) OR source UUID, on one snapshot. Optional scope: {projection,key?} restricts seeds, paths and results. Use group_by=entity for distinct sources. Re-read heads before editing. Local unless decision=true permits sending the question and dynamically discovered evidence, including context not in the preview. decision_scope further narrows that search. To score only reviewed passages, supply reviewed={snapshot,passages:[{id,segment}]} with query and decision=true. A draft cannot change the destination.";
     /// `query`.
-    pub const QUERY: &str = "Rows of a projection in key order, optionally restricted to a sort-key prefix. Each row is the projection's covering value. Pass `window` (`page`, `span`, or `around`) for a snapshot read returning `{snapshot, definition, rows, next}`; a page window takes `limit` and optional `after`, a span takes optional `lower`/`upper` cursors, and an around window takes an `anchor` (a key cursor string or `{\"$ref\":\"<uuid>\"}`) plus optional `before`/`after` counts. With a window, `direction` and `text_prefix` narrow or order the read (`text_prefix` excludes `key`); do not also pass the legacy `limit`.";
+    pub const QUERY: &str = "Rows of a projection in key order, optionally restricted to a sort-key prefix. Each row is the projection's covering value. Pass `window` (`page`, `span`, or `around`) for a snapshot read returning `{snapshot, definition, rows, next}`; a page window takes `limit` and optional `after`, a span takes optional `lower`/`upper` cursors, and an around window takes an `anchor` (a key cursor string or `{\"$ref\":\"<uuid>\"}`) plus optional `before`/`after` counts. With a window, `direction`, `range`, and `text_prefix` narrow or order the read (`text_prefix` excludes `key` and `range`); do not also pass the legacy `limit`.";
     /// `construct`.
     pub const CONSTRUCT: &str = "Create an entity of a schema. Returns its id. Call `describe` first to see the schema's constructor arguments. Use this for independent entities, including titled ones that may optionally reference a source.";
     /// `attach`.
@@ -211,8 +211,12 @@ pub struct QueryArgs {
     /// Window scan direction: `forward` or `backward`. Requires `window`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<QueryDirection>,
+    /// Half-open integer range `[start, end)` on the first ascending integer
+    /// key component. Requires `window`; mutually exclusive with `text_prefix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<QueryRange>,
     /// First-text-component prefix window. Requires `window`; mutually
-    /// exclusive with `key`.
+    /// exclusive with `key` and `range`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_prefix: Option<String>,
     /// Operate on this draft instead of main.
@@ -226,6 +230,16 @@ pub struct QueryArgs {
 pub enum QueryDirection {
     Forward,
     Backward,
+}
+
+/// Half-open range on the first ascending integer key component.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryRange {
+    /// Inclusive lower bound.
+    pub start: i64,
+    /// Exclusive upper bound.
+    pub end: i64,
 }
 
 /// Snapshot window shape. Each kind uses its own fields; other fields are
@@ -729,7 +743,14 @@ mod tests {
         let properties = spec.parameters["properties"]
             .as_object()
             .expect("properties object");
-        for field in ["window", "direction", "text_prefix", "key", "limit"] {
+        for field in [
+            "window",
+            "direction",
+            "range",
+            "text_prefix",
+            "key",
+            "limit",
+        ] {
             assert!(
                 properties.contains_key(field),
                 "missing `{field}`: {properties:?}"
