@@ -1077,7 +1077,7 @@ projection "synap.terminal/entries" {
         let stage = |draft: &str, title: &str| {
             library
                 .create_in(
-                    "synap.workspace/page@1",
+                    "synap.workspace/page@2",
                     json!({"title": title, "projection": "sys/timeline"}),
                     Some(draft),
                 )

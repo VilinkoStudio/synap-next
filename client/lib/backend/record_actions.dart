@@ -35,7 +35,7 @@ Future<String> createInScene(
   String? contextId,
 ) {
   if (contextId == null) return backend.createEntity(schema, args);
-  if (backend is! ContextCapture) throw StateError('当前连接无法写入情景');
+  if (backend is! DraftWrites) throw StateError('当前连接无法写入情景');
   return backend.captureInContext(schema, args, contextId);
 }
 

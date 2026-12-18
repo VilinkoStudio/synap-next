@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:adwaitter/adwaitter.dart' as adw;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:synap_client/backend/live_session.dart';
 import 'package:synap_client/backend/synap_backend.dart';
 import 'package:synap_client/design/platform_style.dart';
 import 'package:synap_client/design/synap_tokens.dart';
@@ -224,23 +223,15 @@ void main() {
 
   testWidgets('瀑布流接近底部沿同一窗口游标预读，并用 span 快照替换', (tester) async {
     final backend = _PagedBackend();
-    final session = LiveSessionController(
-      initialNodeUrl: '',
-      initialMode: BackendMode.localFfi,
-      autoConnect: false,
-    );
     final store = RangeStore(backend: backend, projection: 'cards')..start();
     addTearDown(store.dispose);
-    addTearDown(session.dispose);
     await _pump(
       tester,
       ListenableBuilder(
         listenable: store,
         builder: (_, _) => LiveProjectionView(
-          session: session,
           store: store,
-          previewBackend: backend,
-          projection: 'cards',
+          onOpenEntity: (id) => fail('Unexpected open: $id'),
           lens: 'card',
         ),
       ),
@@ -265,25 +256,16 @@ void main() {
       tester,
     ) async {
       final backend = _Backend(lens);
-      final session = LiveSessionController(
-        initialNodeUrl: '',
-        initialMode: BackendMode.localFfi,
-        autoConnect: false,
-      );
       final store = RangeStore(backend: backend, projection: 'parent')..start();
       addTearDown(store.dispose);
-      addTearDown(session.dispose);
       final opened = <String>[];
       final density = HostLens.parse(lens).density.name;
       await _pump(
         tester,
         LiveProjectionView(
-          session: session,
-          projection: 'parent',
           lens: 'row',
           store: store,
-          previewBackend: backend,
-          previewCatalog: {
+          catalog: {
             'views': [
               {
                 'id': 'parent-view',
@@ -332,17 +314,11 @@ void main() {
 
   testWidgets('同一来源只订阅一次；改名只改预览，写入和导航仍属于 B', (tester) async {
     final backend = _TodoBackend();
-    final session = LiveSessionController(
-      initialNodeUrl: '',
-      initialMode: BackendMode.localFfi,
-      autoConnect: false,
-    );
     final store = RangeStore(
       backend: backend,
       projection: 'synap.workspace/todos',
     );
     addTearDown(store.dispose);
-    addTearDown(session.dispose);
     final opened = <String>[];
     store.rows.addAll([
       for (final id in ['B', 'C'])
@@ -355,12 +331,9 @@ void main() {
     await _pump(
       tester,
       LiveProjectionView(
-        session: session,
-        projection: store.projection,
         lens: 'row',
         store: store,
-        previewBackend: backend,
-        previewCatalog: const {
+        catalog: const {
           'projections': [
             {'name': 'synap.workspace/previews'},
           ],
@@ -397,13 +370,7 @@ void main() {
 
   testWidgets('同一份覆盖值按布局匹配，空值和同名字段不能冒充 Trait', (tester) async {
     final backend = _ViewBackend();
-    final session = LiveSessionController(
-      initialNodeUrl: '',
-      initialMode: BackendMode.localFfi,
-      autoConnect: false,
-    );
     final store = RangeStore(backend: backend, projection: 'example/shelf');
-    addTearDown(session.dispose);
     addTearDown(store.dispose);
     store.rows.addAll([
       _row('1', {
@@ -430,13 +397,10 @@ void main() {
     Future<void> show(String lens) => _pump(
       tester,
       LiveProjectionView(
-        session: session,
-        projection: store.projection,
         lens: lens,
         store: store,
-        previewBackend: backend,
         onOpenEntity: opened.add,
-        previewCatalog: backend.catalogValue,
+        catalog: backend.catalogValue,
       ),
       width: 390,
     );
@@ -457,13 +421,7 @@ void main() {
 
   testWidgets('两个兄弟都能展开 B，B 指回 A 只留链接', (tester) async {
     final backend = _ViewBackend();
-    final session = LiveSessionController(
-      initialNodeUrl: '',
-      initialMode: BackendMode.localFfi,
-      autoConnect: false,
-    );
     final store = RangeStore(backend: backend, projection: 'example/tree');
-    addTearDown(session.dispose);
     addTearDown(store.dispose);
     store.rows.add(
       _row('1', {
@@ -475,13 +433,10 @@ void main() {
     await _pump(
       tester,
       LiveProjectionView(
-        session: session,
-        projection: store.projection,
         lens: 'card',
         store: store,
-        previewBackend: backend,
         onOpenEntity: opened.add,
-        previewCatalog: backend.catalogValue,
+        catalog: backend.catalogValue,
       ),
       width: 390,
     );

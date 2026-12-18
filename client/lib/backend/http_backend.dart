@@ -11,7 +11,7 @@ import 'synap_backend.dart';
 /// 对应 `crates/synap-http/src/api.rs` 的路由表。读取原语是 `read`（HTTP，
 /// 一次性整组快照）与 `watch`（`WS /v1/watch`，首帧与后续帧同形）。
 /// Web 端（kIsWeb）与手机连节点模式（007 §一 RemoteBackend）都走这里。
-class HttpBackend extends SynapBackend with ContextCapture
+class HttpBackend extends SynapBackend with DraftWrites
     implements PluginManagement, AttachmentWriter {
   HttpBackend({required this.baseUrl, http.Client? client})
       : _client = client ?? http.Client();

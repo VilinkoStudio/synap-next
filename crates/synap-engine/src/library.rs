@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use synap_core::{BlockHash, CanonicalValue, EntityId, KeyScalar, NodeHash, SyncId, TraitId};
 use synap_runtime::{Engine, EngineError, Issue, VersionedName, SEARCH_PLUGIN, STDLIB};
-use synap_store::{StoreError, Volume};
+use synap_store::{StoreError, Volume, MAIN_ROOT};
 use synap_surface::{
     draft_target as shared_draft_target, page_limit, DraftAction, DraftCommand, ErrorCode, Library,
     LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT, MAX_BATCH_ENTITIES,
@@ -695,227 +695,63 @@ fn read_group(
     Ok(result)
 }
 
-/// 旧版（独立 workspace 插件那几版）预种的工作区页。ID 属于预设专用命名空间，
-/// 用户自建页面拿到的是新的 v7 ID，不会撞上。
-struct LegacyPage {
+const PAGE_SCHEMA: &str = "synap.workspace/page@2";
+const PAGE_MIGRATION_SCHEMA: &str = "synap.workspace/page_migration@1";
+const PRESET_RECENT_ID: &str = "00000000-0000-7000-8000-000000000101";
+const PRESET_ATTENTION_ID: &str = "00000000-0000-7000-8000-000000000102";
+const PRESET_CONTEXTS_ID: &str = "00000000-0000-7000-8000-000000000103";
+const PRESET_TODAY_ID: &str = "00000000-0000-7000-8000-000000000104";
+const PRESET_TODOS_ID: &str = "00000000-0000-7000-8000-000000000105";
+const CONTEXT_MIGRATION_ID: &str = "00000000-0000-7000-8000-000000000106";
+
+struct PresetTarget {
     id: &'static str,
     title: &'static str,
     projection: &'static str,
     position: i64,
-    /// 旧版默认列出、新版应默认收起的那条。
-    conceal: bool,
+    window: Option<&'static str>,
+    icon: &'static str,
+    listed: bool,
 }
 
-const LEGACY_PAGES: [LegacyPage; 2] = [
-    LegacyPage {
-        id: "00000000-0000-7000-8000-000000000101",
-        title: "时间线",
+const PRESETS: [PresetTarget; 4] = [
+    PresetTarget {
+        id: PRESET_RECENT_ID,
+        title: "最近",
+        projection: "sys/timeline",
+        position: -40,
+        window: None,
+        icon: "recent",
+        listed: true,
+    },
+    PresetTarget {
+        id: PRESET_TODAY_ID,
+        title: "今日",
         projection: "sys/timeline",
         position: -30,
-        conceal: false,
+        window: Some("today"),
+        icon: "today",
+        listed: true,
     },
-    LegacyPage {
-        id: "00000000-0000-7000-8000-000000000102",
+    PresetTarget {
+        id: PRESET_TODOS_ID,
+        title: "待办",
+        projection: "synap.workspace/todos",
+        position: -20,
+        window: None,
+        icon: "todos",
+        listed: true,
+    },
+    PresetTarget {
+        id: PRESET_ATTENTION_ID,
         title: "待处理",
         projection: "synap.workspace/attention",
-        position: -20,
-        conceal: true,
+        position: -10,
+        window: None,
+        icon: "attention",
+        listed: false,
     },
 ];
-
-/// 已下线的「全部情景」中转页。只在能证实是旧版创世块时删除。
-const LEGACY_CONTEXTS_PAGE: LegacyPage = LegacyPage {
-    id: "00000000-0000-7000-8000-000000000103",
-    title: "全部情景",
-    projection: "synap.workspace/contexts",
-    position: -10,
-    conceal: false,
-};
-
-/// 旧页面在块链上的可证身份。只有能证明「这是旧版创世预设、还没被用户改过」才允许迁移。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LegacyPresetState {
-    /// 仍是旧版创世块：从头迁移。
-    Untouched,
-    /// 迁移已经写过 `tags`，收尾那一步没落盘（中断恢复）：只补剩下的一步。
-    TagsMigrated,
-    /// 用户改过、不是这条预设、或块链读不出来：不动。
-    Edited,
-}
-
-/// 一条 page payload 的平坦字段。`tags` 为 `None` 表示 payload 里没有标签槽——
-/// 旧版构造器不写它；`Some(vec![])` 是用户显式清空过标签，两者不能混为一谈。
-struct PageShape {
-    title: String,
-    projection: String,
-    position: i64,
-    view_empty: bool,
-    window_empty: bool,
-    listed: bool,
-    tags: Option<Vec<String>>,
-}
-
-fn page_shape(
-    engine: &Engine,
-    schema: &VersionedName,
-    block: &synap_core::Block,
-) -> Result<PageShape, EngineError> {
-    let payload = CanonicalValue::decode(&block.payload)?;
-    let fields = engine.registry().fields(schema, &payload)?;
-    let text = |name: &str| match fields.get(name) {
-        Some(CanonicalValue::String(value)) => value.clone(),
-        _ => String::new(),
-    };
-    let missing = |name: &str| matches!(fields.get(name), None | Some(CanonicalValue::Null));
-    // payload 顶层按组件别名分区；旧版 compose 里没有 `tags`，所以「没有这个分区」
-    // 才是没被迁移过的证据，分区里的空列表是用户自己清空的。
-    let tags = match &payload {
-        CanonicalValue::Map(map) => match map.get("tags") {
-            None => None,
-            Some(CanonicalValue::Map(partition)) => Some(
-                partition
-                    .get("tags")
-                    .and_then(string_list)
-                    .unwrap_or_default(),
-            ),
-            Some(_) => Some(Vec::new()),
-        },
-        _ => None,
-    };
-    Ok(PageShape {
-        title: text("title"),
-        projection: text("projection"),
-        position: match fields.get("position") {
-            Some(CanonicalValue::Int(value)) => *value,
-            _ => 0,
-        },
-        view_empty: missing("view_id"),
-        window_empty: missing("window"),
-        listed: matches!(fields.get("listed"), Some(CanonicalValue::Bool(true))),
-        tags,
-    })
-}
-
-fn string_list(value: &CanonicalValue) -> Option<Vec<String>> {
-    let CanonicalValue::List(items) = value else {
-        return None;
-    };
-    items
-        .iter()
-        .map(|item| match item {
-            CanonicalValue::String(text) => Some(text.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-impl PageShape {
-    /// 旧版创世块的字段形状：没有标签槽、默认列出、没有任何窗口/视图覆盖。
-    fn is_legacy(&self, page: &LegacyPage) -> bool {
-        self.title == page.title
-            && self.projection == page.projection
-            && self.position == page.position
-            && self.view_empty
-            && self.window_empty
-            && self.listed
-            && self.tags.is_none()
-    }
-}
-
-/// 迁移写进去的标签只有这一个值；重开时用它认自己写过的中间态。
-fn tags_are_daily(tags: &Option<Vec<String>>) -> bool {
-    matches!(tags.as_deref(), Some([tag]) if tag == "日常")
-}
-
-fn is_genesis(hlc: &synap_core::Hlc) -> bool {
-    hlc.physical_ms == 0 && hlc.logical == 0 && hlc.node_id == 0
-}
-
-fn legacy_page_state(
-    engine: &Engine,
-    schema: &VersionedName,
-    page: &LegacyPage,
-) -> Result<LegacyPresetState, EngineError> {
-    let entity: EntityId = page.id.parse().expect("builtin page id");
-    let view = engine.volume().view(synap_store::MAIN_ROOT)?;
-    let heads = view.heads(&entity)?;
-    let [head] = heads.as_slice() else {
-        // 没有头（还没种/已 GC）或多 Head（未合并的冲突）：都不当作可迁移的旧预设。
-        return Ok(LegacyPresetState::Edited);
-    };
-    let Some(block) = view.block(head)? else {
-        return Ok(LegacyPresetState::Edited);
-    };
-    if block.header.is_tombstone {
-        return Ok(LegacyPresetState::Edited);
-    }
-    let shape = page_shape(engine, schema, &block)?;
-    if shape.is_legacy(page) {
-        return Ok(if is_genesis(&block.header.hlc) {
-            LegacyPresetState::Untouched
-        } else {
-            // 字段没变但不是创世时钟：用户动过别处（或同步来过），不再迁移。
-            LegacyPresetState::Edited
-        });
-    }
-    // 中断恢复：上一块是旧版创世块（payload 里没有标签槽），当前块恰好是本迁移写入的
-    // `tags = ["日常"]`，其余字段仍与旧版一致、且还没收起。只补「收起」这一步。
-    if !page.conceal
-        || !shape.listed
-        || !tags_are_daily(&shape.tags)
-        || shape.title != page.title
-        || shape.projection != page.projection
-        || shape.position != page.position
-        || !shape.view_empty
-        || !shape.window_empty
-    {
-        return Ok(LegacyPresetState::Edited);
-    }
-    let [parent] = block.header.parents.as_slice() else {
-        return Ok(LegacyPresetState::Edited);
-    };
-    let Some(parent_block) = view.block(parent)? else {
-        return Ok(LegacyPresetState::Edited);
-    };
-    if parent_block.header.is_tombstone || !is_genesis(&parent_block.header.hlc) {
-        return Ok(LegacyPresetState::Edited);
-    }
-    let parent_shape = page_shape(engine, schema, &parent_block)?;
-    Ok(if parent_shape.is_legacy(page) {
-        LegacyPresetState::TagsMigrated
-    } else {
-        LegacyPresetState::Edited
-    })
-}
-
-fn migrate_legacy_page(
-    engine: &mut Engine,
-    schema: &VersionedName,
-    page: &LegacyPage,
-) -> Result<(), EngineError> {
-    let entity: EntityId = page.id.parse().expect("builtin page id");
-    let tagged = TraitId::parse("std/Tagged", 1).expect("std/Tagged@1");
-    let page_trait = TraitId::parse("synap.workspace/Page", 1).expect("synap.workspace/Page@1");
-    let daily = synap_runtime::from_json(&serde_json::json!({ "tags": ["日常"] }))
-        .expect("daily tags args");
-    let hide = synap_runtime::from_json(&serde_json::json!({ "listed": false }))
-        .expect("set_listed false args");
-
-    match legacy_page_state(engine, schema, page)? {
-        LegacyPresetState::Edited => Ok(()),
-        LegacyPresetState::Untouched => {
-            engine.write(entity, &tagged, "set_tags", &daily)?;
-            if page.conceal {
-                engine.write(entity, &page_trait, "set_listed", &hide)?;
-            }
-            Ok(())
-        }
-        LegacyPresetState::TagsMigrated => {
-            engine.write(entity, &page_trait, "set_listed", &hide)?;
-            Ok(())
-        }
-    }
-}
 
 /// 可选预设的失败不等于库坏了；只有存储层故障必须上抛。
 fn is_storage_fault(err: &EngineError) -> bool {
@@ -929,111 +765,255 @@ fn preset_issue(subject: &str, message: &str) -> Issue {
     }
 }
 
-/// 补种工作区预设并一次性迁移旧版预设页。
-///
-/// 三条路径各自独立：
-/// - 新库/缺页：`ensure_preset` 只给没有头块的预设写创世块；墓碑、改名、清标签后的头都算已有。
-/// - 旧库迁移：只在 [`legacy_page_state`] 能证实旧版本身份时写；写完块头就变了，
-///   之后再打开自然不再匹配——不需要额外的迁移标记。
-/// - 常规启动：全部预设都有头、旧页面都已迁移/被改过时只读检查，不写 main。
-///
-/// 返回不阻断打开的可选预设问题；存储故障原样上抛，交给调用方判断库不可用。
-fn seed_workspace_pages(engine: &mut Engine) -> Result<Vec<Issue>, EngineError> {
-    let schema = VersionedName::parse("synap.workspace/page@1").expect("builtin page schema");
-    let mut issues = Vec::new();
-    if engine.registry().schema_revision(&schema).is_none() {
-        issues.push(preset_issue(
-            "preset workspace pages",
-            "schema synap.workspace/page@1 is not installed; sidebar presets are skipped",
-        ));
-        return Ok(issues);
-    }
+fn builtin_entity(raw: &str) -> EntityId {
+    raw.parse().expect("builtin page id")
+}
 
-    // 所有默认侧栏入口均作为真实页面实体入库，以 `tags = ["日常"]` 归入侧栏首个分组；
-    // 是否在侧栏展示由 `listed` 控制（可在设置中实时开关），不再预种「全部情景」中转页。
-    for (id, title, projection, position, window, listed) in [
-        (
-            "00000000-0000-7000-8000-000000000101",
-            "时间线",
-            "sys/timeline",
-            -40,
-            None,
-            true,
-        ),
-        (
-            "00000000-0000-7000-8000-000000000104",
-            "今日",
-            "sys/timeline",
-            -30,
-            Some("today"),
-            true,
-        ),
-        (
-            "00000000-0000-7000-8000-000000000105",
-            "待办",
-            "synap.workspace/todos",
-            -20,
-            None,
-            true,
-        ),
-        (
-            "00000000-0000-7000-8000-000000000102",
-            "待处理",
-            "synap.workspace/attention",
-            -10,
-            None,
-            false,
-        ),
-    ] {
+fn preset_args(target: &PresetTarget) -> CanonicalValue {
+    synap_runtime::from_json(&serde_json::json!({
+        "title": target.title, "projection": target.projection, "position": target.position,
+        "window": target.window, "listed": target.listed, "icon": target.icon,
+    }))
+    .expect("builtin page arguments")
+}
+
+/// 只有固定 ID、旧版出厂字段和创世时钟同时匹配，才允许改动。Schema 自动升级
+/// 沿用旧时钟；用户写入即便把标题改回原样，也不会再次成为出厂值。
+fn seed_page(
+    engine: &mut Engine,
+    schema: &VersionedName,
+    id: &str,
+    target: Option<&PresetTarget>,
+) -> Result<(), EngineError> {
+    let entity = builtin_entity(id);
+    let view = engine.volume().view(MAIN_ROOT)?;
+    let heads = view.heads(&entity)?;
+    if heads.is_empty() {
+        if let Some(target) = target {
+            engine.ensure_preset(entity, schema, &preset_args(target))?;
+        }
+        return Ok(());
+    }
+    let [hash] = heads.as_slice() else {
+        return Err(EngineError::MultipleHeads {
+            entity,
+            heads: heads.len(),
+        });
+    };
+    let head = view
+        .block(hash)?
+        .ok_or(EngineError::EntityNotFound(entity))?;
+    if head.header.is_tombstone {
+        return Ok(());
+    }
+    if head.header.schema_id != schema.name {
+        return Err(EngineError::MigrationRequired {
+            schema: schema.to_string(),
+            reason: format!("preset belongs to {}", head.header.schema_id),
+        });
+    }
+    let payload = CanonicalValue::decode(&head.payload)?;
+    let fields = engine.registry().fields(schema, &payload)?;
+    let text = |key: &str| match fields.get(key) {
+        Some(CanonicalValue::String(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    if ["icon", "view_id", "entity", "prefix"]
+        .iter()
+        .any(|key| !matches!(fields.get(*key), None | Some(CanonicalValue::Null)))
+    {
+        return Ok(());
+    }
+    let (title, projection) = match target {
+        Some(page) if id == PRESET_RECENT_ID => ("时间线", page.projection),
+        Some(page) => (page.title, page.projection),
+        None => ("全部情景", "synap.workspace/contexts"),
+    };
+    if text("title") != Some(title)
+        || text("projection") != Some(projection)
+        || text("window") != target.and_then(|page| page.window)
+    {
+        return Ok(());
+    }
+    let Some(CanonicalValue::Int(position)) = fields.get("position") else {
+        return Ok(());
+    };
+    let Some(CanonicalValue::Bool(listed)) = fields.get("listed") else {
+        return Ok(());
+    };
+    let original = match id {
+        PRESET_RECENT_ID => *position == -30 && *listed,
+        PRESET_ATTENTION_ID => *position == -20 && *listed,
+        PRESET_CONTEXTS_ID => *position == -10 && *listed,
+        _ => false,
+    };
+    let daily = target.is_some_and(|p| p.position == *position && p.listed == *listed);
+    if !original && !daily {
+        return Ok(());
+    }
+    let genesis = synap_core::Hlc {
+        physical_ms: 0,
+        logical: 0,
+        node_id: 0,
+    };
+    if head.header.hlc != genesis {
+        // 老版本先写入「日常」再收起待处理。只认从无标签创世块出发的那一步，
+        // 跳过其后的确定性 Schema 升级；多一次用户写入就不自动处理。
+        if !original
+            || id == PRESET_CONTEXTS_ID
+            || !matches!(
+                payload.get("tags").and_then(|tags| tags.get("tags")),
+                Some(CanonicalValue::List(tags)) if matches!(tags.as_slice(), [CanonicalValue::String(s)] if s == "日常")
+            )
+        {
+            return Ok(());
+        }
+        let mut cursor = head;
+        loop {
+            let [parent] = cursor.header.parents.as_slice() else {
+                return Ok(());
+            };
+            let Some(previous) = view.block(parent)? else {
+                return Ok(());
+            };
+            if previous.header.hlc == genesis {
+                if CanonicalValue::decode(&previous.payload)?
+                    .get("tags")
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                break;
+            }
+            if previous.header.hlc != cursor.header.hlc || cursor.header.author.is_some() {
+                return Ok(());
+            }
+            cursor = previous;
+        }
+    }
+    drop(view);
+    engine.migrate_preset(entity, *hash, schema, target.map(preset_args).as_ref())
+}
+
+fn context_page_id(context: EntityId) -> EntityId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"synap.workspace/page@2/context");
+    hasher.update(context.as_bytes());
+    let hash = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.as_bytes()[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    EntityId::try_from_bytes(bytes).expect("context page id has v7 bits")
+}
+
+fn migrate_context_pages(engine: &mut Engine) -> Result<Vec<Issue>, EngineError> {
+    let mut issues = Vec::new();
+    let marker_schema =
+        VersionedName::parse(PAGE_MIGRATION_SCHEMA).expect("builtin page migration schema");
+    if engine.registry().schema_revision(&marker_schema).is_none() {
+        return Ok(vec![preset_issue(
+            "context pages",
+            "schema synap.workspace/page_migration@1 is not installed; existing contexts are not registered",
+        )]);
+    }
+    let marker_id = builtin_entity(CONTEXT_MIGRATION_ID);
+    let view = engine.volume().view(MAIN_ROOT)?;
+    if !view.heads(&marker_id)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let page_schema = VersionedName::parse(PAGE_SCHEMA).expect("builtin page schema");
+    // 复用两个已有索引，不遍历业务实体、也不按具体 Schema 判断情景。
+    let contexts = engine.rows_at(MAIN_ROOT, "synap.workspace/contexts", None, usize::MAX)?;
+    let mut mapped = std::collections::BTreeSet::new();
+    if !contexts.is_empty() {
+        for page in engine.rows_at(MAIN_ROOT, "synap.workspace/all_pages", None, usize::MAX)? {
+            if let Some(id) = page["entity"]["$ref"].as_str() {
+                mapped.insert(id.to_owned());
+            }
+        }
+    }
+    for (index, row) in contexts.iter().enumerate() {
+        let Some(id) = row["id"]["$ref"].as_str() else {
+            continue;
+        };
+        if mapped.contains(id) {
+            continue;
+        }
+        let context: EntityId = id.parse().expect("typed context reference");
+        if view.heads(&context)?.len() != 1 {
+            continue;
+        }
+        let title = row["title"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("情景");
+        let page_id = context_page_id(context);
         let args = synap_runtime::from_json(&serde_json::json!({
             "title": title,
-            "projection": projection,
-            "position": position,
-            "window": window,
-            "listed": listed,
-            "tags": ["日常"],
+            "position": (index as i64) * 10,
+            "listed": true,
+            "icon": "context",
+            "entity": {"$ref": context.to_string()},
         }))
-        .expect("builtin page arguments");
-        let entity: EntityId = id.parse().expect("builtin page id");
-        match engine.ensure_preset(entity, &schema, &args) {
+        .expect("context page arguments");
+        match engine.ensure_preset(page_id, &page_schema, &args) {
+            Ok(()) => {}
+            Err(err) if is_storage_fault(&err) => return Err(err),
+            Err(err) => issues.push(preset_issue(
+                &format!("context page {page_id}"),
+                &err.to_string(),
+            )),
+        }
+    }
+
+    // 已登记的页在重试时由 all_pages 去重；失败时不能提前写完成标记。
+    if !issues.is_empty() {
+        return Ok(issues);
+    }
+    let marker_args = synap_runtime::from_json(&serde_json::json!({ "version": 1 }))
+        .expect("builtin page migration arguments");
+    match engine.ensure_preset(marker_id, &marker_schema, &marker_args) {
+        Ok(()) => {}
+        Err(err) if is_storage_fault(&err) => return Err(err),
+        Err(err) => issues.push(preset_issue(
+            &format!("context migration {CONTEXT_MIGRATION_ID}"),
+            &err.to_string(),
+        )),
+    }
+    Ok(issues)
+}
+
+/// 补种工作区预设、迁移旧版预设页，并一次性登记既有情景的实体页。
+///
+/// 新库写入最近/今日/待办/待处理；旧库只在预设实体还没有头块时补缺，已有页面
+/// 经 Schema `upgrade` 原地升级，用户选择（标题、顺序、是否列出、数据源和删除）
+/// 都不改写。既有情景的登记由固定标记保证只做一次，跨设备按内容确定性收敛。
+fn seed_workspace_pages(engine: &mut Engine) -> Result<Vec<Issue>, EngineError> {
+    let schema = VersionedName::parse(PAGE_SCHEMA).expect("builtin page schema");
+    if engine.registry().schema_revision(&schema).is_none() {
+        return Ok(vec![preset_issue(
+            "preset workspace pages",
+            "schema synap.workspace/page@2 is not installed; sidebar presets are skipped",
+        )]);
+    }
+    let mut issues = Vec::new();
+    let presets = PRESETS
+        .iter()
+        .map(|page| (page.id, Some(page)))
+        .chain(std::iter::once((PRESET_CONTEXTS_ID, None)));
+    for (id, target) in presets {
+        match seed_page(engine, &schema, id, target) {
             Ok(()) => {}
             Err(err) if is_storage_fault(&err) => return Err(err),
             Err(err) => issues.push(preset_issue(&format!("preset {id}"), &err.to_string())),
         }
     }
-
-    for page in &LEGACY_PAGES {
-        match migrate_legacy_page(engine, &schema, page) {
-            Ok(()) => {}
-            Err(err) if is_storage_fault(&err) => return Err(err),
-            Err(err) => issues.push(preset_issue(
-                &format!("preset {}", page.id),
-                &err.to_string(),
-            )),
-        }
-    }
-
-    let contexts_page: EntityId = LEGACY_CONTEXTS_PAGE
-        .id
-        .parse()
-        .expect("legacy contexts page id");
-    match legacy_page_state(engine, &schema, &LEGACY_CONTEXTS_PAGE) {
-        Ok(LegacyPresetState::Untouched) => match engine.delete(contexts_page) {
-            Ok(()) => {}
-            Err(err) if is_storage_fault(&err) => return Err(err),
-            Err(err) => issues.push(preset_issue(
-                &format!("preset {}", LEGACY_CONTEXTS_PAGE.id),
-                &err.to_string(),
-            )),
-        },
-        Ok(_) => {}
+    match migrate_context_pages(engine) {
+        Ok(context_issues) => issues.extend(context_issues),
         Err(err) if is_storage_fault(&err) => return Err(err),
-        Err(err) => issues.push(preset_issue(
-            &format!("preset {}", LEGACY_CONTEXTS_PAGE.id),
-            &err.to_string(),
-        )),
+        Err(err) => issues.push(preset_issue("context pages", &err.to_string())),
     }
-
     Ok(issues)
 }
 
@@ -1997,7 +1977,7 @@ mod tests {
         parents: Vec<synap_core::BlockHash>,
         hlc: synap_core::Hlc,
     ) {
-        let schema = VersionedName::parse("synap.workspace/page@1").unwrap();
+        let schema = VersionedName::parse(PAGE_SCHEMA).unwrap();
         let revision = engine.registry().schema_revision(&schema).unwrap();
         let block = synap_core::Block {
             header: synap_core::BlockHeader {
@@ -2066,7 +2046,7 @@ mod tests {
     #[test]
     fn workspace_presets_seed_once_and_user_edits_survive_reopen() {
         use serde_json::json;
-        const TIMELINE: &str = "00000000-0000-7000-8000-000000000101";
+        const RECENT: &str = "00000000-0000-7000-8000-000000000101";
         const TODAY: &str = "00000000-0000-7000-8000-000000000104";
         const TODOS: &str = "00000000-0000-7000-8000-000000000105";
         let dir = temp_dir();
@@ -2076,17 +2056,35 @@ mod tests {
         let root_after_edits;
         {
             let library = open_session(&dir.0, "presets").unwrap().library;
-            assert_eq!(
-                library.read_group(&all).unwrap()["results"]["all"]["rows"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                4,
-                "新库应只生成四条预设页"
-            );
-            // 用户清空标签、改名、删除。重开时都不能被预设补种或迁移复写。
+            let rows = library.read_group(&all).unwrap()["results"]["all"]["rows"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert_eq!(rows.len(), 4, "新库应只生成四条预设页");
+            let titles: Vec<_> = rows
+                .iter()
+                .map(|row| row["value"]["title"].as_str().unwrap())
+                .collect();
+            assert_eq!(titles, vec!["最近", "今日", "待办", "待处理"]);
+            assert_eq!(rows[0]["value"]["icon"], "recent");
+            assert_eq!(rows[0]["value"]["listed"], true);
+            assert_eq!(rows[1]["value"]["icon"], "today");
+            assert_eq!(rows[1]["value"]["window"], "today");
+            assert_eq!(rows[2]["value"]["icon"], "todos");
+            assert_eq!(rows[3]["value"]["icon"], "attention");
+            assert_eq!(rows[3]["value"]["listed"], false);
+            for row in &rows {
+                assert!(row["value"]["id"]["$ref"].is_string(), "{row:?}");
+                assert!(row["value"].get("tags").is_none(), "{row:?}");
+            }
+            // 用户隐藏、改名、删除；重开时都不能被预设补种或迁移复写。
             library
-                .call_entity(TIMELINE, "std/Tagged@1", "set_tags", json!({"tags": []}))
+                .call_entity(
+                    RECENT,
+                    "synap.workspace/Page@2",
+                    "set_listed",
+                    json!({"listed": false}),
+                )
                 .unwrap();
             library
                 .call_entity(
@@ -2106,23 +2104,25 @@ mod tests {
                 root_after_edits,
                 "第 {round} 次重开是常规启动，不应写 main"
             );
-            assert_eq!(
-                library.get_entity(TIMELINE).unwrap()["traits"]["std/Tagged@1"]["tags"],
-                json!([]),
-                "清空过的标签不能被迁移补回来"
-            );
+            let recent = library.get_entity(RECENT).unwrap();
+            assert_eq!(recent["fields"]["listed"], false);
+            assert_eq!(recent["fields"]["title"], "最近");
+            assert!(recent["traits"].get("std/Tagged@1").is_none());
             assert_eq!(
                 library.get_entity(TODOS).unwrap()["fields"]["title"],
                 "我的待办"
             );
             assert_eq!(library.get_entity(TODAY).unwrap()["deleted"], true);
-            assert_eq!(
-                library.read_group(&all).unwrap()["results"]["all"]["rows"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                3
-            );
+            let visible = library.read_group(&all).unwrap()["results"]["all"]["rows"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert_eq!(visible.len(), 3);
+            let titles: Vec<_> = visible
+                .iter()
+                .map(|row| row["value"]["title"].as_str().unwrap())
+                .collect();
+            assert_eq!(titles, vec!["最近", "我的待办", "待处理"]);
             drop(library);
         }
     }
@@ -2130,7 +2130,7 @@ mod tests {
     #[test]
     fn legacy_workspace_presets_migrate_once_and_leave_user_pages_alone() {
         use serde_json::json;
-        const TIMELINE: &str = "00000000-0000-7000-8000-000000000101";
+        const RECENT: &str = "00000000-0000-7000-8000-000000000101";
         const ATTENTION: &str = "00000000-0000-7000-8000-000000000102";
         const CONTEXTS: &str = "00000000-0000-7000-8000-000000000103";
         let dir = temp_dir();
@@ -2144,29 +2144,52 @@ mod tests {
             let library = open_session(&dir.0, "legacy").unwrap().library;
             user_page = library
                 .create_entity(
-                    "synap.workspace/page@1",
+                    "synap.workspace/page@2",
                     json!({"title":"时间线","projection":"sys/timeline","position":5}),
                 )
                 .unwrap();
-            assert_eq!(
-                library.get_entity(TIMELINE).unwrap()["traits"]["std/Tagged@1"]["tags"],
-                json!(["日常"])
-            );
+            let recent = library.get_entity(RECENT).unwrap();
+            assert_eq!(recent["fields"]["title"], "最近");
+            assert_eq!(recent["fields"]["icon"], "recent");
+            assert_eq!(recent["fields"]["position"], -40);
+            assert_eq!(recent["fields"]["listed"], true);
             let attention = library.get_entity(ATTENTION).unwrap();
+            assert_eq!(attention["fields"]["title"], "待处理");
+            assert_eq!(attention["fields"]["icon"], "attention");
+            assert_eq!(attention["fields"]["position"], -10);
             assert_eq!(attention["fields"]["listed"], false);
-            assert_eq!(attention["traits"]["std/Tagged@1"]["tags"], json!(["日常"]));
             assert_eq!(library.get_entity(CONTEXTS).unwrap()["deleted"], true);
+            for id in [RECENT, ATTENTION, user_page.as_str()] {
+                let entity = library.get_entity(id).unwrap();
+                assert!(entity["traits"].get("std/Tagged@1").is_none(), "{entity}");
+                assert!(entity["fields"].get("tags").is_none(), "{entity}");
+            }
+            let rows = library.read_group(&all).unwrap()["results"]["all"]["rows"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let titles: Vec<_> = rows
+                .iter()
+                .map(|row| row["value"]["title"].as_str().unwrap())
+                .collect();
             assert_eq!(
-                library.read_group(&all).unwrap()["results"]["all"]["rows"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                5,
+                titles,
+                vec!["最近", "今日", "待办", "待处理", "时间线"],
                 "三条旧预设升级成四条加上用户页，下线页不再出现"
             );
-            // 迁移过的旧页面被用户清空标签后，空标签同样不是再次迁移的许可。
+            assert_eq!(rows[1]["value"]["icon"], "today");
+            assert_eq!(rows[2]["value"]["icon"], "todos");
+            for row in &rows {
+                assert!(row["value"].get("tags").is_none(), "{row:?}");
+            }
+            // 迁移后的用户改名也不能被再次迁移覆盖。
             library
-                .call_entity(TIMELINE, "std/Tagged@1", "set_tags", json!({"tags": []}))
+                .call_entity(
+                    RECENT,
+                    "std/Titled@1",
+                    "set_title",
+                    json!({"title":"我的最近"}),
+                )
                 .unwrap();
             root_after_migration = library.root().unwrap();
         }
@@ -2178,17 +2201,11 @@ mod tests {
                 "第 {round} 次重开不应再迁移"
             );
             let user = library.get_entity(&user_page).unwrap();
-            assert_eq!(
-                library.get_entity(TIMELINE).unwrap()["traits"]["std/Tagged@1"]["tags"],
-                json!([]),
-                "用户清空的标签不能按旧版迁移补回来"
-            );
             assert_eq!(user["deleted"], false, "同名用户页不能被当成旧预设");
             assert_eq!(user["fields"]["title"], "时间线");
             assert_eq!(
-                user["traits"]["std/Tagged@1"]["tags"],
-                json!([]),
-                "用户页不该被迁移打上日常标签"
+                library.get_entity(RECENT).unwrap()["fields"]["title"],
+                "我的最近"
             );
             assert_eq!(
                 library.get_entity(ATTENTION).unwrap()["fields"]["listed"],
@@ -2203,18 +2220,54 @@ mod tests {
         use serde_json::json;
         let dir = temp_dir();
         legacy_vault(&dir.0);
-        // 模拟上一次迁移写完 tags 就被中断：还没有收起 102，也还没删 103。
+        // 模拟旧版迁移写完 tags 就被中断：102 还没收起，103 也还没下线。
         {
             let mut engine = open_engine(&dir.0);
-            let tagged = TraitId::parse("std/Tagged", 1).unwrap();
-            let daily = synap_runtime::from_json(&json!({"tags": ["日常"]})).unwrap();
-            for id in [
-                "00000000-0000-7000-8000-000000000101",
-                "00000000-0000-7000-8000-000000000102",
-            ] {
-                engine
-                    .write(id.parse().unwrap(), &tagged, "set_tags", &daily)
-                    .unwrap();
+            let parents: Vec<_> = {
+                let view = engine.volume().view(MAIN_ROOT).unwrap();
+                [
+                    "00000000-0000-7000-8000-000000000101",
+                    "00000000-0000-7000-8000-000000000102",
+                ]
+                .into_iter()
+                .map(|id| {
+                    let entity: EntityId = id.parse().unwrap();
+                    view.heads(&entity).unwrap()[0]
+                })
+                .collect()
+            };
+            for (index, (id, title, projection, position)) in [
+                (
+                    "00000000-0000-7000-8000-000000000101",
+                    "时间线",
+                    "sys/timeline",
+                    -30,
+                ),
+                (
+                    "00000000-0000-7000-8000-000000000102",
+                    "待处理",
+                    "synap.workspace/attention",
+                    -20,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                commit_page_block(
+                    &mut engine,
+                    id,
+                    json!({
+                        "title": {"title": title},
+                        "$self": {"projection": projection, "position": position, "listed": true},
+                        "tags": {"tags": ["日常"]},
+                    }),
+                    vec![parents[index]],
+                    synap_core::Hlc {
+                        physical_ms: 1,
+                        logical: 0,
+                        node_id: 7,
+                    },
+                );
             }
             drop(engine);
         }
@@ -2228,7 +2281,14 @@ mod tests {
                 attention["fields"]["listed"], false,
                 "中断在收尾那一步时，重开要补齐"
             );
-            assert_eq!(attention["traits"]["std/Tagged@1"]["tags"], json!(["日常"]));
+            assert_eq!(attention["fields"]["title"], "待处理");
+            assert!(attention["traits"].get("std/Tagged@1").is_none());
+            assert_eq!(
+                library
+                    .get_entity("00000000-0000-7000-8000-000000000101")
+                    .unwrap()["fields"]["title"],
+                "最近"
+            );
             assert_eq!(
                 library
                     .get_entity("00000000-0000-7000-8000-000000000103")
@@ -2282,7 +2342,7 @@ mod tests {
         let error = library
             .call_entity(
                 TIMELINE,
-                "synap.workspace/Page@1",
+                "synap.workspace/Page@2",
                 "set_listed",
                 json!({"listed": false}),
             )
@@ -2300,7 +2360,7 @@ mod tests {
         let issues = seed_workspace_pages(&mut engine).unwrap();
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert!(issues[0].subject.contains("preset"));
-        assert!(issues[0].message.contains("synap.workspace/page@1"));
+        assert!(issues[0].message.contains("synap.workspace/page@2"));
         let schema = VersionedName::parse("std/context@1").unwrap();
         let args = synap_runtime::from_json(&json!({"title":"仍可用"})).unwrap();
         let context = engine.create(&schema, &args).unwrap();
@@ -2314,7 +2374,7 @@ mod tests {
         let dir = temp_dir();
         {
             let engine = open_engine(&dir.0);
-            let schema = VersionedName::parse("synap.workspace/page@1").unwrap();
+            let schema = VersionedName::parse(PAGE_SCHEMA).unwrap();
             let revision = engine.registry().schema_revision(&schema).unwrap();
             let block = synap_core::Block {
                 header: synap_core::BlockHeader {
@@ -2366,10 +2426,11 @@ mod tests {
         let defaults = snapshot["results"]["pages"]["rows"].as_array().unwrap();
         assert_eq!(defaults.len(), 3);
         let timeline = defaults[0]["value"]["id"]["$ref"].as_str().unwrap();
+        assert_eq!(defaults[0]["value"]["title"], "最近");
         library
             .call_entity(
                 timeline,
-                "synap.workspace/Page@1",
+                "synap.workspace/Page@2",
                 "set_listed",
                 json!({"listed":false}),
             )
@@ -2381,7 +2442,7 @@ mod tests {
             .to_owned();
         let page = library
             .create_in(
-                "synap.workspace/page@1",
+                "synap.workspace/page@2",
                 json!({"title":"记录","projection":"sys/timeline","position":10}),
                 Some(&draft),
             )
@@ -2528,27 +2589,45 @@ mod tests {
             .unwrap();
         let listed = initial["results"]["pages"]["rows"].as_array().unwrap();
         assert_eq!(listed.len(), 3);
-        assert_eq!(listed[0]["value"]["title"], "时间线");
+        assert_eq!(listed[0]["value"]["title"], "最近");
         assert_eq!(listed[0]["value"]["projection"], "sys/timeline");
-        assert_eq!(listed[0]["value"]["tags"], json!(["日常"]));
+        assert_eq!(listed[0]["value"]["icon"], "recent");
+        assert_eq!(listed[0]["value"]["position"], -40);
+        assert_eq!(listed[0]["value"]["listed"], true);
         assert_eq!(listed[1]["value"]["title"], "今日");
         assert_eq!(listed[1]["value"]["projection"], "sys/timeline");
         assert_eq!(listed[1]["value"]["window"], "today");
-        assert_eq!(listed[1]["value"]["tags"], json!(["日常"]));
+        assert_eq!(listed[1]["value"]["icon"], "today");
+        assert_eq!(listed[1]["value"]["position"], -30);
         assert_eq!(listed[2]["value"]["title"], "待办");
         assert_eq!(listed[2]["value"]["projection"], "synap.workspace/todos");
-        assert_eq!(listed[2]["value"]["tags"], json!(["日常"]));
+        assert_eq!(listed[2]["value"]["icon"], "todos");
+        assert_eq!(listed[2]["value"]["position"], -20);
+        for row in listed {
+            assert!(row["value"].get("tags").is_none(), "{row:?}");
+            assert!(row["value"]["id"]["$ref"].is_string(), "{row:?}");
+            assert!(row["value"].get("entity").is_none(), "{row:?}");
+            assert!(row["value"].get("prefix").is_none(), "{row:?}");
+        }
 
         let all = initial["results"]["all_pages"]["rows"].as_array().unwrap();
         assert_eq!(all.len(), 4);
         assert_eq!(all[3]["value"]["title"], "待处理");
+        assert_eq!(all[3]["value"]["icon"], "attention");
+        for index in 0..3 {
+            assert_eq!(
+                listed[index]["value"], all[index]["value"],
+                "pages 与 all_pages 行形状一致"
+            );
+        }
+        assert_eq!(all[3]["value"]["position"], -10);
         assert_eq!(all[3]["value"]["listed"], false);
         let attention_id = all[3]["value"]["id"]["$ref"].as_str().unwrap().to_owned();
 
         library
             .call_entity(
                 &attention_id,
-                "synap.workspace/Page@1",
+                "synap.workspace/Page@2",
                 "set_listed",
                 json!({"listed": true}),
             )
@@ -2606,10 +2685,8 @@ mod tests {
         let dir = temp_dir();
         let old_std = include_str!("../../synap-runtime/stdlib/std.lua")
             .replace("    tags = \"std/Tags@1?\",\n", "")
-            .replace(
-                "  doc = \"情景：标题 + 正文 + 可选时间 + 可选分组标签 + 成员\",",
-                "  doc = \"情景：标题 + 正文 + 可选时间 + 成员\",",
-            );
+            .replace(" 可选分组标签", "")
+            .replace(" 可选标签", "");
         let old_std = old_std
             .split("-- 允许对未携带初始标签的旧情景随时打标签")
             .next()
@@ -2779,9 +2856,12 @@ projection "synap.workspace/pages" {
             .iter()
             .map(|r| r["value"]["title"].as_str().unwrap())
             .collect();
-        assert_eq!(titles, vec!["时间线", "今日", "待办"]);
+        assert_eq!(titles, vec!["最近", "今日", "待办"]);
+        assert_eq!(listed[0]["value"]["icon"], "recent");
+        assert_eq!(listed[1]["value"]["icon"], "today");
+        assert_eq!(listed[2]["value"]["icon"], "todos");
         for row in listed {
-            assert_eq!(row["value"]["tags"], json!(["日常"]), "{row:?}");
+            assert!(row["value"].get("tags").is_none(), "{row:?}");
         }
         let all = pages["results"]["all"]["rows"].as_array().unwrap();
         assert_eq!(all.len(), 4);
@@ -2790,7 +2870,628 @@ projection "synap.workspace/pages" {
             .find(|r| r["value"]["title"] == "待处理")
             .unwrap();
         assert_eq!(attention["value"]["listed"], false);
-        assert_eq!(attention["value"]["tags"], json!(["日常"]));
+        assert_eq!(attention["value"]["icon"], "attention");
+        assert!(attention["value"].get("tags").is_none());
+    }
+
+    #[test]
+    fn page_protocol_roundtrips_prefix_and_rejects_invalid_sources() {
+        use serde_json::{json, Value};
+        let dir = temp_dir();
+        let library = open_session(&dir.0, "page-protocol").unwrap().library;
+        let context = library
+            .create_entity("std/context@1", json!({"title":"咖啡"}))
+            .unwrap();
+        let ref_page = library
+            .create_entity(
+                "synap.workspace/page@2",
+                json!({
+                    "title":"成员集合",
+                    "projection":"synap.workspace/members",
+                    "prefix":[true, 3, "x", {"$ref": context}],
+                    "position":12,
+                    "icon":"filter",
+                    "view_id":"row",
+                }),
+            )
+            .unwrap();
+        let empty_prefix = library
+            .create_entity(
+                "synap.workspace/page@2",
+                json!({
+                    "title":"空前缀",
+                    "projection":"sys/timeline",
+                    "prefix":[],
+                }),
+            )
+            .unwrap();
+        let entity_page = library
+            .create_entity(
+                "synap.workspace/page@2",
+                json!({
+                    "title":"旅行",
+                    "entity":{"$ref": context},
+                    "icon":"context",
+                    "position":20,
+                }),
+            )
+            .unwrap();
+        let rows = library
+            .read_group(&json!({
+                "all":{"projection":"synap.workspace/all_pages","window":{"kind":"page","limit":50}}
+            }))
+            .unwrap()["results"]["all"]["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let row_of = |id: &str| {
+            rows.iter()
+                .find(|row| row["value"]["id"]["$ref"] == json!(id))
+                .cloned()
+                .unwrap()
+        };
+        let row = row_of(&ref_page);
+        assert_eq!(row["value"]["id"], json!({"$ref": ref_page}));
+        assert_eq!(row["value"]["title"], "成员集合");
+        assert_eq!(row["value"]["projection"], "synap.workspace/members");
+        assert_eq!(
+            row["value"]["prefix"],
+            json!([true, 3, "x", {"$ref": context}])
+        );
+        assert_eq!(row["value"]["position"], 12);
+        assert_eq!(row["value"]["listed"], true);
+        assert_eq!(row["value"]["icon"], "filter");
+        assert_eq!(row["value"]["view_id"], "row");
+        assert!(row["value"].get("window").is_none(), "{row}");
+        assert!(row["value"].get("entity").is_none(), "{row}");
+        assert!(row["value"].get("tags").is_none(), "{row}");
+        assert!(row_of(&empty_prefix)["value"].get("prefix").is_none());
+        let entity = row_of(&entity_page);
+        assert_eq!(entity["value"]["entity"], json!({"$ref": context}));
+        assert!(entity["value"].get("projection").is_none(), "{entity}");
+        assert!(entity["value"].get("prefix").is_none(), "{entity}");
+        assert_eq!(entity["value"]["icon"], "context");
+
+        library
+            .call_entity(
+                &ref_page,
+                "synap.workspace/Page@2",
+                "set_position",
+                json!({"position": 7}),
+            )
+            .unwrap();
+        library
+            .call_entity(
+                &ref_page,
+                "synap.workspace/Page@2",
+                "set_listed",
+                json!({"listed": false}),
+            )
+            .unwrap();
+        let stored = library.get_entity(&ref_page).unwrap();
+        assert_eq!(stored["fields"]["position"], 7);
+        assert_eq!(stored["fields"]["listed"], false);
+        assert_eq!(stored["traits"]["synap.workspace/Page@2"]["position"], 7);
+        let listed = library
+            .read_group(&json!({
+                "pages":{"projection":"synap.workspace/pages","window":{"kind":"page","limit":50}}
+            }))
+            .unwrap()["results"]["pages"]["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(listed
+            .iter()
+            .all(|row| row["value"]["id"]["$ref"] != json!(ref_page)));
+
+        let invalid = |args: Value| {
+            library
+                .create_entity("synap.workspace/page@2", args)
+                .unwrap_err()
+        };
+        for args in [
+            json!({"title":"无来源"}),
+            json!({"title":"双来源","projection":"sys/timeline","entity":{"$ref": context}}),
+            json!({"title":"空投影","projection":""}),
+            json!({"title":"","projection":"sys/timeline"}),
+            json!({"title":"带实体前缀","entity":{"$ref": context},"prefix":["x"]}),
+            json!({"title":"带实体窗口","entity":{"$ref": context},"window":"today"}),
+            json!({"title":"前缀窗口","projection":"sys/timeline","window":"today","prefix":["x"]}),
+            json!({"title":"空前缀窗口","projection":"sys/timeline","window":"today","prefix":[]}),
+            json!({"title":"错误窗口","projection":"sys/timeline","window":"week"}),
+            json!({"title":"错误窗口投影","projection":"synap.workspace/todos","window":"today"}),
+            json!({"title":"空前缀分量","projection":"sys/timeline","prefix":["x", null]}),
+            json!({"title":"浮点前缀","projection":"sys/timeline","prefix":[1.5]}),
+            json!({"title":"映射前缀","projection":"sys/timeline","prefix":[{"x":1}]}),
+        ] {
+            let error = invalid(args);
+            assert!(
+                error.message.contains("page")
+                    || error.message.contains("prefix")
+                    || error.message.contains("window")
+                    || error.message.contains("projection"),
+                "{error:?}"
+            );
+        }
+        let today_page = library
+            .create_entity(
+                "synap.workspace/page@2",
+                json!({"title":"另一今日","projection":"sys/timeline","window":"today"}),
+            )
+            .unwrap();
+        assert!(library.get_entity(&today_page).is_ok());
+    }
+
+    #[test]
+    fn page_upgrade_preserves_fields_and_drops_tags() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let old_workspace = r#"
+plugin "synap.workspace" { api = 1 }
+trait "synap.workspace/Page@1" {
+  read = { projection = "text", position = "i64", view_id = "text?", window = "text?", listed = "bool" },
+  write = { set_listed = { args = { listed = "bool" } } },
+}
+schema "synap.workspace/page" {
+  compose = { title = "std/Title@1", tags = "std/Tags@1?" },
+  fields = { projection = "text", position = "i64", view_id = "text?", window = "text?", listed = "bool" },
+  args = { title = "text", projection = "text", position = "i64?", view_id = "text?", window = "text?", tags = "[string]?", listed = "bool?" },
+  construct = function(a)
+    if a.title == "" or a.projection == "" then error("page requires title and projection") end
+    return { title = a.title, tags = a.tags or {}, projection = a.projection,
+             position = a.position or 0, view_id = a.view_id, window = a.window,
+             listed = a.listed ~= false }
+  end,
+}
+impl "synap.workspace/Page@1" {
+  schema = "synap.workspace/page@1",
+  extract = function(r)
+    return { projection = r.projection, position = r.position, view_id = r.view_id,
+             window = r.window, listed = r.listed }
+  end,
+  set_listed = function(r, a) r.listed = a.listed return r end,
+}
+"#;
+        let old_id;
+        let legacy_id;
+        {
+            let opened = vault::open_or_create(&dir.0, "old-page").unwrap();
+            let mut engine = Engine::open(
+                opened.into_volume(),
+                &[STDLIB.as_bytes(), old_workspace.as_bytes()],
+                0,
+            )
+            .unwrap();
+            let schema = VersionedName::parse("synap.workspace/page@1").unwrap();
+            let args = synap_runtime::from_json(&json!({
+                "title":"旧页", "projection":"sys/timeline", "position":3,
+                "view_id":"row", "window":"today", "listed":false, "tags":["日常"],
+            }))
+            .unwrap();
+            old_id = engine.create(&schema, &args).unwrap();
+            let args = synap_runtime::from_json(&json!({
+                "title":"旧无窗", "projection":"synap.workspace/todos",
+                "position":4, "tags":[],
+            }))
+            .unwrap();
+            legacy_id = engine.create(&schema, &args).unwrap();
+            drop(engine);
+        }
+        let library = open_session(&dir.0, "new-page").unwrap().library;
+        let old = library.get_entity(&old_id.to_string()).unwrap();
+        assert_eq!(old["deleted"], false);
+        assert_eq!(old["fields"]["title"], "旧页");
+        assert_eq!(old["fields"]["projection"], "sys/timeline");
+        assert_eq!(old["fields"]["position"], 3);
+        assert_eq!(old["fields"]["view_id"], "row");
+        assert_eq!(old["fields"]["window"], "today");
+        assert_eq!(old["fields"]["listed"], false);
+        assert!(old["fields"].get("icon").is_none(), "{old}");
+        assert!(old["fields"].get("entity").is_none(), "{old}");
+        assert!(old["fields"].get("prefix").is_none(), "{old}");
+        assert!(old["fields"].get("tags").is_none(), "{old}");
+        assert!(old["traits"].get("std/Tagged@1").is_none(), "{old}");
+        assert_eq!(old["traits"]["synap.workspace/Page@2"]["title"], "旧页");
+        let legacy = library.get_entity(&legacy_id.to_string()).unwrap();
+        assert_eq!(legacy["fields"]["title"], "旧无窗");
+        assert_eq!(legacy["fields"]["projection"], "synap.workspace/todos");
+        assert_eq!(legacy["fields"]["position"], 4);
+        assert_eq!(legacy["fields"]["listed"], true);
+        assert!(legacy["fields"].get("window").is_none(), "{legacy}");
+        assert!(legacy["fields"].get("tags").is_none(), "{legacy}");
+        let rows = library
+            .read_group(&json!({
+                "all":{"projection":"synap.workspace/all_pages","window":{"kind":"page","limit":50}}
+            }))
+            .unwrap()["results"]["all"]["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
+        for id in [old_id, legacy_id] {
+            let row = rows
+                .iter()
+                .find(|row| row["value"]["id"]["$ref"] == json!(id.to_string()))
+                .unwrap();
+            assert!(row["value"].get("tags").is_none(), "{row}");
+        }
+        let old_row = rows
+            .iter()
+            .find(|row| row["value"]["id"]["$ref"] == json!(old_id.to_string()))
+            .unwrap();
+        assert_eq!(old_row["value"]["window"], "today");
+        assert_eq!(old_row["value"]["view_id"], "row");
+        assert_eq!(old_row["value"]["listed"], false);
+    }
+
+    #[test]
+    fn current_workspace_factory_presets_upgrade_once_and_drop_tags() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let mut engine = open_engine(&dir.0);
+        for (id, title, projection, position, window, listed) in [
+            (
+                "00000000-0000-7000-8000-000000000101",
+                "时间线",
+                "sys/timeline",
+                -40,
+                None,
+                true,
+            ),
+            (
+                "00000000-0000-7000-8000-000000000104",
+                "今日",
+                "sys/timeline",
+                -30,
+                Some("today"),
+                true,
+            ),
+            (
+                "00000000-0000-7000-8000-000000000105",
+                "待办",
+                "synap.workspace/todos",
+                -20,
+                None,
+                true,
+            ),
+            (
+                "00000000-0000-7000-8000-000000000102",
+                "待处理",
+                "synap.workspace/attention",
+                -10,
+                None,
+                false,
+            ),
+        ] {
+            commit_page_block(
+                &mut engine,
+                id,
+                json!({
+                    "title": {"title": title},
+                    "$self": {
+                        "projection": projection,
+                        "position": position,
+                        "window": window,
+                        "listed": listed,
+                    },
+                    "tags": {"tags": ["日常"]},
+                }),
+                Vec::new(),
+                genesis_clock(),
+            );
+        }
+        drop(engine);
+        let root;
+        {
+            let library = open_session(&dir.0, "current-factory").unwrap().library;
+            let rows = library
+                .read_group(&json!({
+                    "all":{"projection":"synap.workspace/all_pages","window":{"kind":"page","limit":20}}
+                }))
+                .unwrap()["results"]["all"]["rows"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let titles: Vec<_> = rows
+                .iter()
+                .map(|row| row["value"]["title"].as_str().unwrap())
+                .collect();
+            assert_eq!(titles, vec!["最近", "今日", "待办", "待处理"]);
+            assert_eq!(rows[0]["value"]["icon"], "recent");
+            assert_eq!(rows[0]["value"]["position"], -40);
+            assert_eq!(rows[1]["value"]["icon"], "today");
+            assert_eq!(rows[1]["value"]["window"], "today");
+            assert_eq!(rows[2]["value"]["icon"], "todos");
+            assert_eq!(rows[3]["value"]["icon"], "attention");
+            assert_eq!(rows[3]["value"]["position"], -10);
+            assert_eq!(rows[3]["value"]["listed"], false);
+            for row in &rows {
+                assert!(row["value"].get("tags").is_none(), "{row}");
+            }
+            for id in [
+                "00000000-0000-7000-8000-000000000101",
+                "00000000-0000-7000-8000-000000000102",
+                "00000000-0000-7000-8000-000000000104",
+                "00000000-0000-7000-8000-000000000105",
+            ] {
+                let entity = library.get_entity(id).unwrap();
+                assert!(entity["traits"].get("std/Tagged@1").is_none(), "{entity}");
+                assert!(entity["fields"].get("tags").is_none(), "{entity}");
+            }
+            root = library.root().unwrap();
+        }
+        let library = open_session(&dir.0, "current-factory").unwrap().library;
+        assert_eq!(library.root().unwrap(), root, "工厂预设只迁移一次");
+    }
+
+    #[test]
+    fn user_modified_old_presets_are_preserved() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let mut engine = open_engine(&dir.0);
+        commit_page_block(
+            &mut engine,
+            "00000000-0000-7000-8000-000000000101",
+            json!({
+                "title": {"title": "我的时间线"},
+                "$self": {"projection": "sys/timeline", "position": -30, "listed": true},
+            }),
+            Vec::new(),
+            genesis_clock(),
+        );
+        commit_page_block(
+            &mut engine,
+            "00000000-0000-7000-8000-000000000102",
+            json!({
+                "title": {"title": "待处理"},
+                "$self": {"projection": "synap.workspace/attention", "position": -20, "listed": false},
+            }),
+            Vec::new(),
+            genesis_clock(),
+        );
+        commit_page_block(
+            &mut engine,
+            "00000000-0000-7000-8000-000000000104",
+            json!({
+                "title": {"title": "今日"},
+                "$self": {"projection": "sys/timeline", "position": -30, "window": "today", "listed": false},
+                "tags": {"tags": ["日常"]},
+            }),
+            Vec::new(),
+            genesis_clock(),
+        );
+        commit_page_block(
+            &mut engine,
+            "00000000-0000-7000-8000-000000000105",
+            json!({
+                "title": {"title": "待办"},
+                "$self": {
+                    "projection": "synap.workspace/todos",
+                    "position": -20,
+                    "listed": true,
+                    "view_id": "card",
+                },
+            }),
+            Vec::new(),
+            genesis_clock(),
+        );
+        commit_page_block(
+            &mut engine,
+            "00000000-0000-7000-8000-000000000103",
+            json!({
+                "title": {"title": "我的全部情景"},
+                "$self": {"projection": "synap.workspace/contexts", "position": -10, "listed": true},
+            }),
+            Vec::new(),
+            genesis_clock(),
+        );
+        drop(engine);
+        let root;
+        {
+            let library = open_session(&dir.0, "user-presets").unwrap().library;
+            let recent = library
+                .get_entity("00000000-0000-7000-8000-000000000101")
+                .unwrap();
+            assert_eq!(recent["fields"]["title"], "我的时间线");
+            assert_eq!(recent["fields"]["position"], -30);
+            assert_eq!(recent["fields"]["listed"], true);
+            assert!(recent["fields"].get("icon").is_none(), "{recent}");
+            let attention = library
+                .get_entity("00000000-0000-7000-8000-000000000102")
+                .unwrap();
+            assert_eq!(attention["fields"]["position"], -20);
+            assert_eq!(attention["fields"]["listed"], false);
+            assert!(attention["fields"].get("icon").is_none(), "{attention}");
+            let today = library
+                .get_entity("00000000-0000-7000-8000-000000000104")
+                .unwrap();
+            assert_eq!(today["fields"]["title"], "今日");
+            assert_eq!(today["fields"]["listed"], false);
+            assert!(today["fields"].get("icon").is_none(), "{today}");
+            let todos = library
+                .get_entity("00000000-0000-7000-8000-000000000105")
+                .unwrap();
+            assert_eq!(todos["fields"]["title"], "待办");
+            assert_eq!(todos["fields"]["view_id"], "card");
+            assert!(todos["fields"].get("icon").is_none(), "{todos}");
+            let contexts = library
+                .get_entity("00000000-0000-7000-8000-000000000103")
+                .unwrap();
+            assert_eq!(contexts["fields"]["title"], "我的全部情景");
+            assert_eq!(contexts["deleted"], false);
+            root = library.root().unwrap();
+        }
+        let library = open_session(&dir.0, "user-presets").unwrap().library;
+        assert_eq!(
+            library.root().unwrap(),
+            root,
+            "用户修改过的旧预设不能被重写"
+        );
+    }
+
+    #[test]
+    fn existing_contexts_register_once_without_new_contexts() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let travel;
+        let work;
+        let learn;
+        let manual;
+        {
+            let mut engine = open_engine(&dir.0);
+            let context_schema = VersionedName::parse("std/context@1").unwrap();
+            travel = engine
+                .create(
+                    &context_schema,
+                    &synap_runtime::from_json(&json!({"title":"旅行"})).unwrap(),
+                )
+                .unwrap();
+            work = engine
+                .create(
+                    &context_schema,
+                    &synap_runtime::from_json(&json!({"title":"工作"})).unwrap(),
+                )
+                .unwrap();
+            let custom = r#"
+plugin "test.context" { api = 1 }
+schema "test.context/board" {
+  compose = { title = "std/Title@1", members = "std/Members@1" },
+  args = { title = "text" },
+  construct = function(a) return { title = a.title, members = {} } end,
+}
+"#;
+            engine.plugin_via_draft(custom.as_bytes(), true).unwrap();
+            let board = VersionedName::parse("test.context/board@1").unwrap();
+            learn = engine
+                .create(
+                    &board,
+                    &synap_runtime::from_json(&json!({"title":"学习"})).unwrap(),
+                )
+                .unwrap();
+            let page_schema = VersionedName::parse("synap.workspace/page@2").unwrap();
+            manual = engine
+                .create(
+                    &page_schema,
+                    &synap_runtime::from_json(&json!({
+                        "title":"手动旅行",
+                        "entity":{"$ref": travel.to_string()},
+                        "position":100,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            drop(engine);
+        }
+        let library = open_session(&dir.0, "context-pages").unwrap().library;
+        let rows = library
+            .read_group(&json!({
+                "all":{"projection":"synap.workspace/all_pages","window":{"kind":"page","limit":50}}
+            }))
+            .unwrap()["results"]["all"]["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows.len(), 7, "{rows:?}");
+        let travel_pages: Vec<_> = rows
+            .iter()
+            .filter(|row| row["value"]["entity"] == json!({"$ref": travel.to_string()}))
+            .collect();
+        assert_eq!(travel_pages.len(), 1, "已有实体页不重复登记");
+        assert_eq!(
+            travel_pages[0]["value"]["id"]["$ref"],
+            json!(manual.to_string())
+        );
+        let context_pages: Vec<_> = rows
+            .iter()
+            .filter(|row| row["value"]["icon"] == "context")
+            .collect();
+        assert!(
+            context_pages
+                .iter()
+                .any(|row| row["value"]["title"] == "工作"
+                    && row["value"]["entity"] == json!({"$ref": work.to_string()})),
+            "{rows:?}"
+        );
+        assert!(
+            context_pages
+                .iter()
+                .any(|row| row["value"]["title"] == "学习"
+                    && row["value"]["entity"] == json!({"$ref": learn.to_string()})),
+            "{rows:?}"
+        );
+        assert!(context_pages
+            .iter()
+            .all(|row| row["value"]["listed"] == true));
+        library
+            .create_entity("std/context@1", json!({"title":"后来"}))
+            .unwrap();
+        let root = library.root().unwrap();
+        drop(library);
+        let library = open_session(&dir.0, "context-pages").unwrap().library;
+        assert_eq!(library.root().unwrap(), root, "重开不再登记新情景");
+        let rows = library
+            .read_group(&json!({
+                "all":{"projection":"synap.workspace/all_pages","window":{"kind":"page","limit":50}}
+            }))
+            .unwrap()["results"]["all"]["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows.len(), 7);
+        assert!(rows.iter().all(|row| row["value"]["title"] != "后来"));
+    }
+
+    #[test]
+    fn invalid_page_sources_fail_closed_in_pages_directory() {
+        use serde_json::json;
+        let dir = temp_dir();
+        let invalid_id = "00000000-0000-7000-8000-000000000201";
+        let invalid_window = "00000000-0000-7000-8000-000000000202";
+        {
+            let mut engine = open_engine(&dir.0);
+            commit_page_block(
+                &mut engine,
+                invalid_id,
+                json!({
+                    "title": {"title": "坏投影"},
+                    "$self": {"projection": "", "position": 0, "listed": true},
+                }),
+                Vec::new(),
+                genesis_clock(),
+            );
+            commit_page_block(
+                &mut engine,
+                invalid_window,
+                json!({
+                    "title": {"title": "坏窗口"},
+                    "$self": {"projection": "sys/timeline", "position": 0, "window": "week", "listed": true},
+                }),
+                Vec::new(),
+                genesis_clock(),
+            );
+            drop(engine);
+        }
+        let library = open_session(&dir.0, "invalid-pages").unwrap().library;
+        let rows = library
+            .read_group(&json!({
+                "all":{"projection":"synap.workspace/all_pages","window":{"kind":"page","limit":50}}
+            }))
+            .unwrap()["results"]["all"]["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(rows
+            .iter()
+            .all(|row| row["value"]["id"]["$ref"] != json!(invalid_id)));
+        assert!(rows
+            .iter()
+            .all(|row| row["value"]["id"]["$ref"] != json!(invalid_window)));
+        let context = library
+            .create_entity("std/context@1", json!({"title":"仍可用"}))
+            .unwrap();
+        assert_eq!(
+            library.get_entity(&context).unwrap()["fields"]["title"],
+            "仍可用"
+        );
     }
 
     #[test]

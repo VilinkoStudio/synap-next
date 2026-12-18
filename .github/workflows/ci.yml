@@ -12,6 +12,9 @@ on:
     branches: [main]
     # 标题也是发布内容：改了标题要重新校验
     types: [opened, synchronize, reopened, edited]
+  merge_group:
+    branches: [main]
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -45,7 +48,7 @@ jobs:
             esac
           fi
 
-  # PR 按变更路径分流，只跑受影响的检查；push（main / dev/**）始终全量跑。
+  # PR 按合并结果分流；push 和合并队列的组合提交始终跑全量。
   changes:
     runs-on: ubuntu-latest
     outputs:
@@ -54,8 +57,10 @@ jobs:
       design: ${{ steps.filter.outputs.design }}
     steps:
       - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
         with:
-          fetch-depth: 0
+          # PR 的临时合并提交和它的父提交就足够做两棵树的比较。
+          fetch-depth: 2
 
       - name: 判断受影响模块
         id: filter
@@ -67,7 +72,7 @@ jobs:
             exit 0
           fi
 
-          changed="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD)"
+          changed="$(git diff --no-renames --name-only "${{ github.event.pull_request.base.sha }}" HEAD)"
           echo "Changed files:"
           echo "$changed"
 
@@ -103,10 +108,9 @@ jobs:
           # 与 justfile 的 RUSTUP_TOOLCHAIN 保持同值
           toolchain: nightly-2026-02-28
           components: rustfmt, clippy
-
-      - name: Rust 编译缓存
-        if: hashFiles('Cargo.toml') != ''
-        uses: Swatinem/rust-cache@v2
+          # setup-rust-toolchain 已内置 rust-cache。临时合并引用只读分支缓存。
+          cache-save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: false
 
       - name: 安装 cargo-nextest
         if: hashFiles('Cargo.toml') != ''
@@ -171,12 +175,16 @@ jobs:
 
   # 保持必填状态检查名为 verify（与 main 分支保护规则一致）。
   verify:
-    needs: [verify-rust, verify-client, verify-design]
+    needs: [changes, verify-rust, verify-client, verify-design]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: 汇总检查结果
         run: |
+          if [ "${{ needs.changes.result }}" != success ]; then
+            echo "::error::无法确定受影响模块"
+            exit 1
+          fi
           for result in \
             "${{ needs.verify-rust.result }}" \
             "${{ needs.verify-client.result }}" \

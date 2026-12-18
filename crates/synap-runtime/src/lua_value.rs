@@ -200,7 +200,7 @@ fn push_open(lua: &mlua::Lua, value: &CanonicalValue, depth: usize) -> mlua::Res
     Ok(Value::Table(table))
 }
 
-/// 只有 map 字段使用开放值契约。记录、参数和 Trait 外壳仍以 nil 表示缺席。
+/// 开放容器保留类型和显式 null；记录、参数和 Trait 外壳仍以 nil 表示缺席。
 pub(crate) fn push_typed(
     lua: &mlua::Lua,
     value: &CanonicalValue,
@@ -209,6 +209,10 @@ pub(crate) fn push_typed(
     match (value, spec) {
         (_, TypeSpec::Optional(inner)) => push_typed(lua, value, inner),
         (CanonicalValue::Map(_), TypeSpec::Map) => push_open(lua, value, 0),
+        // nil 会删除数组元素；尤其不能让前缀尾部的 null 静默缩短查询键。
+        (CanonicalValue::List(_), TypeSpec::List(inner)) if **inner == TypeSpec::Any => {
+            push_open(lua, value, 0)
+        }
         (CanonicalValue::List(items), TypeSpec::List(inner)) if inner.contains_map() => {
             let table = lua.create_table_with_capacity(items.len(), 0)?;
             for (i, item) in items.iter().enumerate() {

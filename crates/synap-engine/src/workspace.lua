@@ -145,73 +145,108 @@ projection "synap.workspace/attention" {
 }
 
 -- One entity per user-facing page. Its entity ID is also its navigation ID.
-trait "synap.workspace/Page@1" {
-  read = { projection = "text", position = "i64", view_id = "text?", window = "text?", listed = "bool" },
-  write = {
-    configure = { args = { projection = "text", position = "i64", view_id = "text?", window = "text?" } },
-    set_listed = { args = { listed = "bool" } },
-  },
-}
-
-schema "synap.workspace/page" {
-  compose = { title = "std/Title@1", tags = "std/Tags@1?" },
-  fields = { projection = "text", position = "i64", view_id = "text?", window = "text?", listed = "bool" },
-  args = {
+trait "synap.workspace/Page@2" {
+  read = {
     title = "text",
-    projection = "text",
-    position = "i64?",
+    position = "i64",
+    listed = "bool",
     view_id = "text?",
     window = "text?",
-    tags = "[string]?",
-    listed = "bool?",
+    icon = "text?",
+    projection = "text?",
+    entity = "ref?",
+    prefix = "[any]?",
   },
-  construct = function(a)
-    if a.title == "" or a.projection == "" then error("page requires title and projection") end
-    local listed = true
-    if a.listed == false then listed = false end
-    return {
-      title = a.title,
-      tags = a.tags or {},
-      projection = a.projection,
-      position = a.position or 0,
-      view_id = a.view_id,
-      window = a.window,
-      listed = listed,
-    }
-  end,
-  doc = "用户可打开的工作区页面。projection 是数据源，window 可选时间窗（如 today），tags 决定侧栏分组（如 日常）。页面不参与搜索。",
+  write = {
+    set_listed = { args = { listed = "bool" } },
+    set_position = { args = { position = "i64" } },
+  },
 }
 
-impl "synap.workspace/Page@1" {
-  schema = "synap.workspace/page@1",
-  extract = function(r)
-    return {
-      projection = r.projection,
-      position = r.position,
-      view_id = r.view_id,
-      window = r.window,
-      listed = r.listed,
-    }
+schema "synap.workspace/page@2" {
+  compose = { title = "std/Title@1" },
+  fields = {
+    position = "i64",
+    listed = "bool",
+    view_id = "text?",
+    window = "text?",
+    icon = "text?",
+    projection = "text?",
+    entity = "ref?",
+    prefix = "[any]?",
+  },
+  args = {
+    title = "text",
+    position = "i64?",
+    listed = "bool?",
+    view_id = "text?",
+    window = "text?",
+    icon = "text?",
+    projection = "text?",
+    entity = "ref?",
+    prefix = "[any]?",
+  },
+  construct = function(a)
+    if not a.title:match("%S") then error("page requires title") end
+    if (a.projection == nil) == (a.entity == nil) then
+      error("page needs exactly one of projection or entity")
+    end
+    if a.projection and not a.projection:match("%S") then error("page requires projection name") end
+    if a.window and (a.window ~= "today" or a.projection ~= "sys/timeline" or a.prefix) then
+      error("page window requires sys/timeline without a prefix")
+    end
+    if a.prefix then
+      if not a.projection then error("page prefix requires projection") end
+      for _, part in ipairs(a.prefix) do
+        local kind = type(part)
+        if not (kind == "string" or kind == "boolean" or
+                (kind == "number" and part % 1 == 0) or
+                (kind == "table" and part.__synap == "ref")) then
+          error("page prefix parts must be integers, text, booleans, or refs")
+        end
+      end
+      if #a.prefix == 0 then a.prefix = nil end
+    end
+    a.position = a.position or 0
+    a.listed = a.listed ~= false
+    return a
   end,
-  configure = function(r, a)
-    if a.projection == "" then error("page requires projection") end
-    r.projection, r.position, r.view_id, r.window = a.projection, a.position, a.view_id, a.window
+  -- 旧页只有投影来源。旧 tags 分区不再是页面字段；保留用户选定的目标和顺序。
+  upgrade = function(r)
+    if r.window == "" then r.window = nil end
+    if (r.projection == nil) == (r.entity == nil) or
+       (r.projection and not r.projection:match("%S")) or
+       (r.prefix and not r.projection) or
+       (r.window and (r.window ~= "today" or r.projection ~= "sys/timeline" or r.prefix)) then
+      error("invalid page source")
+    end
+    return r
+  end,
+  doc = "工作区入口。projection 或 entity 二选一；prefix 只给投影页，window 只把 sys/timeline 限制为 today。页面不参与搜索。",
+}
+
+impl "synap.workspace/Page@2" {
+  schema = "synap.workspace/page@2",
+  extract = function(r)
+    -- 旧头或导入记录可能没有经过当前构造器，单条坏来源不能破坏整个目录。
+    if (r.projection == nil) == (r.entity == nil) or
+       (r.projection and not r.projection:match("%S")) or
+       (r.prefix and not r.projection) or
+       (r.window and (r.window ~= "today" or r.projection ~= "sys/timeline" or r.prefix)) then
+      return nil
+    end
+    if r.prefix then
+      for _, part in ipairs(r.prefix) do
+        local kind = type(part)
+        if not (kind == "string" or kind == "boolean" or
+                (kind == "number" and part % 1 == 0) or
+                (kind == "table" and part.__synap == "ref")) then return nil end
+      end
+    end
     return r
   end,
   set_listed = function(r, a) r.listed = a.listed return r end,
-}
-
--- 页面标签的普通写入口：用户在设置里补打/修改/清空分组标签都走这里。
--- 旧库的一次性迁移不在这里判断，`library.rs` 只在能证实旧版创世预设时才补标签。
-impl "std/Tagged@1" {
-  schema = "synap.workspace/page@1",
-  extract = function(r)
-    return { tags = r.tags or {} }
-  end,
-  set_tags = function(r, a)
-    r.tags = a.tags
-    return r
-  end,
+  set_position = function(r, a) r.position = a.position return r end,
 }
 
 -- 保护边界：页面是导航用的系统对象，不是检索语料。空 `Searchable` 就是作者显式
@@ -219,46 +254,34 @@ impl "std/Tagged@1" {
 -- 改名不会漏，业务 Schema 也不会因为叫了 `synap.*` 就被藏起来。它与页面的
 -- `listed` 是两件事：`listed` 管侧栏里的业务可见性，这里管搜索语料。
 impl "std/Searchable@1" {
-  schema = "synap.workspace/page@1",
+  schema = "synap.workspace/page@2",
   extract = function(r)
     return {}
   end,
 }
 
-projection "synap.workspace/pages" {
-  from = "synap.workspace/Page@1",
-  filter = function(t) return t.Page.listed end,
+-- 旧库一次性登记既有情景页的完成标记。Schema 名以 page 开头，不进时间线和检索。
+schema "synap.workspace/page_migration" {
+  fields = { version = "i64" },
+  args = { version = "i64" },
+  construct = function(a) return { version = a.version } end,
+  doc = "内部标记：旧库已完成既有情景的实体页登记。",
+}
+
+projection "synap.workspace/all_pages" {
+  from = "synap.workspace/Page@2",
   map = function(t)
-    local tags = (t.Tagged and t.Tagged.tags and #t.Tagged.tags > 0) and t.Tagged.tags or nil
-    return { t.Page.position, t.id }, {
-      id = t.id,
-      title = t.Titled.title,
-      projection = t.Page.projection,
-      view_id = t.Page.view_id,
-      window = t.Page.window,
-      position = t.Page.position,
-      listed = true,
-      tags = tags,
-    }
+    local page = t.Page
+    page.id = t.id
+    return { page.position, t.id }, page
   end,
   index = true,
 }
 
-projection "synap.workspace/all_pages" {
-  from = "synap.workspace/Page@1",
-  map = function(t)
-    local tags = (t.Tagged and t.Tagged.tags and #t.Tagged.tags > 0) and t.Tagged.tags or nil
-    return { t.Page.position, t.id }, {
-      id = t.id,
-      title = t.Titled.title,
-      projection = t.Page.projection,
-      view_id = t.Page.view_id,
-      window = t.Page.window,
-      position = t.Page.position,
-      listed = t.Page.listed,
-      tags = tags,
-    }
-  end,
+projection "synap.workspace/pages" {
+  from = { projection = "synap.workspace/all_pages" },
+  filter = function(row) return row.value.listed end,
+  map = function(row) return { row.value.position, row.value.id }, row.value end,
   index = true,
 }
 
