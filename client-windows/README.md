@@ -38,7 +38,8 @@ Synap.Client 的 MSBuild 目标自动构建 crates/synap-native 并复制 synap_
 - Ctrl+K 搜索全库，Esc 清空搜索，Alt+左箭头返回。
 - 导航来自 synap.workspace/pages。按本地自然日读取今日，列表最多显示首批 100 项，搜索最多显示 50 项。
 - 打开库后先用 synap_watch 订阅当前会话的 MainWatcher，再读取页面。后台线程通过 synap_wait 等待主根变化，按原页面和搜索条件刷新结果与资料库状态。连续提交可合并成一次刷新。退出时 synap_cancel_watch 唤醒等待者，再释放订阅和会话。
-- 设置显示本机主题、内核版本和插件目录。跨设备同步与图形化插件安装向导尚未接入。
+- 「设置 → 插件管理」支持按 ID 搜索、按定义筛选、查看和导出源码、粘贴或导入单文件 Lua 插件。`.lua` 和 `.synap` 均为 UTF-8 源码。跨设备同步尚未接入。
+- `plugin_source` 读取源码，`stage_plugin` 在当前会话的独立草稿中校验。确认时 `finish_plugin` 使用预览中的草稿 ID 和根哈希提交，主库变化时要求重新预览。取消或正常关闭会话会丢弃待确认草稿。专项验证可运行 `dotnet test client-windows/Synap.Tests --filter FullyQualifiedName~PluginTests`。
 
 ## 内置文档和列表视图
 
