@@ -41,6 +41,7 @@ pub trait MainWatcher: Send + Sync {
 type NodeBlobs = Vec<(NodeHash, Vec<u8>)>;
 /// 同步身份配密文帧：中继与对端之间交换的最小单位。
 type SyncBlobs = Vec<(SyncId, Vec<u8>)>;
+type PoolSnapshot = (Vec<SyncId>, Vec<synap_core::BlockHash>);
 
 enum Job {
     Maintenance {
@@ -138,7 +139,7 @@ enum Job {
         frames: Vec<(SyncId, Vec<u8>)>,
         reply: mpsc::Sender<Result<usize, LibraryError>>,
     },
-    PoolSnapshot(mpsc::Sender<Result<(Vec<SyncId>, Vec<synap_core::BlockHash>), LibraryError>>),
+    PoolSnapshot(mpsc::Sender<Result<PoolSnapshot, LibraryError>>),
     PoolStorageKey(mpsc::Sender<Result<zeroize::Zeroizing<[u8; 32]>, LibraryError>>),
     SealPoolKey {
         peer: synap_store::DeviceId,

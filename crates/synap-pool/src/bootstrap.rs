@@ -355,7 +355,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     let ids_raw = reader.take(ids_len)?;
     let mut sync_ids = Vec::with_capacity(id_count);
     let mut seen_ids = HashSet::with_capacity(id_count);
-    for chunk in ids_raw.chunks_exact(32) {
+    for chunk in ids_raw.as_chunks::<32>().0 {
         let mut raw = [0u8; 32];
         raw.copy_from_slice(chunk);
         let id = SyncId::from_bytes(raw);
@@ -376,7 +376,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<Manifest, String> {
         return Err("pool bootstrap manifest has trailing bytes".to_owned());
     }
     let mut active_defs = Vec::with_capacity(def_count);
-    for chunk in defs_raw.chunks_exact(32) {
+    for chunk in defs_raw.as_chunks::<32>().0 {
         let mut raw = [0u8; 32];
         raw.copy_from_slice(chunk);
         active_defs.push(BlockHash::from_bytes(raw));

@@ -164,7 +164,7 @@ impl DeviceSecret {
             return Err(CryptoError::Unwrap);
         }
         let mut content = Zeroizing::new([0u8; 32]);
-        (&mut *content).copy_from_slice(plaintext.as_slice());
+        content.copy_from_slice(plaintext.as_slice());
         Ok(content)
     }
 }
