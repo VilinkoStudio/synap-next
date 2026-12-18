@@ -85,13 +85,13 @@ projection "synap.workspace/todos" {
   index = true,
 }
 
--- 情景清单：按成员找待办。中间流只给本插件的连接用，不是页面或查询入口。
+-- 按成员查所属情景；清单连接与检索共用同一份反向索引。
 projection "synap.workspace/contexts_by_member" {
   from = { projection = "synap.workspace/members" },
   map = function(row)
     return { row.value.id }, { context = row.value.context }
   end,
-  index = false,
+  index = true,
 }
 
 projection "synap.workspace/todo_paths" {

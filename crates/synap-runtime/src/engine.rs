@@ -3421,11 +3421,14 @@ impl Engine {
     }
 
     pub(crate) fn registry_at(&self, root: &str) -> Result<Registry, EngineError> {
-        self.registry_in(&self.volume.view(root)?.record().clone())
+        self.registry_in(self.volume.view(root)?.record())
     }
 
     /// 按一份根记录上的定义建注册表。块表是全局的，视图只用来取定义块。
-    fn registry_in(&self, record: &synap_store::RootRecord) -> Result<Registry, EngineError> {
+    pub(crate) fn registry_in(
+        &self,
+        record: &synap_store::RootRecord,
+    ) -> Result<Registry, EngineError> {
         let view = self.volume.view(MAIN_ROOT)?;
         let mut records = Vec::new();
         for (key, hash) in self.volume.defs_in(record)? {
@@ -3795,6 +3798,12 @@ impl EngineDriver {
             let (entity, rows) = result.map_err(|error| StoreError::Worker(error.to_string()))?;
             match rows {
                 Ok(rows) => output.added.extend(rows),
+                Err(message) if stage.is_aggregate() => {
+                    return Err(StoreError::Worker(format!(
+                        "{}: cannot aggregate entity {entity}: {message}",
+                        stage.meta.name
+                    )));
+                }
                 Err(message) => note(
                     &self.notes,
                     format!("entity {entity}"),
@@ -3834,6 +3843,13 @@ impl EngineDriver {
             let (entity, sides) = result.map_err(|error| StoreError::Worker(error.to_string()))?;
             match sides {
                 (Ok(before), Ok(after)) => output.extend(before, after),
+                // 聚合行已没有来源实体的标识，不能把算不出的增减量当作零。
+                (Err(message), _) | (_, Err(message)) if stage.is_aggregate() => {
+                    return Err(StoreError::Worker(format!(
+                        "{}: cannot aggregate entity {entity}: {message}",
+                        stage.meta.name
+                    )));
+                }
                 (before, after) => {
                     let mut why = Vec::new();
                     let mut side = |result: SideRows, label: &str| match result {
@@ -3959,7 +3975,10 @@ impl IndexedEntity {
     }
 }
 
-fn sys_backlinks_rows(entity: EntityId, blocks: &[Block]) -> BTreeMap<IndexKey, Vec<u8>> {
+pub(crate) fn entity_references(
+    entity: EntityId,
+    doc: &IndexedEntity,
+) -> BTreeSet<(EntityId, String)> {
     fn refs(value: &CanonicalValue, field: &str, hits: &mut BTreeSet<(EntityId, String)>) {
         match value {
             CanonicalValue::Ref(target) => {
@@ -3978,15 +3997,20 @@ fn sys_backlinks_rows(entity: EntityId, blocks: &[Block]) -> BTreeMap<IndexKey, 
             _ => {}
         }
     }
-    let Some(doc) = IndexedEntity::read(entity, blocks) else {
-        return BTreeMap::new();
-    };
     let mut hits = BTreeSet::new();
     for (field, value) in &doc.fields {
         refs(value, field, &mut hits);
     }
-    hits.into_iter()
-        .filter(|(target, _)| *target != entity)
+    hits.retain(|(target, _)| *target != entity);
+    hits
+}
+
+fn sys_backlinks_rows(entity: EntityId, blocks: &[Block]) -> BTreeMap<IndexKey, Vec<u8>> {
+    let Some(doc) = IndexedEntity::read(entity, blocks) else {
+        return BTreeMap::new();
+    };
+    entity_references(entity, &doc)
+        .into_iter()
         .map(|(target, field)| {
             let key = IndexKey::new(
                 vec![

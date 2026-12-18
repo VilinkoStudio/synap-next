@@ -66,6 +66,11 @@ projection "me.course/failing" {
 -- Or use from = { projection = "ns/left" }: t.key (tuple) and t.value (cover).
 -- Add join = { projection = "ns/right", on = 1 } to pair equal first key components;
 -- t.left and t.right each have key/value. distinct = true merges equal mapped (key,value).
+-- aggregate = "sum" folds signed integer covers by the full key into one { count, sum } row.
+-- It cannot combine with distinct. A private sum read by another projection is stored.
+-- Use t["std/Titled@1"] for an exact `from` trait: nil if undeclared, false if absent on this instance.
+-- std/Searchable@1 can expose title, corpus and tags. An empty result opts out of search and recall.
+-- synap.segments(text) returns {start, text, length} rows. synap.frequencies(segment.text) returns {term, count} pairs.
 -- index = false declares a plugin-local intermediate, not a query or view source.
 -- A `view` is pure UI data: `render` must be a ui.* tree, never a Lua function.
 -- To publish a workspace page when synap.workspace/page@1 is installed, construct it in the
@@ -99,7 +104,7 @@ projection "me.course/failing" {
 --   compose  ui.embed({ref, density}) ui.container({projection, key_prefix, lens, item_density})
 -- gap: xs|sm|md|lg  align: start|center|end|stretch  role: title|subtitle|body|caption|code
 -- tone: neutral|accent|ok|warn|danger  kind: primary|secondary|ghost|danger
--- No os/io/time/random/coroutine; pairs() is sorted. Errors in one entity never block the vault."#;
+-- No os/io/time/random/coroutine; pairs() is sorted. Invalid sums abort the write, not just one row."#;
 
 impl Engine {
     /// 库里的全部定义和每个 Schema 的实体数。
@@ -770,6 +775,9 @@ fn projection_entry(registry: &Registry, meta: crate::registry::ProjectionMeta) 
     }
     if def.distinct {
         entry["distinct"] = json!(true);
+    }
+    if def.aggregate == Some(crate::manifest::Aggregate::Sum) {
+        entry["aggregate"] = json!("sum");
     }
     entry
 }

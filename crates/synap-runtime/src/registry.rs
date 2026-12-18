@@ -313,8 +313,8 @@ impl Definitions {
     ///   只有 `std/Checkable@1`，行却读 `t.Temporal.at`。
     pub(crate) fn local_projection_hash(&self, meta: &ProjectionMeta) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
-        // v5: 只有实例实际提取出至少一种来源能力，才会调用投影。
-        hasher.update(b"synap-projection-v5");
+        // v6: 允许按完整来源名区分没有声明和当前实例缺席，旧结果不能混用。
+        hasher.update(b"synap-projection-v6");
         hasher.update(meta.name.as_bytes());
         if let Some(revision) = self.revisions.projections.get(&meta.name) {
             hasher.update(revision);
@@ -1998,6 +1998,8 @@ impl Registry {
 
         let lua = self.interpreters[meta.plugin].lua();
         let table = lua.create_table()?;
+        // 完整名只指向声明的来源。放在 __index 中，不改变 pairs(t) 的旧形状。
+        let sources = lua.create_table()?;
         let mut used = BTreeSet::new();
         let mut matched = false;
         for trait_id in ordered {
@@ -2007,7 +2009,7 @@ impl Registry {
                 return Ok(None);
             }
             let short = short_name(trait_id);
-            if used.contains(&short) {
+            if !source && used.contains(&short) {
                 continue;
             }
             match self.extract(schema, trait_id, payload) {
@@ -2015,12 +2017,16 @@ impl Registry {
                     matched |= source;
                     let read = &self.defs.trait_def(trait_id)?.read;
                     let fields = value.as_map().expect("extracted trait is a map");
-                    table.raw_set(
-                        short.as_str(),
-                        lua_value::push_fields(lua, fields, |name| read.get(name))?,
-                    )?;
-                    used.insert(short);
+                    let fields = lua_value::push_fields(lua, fields, |name| read.get(name))?;
+                    if source {
+                        sources.raw_set(trait_id.to_string(), &fields)?;
+                    }
+                    if used.insert(short.clone()) {
+                        table.raw_set(short, fields)?;
+                    }
                 }
+                // 区分“声明了但这个实例不提供”和没有声明，避免错误回落到其他能力。
+                Ok(None) if source => sources.raw_set(trait_id.to_string(), false)?,
                 Ok(None) => {}
                 Err(error) => {
                     if source {
@@ -2032,6 +2038,10 @@ impl Registry {
         if !matched {
             return Ok(None);
         }
+        let meta = lua.create_table()?;
+        meta.raw_set("__index", sources)?;
+        meta.raw_set("__metatable", false)?;
+        table.set_metatable(Some(meta))?;
         table.raw_set("id", lua_value::push(lua, &CanonicalValue::Ref(entity))?)?;
         table.raw_set("schema", schema.to_string())?;
         Ok(Some(table))
@@ -2059,11 +2069,8 @@ impl Registry {
             let canonical = lua_value::take_any(item, &format!("{} key[{index}]", meta.name))?;
             parts.push(KeyComponent::asc(key_scalar(canonical, &meta.name)?));
         }
-        let value = lua_value::take_any(value, &format!("{} value", meta.name))?;
-        Ok(BTreeMap::from([(
-            IndexKey::new(parts, entity),
-            value.encode(),
-        )]))
+        let value = projection_value(self.defs.projection_def(meta), value)?;
+        Ok(BTreeMap::from([(IndexKey::new(parts, entity), value)]))
     }
 
     /// `flat_map`：一次调用产出一张 `{ key = {...}, value = ... }` 的数组。
@@ -2081,8 +2088,10 @@ impl Registry {
             return Ok(BTreeMap::new());
         };
         // 只有旧式公开实体索引按 (逻辑键, 实体) 覆盖；流里的每个展开项都是一份贡献。
+        // 求和也一样：同一次 flat_map 里重复的逻辑键各算一份，不能在进聚合前被覆盖掉。
         let def = self.defs.projection_def(meta);
-        let per_slot = def.upstream.is_some() || !def.index || def.distinct;
+        let per_slot =
+            def.upstream.is_some() || !def.index || def.distinct || def.aggregate.is_some();
         let mut out: BTreeMap<IndexKey, Vec<u8>> = BTreeMap::new();
         for (index, pair) in rows.sequence_values::<Value>().enumerate() {
             if index >= MAX_PROJECTION_ROWS {
@@ -2111,14 +2120,13 @@ impl Registry {
                 let canonical = lua_value::take_any(item, &format!("{} key[{slot}]", meta.name))?;
                 parts.push(KeyComponent::asc(key_scalar(canonical, &meta.name)?));
             }
-            let value = pair.raw_get::<Value>("value")?;
-            let value = lua_value::take_any(value, &format!("{} value", meta.name))?;
+            let value = projection_value(def, pair.raw_get("value")?)?;
             let source = if per_slot {
                 projection::output_slot(entity, index)
             } else {
                 entity
             };
-            out.insert(IndexKey::new(parts, source), value.encode());
+            out.insert(IndexKey::new(parts, source), value);
         }
         Ok(out)
     }
@@ -2212,6 +2220,27 @@ fn normalize_args(args: &CanonicalValue) -> Result<BTreeMap<String, CanonicalVal
         CanonicalValue::Map(map) => Ok(map.clone()),
         _ => Err(PluginError::manifest("arguments must be a map")),
     }
+}
+
+// 在差分抵消之前检查贡献，实体源和派生源共用这个边界。
+fn projection_value(def: &ProjectionDef, value: Value) -> Result<Vec<u8>, PluginError> {
+    if def.aggregate.is_some() {
+        let Value::Integer(n) = value else {
+            return Err(PluginError::manifest(format!(
+                "{}: aggregate sum contribution must be an integer",
+                def.name
+            )));
+        };
+        let n = lua_value::lua_to_i64(n);
+        if !(-lua_value::MAX_SAFE_INT..=lua_value::MAX_SAFE_INT).contains(&n) {
+            return Err(PluginError::manifest(format!(
+                "{}: aggregate sum contribution exceeds Lua's exact range",
+                def.name
+            )));
+        }
+        return Ok(CanonicalValue::Int(n).encode());
+    }
+    Ok(lua_value::take_any(value, &format!("{} value", def.name))?.encode())
 }
 
 fn key_scalar(value: CanonicalValue, projection: &str) -> Result<KeyScalar, PluginError> {

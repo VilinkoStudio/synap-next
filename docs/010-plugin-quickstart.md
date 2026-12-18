@@ -169,6 +169,8 @@ schema "demo/estimate" {
 - 实体源 `from = "std/Checkable@1"` 写 **trait**（或 trait 列表），不写 schema：所有实现者都进这条投影；`extract` 返回 `nil` 的实体不在里面（成员资格是动态的）。函数里能看到的：`t.id`、`t.<Trait短名>`（如 `t.Checkable`、`t.Priority`），以及 schema 组合进来的其它能力。**看不到 schema 私有字段**——要给人看，就写进 trait 的 `read` 并在 `extract` 里交出去。直接 Trait 只来自实体自己的实现，不由引用转发或继承。
 - `map` 返回两个值：**key 元组**（只放标量，决定排序）和 **value 表**（覆盖索引里给列表看的字段；可放 `ref`，如 `id = t.id`、`subject`，保持引用类型）。一条输入要产出多行时用 `flat_map`，返回 `{ key = {...}, value = {...} }` 列表。`filter` 可选，在 `map`/`flat_map` 之前跑。
 - 组合上游写 `from = { projection = "ns/name" }`，输入用 `t.key` 和 `t.value`；上游可以是同插件的私有流，也可以是其他插件的公开投影。`join = { projection = "ns/right", on = N }` 可选，只和这种 `from` 搭配：`N` 必须是正整数，按两侧前 N 个带类型的逻辑键分量相等配对，不比较隐藏物理后缀；下游看到 `t.left` 和 `t.right`，各有 `key`/`value`。`distinct = true` 对 `map`/`flat_map` 后的相同逻辑键和覆盖值按贡献数去重（`0 ↔ 正数` 才增删），先定身份再补显示。
+- `aggregate = "sum"` 按完整逻辑键合并整数贡献。例如 `map = function(t) return { t.value.category }, t.value.minutes end`，每个类别得到 `{count, sum}`，`sum` 为零不会消失，撤销最后一项才会。和 `distinct` 二选一。
+- 只想让部分文字参与检索，就实现 `std/Searchable@1`，返回 `title`、`corpus`、`tags` 中需要的字段。空表明确排除，未实现才取标准标题、正文和标签。见 [016](016-search-and-recall.md)。
 - `index = true` 是公开投影，可读取、订阅、被 `view` 匹配，也可作其他插件的上游；`index = false` 是插件私有流，不能读取、不能被 `view` 引用，也不能跨插件作上游。公开上游可以跨插件；上游缺失或依赖成环在安装时报错；定义修订沿上游传递。私有的一元流可以不落成树。
 - 读挂载用 `std/attachments`（键前缀 `[{"$ref": A}]`，覆盖值含 `id`、`subject`、`schema` 以及可用时的 `title`/`done`）；`sys/backlinks` 的前缀也接受 `[{"$ref": A}]` 或 A 的 UUID，但它列出所有引用字段（包括 `std/Context` 成员），不能代替挂载投影。
 
