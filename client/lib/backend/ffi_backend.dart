@@ -5,6 +5,7 @@ import 'dart:io';
 import '../bridge_generated/api.dart' as bridge;
 import 'sync_peers.dart';
 import 'sync_peers_io.dart';
+import 'sync_pool.dart';
 import 'synap_backend.dart';
 import 'vault_security_io.dart';
 
@@ -15,7 +16,7 @@ import 'vault_security_io.dart';
 /// Web 构建永不 import 本文件（见 `backend_factory.dart` 条件导出）。
 class FfiBackend extends SynapBackend
     with DraftWrites
-    implements PluginManagement, SyncPeerHost {
+    implements PluginManagement, SyncPeerHost, SyncPoolHost {
   FfiBackend({String? dataDir, this.serverName = 'synap-local'})
     : dataDir = dataDir ?? defaultLocalVaultDir();
 
@@ -27,6 +28,11 @@ class FfiBackend extends SynapBackend
   bool _opened = false;
   bool _closed = false;
   SyncPeersController? _syncPeers;
+  SyncPoolController? _pool;
+  StreamSubscription<void>? _poolChanges;
+
+  @override
+  SyncPool get syncPool => _pool ?? (throw StateError('资料库尚未打开'));
 
   /// 本实例开出的 watch 订阅；`close()` 逐个取消，不依赖关库顺带清理。
   final Set<BigInt> _subs = <BigInt>{};
@@ -78,6 +84,23 @@ class FfiBackend extends SynapBackend
           deviceId.isEmpty) {
         return;
       }
+      final pool = _pool = SyncPoolController(
+        call: (request) =>
+            bridge.bridgePool(session: session, request: request),
+      );
+      final subId = BigInt.from(_nextSubId++);
+      _subs.add(subId);
+      _poolChanges = bridge
+          .bridgePoolWatch(session: session, subId: subId)
+          .asyncMap((source) async {
+            if (source == 'relay') {
+              await _syncPeers?.refresh();
+            } else {
+              await pool.invalidated();
+            }
+          })
+          .listen(null, onError: (Object _) => pool.refresh());
+      await pool.refresh();
       final peers = await SyncPeersController.open(
         vaultPath: dataDir,
         deviceId: deviceId,
@@ -138,10 +161,7 @@ class FfiBackend extends SynapBackend
     await _ensureOpen();
     // Same request body as `POST /v1/read`: draft lives next to the queries.
     final raw = await bridge.bridgeRead(
-      bodyJson: jsonEncode({
-        'queries': queries,
-        'draft': ?draft,
-      }),
+      bodyJson: jsonEncode({'queries': queries, 'draft': ?draft}),
     );
     return _decodeMap(raw);
   }
@@ -380,16 +400,15 @@ class FfiBackend extends SynapBackend
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
-    final syncPeers = _syncPeers;
-    _syncPeers = null;
-    try {
-      syncPeers?.dispose();
-    } catch (_) {}
-    final subs = _subs.toList(growable: false);
-    _subs.clear();
     try {
       await _openFuture;
     } catch (_) {}
+    _syncPeers?.dispose();
+    _syncPeers = null;
+    _pool?.dispose();
+    _pool = null;
+    final subs = _subs.toList(growable: false);
+    _subs.clear();
     for (final id in subs) {
       try {
         await bridge.bridgeWatchCancel(subId: id);
@@ -400,6 +419,9 @@ class FfiBackend extends SynapBackend
         await bridge.bridgeCloseVault();
       } catch (_) {}
     }
+    // FRB completes cancellation only after the Rust sink has been dropped.
+    await _poolChanges?.cancel();
+    _poolChanges = null;
   }
 }
 

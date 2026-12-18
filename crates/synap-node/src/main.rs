@@ -680,6 +680,14 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         })
         .transpose()?;
     let session = library::open_session(&args.data_dir, &args.server_name)?;
+    // Only resume a locally enabled identity. Never grant membership via HTTP/MCP.
+    let _pool = synap_pool::Coordinator::open(
+        session.library.clone(),
+        &args.data_dir,
+        session.device_id,
+        tokio::runtime::Handle::current(),
+    )
+    .map_err(|err| eprintln!("synap-pool: {err}"));
     let recall = synap_recall::Recall::new(session.library.clone(), decision);
     let data_dir = args
         .data_dir

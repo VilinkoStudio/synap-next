@@ -52,6 +52,8 @@ struct Bridge {
     data_dir: String,
     library: Option<std::sync::Arc<EngineLibrary>>,
     sync_session: u64,
+    pool: Option<Result<synap_pool::Coordinator, String>>,
+    relay_changes: watch::Sender<()>,
     peers: HashMap<String, SyncPeer>,
     subs: HashMap<u64, WatchSub>,
 }
@@ -124,6 +126,8 @@ fn init_bridge() -> Result<Mutex<Bridge>, String> {
         data_dir: String::new(),
         library: None,
         sync_session: 0,
+        pool: None,
+        relay_changes: watch::channel(()).0,
         peers: HashMap::new(),
         subs: HashMap::new(),
     }))
@@ -214,7 +218,7 @@ fn open_bridge_vault(
     if let Ok(old) = bridge.ai() {
         old.stop_worker();
     }
-    match AiRuntime::open(session.library.clone()) {
+    match AiRuntime::open(session.library.clone(), session.device_id) {
         Ok(ai) => {
             bridge.ai_by_vault.insert(data_dir.clone(), Arc::new(ai));
         }
@@ -222,6 +226,12 @@ fn open_bridge_vault(
     }
     bridge.opened_at = Some(Instant::now());
     bridge.server_name = name.clone();
+    bridge.pool = Some(synap_pool::Coordinator::open(
+        session.library.clone(),
+        std::path::Path::new(&data_dir),
+        session.device_id,
+        bridge.rt.handle().clone(),
+    ));
     bridge.data_dir = data_dir;
     bridge.library = Some(session.library);
     bridge.sync_session += 1;
@@ -392,6 +402,7 @@ pub fn bridge_close_vault() {
             *cfg = AiConfigState::default();
         }
     }
+    bridge.pool = None;
     bridge.peers.clear();
     for (_, sub) in bridge.subs.drain() {
         sub.stop();
@@ -401,6 +412,66 @@ pub fn bridge_close_vault() {
     }
     bridge.ai_by_vault.clear();
     bridge.opened_at = None;
+}
+
+fn pool_for<'a>(bridge: &'a Bridge, session: &str) -> Result<&'a synap_pool::Coordinator, String> {
+    if session.parse::<u64>().ok() != Some(bridge.sync_session) {
+        return Err(json_error(
+            "conflict",
+            "本地库连接已变更，请重新打开同步设置",
+        ));
+    }
+    bridge
+        .pool
+        .as_ref()
+        .ok_or_else(|| json_error("not_open", "资料库已关闭"))?
+        .as_ref()
+        .map_err(|err| json_error("pool", err))
+}
+
+/// Local administration only. Invitations never enter the database or the status stream.
+pub fn bridge_pool(session: String, request: String) -> Result<String, String> {
+    let bridge = bridge_state()?;
+    let pool = pool_for(&bridge, &session)?;
+    bridge
+        .rt
+        .block_on(pool.command(&request))
+        .map_err(|err| json_error("pool", err))
+}
+
+/// Invalidate the current snapshot; fetch it on the session-scoped command path.
+pub fn bridge_pool_watch(sink: StreamSink<String>, session: String, sub_id: u64) {
+    let Ok(mut bridge) = bridge_state() else {
+        return;
+    };
+    if bridge.library.is_none() || session.parse::<u64>().ok() != Some(bridge.sync_session) {
+        return;
+    }
+    let mut changes = pool_for(&bridge, &session)
+        .ok()
+        .map(|pool| pool.subscribe());
+    let mut relays = bridge.relay_changes.subscribe();
+    let (cancel, mut stop) = tokio::sync::oneshot::channel();
+    let task = bridge.rt.spawn(async move {
+        if sink.add("pool".into()).is_err() { return; }
+        loop {
+            let source = tokio::select! {
+                _ = &mut stop => return,
+                changed = async { changes.as_mut().unwrap().changed().await }, if changes.is_some() => {
+                    if changed.is_err() { return; }
+                    "pool"
+                },
+                changed = relays.changed() => {
+                    if changed.is_err() { return; }
+                    "relay"
+                },
+            };
+            if sink.add(source.into()).is_err() { break; }
+        }
+    });
+    if let Some(previous) = bridge.subs.insert(sub_id, WatchSub { cancel, task }) {
+        previous.stop();
+    }
 }
 
 /// Manage local relay connections. A stale settings dialog must not be able to
@@ -438,9 +509,21 @@ pub fn bridge_sync(
             let (stop, stop_rx) = watch::channel(());
             let (tx, status) = watch::channel(SyncState::Connecting);
             bridge.peers.remove(&id);
-            let task = bridge
-                .rt
-                .spawn(synap_net::run_sync(library, config, stop_rx, tx));
+            let mut updates = status.clone();
+            let relay_changes = bridge.relay_changes.clone();
+            let task = bridge.rt.spawn(async move {
+                let sync = synap_net::run_sync(library, config, stop_rx, tx);
+                tokio::pin!(sync);
+                loop {
+                    tokio::select! {
+                        _ = &mut sync => break,
+                        changed = updates.changed() => {
+                            if changed.is_err() { break; }
+                            relay_changes.send_replace(());
+                        }
+                    }
+                }
+            });
             bridge.peers.insert(
                 id,
                 SyncPeer {
@@ -1270,6 +1353,10 @@ view "test.coffee/brew_card@1" {
             "conflict"
         );
         let current = reopened["sync_session"].as_str().unwrap();
+        let enable = r#"{"action":"enable","name":"desktop"}"#;
+        assert!(bridge_pool(session.into(), enable.into()).is_err());
+        let snapshot = bridge_pool(current.into(), r#"{"action":"status"}"#.into()).unwrap();
+        assert_eq!(decoded(&snapshot)["pool"]["enabled"], false);
         let status = bridge_sync(current.into(), "status".into(), None, None, None).unwrap();
         assert_eq!(decoded(&status)["peers"], serde_json::json!({}));
         bridge_close_vault();

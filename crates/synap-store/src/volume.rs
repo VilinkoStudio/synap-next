@@ -297,6 +297,16 @@ impl Volume {
         self.session.device_id()
     }
 
+    /// 由本机设备种子派生的池存储密钥，不随内容密钥变化。
+    pub fn pool_storage_key(&self) -> zeroize::Zeroizing<[u8; 32]> {
+        self.session.pool_storage_key()
+    }
+
+    /// 用认证 HPKE 把当前内容密钥封给 `peer`，`context` 作为认证数据。
+    pub fn seal_pool_key(&self, peer: &DeviceId, context: &[u8]) -> Result<Vec<u8>, StoreError> {
+        Ok(self.session.seal_pool_key(peer, context)?)
+    }
+
     /// 把内容密钥包给 `peer`。对端用它换成和本卷相同的库密钥。
     pub fn export_content_key(&self, peer: &DeviceId) -> Result<WrappedSecret, StoreError> {
         let shared = self.session.agree(peer)?;
@@ -313,6 +323,28 @@ impl Volume {
         peer: &DeviceId,
         exported: &WrappedSecret,
     ) -> Result<(), StoreError> {
+        self.ensure_empty()?;
+        let shared = self.session.agree(peer)?;
+        self.install_key(master, |header| {
+            header.install_content_key(master, &shared, exported)
+        })
+    }
+
+    /// 装上对端用认证 HPKE 封来的内容密钥。卷必须还没有任何块。
+    pub fn install_pool_key(
+        &mut self,
+        master: &MasterKey,
+        peer: &DeviceId,
+        context: &[u8],
+        sealed: &[u8],
+    ) -> Result<(), StoreError> {
+        self.ensure_empty()?;
+        self.install_key(master, |header| {
+            header.install_pool_key(master, peer, context, sealed)
+        })
+    }
+
+    fn ensure_empty(&self) -> Result<(), StoreError> {
         if !self
             .database()
             .begin_read()?
@@ -321,11 +353,16 @@ impl Volume {
         {
             return Err(StoreError::NotEmpty);
         }
-        let shared = self.session.agree(peer)?;
+        Ok(())
+    }
+
+    fn install_key<F>(&mut self, master: &MasterKey, install: F) -> Result<(), StoreError>
+    where
+        F: FnOnce(&mut CryptoHeader) -> Result<(), CryptoError>,
+    {
         let mut header = self.header.lock().map_err(|_| StoreError::Poison)?;
         let backup = header.to_bytes()?;
-        let installed = header
-            .install_content_key(master, &shared, exported)
+        let installed = install(&mut header)
             .map_err(StoreError::from)
             .and_then(|()| Ok(header.unlock(master)?))
             .and_then(|session| {
@@ -821,6 +858,99 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, StoreError::NotEmpty));
         // 原来的钥匙还在：块照样读得出来。
+        let view = right.view(crate::roots::MAIN_ROOT).unwrap();
+        let head = view.heads(&eid(1)).unwrap();
+        assert!(view.block(&head[0]).unwrap().is_some());
+    }
+
+    #[test]
+    fn pool_key_roundtrip_rejects_wrong_context_and_sender() {
+        let left_file = TempFile::new();
+        let right_file = TempFile::new();
+        let left = Volume::create(&left_file.path, MasterCustody::Embedded).unwrap();
+        let mut right = Volume::create(&right_file.path, MasterCustody::External).unwrap();
+        let left_id = left.volume.device_id();
+        let right_id = right.volume.device_id();
+        let context = b"synap.pool.v1/test-context";
+        let frame = left
+            .volume
+            .frame_codec()
+            .seal(FrameKind::Block, b"pool-key-payload")
+            .unwrap();
+
+        let weak = crate::crypto::DeviceId::from_bytes([0; 32]);
+        assert!(matches!(
+            left.volume.seal_pool_key(&weak, context),
+            Err(StoreError::Crypto(CryptoError::WeakSharedSecret))
+        ));
+
+        let sealed = left.volume.seal_pool_key(&right_id, context).unwrap();
+        assert!(matches!(
+            right
+                .volume
+                .install_pool_key(&right.master, &left_id, b"other-context", &sealed),
+            Err(StoreError::Crypto(CryptoError::Unwrap))
+        ));
+        assert!(matches!(
+            right
+                .volume
+                .install_pool_key(&right.master, &right_id, context, &sealed),
+            Err(StoreError::Crypto(CryptoError::Unwrap))
+        ));
+
+        right
+            .volume
+            .install_pool_key(&right.master, &left_id, context, &sealed)
+            .unwrap();
+        assert_eq!(
+            right.volume.frame_codec().open(&frame).unwrap().plaintext,
+            b"pool-key-payload"
+        );
+
+        let master = right.master;
+        drop(right.volume);
+        let reopened = Volume::open(&right_file.path, Some(&master)).unwrap();
+        assert_eq!(
+            reopened.frame_codec().open(&frame).unwrap().plaintext,
+            b"pool-key-payload"
+        );
+    }
+
+    #[test]
+    fn pool_key_only_goes_into_an_empty_volume() {
+        use crate::testing::{block, eid, TempDir};
+        let left_dir = TempDir::new("pool-key");
+        let right_dir = TempDir::new("pool-key");
+        let left = left_dir.volume();
+        std::fs::create_dir_all(&right_dir.path).unwrap();
+        let created =
+            Volume::create(&right_dir.path.join("v.redb"), MasterCustody::External).unwrap();
+        let mut right = created.volume;
+        let frame = right
+            .frame_codec()
+            .seal(FrameKind::Block, b"before")
+            .unwrap();
+        right
+            .commit(
+                crate::roots::MAIN_ROOT,
+                None,
+                crate::commit::CommitBatch {
+                    blocks: vec![block(eid(1), vec![], b"mine")],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let sealed = left
+            .seal_pool_key(&right.device_id(), b"pool-context")
+            .unwrap();
+        let err = right
+            .install_pool_key(&created.master, &left.device_id(), b"pool-context", &sealed)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NotEmpty));
+        assert_eq!(
+            right.frame_codec().open(&frame).unwrap().plaintext,
+            b"before"
+        );
         let view = right.view(crate::roots::MAIN_ROOT).unwrap();
         let head = view.heads(&eid(1)).unwrap();
         assert!(view.block(&head[0]).unwrap().is_some());

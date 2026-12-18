@@ -6,7 +6,7 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `ai`, `bridge_error_frame`, `bridge_state`, `ended`, `ends_subscription`, `init_bridge`, `json_error_frame`, `json_error`, `json_library_error_frame`, `lib_error`, `library_server_name`, `open_bridge_vault`, `opened`, `parse_json`, `read_blocking`, `required_id`, `results_of`, `snapshot_frame`, `start_watch`, `stop`, `target`
+// These functions are ignored because they are not marked as `pub`: `ai`, `bridge_error_frame`, `bridge_state`, `ended`, `ends_subscription`, `init_bridge`, `json_error_frame`, `json_error`, `json_library_error_frame`, `lib_error`, `library_server_name`, `open_bridge_vault`, `opened`, `parse_json`, `pool_for`, `read_blocking`, `required_id`, `results_of`, `snapshot_frame`, `start_watch`, `stop`, `target`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Bridge`, `ReadRequest`, `SyncPeer`, `WatchSub`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`, `fmt`
 // These functions are ignored (category: IgnoreBecauseNotAllowedOwner): `emit`
@@ -92,6 +92,19 @@ Future<String> bridgeVaultMaintenance({
 /// 关库:取消全部订阅,放掉引擎(库线程随之退出).
 Future<void> bridgeCloseVault() =>
     RustLib.instance.api.crateApiBridgeCloseVault();
+
+/// Local administration only. Invitations never enter the database or the status stream.
+Future<String> bridgePool({required String session, required String request}) =>
+    RustLib.instance.api.crateApiBridgePool(session: session, request: request);
+
+/// Invalidate the current snapshot; fetch it on the session-scoped command path.
+Stream<String> bridgePoolWatch({
+  required String session,
+  required BigInt subId,
+}) => RustLib.instance.api.crateApiBridgePoolWatch(
+  session: session,
+  subId: subId,
+);
 
 /// Manage local relay connections. A stale settings dialog must not be able to
 /// start a transfer after a vault switch, even when reopening the same path.

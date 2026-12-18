@@ -2,7 +2,7 @@
 
 > Web 薄客户端已搬出本文，归 [008](008-synap-node.md) 所有：浏览器里不运行内核、不编译 wasm 后端。
 
-本文档只界定 Flutter 原生客户端（桌面与手机）的边界：它怎样经 FFI 把内核嵌在本地，宿主、视图与第一方插件怎样分工。浏览器里的 Web 版是独立的薄客户端，不属于 `app/`：它由 `synap-node` 托管静态文件，经 `synap-http` 连接远端库，浏览器里不运行内核、不编译 wasm 后端，详见 [008](008-synap-node.md)。无头节点、网络同步与对外接口见 [008](008-synap-node.md)，产品交互原则见 [003 产品形态](003-product-shape.md)，类型系统见 [006 runtime](006-synap-runtime.md)。
+本文档只界定 Flutter 原生客户端（桌面与手机）的边界：它怎样经 FFI 把内核嵌在本地，宿主、视图与第一方插件怎样分工。浏览器里的 Web 版是独立的薄客户端，不属于 `app/`：它由 `synap-node` 托管静态文件，经 `synap-http` 连接远端库，浏览器里不运行内核、不编译 wasm 后端，详见 [008](008-synap-node.md)。无头节点、网络同步与对外接口见 [008](008-synap-node.md)，多设备资料库的创建/加入、本机工作库与同步边界见 [017](017-trust-pool.md)，产品交互原则见 [003 产品形态](003-product-shape.md)，类型系统见 [006 runtime](006-synap-runtime.md)。
 ---
 
 ## 一、内核怎样到达 Dart：一套接口，两种后端
@@ -18,14 +18,16 @@ flowchart LR
   R --> H[synap-http · 远端节点]
 ```
 
+仍然只有一个 Flutter 宿主。创建资料库和加入已有资料库是两个入口；加入会新建副本，不覆盖当前库。原生端「设置 → 同步」分别管理实验性局域网直连和持久中继。桌面也可从工具栏进入；正常时保持安静，待确认、暂停和故障才突出提示。共享 main 的变化由现有 `watch` 原地刷新，普通编辑不需要手动同步。成员与授权只在本机管理，不走普通 Lua / AI 写方法。范围和风险见 [017](017-trust-pool.md)。
+
 下面按 [002](002-architecture.md) 的设计列出六类职责，名称表示逻辑操作。当前各端已开放的能力见 [008 §六](008-synap-node.md#六两套网络接口app-与-ai)。
 
 1. `open_vault / close_vault`：打开数据目录并解锁（本地），或连接并认证某个节点上的库（远端）。
 2. `get / range / range_many / watch`：按 ID 读实体，按已注册投影的窗口读集合（006 §10.4）。`range` 返回一批行和续页游标，`range_many` 合并多个前缀的读取（如导图逐层展开）。`watch` 持续更新同一窗口；远端可以合并变化并推送最新完整结果。展开和收起决定订阅哪些窗口，不向后端提交图遍历程序。
-3. `dispatch(WriteReq)`：唯一写入口。`WriteReq` 只有两种形态——`TraitCall { entity_id, trait_id, method, args }` 与 `Construct { schema_id, args }`；插件管理（信任升级、归档）走保留的 `sys/*` Trait。
+3. `dispatch(WriteReq)`：唯一写入口。`WriteReq` 只有两种形态——`TraitCall { entity_id, trait_id, method, args }` 与 `Construct { schema_id, args }`；插件管理（插件信任升级、归档）走保留的 `sys/*` Trait。资料库的设备成员、授权与撤销属于 `synap-pool` 的协议控制面，不走这类写方法（见 [017](017-trust-pool.md)）。
 4. `inspect_entity(entity_id)`：拉取实体的 `SchemaId`、当前具备的 Trait 列表、Heads、历史版本链与字段级冲突详情（用于 Lens 切换、时间轴和冲突 Diff 界面）。
 5. 元数据目录：`catalog`（插件/Schema/Trait/组件/实现/投影/声明式视图的一行清单，不带写作指南）与 `schema/trait/component/projection/view` 的按需详情（视图匹配见 [012 §5](012-ui-composition.md#五ui-插件存储与生命周期同库按条管理)）。草稿审阅页把同一草稿 ID 传给目录和详情，看到未发布的定义；普通页面省略 ID，读 main。UI 与 Agent 的 `describe` 使用同一份元数据，但 UI 不请求整份 `describe`。
-6. `sync_trigger / export_trigger`：触发同步或文件导入导出。
+6. `sync_trigger / export_trigger`：手动触发同步（排障或立即重试）或文件导入导出；普通使用下后台同步自动进行，界面经现有 `watch` 原地刷新，不需要手动同步（多设备同步设计见 [017](017-trust-pool.md)）。
 
 视图、`RangeStore` 与宿主按操作能力选择交互，不按本地或远端分支。按 [015](015-records-and-attachments.md#从同一条记录发起操作) 的设计，挂载菜单要从当前目标的定义和来源实体共同得出。只有桥支持草稿参数、Dart 接口还没暴露时，不能拿 main 的定义代替草稿定义。
 
@@ -42,7 +44,7 @@ flowchart LR
 
 ### `RemoteBackend`：原生客户端也可以连节点
 
-原生客户端默认经 `FfiBackend` 用本地内核，也可以同样经 `RemoteBackend` 连接自己的节点，在本地不保存完整数据（手机省空间场景）。`RemoteBackend` 经 `synap-http` 调用节点：请求走 HTTP，`watch` 走 WebSocket。
+原生客户端默认经 `FfiBackend` 用本地内核，也可以同样经 `RemoteBackend` 连接自己的节点，在本地不保存完整数据（手机省空间场景）。`RemoteBackend` 经 `synap-http` 调用节点：请求走 HTTP，`watch` 走 WebSocket。这只是客户端接入节点上的库，不是设备副本之间的同步；Flutter Web 薄客户端也不是副本（见 [008](008-synap-node.md)、[017](017-trust-pool.md)）。
 
 Web 客户端不走这里：它不在 `app/` 里，没有 `FfiBackend` / wasm 后端分支，就是一个常驻的远端连接，归属与托管见 008。`app/` 的 Web 构建产物与 `frb_generated.web.dart` 这类 wasm 桥只是 Flutter 模板与 FRB 默认生成的残留，不得接入 `RustLib.init`，下一步随 Web 拆分删除。
 
@@ -55,6 +57,8 @@ Web 客户端不走这里：它不在 `app/` 里，没有 `FfiBackend` / wasm �
 「插件与定义」按当前库列出已安装插件。展开插件或搜索「全部定义」可以查看数据类型、能力、组件、实现、投影与视图。「导出」保存所选插件当前生效的完整 Lua 定义；「数据与备份」另提供带记录的整库导出。
 
 本地 FFI 和远端 HTTP 使用同一份草稿审阅。选取 Lua 文件后先试装，审阅新增、修订、撤下和迁移失败的记录，再确认或丢弃。确认使用 `rebase=false`；预览期间库发生变化，可基于当前库重新预览。视图详情中的「移除视图」只撤下选中的视图，走同一流程。随启动源码加载的插件在下次开库时可能恢复该源码中的定义，审阅页会标明。
+
+模型服务配置与 API Key 是 main 中的普通正式事实，随共享库同步；按 [017](017-trust-pool.md) 的设计，批准设备加入时要明确告知对方将获得库及其历史中的凭据。
 
 ---
 
@@ -152,7 +156,7 @@ synap-node rows --draft "$D" --projection synap.workspace/all_pages
 * **统一入口与场景终端：** 宿主负责全局快捷键、手势、系统分享入口和场景底部的终端槽位。按 [015](015-records-and-attachments.md) 的设计，保存记录、直接构造和发出处理请求是不同意图。保存不必等 [013 场景终端](013-scene-terminal.md) 的后台任务完成。
 * **搜索、反向链接与历史：** 壳上的检查面，读全文倒排、`sys/backlinks` 和实体历史。最近、今日、待办、待处理不是这里的固定标签，而是上一节的页面。
 * **冲突中心与历史时间轴：** 留在宿主内核（安全网），订阅 `ConflictRecord` 并使用 `inspect_entity`。
-* **AI 面板与草稿审阅：** AI 面板是一个可以关掉的第一方插件，经 `FfiBackend` 调用与外部 agent 相同的那组工具（003 第八节、006 §12）。草稿审阅留在宿主内核，和冲突中心并列：不管草稿来自 AI、明文导入还是插件安装，都在这里看变更集、应用或丢弃；应用时重放出了提醒，也停在这里等人决定（006 §13）。它是安全网，所以不交给插件。
+* **AI 面板与草稿审阅：** AI 面板是一个可以关掉的第一方插件，经 `FfiBackend` 调用与外部 agent 相同的那组工具（003 第八节、006 §12）。草稿审阅留在宿主内核，和冲突中心并列：不管草稿来自 AI、明文导入还是插件安装，都在这里看变更集、应用或丢弃；应用时重放出了提醒，也停在这里等人决定（006 §13）。它是安全网，所以不交给插件。内置 AI 的会话与队列若只留在本机，按 [017](017-trust-pool.md) 的设计归独立的本机工作库而非共享 main；当前 `synap.terminal/entry@2` 队列快照仍直接写入 main（执行步骤不随快照进入 main，应用草稿只发布最终事实），见 [013](013-scene-terminal.md)。
 
 ### 6. 设计系统与宿主内置原子件（结构受控，组合生长）
 

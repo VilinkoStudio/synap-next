@@ -10,6 +10,7 @@ import '../design/synap_tokens.dart';
 import '../scene/live_host_views.dart';
 import 'live_terminal.dart';
 import 'mobile_capture_sheet.dart';
+import 'sync_presence.dart';
 import 'workspace_directory.dart';
 
 class MobileWorkspace extends StatefulWidget {
@@ -20,11 +21,13 @@ class MobileWorkspace extends StatefulWidget {
     required this.apple,
     required this.onSettings,
     required this.onAiSettings,
+    this.onSyncSettings,
   });
   final LiveSessionController session;
   final AiController ai;
   final bool apple;
   final VoidCallback onSettings, onAiSettings;
+  final VoidCallback? onSyncSettings;
   @override
   State<MobileWorkspace> createState() => _MobileWorkspaceState();
 }
@@ -153,6 +156,8 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     setState(() => _cover = false);
   }
 
+  void _openSyncSettings() => (widget.onSyncSettings ?? widget.onSettings)();
+
   Page<void> _route(String name, Widget child) => widget.apple
       ? CupertinoPage(key: ValueKey(name), child: child)
       : MaterialPage(key: ValueKey(name), child: child);
@@ -206,6 +211,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     final empty = workspace.pages.isEmpty && workspace.allPages.isEmpty;
     return [
       searchField,
+      SyncPresenceEntry.browse(session: live, onOpenSync: _openSyncSettings),
       Padding(
         padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
         child: WorkspaceDirectoryActions(

@@ -18,6 +18,7 @@ synap-recall = { path = "../synap-recall" }
 synap-surface = { path = "../synap-surface" }
 synap-engine = { path = "../synap-engine" }
 synap-net = { path = "../synap-net" }
+synap-pool.workspace = true
 synap-runtime.workspace = true
 synap-store.workspace = true
 serde.workspace = true
@@ -28,3 +29,8 @@ axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+iroh.workspace = true
+tempfile = "3"

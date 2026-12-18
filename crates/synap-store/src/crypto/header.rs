@@ -190,6 +190,32 @@ impl CryptoHeader {
         Ok(())
     }
 
+    /// 用认证 HPKE 解开对端送来的内容密钥，再改由本机主密钥包裹。
+    ///
+    /// 成功后要重新打开会话。页密钥仍由这把主密钥派生，不用重加密页。
+    pub(crate) fn install_pool_key(
+        &mut self,
+        master: &MasterKey,
+        peer: &super::DeviceId,
+        context: &[u8],
+        sealed: &[u8],
+    ) -> Result<(), CryptoError> {
+        if let Some(stored) = &self.embedded_master {
+            if !keys_equal(stored.as_bytes(), master.as_bytes()) {
+                return Err(CryptoError::Unwrap);
+            }
+        }
+        let _current =
+            ContentKey::open_with(master.as_bytes(), AAD_CONTENT, &self.wrapped_content)?;
+        let device = open_device(master, &self.device_secret)?;
+        if device.public_id() != self.device_id {
+            return Err(CryptoError::Corrupt);
+        }
+        let content = device.open_pool_key(peer, context, sealed)?;
+        self.wrapped_content = super::keys::seal_secret(master.as_bytes(), AAD_CONTENT, &content);
+        Ok(())
+    }
+
     fn open_session(&self, master: &MasterKey) -> Result<Session, CryptoError> {
         let content = ContentKey::open_with(master.as_bytes(), AAD_CONTENT, &self.wrapped_content)?;
         let device = open_device(master, &self.device_secret)?;
@@ -220,6 +246,20 @@ impl Session {
         Ok(self
             .content
             .seal_with(shared.wrap_key().as_bytes(), AAD_CONTENT_PEER))
+    }
+
+    /// 用认证 HPKE 把内容密钥封给 `peer`，绑定 `context`。
+    pub(crate) fn seal_pool_key(
+        &self,
+        peer: &super::DeviceId,
+        context: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.device.seal_pool_key(peer, context, &self.content)
+    }
+
+    /// 由设备种子派生的池存储密钥，不随内容密钥变化。
+    pub(crate) fn pool_storage_key(&self) -> zeroize::Zeroizing<[u8; 32]> {
+        self.device.pool_storage_key()
     }
 
     /// 页槽编码器。

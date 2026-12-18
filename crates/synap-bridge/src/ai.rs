@@ -42,6 +42,9 @@ pub struct AiStepTrace {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StoredEntry {
     pub id: String,
+    // Queue ownership is local even while terminal snapshots are shared facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<synap_store::DeviceId>,
     pub scene_id: String,
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -127,12 +130,13 @@ impl StoredEntry {
 
 pub struct BridgeQueueStore {
     library: Arc<EngineLibrary>,
+    device: synap_store::DeviceId,
     entries: Mutex<Vec<StoredEntry>>,
     watchers: Mutex<HashMap<u64, StreamSink<String>>>,
 }
 
 impl BridgeQueueStore {
-    fn open(library: Arc<EngineLibrary>) -> Result<Self, String> {
+    fn open(library: Arc<EngineLibrary>, device: synap_store::DeviceId) -> Result<Self, String> {
         // Read the whole queue in one snapshot. A `span` window has no page
         // cap; the old `rows(limit = i64::MAX)` is now rejected by the shared
         // limit table.
@@ -171,7 +175,31 @@ impl BridgeQueueStore {
                     }
                 };
             entry.id = id.to_owned();
-            if entry.status == "processing" {
+            let local_review = entry.origin.is_none()
+                && entry.status == "awaiting_review"
+                && entry.draft_id.as_ref().is_some_and(|id| {
+                    library
+                        .draft(DraftCommand::Changeset {
+                            id: id.clone(),
+                            limit: 1,
+                        })
+                        .is_ok()
+                });
+            if entry.origin != Some(device)
+                && !local_review
+                && matches!(
+                    entry.status.as_str(),
+                    "pending" | "processing" | "awaiting_review"
+                )
+            {
+                // Opening a replica is not a request to replay another machine's
+                // work. Old entries without an origin need explicit review too.
+                entry.status = "failed".into();
+                entry.draft_id = None;
+                entry.changes = None;
+                entry.error =
+                    Some("无法确认任务来自本机。请先核对原设备的处理结果，再决定是否重试".into());
+            } else if entry.status == "processing" {
                 entry.status = "failed".into();
                 entry.error = Some("上次整理被中断，请先核对已有记录".into());
             }
@@ -179,6 +207,7 @@ impl BridgeQueueStore {
         }
         Ok(Self {
             library,
+            device,
             entries: Mutex::new(entries),
             watchers: Mutex::default(),
         })
@@ -246,6 +275,7 @@ impl BridgeQueueStore {
     ) -> Result<StoredEntry, String> {
         let mut entry = StoredEntry {
             id: String::new(),
+            origin: Some(self.device),
             parent_id,
             scene_id,
             scene_title,
@@ -524,10 +554,13 @@ pub struct AiRuntime {
 }
 
 impl AiRuntime {
-    pub fn open(library: Arc<EngineLibrary>) -> Result<Self, String> {
+    pub fn open(
+        library: Arc<EngineLibrary>,
+        device: synap_store::DeviceId,
+    ) -> Result<Self, String> {
         Ok(Self {
             config: Mutex::new(AiConfigState::default()),
-            store: Arc::new(BridgeQueueStore::open(library)?),
+            store: Arc::new(BridgeQueueStore::open(library, device)?),
             shutdown_tx: Mutex::new(None),
             wakeup: Mutex::new(None),
         })
@@ -644,6 +677,7 @@ impl AiRuntime {
                 self.store.update_entry(
                     item_id,
                     |e| {
+                        e.origin = Some(self.store.device);
                         e.status = "pending".into();
                         e.error = None;
                         e.attempts = 0;
@@ -689,7 +723,11 @@ impl AiRuntime {
                 if reviewed != draft_id {
                     return Err("draft changed while preparing the review".into());
                 }
-                if changes.get("root").and_then(|value| value.as_str()).is_none() {
+                if changes
+                    .get("root")
+                    .and_then(|value| value.as_str())
+                    .is_none()
+                {
                     return Err("changeset has no reviewable root".into());
                 }
                 self.store.update_entry(
@@ -867,7 +905,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("terminal-retry-{}", synap_core::EntityId::new()));
         let session = synap_engine::open_session(&path, "retry").unwrap();
-        let ai = AiRuntime::open(session.library.clone()).unwrap();
+        let ai = AiRuntime::open(session.library.clone(), session.device_id).unwrap();
         let model = Arc::new(RecoveringClassifier(AtomicBool::new(false)));
         let worker = SceneQueueWorker::new(
             model.clone(),
@@ -982,16 +1020,17 @@ projection "synap.terminal/entries" {
             .to_string();
         drop(old);
         let session = synap_engine::open_session(&path, "legacy").unwrap();
-        let ai = AiRuntime::open(session.library.clone()).unwrap();
+        let ai = AiRuntime::open(session.library.clone(), session.device_id).unwrap();
         let fresh = ai
             .enqueue("travel".into(), None, "你好".into(), IntentHint::Auto)
             .unwrap();
         let restored = ai.store.get_entry(&id).unwrap();
         assert_eq!(restored.text, "旧记录");
+        assert_eq!(restored.status, "failed");
         ai.store.save(&restored).unwrap();
         ai.store.save(&fresh).unwrap();
         assert_eq!(
-            BridgeQueueStore::open(session.library.clone())
+            BridgeQueueStore::open(session.library.clone(), session.device_id)
                 .unwrap()
                 .get_entry(&fresh.id)
                 .unwrap()
@@ -1002,12 +1041,37 @@ projection "synap.terminal/entries" {
         std::fs::remove_dir_all(path).unwrap();
     }
 
+    #[tokio::test]
+    async fn opening_a_replica_never_automatically_replays_pending_work() {
+        let path =
+            std::env::temp_dir().join(format!("terminal-owner-{}", synap_core::EntityId::new()));
+        let session = synap_engine::open_session(&path, "owner").unwrap();
+        let ai = AiRuntime::open(session.library.clone(), session.device_id).unwrap();
+        let item = ai
+            .enqueue("local".into(), None, "整理".into(), IntentHint::Auto)
+            .unwrap();
+        let replica = AiRuntime::open(
+            session.library.clone(),
+            synap_store::DeviceId::from_bytes([7; 32]),
+        )
+        .unwrap();
+        assert!(replica.store.fetch_pending().await.unwrap().is_empty());
+        let local = BridgeQueueStore::open(session.library.clone(), session.device_id).unwrap();
+        assert_eq!(local.fetch_pending().await.unwrap().len(), 1);
+        replica
+            .draft_action(&session.library, &item.id, "retry", None)
+            .unwrap();
+        assert_eq!(replica.store.fetch_pending().await.unwrap().len(), 1);
+        session.library.close();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn persisted_inputs_route_to_readonly_answers_and_threaded_followups() {
         let path =
             std::env::temp_dir().join(format!("terminal-dialog-{}", synap_core::EntityId::new()));
         let session = synap_engine::open_session(&path, "terminal").unwrap();
-        let ai = Arc::new(AiRuntime::open(session.library.clone()).unwrap());
+        let ai = Arc::new(AiRuntime::open(session.library.clone(), session.device_id).unwrap());
         let first = ai
             .enqueue("travel".into(), None, "多少钱？".into(), IntentHint::Auto)
             .unwrap();
@@ -1047,7 +1111,7 @@ projection "synap.terminal/entries" {
         wait_for_answer(&child.id);
         ai.stop_worker();
         drop(rt);
-        let restored = BridgeQueueStore::open(session.library.clone()).unwrap();
+        let restored = BridgeQueueStore::open(session.library.clone(), session.device_id).unwrap();
         let entry = restored.get_entry(&child.id).unwrap();
         assert_eq!(entry.parent_id.as_deref(), Some(first.id.as_str()));
         assert_eq!(entry.summary.as_deref(), Some("共 35 元。"));
@@ -1058,20 +1122,13 @@ projection "synap.terminal/entries" {
 
     #[test]
     fn review_apply_uses_the_preview_root_and_only_rebases_when_reviewed() {
-        let path = std::env::temp_dir().join(format!(
-            "terminal-review-{}",
-            synap_core::EntityId::new()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("terminal-review-{}", synap_core::EntityId::new()));
         let session = synap_engine::open_session(&path, "review").unwrap();
         let library = session.library.clone();
-        let ai = AiRuntime::open(library.clone()).unwrap();
+        let ai = AiRuntime::open(library.clone(), session.device_id).unwrap();
         let item = ai
-            .enqueue(
-                "travel".into(),
-                None,
-                "新建页面".into(),
-                IntentHint::Create,
-            )
+            .enqueue("travel".into(), None, "新建页面".into(), IntentHint::Create)
             .unwrap();
         let cfg = ai.config.lock().expect("ai config lock").clone();
         let stage = |draft: &str, title: &str| {
@@ -1129,13 +1186,18 @@ projection "synap.terminal/entries" {
         .unwrap();
         assert_eq!(preview["main_moved"], true, "{preview}");
 
-        let out: serde_json::Value = serde_json::from_str(
-            &ai.draft_action(&library, &item.id, "apply", None).unwrap(),
-        )
-        .unwrap();
+        let out: serde_json::Value =
+            serde_json::from_str(&ai.draft_action(&library, &item.id, "apply", None).unwrap())
+                .unwrap();
         assert_eq!(out["applied"], true, "{out}");
-        assert!(library.get_entity(&first).is_ok(), "the reviewed draft landed");
-        assert!(library.get_entity(&later).is_ok(), "all reviewed pages landed");
+        assert!(
+            library.get_entity(&first).is_ok(),
+            "the reviewed draft landed"
+        );
+        assert!(
+            library.get_entity(&later).is_ok(),
+            "all reviewed pages landed"
+        );
         assert!(
             ai.draft_action(&library, &item.id, "apply", None).is_err(),
             "an applied review cannot publish twice"
