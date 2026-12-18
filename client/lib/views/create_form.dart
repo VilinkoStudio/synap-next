@@ -16,7 +16,8 @@ Future<String?> openCreateForm(
 }) {
   final schemas = <String>[
     for (final s in (catalog?['schemas'] as List? ?? const []))
-      if (s is Map && s['id'] is String) s['id'] as String,
+      if (s is Map && s['id'] is String && s['id'] != 'synap.workspace/page_migration@1')
+        s['id'] as String,
   ]..sort();
   if (schemas.isEmpty) {
     ScaffoldMessenger.of(context).showSnackBar(

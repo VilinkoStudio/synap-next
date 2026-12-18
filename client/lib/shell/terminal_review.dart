@@ -68,9 +68,7 @@ class _ReviewState extends State<_Review> {
     entityId = null;
     page = next;
     store?.dispose();
-    store = next == null
-        ? null
-        : (RangeStore(backend: draft!, projection: next.projection)..start());
+    store = next?.openStore(draft!);
   }
 
   Future<void> load() async {
@@ -102,11 +100,17 @@ class _ReviewState extends State<_Review> {
       if (!current()) return;
       final affected = <WorkspacePage>[];
       if ((cat['projections'] as List? ?? []).any(
-        (p) => p['name'] == workspacePages,
+        (p) => p['name'] == workspaceAllPages,
       )) {
-        final staged = await readWorkspacePages(backend);
+        final staged = await readWorkspacePages(
+          backend,
+          projection: workspaceAllPages,
+        );
         if (!current()) return;
-        final baseline = await readWorkspacePages(widget.owner!);
+        final baseline = (await readWorkspacePages(
+          widget.owner!,
+          projection: workspaceAllPages,
+        )).toSet();
         final samples = {
           for (final s in data['entities']?['sample'] as List? ?? []) s['id'],
         };
@@ -122,9 +126,13 @@ class _ReviewState extends State<_Review> {
           staged.where(
             (p) =>
                 samples.contains(p.id) ||
+                (p.viewId != null &&
+                    definitions.contains('view ${p.viewId}')) ||
                 !baseline.contains(p) ||
-                definitions.contains('projection ${p.projection}') ||
-                viewProjections.contains(p.projection),
+                (p.entityId != null && samples.contains(p.entityId)) ||
+                (p.projection != null &&
+                    (definitions.contains('projection ${p.projection}') ||
+                        viewProjections.contains(p.projection))),
           ),
         );
       }
@@ -208,11 +216,13 @@ class _ReviewState extends State<_Review> {
         child: _ChangeList(changes!, onSelect: openSample),
       );
     }
-    if (entityId != null) {
+    final target = entityId ?? page?.entityId;
+    if (target != null) {
       return LiveEntityPageView(
-        key: ValueKey((draft, entityId)),
+        key: ValueKey((draft, target)),
         backend: draft!,
-        entityId: entityId!,
+        entityId: target,
+        pinnedViewId: entityId == null ? page?.viewId : null,
         catalog: catalog,
         onOpenEntity: openSample,
       );
@@ -221,15 +231,13 @@ class _ReviewState extends State<_Review> {
       listenable: store!,
       builder: (_, _) => LiveProjectionView(
         key: ValueKey((draft, page!.id)),
-        session: widget.session,
         page: page,
-        projection: page!.projection,
         lens: lens,
         onLensChanged: (next) => setState(() => lens = next),
         showHeading: false,
-        previewBackend: draft,
-        previewCatalog: catalog,
-        store: store,
+        preview: true,
+        catalog: catalog,
+        store: store!,
         onOpenEntity: openSample,
       ),
     );
@@ -374,22 +382,23 @@ class _ReviewState extends State<_Review> {
                       ),
                     ),
                   ),
-                  SynapSegment<String>(
-                    value: lens,
-                    items: const [
-                      (
-                        value: 'row',
-                        label: '列表',
-                        icon: Icons.view_agenda_outlined,
-                      ),
-                      (
-                        value: 'card',
-                        label: '卡片',
-                        icon: Icons.dashboard_outlined,
-                      ),
-                    ],
-                    onChanged: (v) => setState(() => lens = v),
-                  ),
+                  if (page?.projection != null)
+                    SynapSegment<String>(
+                      value: lens,
+                      items: const [
+                        (
+                          value: 'row',
+                          label: '列表',
+                          icon: Icons.view_agenda_outlined,
+                        ),
+                        (
+                          value: 'card',
+                          label: '卡片',
+                          icon: Icons.dashboard_outlined,
+                        ),
+                      ],
+                      onChanged: (v) => setState(() => lens = v),
+                    ),
                 ],
               ),
             ),

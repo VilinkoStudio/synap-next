@@ -51,16 +51,6 @@ class _LiveEmbeddedEntityState extends State<_LiveEmbeddedEntity> {
   );
 }
 
-/// 前缀窗口是查询身份的一部分：分量不同就必须重建 RangeStore。
-bool _samePrefix(List<Object?>? a, List<Object?>? b) {
-  if (identical(a, b)) return true;
-  if (a == null || b == null || a.length != b.length) return false;
-  for (var i = 0; i < a.length; i++) {
-    if (a[i] != b[i]) return false;
-  }
-  return true;
-}
-
 /// ============================================================================
 /// `ui.container` 的宿主入口：RangeStore 实时窗口 + 下一档密度递归渲染。
 /// ============================================================================
@@ -72,6 +62,7 @@ class _LiveContainerSlot extends StatefulWidget {
     this.lens,
     this.prefix,
     this.preview = false,
+    this.header,
   });
   final _ViewHost host;
   final String projection;
@@ -79,6 +70,7 @@ class _LiveContainerSlot extends StatefulWidget {
   final String? lens;
   final List<Object?>? prefix;
   final bool preview;
+  final Widget Function(BuildContext context, int count, bool partial)? header;
 
   @override
   State<_LiveContainerSlot> createState() => _LiveContainerSlotState();
@@ -112,7 +104,7 @@ class _LiveContainerSlotState extends State<_LiveContainerSlot> {
     if (oldWidget.host.backend != widget.host.backend ||
         oldWidget.projection != widget.projection ||
         oldWidget.preview != widget.preview ||
-        !_samePrefix(oldWidget.prefix, widget.prefix)) {
+        !sameKeyPrefix(oldWidget.prefix, widget.prefix)) {
       _store.dispose();
       _start();
       _override = null;
@@ -131,49 +123,58 @@ class _LiveContainerSlotState extends State<_LiveContainerSlot> {
   @override
   Widget build(BuildContext context) {
     final rows = _store.rows;
+    final canLoadEarlier = rows.length >= _store.trimTo && _store.canLoadBefore;
     final lens = _override ?? HostLens.parse(widget.lens);
+    final Widget body;
     if (_store.error != null || (_store.disconnected && rows.isEmpty)) {
-      return SynapButton(
+      body = SynapButton(
         label: '集合不可用，重试',
         compact: true,
         onPressed: _store.refresh,
       );
-    }
-    if (rows.isEmpty && (_store.loading || lens != HostLens.kanban)) {
-      return Text(
+    } else if (rows.isEmpty && (_store.loading || lens != HostLens.kanban)) {
+      body = Text(
         _store.loading ? '集合加载中…' : '集合暂无记录',
         style: SynapTokens.of(context).textStyle(SynapTextRole.caption),
       );
+    } else {
+      body = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (!widget.preview && canLoadEarlier)
+            SynapButton(
+              label: '查看之前的记录',
+              compact: true,
+              onPressed: _store.loadBefore,
+            ),
+          _ProjectionRows(
+            host: widget.host,
+            projection: widget.projection,
+            storeKey: ObjectKey(_store),
+            embedded: true,
+            lens: lens,
+            rows: rows,
+            preview: widget.preview,
+            itemDensity: _override == null ? widget.itemDensity : null,
+            onLensChanged: (lens) => setState(() => _override = lens),
+          ),
+          if (!widget.preview && _store.hasMore)
+            SynapButton(
+              label: '更多记录',
+              compact: true,
+              onPressed: _store.loadingMore ? null : _store.loadMore,
+            ),
+        ],
+      );
     }
-    final renderer = _ProjectionRowRenderer(
-      host: widget.host,
-      projection: widget.projection,
-    );
+    final header = widget.header;
+    if (header == null) return body;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (!widget.preview &&
-            rows.length >= _store.trimTo &&
-            _store.canLoadBefore)
-          SynapButton(
-            label: '查看之前的记录',
-            compact: true,
-            onPressed: _store.loadBefore,
-          ),
-        renderer.container(
-          key: ObjectKey(_store),
-          embedded: true,
-          lens: lens,
-          rows: widget.preview && rows.length > 12 ? rows.sublist(0, 12) : rows,
-          itemDensity: _override == null ? widget.itemDensity : null,
-          onLensChanged: (lens) => setState(() => _override = lens),
-        ),
-        if (!widget.preview && _store.hasMore)
-          SynapButton(
-            label: '更多记录',
-            compact: true,
-            onPressed: _store.loadingMore ? null : _store.loadMore,
-          ),
+        header(context, rows.length, _store.hasMore || canLoadEarlier),
+        const SizedBox(height: 8),
+        body,
       ],
     );
   }

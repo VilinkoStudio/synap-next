@@ -35,8 +35,10 @@ abstract class SynapBackend {
   /// 同一整组快照读，落在 `draft` 指向的根上（HTTP `POST /v1/read` 的
   /// `draft` 字段；FFI 同一请求体）。缺省读 main 由 [read] 承担；显式空串
   /// 与纯空白是调用错误，绝不是 main。不能读草稿的宿主明确抛错，不悄悄回落。
-  Future<Map<String, dynamic>> readIn(Map<String, dynamic> queries, String draft) =>
-      throw UnsupportedError('this backend cannot read a draft group');
+  Future<Map<String, dynamic>> readIn(
+    Map<String, dynamic> queries,
+    String draft,
+  ) => throw UnsupportedError('this backend cannot read a draft group');
 
   /// 订阅推送：首帧是整窗快照，后续帧同形（契约见 [WatchFrame]）。
   /// 取消订阅即释放该区间的 GC Root（007 §一末）；本地 Drop 流发送端，
@@ -108,8 +110,8 @@ abstract interface class AttachmentWriter {
   });
 }
 
-/// Commit the record and its context membership as a single draft.
-mixin ContextCapture on SynapBackend {
+/// 将相互依赖的写入暂存到同一份草稿，审核根不变才一起发布。
+mixin DraftWrites on SynapBackend {
   Future<Map<String, dynamic>> captureDraft(String action, [String? id]);
   Future<Map<String, dynamic>> applyReviewedDraft(String draft, String root);
   @override
@@ -131,21 +133,26 @@ mixin ContextCapture on SynapBackend {
     String schema,
     Map<String, dynamic> args,
     String contextId,
-  ) async {
+  ) => publishTogether((draft) async {
+    final id = await createEntity(schema, args, draft: draft);
+    await callEntity(contextId, 'std/Context@1', 'add_member', {
+      'member': {r'$ref': id},
+    }, draft: draft);
+    return id;
+  });
+
+  Future<T> publishTogether<T>(Future<T> Function(String draft) stage) async {
     final draft = (await captureDraft('open'))['id'] as String;
     try {
-      final id = await createEntity(schema, args, draft: draft);
-      await callEntity(contextId, 'std/Context@1', 'add_member', {
-        'member': {r'$ref': id},
-      }, draft: draft);
+      final value = await stage(draft);
       final review = await captureDraft('changeset', draft);
       final root = review['root'];
       if (root is! String || root.isEmpty) {
         throw StateError('草稿缺少可发布的根，请重新保存');
       }
       final result = await applyReviewedDraft(draft, root);
-      if (result['applied'] != true) throw StateError('情景已修改，请重新保存');
-      return id;
+      if (result['applied'] != true) throw StateError('资料库已修改，请重新保存');
+      return value;
     } catch (_) {
       try {
         await captureDraft('discard', draft);

@@ -102,8 +102,13 @@ class LiveHostStage extends StatelessWidget {
       );
     }
 
-    // 1. 面包屑栈非空 → 实体详情（Density.page，默认 Trait 兜底渲染）
-    final entityId = session.currentEntityId;
+    final workspace = session.workspace;
+    final page = workspace.currentPage;
+
+    // 1. 当前页是一个实体页，或实体详情栈非空 → 统一实体详情页。
+    //    根实体来自页面目标，详情栈只表达从它进入的后续记录。
+    final rootEntityId = page?.entityId;
+    final entityId = workspace.currentEntityId ?? rootEntityId;
     if (entityId != null) {
       return LiveEntityPageView(
         key: ValueKey(entityId),
@@ -111,14 +116,14 @@ class LiveHostStage extends StatelessWidget {
         entityId: entityId,
         onTitle: onEntityTitle,
         catalog: session.catalog,
-        onOpenEntity: session.openEntity,
+        onOpenEntity: workspace.openEntity,
+        pinnedViewId: workspace.currentEntityId == null ? page?.viewId : null,
       );
     }
 
-    // 2. 无投影空库 → 居中起步引导页
-    final page = session.pageById(session.activeView);
-    final activeProjection = page?.projection ?? session.activeView;
-    if (activeProjection == null) {
+    // 页面可以全部隐藏；不能把公开投影当成候补入口。
+    final projection = page?.projection;
+    if (projection == null) {
       return _LiveEmptyWelcome(
         session: session,
         onOpenSettings: onOpenSettings,
@@ -126,20 +131,20 @@ class LiveHostStage extends StatelessWidget {
       );
     }
 
-    // 3. 任意投影视图（RangeStore 实时订阅 + 宿主容器 Lens）
+    // 数据窗口已经按页面的 prefix/window 定界。
     return LiveProjectionView(
-      session: session,
-      projection: activeProjection,
+      key: ObjectKey(workspace.store),
+      catalog: session.catalog,
       page: page,
-      lens: session.projectionLens,
+      store: workspace.store!,
+      lens: workspace.projectionLens,
       showHeading: showProjectionHeading,
+      onOpenEntity: workspace.openEntity,
+      onLensChanged: workspace.setProjectionLens,
     );
   }
 }
 
-/// ============================================================================
-/// 1. 全新空库起步引导（003 §七）：避免新用户面对一片空白无所适从
-/// ============================================================================
 class _LiveEmptyWelcome extends StatelessWidget {
   const _LiveEmptyWelcome({
     required this.session,
@@ -164,79 +169,37 @@ class _LiveEmptyWelcome extends StatelessWidget {
             children: [
               const SynapLogoMark(size: 56),
               const SizedBox(height: 16),
-              Text('欢迎来到 Synap', style: t.pageTitleStyle),
+              Text(
+                session.workspace.allPages.isEmpty ? '还没有页面' : '没有固定的页面',
+                style: t.pageTitleStyle,
+              ),
               const SizedBox(height: 8),
               Text(
-                '当前库（${session.serverName}）还没有任何投影页面。'
-                '待内核内置时间流（sys/timeline）或装入插件后，这里会自动直接进入你的记录流。',
+                session.workspace.allPages.isEmpty
+                    ? '新建一个情景，或从已保存的记录创建页面。'
+                    : '从目录打开未列出的页面，或把常用页面重新固定。隐藏页面不会删除记录。',
                 textAlign: TextAlign.center,
-                style: t
-                    .textStyle(SynapTextRole.subtitle)
-                    .copyWith(height: 1.55),
+                style: t.textStyle(SynapTextRole.body),
               ),
               const SizedBox(height: 24),
-              SynapSurface(
-                padding: const EdgeInsets.all(14),
-                onTap: onOpenSettings,
-                child: Row(
-                  children: [
-                    Icon(Icons.dns_outlined, size: 20, color: t.accent),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '连接已有远端节点',
-                            style: t.textStyle(SynapTextRole.title),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '指向正在运行的 synap-node（如 http://127.0.0.1:8790）直接浏览真实数据',
-                            style: t.textStyle(SynapTextRole.caption),
-                          ),
-                        ],
-                      ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  SynapButton(
+                    label: '设置',
+                    icon: Icons.tune_rounded,
+                    onPressed: onOpenSettings,
+                  ),
+                  if (session.workspace.allPages.isEmpty &&
+                      session.projections.contains(workspacePages))
+                    SynapButton(
+                      label: '载入演示工作区',
+                      icon: Icons.layers_outlined,
+                      onPressed: onSeedDemo,
                     ),
-                    Icon(
-                      Icons.chevron_right_rounded,
-                      size: 18,
-                      color: t.textMuted,
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 10),
-              SynapSurface(
-                padding: const EdgeInsets.all(14),
-                onTap: () => onSeedDemo(),
-                child: Row(
-                  children: [
-                    Icon(Icons.auto_awesome_outlined, size: 20, color: t.ok),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '载入演示工作区',
-                            style: t.textStyle(SynapTextRole.title),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '往当前库写入两个情景与几条随手记：时间线、情景目录与终端全走真实链路，可随时删除',
-                            style: t.textStyle(SynapTextRole.caption),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Icon(
-                      Icons.chevron_right_rounded,
-                      size: 18,
-                      color: t.textMuted,
-                    ),
-                  ],
-                ),
+                ],
               ),
             ],
           ),

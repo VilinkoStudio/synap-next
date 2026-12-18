@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synap_client/backend/live_session.dart';
 import 'package:synap_client/backend/synap_backend.dart';
+import 'package:synap_client/backend/workspace_pages.dart';
 import 'package:synap_client/design/platform_style.dart';
 import 'package:synap_client/design/synap_tokens.dart';
 import 'package:synap_client/scene/live_host_views.dart';
@@ -311,6 +312,56 @@ class _FakeBackend extends SynapBackend {
   Future<void> close() async {}
 }
 
+class _TestWorkspace extends WorkspaceController {
+  _TestWorkspace({required this.page, required this._store});
+
+  final WorkspacePage page;
+  final RangeStore _store;
+  String? _entity;
+  String _lens = 'row';
+
+  @override
+  List<WorkspacePage> get pages => [page];
+
+  @override
+  List<WorkspacePage> get allPages => [page];
+
+  @override
+  WorkspacePage? get currentPage => page;
+
+  @override
+  WorkspacePage? pageById(String? id) => id == page.id ? page : null;
+
+  @override
+  RangeStore? get store => _store;
+
+  @override
+  String get projectionLens => _lens;
+
+  @override
+  String? get currentEntityId => _entity;
+
+  @override
+  void openEntity(String entityId) {
+    if (_entity == entityId) return;
+    _entity = entityId;
+    notifyListeners();
+  }
+
+  @override
+  void popToRoot() {
+    if (_entity == null) return;
+    _entity = null;
+    notifyListeners();
+  }
+
+  @override
+  void setProjectionLens(String lens) {
+    _lens = lens;
+    notifyListeners();
+  }
+}
+
 /// 只把宿主真正依赖的会话面替换成夹具；投影窗口仍走真实 `RangeStore`。
 class _FakeSession extends LiveSessionController {
   _FakeSession(this.fake)
@@ -324,8 +375,19 @@ class _FakeSession extends LiveSessionController {
 
   final _FakeBackend fake;
   late final RangeStore _store;
-  String? _entity;
   Map<String, dynamic> _catalogValue = _catalog();
+
+  late final WorkspaceController _workspace = _TestWorkspace(
+    page: WorkspacePage(
+      id: 'coffee/recent',
+      title: '最近冲煮',
+      projection: 'coffee/recent',
+    ),
+    store: _store,
+  )..addListener(notifyListeners);
+
+  @override
+  WorkspaceController get workspace => _workspace;
 
   @override
   SynapBackend get backend => fake;
@@ -338,30 +400,6 @@ class _FakeSession extends LiveSessionController {
 
   @override
   Map<String, dynamic>? get catalog => _catalogValue;
-
-  @override
-  RangeStore? get store => _store;
-
-  @override
-  String? get activeView => 'coffee/recent';
-
-  @override
-  String get projectionLens => 'row';
-
-  @override
-  String? get currentEntityId => _entity;
-
-  @override
-  void openEntity(String entityId) {
-    _entity = entityId;
-    notifyListeners();
-  }
-
-  @override
-  void popToRoot() {
-    _entity = null;
-    notifyListeners();
-  }
 
   void removeCardView() {
     fake.removeCardView();
@@ -447,9 +485,9 @@ void main() {
     expect(find.byIcon(Icons.star_outline_rounded), findsOneWidget);
 
     // 离开再进入后仍与后端一致。
-    session.popToRoot();
+    session.workspace.popToRoot();
     await tester.pumpAndSettle();
-    session.openEntity(_entityId);
+    session.workspace.openEntity(_entityId);
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.star_rounded), findsNWidgets(4));
     expect(find.byIcon(Icons.star_outline_rounded), findsOneWidget);
@@ -498,9 +536,9 @@ void main() {
     expect(fake.rating, 5);
 
     // 刷新后评分从后端读回；整页仍是默认卡框，无白屏。
-    session.popToRoot();
+    session.workspace.popToRoot();
     await tester.pumpAndSettle();
-    session.openEntity(_entityId);
+    session.workspace.openEntity(_entityId);
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.star_rounded), findsNWidgets(5));
     expect(find.text('粉水比'), findsNothing);

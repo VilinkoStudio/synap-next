@@ -25,23 +25,13 @@ class LiveSceneTerminal extends StatefulWidget {
     super.key,
     required this.session,
     required this.ai,
-    this.sceneId,
-    this.captureContext,
-    this.onOpenEntity,
     this.stage,
-    this.sceneTitle,
     required this.onSettings,
   });
 
   final LiveSessionController session;
   final AiController ai;
-  final String? sceneId;
-
-  /// Only a context can accept members. A projection or AI scene ID cannot.
-  final String? captureContext;
-  final ValueChanged<String>? onOpenEntity;
   final Widget? stage;
-  final String? sceneTitle;
   final VoidCallback onSettings;
 
   @override
@@ -59,11 +49,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
   Timer? completionTimer;
   late Map<String, String> statuses;
 
-  String get scene =>
-      widget.sceneId ??
-      widget.session.currentEntityId ??
-      widget.session.activeView ??
-      'sys/timeline';
+  String get scene => widget.session.workspace.currentPage?.id ?? 'workspace';
   LiveAiEntry? entry(String? id) =>
       widget.ai.entries.where((e) => e.id == id).firstOrNull;
 
@@ -130,20 +116,21 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
 
   void openEntity(String id) {
     setState(() => panel = null);
-    (widget.onOpenEntity ?? widget.session.openEntity)(id);
+    widget.session.workspace.openEntity(id);
   }
 
   Future<bool> submit(_Command? command, String text) async {
     if (command == _Command.createRecord) {
       final backend = widget.session.backend;
       if (backend == null) throw StateError('请先连接一个库');
+      final target = await widget.session.workspace.resolveCaptureContext();
+      if (!mounted || !identical(backend, widget.session.backend)) return false;
       final id = await openCreateForm(
         context,
         backend,
         widget.session.catalog,
         initialText: text,
-        create: (schema, args) =>
-            createInScene(backend, schema, args, widget.captureContext),
+        create: (schema, args) => createInScene(backend, schema, args, target),
       );
       if (id != null && mounted && identical(backend, widget.session.backend)) {
         openEntity(id);
@@ -159,7 +146,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
       final id = await writer.save(
         backend,
         text,
-        contextId: widget.captureContext,
+        contextId: await widget.session.workspace.resolveCaptureContext(),
       );
       if (mounted && identical(backend, widget.session.backend)) {
         setState(() => saved = (id: id, text: text.trim()));
@@ -178,8 +165,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     } else {
       await widget.ai.enqueue(
         sceneId: scene,
-        sceneTitle:
-            widget.sceneTitle ?? widget.session.pageById(scene)?.title ?? scene,
+        sceneTitle: widget.session.workspace.currentPage?.title ?? '工作区',
         text: text,
         intentHint: command?.hint,
       );

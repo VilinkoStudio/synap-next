@@ -11,6 +11,7 @@ class LiveEntityPageView extends StatefulWidget {
     required this.onOpenEntity,
     this.catalog,
     this.onTitle,
+    this.pinnedViewId,
   });
 
   final ValueChanged<String>? onTitle;
@@ -18,6 +19,9 @@ class LiveEntityPageView extends StatefulWidget {
   final String entityId;
   final ValueChanged<String> onOpenEntity;
   final Map<String, dynamic>? catalog;
+
+  /// 页面为该根实体固定的初始视图；用户在本页 SavedViewChoice 里改选后优先。
+  final String? pinnedViewId;
 
   @override
   State<LiveEntityPageView> createState() => _LiveEntityPageViewState();
@@ -35,7 +39,13 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
 
   late ViewMatcher _matcher = ViewMatcher.fromCatalog(widget.catalog);
   final _choice = SavedViewChoice();
-  String? get _pinnedViewId => _choice.value;
+  String? get _pinnedViewId {
+    final saved = _choice.value;
+    if (saved != null) return saved;
+    final pinned = widget.pinnedViewId;
+    return pinned == null || pinned.isEmpty ? null : pinned;
+  }
+
   void _choiceChanged() => setState(() {});
 
   /// 扩展里（`part` 文件）不能直接调 `State.setState`，统一走这里。
@@ -262,12 +272,18 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     final heads = entity['heads'] as int? ?? 1;
     final unknownPlugin = entity['schema'] is String && _schema == null;
 
+    final projections = widget.catalog?['projections'];
+    final showMembers =
+        traits['std/Context@1']?['members'] is List &&
+        projections is List &&
+        projections.any((p) => p is Map && p['name'] == _membersProjection);
     final remainingTraits = Map<String, dynamic>.of(traits)
       ..remove('std/Titled@1')
       ..remove('std/HasText@1')
       ..remove('std/Checkable@1')
       ..remove('std/Tagged@1')
       ..remove('std/Temporal@1');
+    if (showMembers) remainingTraits.remove('std/Context@1');
     final attributes = remainingTraits['std/Attributes@1'];
     final properties = attributes is Map ? attributes['attributes'] : null;
     if (properties is Map) remainingTraits.remove('std/Attributes@1');
@@ -448,6 +464,21 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
             selection: () => _selection,
             onOpenEntity: widget.onOpenEntity,
           ),
+          if (showMembers) ...[
+            _LiveContainerSlot(
+              host: composition.children,
+              projection: _membersProjection,
+              prefix: [
+                {r'$ref': widget.entityId},
+              ],
+              itemDensity: Density.row,
+              header: (_, count, partial) => Text(
+                partial ? '成员 · 当前显示 $count' : '成员 · $count',
+                style: t.sectionLabelStyle,
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           if (properties is Map && properties.isNotEmpty) ...[
             Text('属性', style: t.sectionLabelStyle),
             for (final item in properties.entries)

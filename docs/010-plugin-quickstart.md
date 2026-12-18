@@ -251,6 +251,13 @@ synap-node plugin --url "$U" --draft "$D" --install --file demo.lua
 synap-node describe --url "$U" --draft "$D"
 ID=$(synap-node create --url "$U" --draft "$D" --schema demo/task@1 --args '{"title":"买咖啡"}')
 synap-node rows --url "$U" --draft "$D" --projection demo/open
+
+# 只有要让人从工作区打开的工具才需要页面。更新插件时先查已有页面，不要重复创建。
+synap-node rows --url "$U" --draft "$D" --projection synap.workspace/all_pages
+synap-node create --url "$U" --draft "$D" --schema synap.workspace/page@2 \
+  --args '{"title":"演示待办","projection":"demo/open"}'
+synap-node rows --url "$U" --draft "$D" --projection synap.workspace/pages
+
 synap-node call --url "$U" --draft "$D" "$ID" --trait std/Checkable@1 --method set_done --args '{"done":true}'
 synap-node draft changeset --url "$U" --id "$D"
 
@@ -258,6 +265,7 @@ synap-node draft changeset --url "$U" --id "$D"
 synap-node draft apply --url "$U" --id "$D"
 ```
 
+`index = true` 让投影可查询，不会自动添加导航入口。上例在带工作区的测试库里创建了一个投影页。也可以用 `entity` 代替 `projection`，把一条记录固定为页面。设置 `listed: false` 只从导航里隐藏页面，不影响数据。详见 [007 页面导航](007-synap-app.md#4-页面导航)。
 如果只想检查源码，`plugin --file demo.lua` 不加 `--install`：它会建临时草稿，返回变更集后丢弃。不带 `--draft` 的 `plugin --install` 则会直接发布到 main。
 
 `plugins/*.lua` 是收件箱：节点每次开库会把目录里的插件装一遍。
