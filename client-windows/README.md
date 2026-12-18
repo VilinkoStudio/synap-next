@@ -1,0 +1,47 @@
+# Synap Windows
+
+Windows x64 本地客户端，使用 .NET 10、原生 WinUI 3 和嵌入式 Rust 内核。采用非打包模式，随应用携带 Windows App SDK 运行时。最低系统版本为 Windows 10 2004（19041）。
+
+## 开发
+
+在 Windows 上安装支持 .NET 10 的 SDK、Visual Studio 的 WinUI 应用开发工具、MSVC C++ 工具链、Windows SDK 和 Rust stable x86_64-pc-windows-msvc。确保 Visual Studio 进程能在 PATH 中找到 cargo。
+
+打开 [Synap.sln](Synap.sln)，选择 Synap.Desktop 为启动项目，按 F5。也可在仓库根目录运行以下命令。
+
+```powershell
+dotnet build client-windows/Synap.sln
+dotnet run --project client-windows/Synap.Desktop --no-build
+dotnet test client-windows/Synap.sln
+pwsh -File client-windows/Synap.Tests/WindowSmoke.ps1
+```
+
+Synap.Client 的 MSBuild 目标自动构建 crates/synap-native 并复制 synap_native.dll。修改 Rust 或依赖后请重新生成客户端。调试时可以在 Visual Studio 中使用 XAML 热重载，修改原生库后需要重启应用。
+
+## 本地数据
+
+默认资料库位于 `%LOCALAPPDATA%\Synap\Windows\Vaults\Default`。首次打开时由 synap-engine 创建。窗口和主题偏好位于 `%LOCALAPPDATA%\Synap\Windows\window.json`。当前只支持普通本地库，不提供外部密钥解锁流程。不要同时让其他客户端或 synap-node 占用同一个资料库。
+
+设置环境变量 `SYNAP_WINDOWS_PROFILE` 可替换整个 Windows 用户配置目录。单独指定 `SYNAP_WINDOWS_VAULT` 时，该路径优先于配置目录中的默认库。自动化测试使用临时目录。WindowSmoke.ps1 在交互式桌面启动 Debug 客户端，验证启动摘要、状态、插件和类型目录、导航、搜索、保存和重启。
+
+## 验证 Rust 连接
+
+1. 启动后，工作区标题下方显示 Rust 返回的库名、内核版本、插件数与数据类型数。
+2. 进入「设置 → 本地资料库」。首次启动会创建库，已有库会直接打开。展开「资料库状态」可查看密钥托管方式、加载问题数和当前根哈希。展开「插件与定义」可查看插件版本哈希、类型标识、所属插件和实体数。
+3. 创建一条笔记，再进入设置查看新的根哈希。关闭应用并重新启动，确认笔记仍可读取。未发生其他写入时，根哈希应与保存后相同。
+
+原生函数声明见 [synap_native.h](../crates/synap-native/synap_native.h)。`synap_engine_version` 和 `synap_preview` 可在打开资料库之前调用。打开会话后，`synap_request` 支持 `status`、`catalog`、`view`、`read`、`get`、`create`、`call`、`delete` 和 `search`。退出窗口时通过 `SafeHandle` 释放资料库会话。
+
+## 界面与数据
+
+- Ctrl+N 在普通工作区写入 std/record@1，在待办页写入 synap.workspace/todo@1。点击列表项会按实体 ID 读取全文。可编辑普通记录和工作区笔记的正文、独立待办的标题。其他类型只显示详情。
+- 待办页只列出未完成项。勾选后可在「最近」或「今日」取消完成。编辑弹窗内的删除操作需要二次确认，取消确认会保留输入。确认删除会调用内核的逻辑删除接口，客户端目前没有回收站。
+- Ctrl+K 搜索全库，Esc 清空搜索，Alt+左箭头返回。
+- 导航来自 synap.workspace/pages。按本地自然日读取今日，列表最多显示首批 100 项，搜索最多显示 50 项。
+- 打开库后先用 synap_watch 订阅当前会话的 MainWatcher，再读取页面。后台线程通过 synap_wait 等待主根变化，按原页面和搜索条件刷新结果与资料库状态。连续提交可合并成一次刷新。退出时 synap_cancel_watch 唤醒等待者，再释放订阅和会话。
+- 设置显示本机主题、内核版本和插件目录。跨设备同步与图形化插件安装向导尚未接入。
+
+## 模块
+
+- Synap.Desktop 使用 AppWindow 和 SetTitleBar 管理系统标题栏。NavigationView 负责响应式导航，Frame 管理工作区与设置页的过渡、返回栈。
+- Synap.Client 提供资料库会话、工作区状态、查询模型与原生句柄封装。
+- crates/synap-native 用 C ABI 包装 synap-engine 和 synap-surface。Rust 拥有会话和 UTF-8 返回缓冲区，.NET 使用 SafeHandle 管理会话，并在解析后调用 synap_free 释放缓冲区。

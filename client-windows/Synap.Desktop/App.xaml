@@ -1,0 +1,17 @@
+<Application x:Class="Synap.Desktop.App"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ xmlns:controls="using:Microsoft.UI.Xaml.Controls">
+ <Application.Resources>
+  <ResourceDictionary>
+   <ResourceDictionary.MergedDictionaries>
+    <controls:XamlControlsResources/>
+   </ResourceDictionary.MergedDictionaries>
+   <Style x:Key="ToolButton" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}">
+    <Setter Property="Padding" Value="9"/>
+    <Setter Property="MinWidth" Value="36"/>
+    <Setter Property="CornerRadius" Value="6"/>
+   </Style>
+  </ResourceDictionary>
+ </Application.Resources>
+</Application>
