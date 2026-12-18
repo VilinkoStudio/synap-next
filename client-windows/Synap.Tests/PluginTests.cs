@@ -55,6 +55,34 @@ public class PluginTests
     }
 
     [Fact]
+    public async Task ProjectionResolvesEntityTraitsAndWritesToTheSelectedRow()
+    {
+        using var dir = new ScratchVault();
+        using var vault = await Vault.OpenAsync(dir.Path);
+        await using var review = await vault.StagePluginAsync("""
+            plugin "sample.ui" { api = 1 }
+            view "sample.ui/progress@1" {
+              match = { projection = "sys/timeline", traits = { "std/HasText@1" } },
+              slot = "trail", density = { "row" },
+              render = ui.select({
+                options = { "待读", "在读" }, value = ui.get("HasText.body"),
+                on_change = ui.call("std/HasText@1", "set_body", {body = ui.arg("value")})
+              })
+            }
+            """);
+        await review.ApplyAsync();
+        await vault.StatusAsync();
+        var schema = await vault.SchemaAsync("std/record@1");
+        Assert.True(schema.GetProperty("construct").GetProperty("args").TryGetProperty("body", out _));
+        var id = await vault.ConstructAsync("std/record@1", new() { ["body"] = "待读" });
+        var recent = (await vault.PagesAsync())[0];
+        var row = Assert.Single(await vault.ReadAsync(recent));
+        Assert.Equal("待读", row.Trail!.Traits.GetProperty("std/HasText@1").GetProperty("body").GetString());
+        await vault.CallAsync(id, "std/HasText@1", "set_body", new() { ["body"] = "在读" });
+        Assert.Equal("在读", (await vault.GetAsync(id)).Text);
+    }
+
+    [Fact]
     public async Task RejectMovedMainAndInstallDataAfterReviewingAgain()
     {
         using var dir = new ScratchVault();

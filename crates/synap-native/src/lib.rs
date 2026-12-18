@@ -35,6 +35,12 @@ enum Request {
     Get {
         id: String,
     },
+    GetMany {
+        ids: Vec<String>,
+    },
+    Schema {
+        id: String,
+    },
     Create {
         schema: String,
         args: Value,
@@ -152,6 +158,8 @@ fn execute(handle: &NativeSession, request: Request) -> Result<Value, Value> {
         Request::View { id } => lib.metadata(MetadataQuery::View(id), None).map_err(wire),
         Request::Read { queries } => lib.read_group(&queries).map_err(wire),
         Request::Get { id } => lib.get_entity(&id).map_err(wire),
+        Request::GetMany { ids } => lib.get_many(&ids, &Default::default(), None).map_err(wire),
+        Request::Schema { id } => lib.metadata(MetadataQuery::Schema(id), None).map_err(wire),
         Request::Create { schema, args } => {
             let id = lib.create_entity(&schema, args).map_err(wire)?;
             Ok(json!({"id": id}))

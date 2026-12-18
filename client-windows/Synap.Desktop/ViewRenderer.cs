@@ -9,22 +9,22 @@ using Synap.Client;
 namespace Synap.Desktop;
 
 // Both the live list and the guide consume Rust's validated data tree.
-// The caller supplies the only supported write operation, or none for read-only rows.
+// Only workspace rows have a window capable of dispatching actions.
 internal sealed partial class ViewRenderer(string density, JsonElement row, string? entityId,
     Func<bool, Task>? changeDone, string toggleName,
-    Func<JsonElement, Func<string, object?>, FrameworkElement>? reference = null)
+    Func<JsonElement, Func<string, object?>, FrameworkElement>? reference = null,
+    MainWindow? window = null, JsonElement entityTraits = default)
 {
     private readonly Dictionary<string, object?> _scope = [];
     private int _budget = 160;
 
-    public static FrameworkElement? ForRow(Entry entry, WorkspaceModel model)
+    public static FrameworkElement? ForRow(Entry entry, RowView? view, MainWindow window)
     {
-        if (entry.View is not { } view) return null;
+        if (view == null) return null;
         try
         {
-            var renderer = new ViewRenderer("row", view.Row, entry.Id,
-                view.CanToggle && entry.Id != null ? done => model.SetDoneAsync(entry.Id, done) : null,
-                entry.Heading);
+            var renderer = new ViewRenderer("row", view.Row, entry.Id, null,
+                entry.Heading, window: window, entityTraits: view.Traits);
             var element = renderer.Build(view.Render);
             if (element != null) AutomationProperties.SetAutomationId(element, "PluginRow");
             return element;
@@ -48,13 +48,15 @@ internal sealed partial class ViewRenderer(string density, JsonElement row, stri
 
     private object? Read(string path)
     {
-        if (path == "id") return entityId;
+        if (path == "id") return entityId == null ? null :
+            JsonSerializer.SerializeToElement(new Dictionary<string, string> { ["$ref"] = entityId });
         var keys = path.Split('.');
         object? value;
         if (keys[0] == "row") value = row;
         else if (!_scope.TryGetValue(keys[0], out value))
         {
-            if (row.TryGetProperty("traits", out var traits) && traits.ValueKind == JsonValueKind.Object)
+            var traits = entityTraits;
+            if (traits.ValueKind == JsonValueKind.Object || row.TryGetProperty("traits", out traits) && traits.ValueKind == JsonValueKind.Object)
                 foreach (var trait in traits.EnumerateObject())
                     if (trait.Name.Split('/').Last().Split('@')[0] == keys[0]) value = trait.Value;
             if (value == null && keys[0] is "Titled" or "Checkable") value = row;
@@ -78,6 +80,7 @@ internal sealed partial class ViewRenderer(string density, JsonElement row, stri
         return Field(expr, "$node") switch
         {
             "get" => Read(Field(expr, "path")!),
+            "arg" when Field(expr, "name") == "value" => _argument,
             "density" => density,
             "param" => null,
             "eq" => Equals(Get("left"), Get("right")),
@@ -204,6 +207,8 @@ internal sealed partial class ViewRenderer(string density, JsonElement row, stri
                     },
                     Message = Value("value")?.ToString()
                 };
+            case "button" or "stars" or "select" or "toggle" when window != null:
+                return Interactive(node, Value);
             case "toggle":
                 if (changeDone == null || Value("value") is not bool initial) throw new NotSupportedException();
                 var action = node.GetProperty("on_change");

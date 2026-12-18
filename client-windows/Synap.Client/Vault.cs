@@ -26,6 +26,7 @@ public record Entry(string? Id, string Title, string Text, DateTime? Time = null
     bool? Done = null, string? Schema = null)
 {
     public RowView? View { get; init; }
+    public RowView? Trail { get; init; }
     public bool IsTodo => Schema == "synap.workspace/todo@1";
     public bool Editable => Id != null && (IsTodo || Schema is "std/record@1" or "synap.workspace/note@1");
     public bool Checkable => Id != null && Done.HasValue;
@@ -147,9 +148,25 @@ public sealed partial class Vault : IDisposable
         if (page.EntityId != null) return new[] { Get(page.EntityId) };
         var result = ReadWindow(page.Projection!, page.Prefix, page.Today);
         var views = _views;
-        return result.GetProperty("rows").EnumerateArray().Select(row =>
+        var rows = result.GetProperty("rows").EnumerateArray().Select(r => r.GetProperty("value")).ToArray();
+        var entities = new Dictionary<string, JsonElement>();
+        if (views.NeedsEntities(page.Projection!))
         {
-            var value = row.GetProperty("value");
+            foreach (var ids in rows.Select(r => r.Ref("id")).OfType<string>().Distinct().Chunk(32))
+            {
+                try
+                {
+                    var batch = Send(new { op = "get_many", ids });
+                    foreach (var item in batch.GetProperty("results").EnumerateArray())
+                        if (item.Str("status") == "ok") entities[item.Str("id")!] = item.GetProperty("entity");
+                }
+                catch (VaultException) { /* Oversized snapshots can still render their projection fields. */ }
+            }
+        }
+        return rows.Select(value =>
+        {
+            var entity = entities.GetValueOrDefault(value.Ref("id") ?? "");
+            var view = views.Match(page.Projection!, value, entity);
             var time = value.Field("at_ms");
             var text = value.Str("excerpt") ?? value.Str("body") ?? "";
             var title = value.Str("title") ?? "";
@@ -159,7 +176,8 @@ public sealed partial class Vault : IDisposable
                 time.ValueKind == JsonValueKind.Number && time.GetInt64() > 0
                     ? DateTimeOffset.FromUnixTimeMilliseconds(time.GetInt64()).LocalDateTime : null, value.Done())
             {
-                View = views.Match(page.Projection!, value)
+                View = view,
+                Trail = view?.Slot == "root" ? null : views.Match(page.Projection!, value, entity, trail: true)
             };
         }).ToArray();
     });
@@ -176,6 +194,12 @@ public sealed partial class Vault : IDisposable
     }
 
     public Task<Entry> GetAsync(string id) => Task.Run(() => Get(id));
+
+    public Task<JsonElement> SchemaAsync(string id) => Task.Run(() => Send(new { op = "schema", id }));
+    public Task<string> ConstructAsync(string schema, Dictionary<string, object?> args) => Task.Run(() =>
+        Send(new { op = "create", schema, args }).GetProperty("id").GetString()!);
+    public Task CallAsync(string id, string facet, string method, Dictionary<string, object?> args) =>
+        Task.Run(() => { Send(new { op = "call", id, facet, method, args }); });
 
     public Task UpdateAsync(Entry entry, string text) => Task.Run(() =>
     {
