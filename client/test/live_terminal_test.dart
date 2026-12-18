@@ -27,6 +27,7 @@ class _Backend extends Fake implements SynapBackend {
   Map<String, dynamic> get metadata => {
     'projections': [
       {'name': workspacePages},
+      {'name': workspaceAllPages},
       {'name': 'coffee/recent'},
     ],
     'schemas': [
@@ -131,6 +132,13 @@ class _Backend extends Fake implements SynapBackend {
   Future<void> close() => updates.close();
 }
 
+class _Workspace extends WorkspaceController {
+  String scene = 'today';
+  @override
+  WorkspacePage get currentPage =>
+      WorkspacePage(id: scene, title: scene, projection: 'sys/timeline');
+}
+
 class _Session extends LiveSessionController {
   _Session()
     : super(
@@ -139,6 +147,10 @@ class _Session extends LiveSessionController {
         initialMode: BackendMode.remoteHttp,
       );
   final main = _Backend();
+  late final _Workspace _workspace = _Workspace()..addListener(notifyListeners);
+
+  @override
+  _Workspace get workspace => _workspace;
   int refreshes = 0;
   @override
   SynapBackend get backend => main;
@@ -228,6 +240,7 @@ Future<void> _mount(
   Widget? stage,
   PlatformStyle style = PlatformStyle.apple,
 }) async {
+  session.workspace.scene = scene;
   await tester.pumpWidget(
     MaterialApp(
       theme: buildSynapThemeData(style, Brightness.light),
@@ -240,7 +253,6 @@ Future<void> _mount(
           key: ValueKey(scene),
           ai: ai,
           session: session,
-          sceneId: scene,
           stage: stage ?? const SizedBox.expand(),
           onSettings: () {},
         ),
@@ -288,7 +300,7 @@ void main() {
     expect(ai.recorded, hasLength(1));
     await tester.tap(find.text('查看'));
     await tester.pump();
-    expect(session.currentEntityId, 'new-note');
+    expect(session.workspace.currentEntityId, 'new-note');
   });
 
   testWidgets('未配置 AI 直接保存；失败保留输入，不会以旧格式重写', (tester) async {

@@ -4,6 +4,9 @@ import 'package:flutter/foundation.dart';
 
 import '../backend/synap_backend.dart';
 
+/// Half-open first-key range; the owner supplies the next rollover instant.
+typedef KeyRange = ({int start, int end, DateTime expires});
+
 /// 投影窗口的一行：`key` 是服务端给的不透明游标（同一修订下稳定，
 /// 原样存、比、传，不解析），`value` 是覆盖索引的展示值。
 class WindowRow {
@@ -30,6 +33,7 @@ class RangeStore extends ChangeNotifier {
     required this.backend,
     required this.projection,
     this.prefix,
+    this.range,
     this.pageSize = 40,
     this.maxRows = 200,
     this.trimTo = 120,
@@ -42,6 +46,9 @@ class RangeStore extends ChangeNotifier {
   /// 整条投影，语义与未声明前缀完全相同；`start / 翻页 / 重订阅` 都带同一个
   /// 前缀，订阅和缓存窗口因此不会混入前缀之外的行。
   final List<Object?>? prefix;
+  final KeyRange Function(DateTime)? range;
+  KeyRange? _bounds;
+  Timer? _rollover;
   final int pageSize;
   final int maxRows;
   final int trimTo;
@@ -74,17 +81,18 @@ class RangeStore extends ChangeNotifier {
   bool _topExhausted = false;
   bool get canLoadBefore => _rows.isNotEmpty && !loadingMore && !_topExhausted;
 
-  Map<String, dynamic> _pageQuery({String? after, String direction = 'forward'}) {
+  Map<String, dynamic> _pageQuery({
+    String? after,
+    String direction = 'forward',
+  }) {
     return {
       'main': {
         'projection': projection,
-        ..._prefixOf(),
+        if (prefix?.isNotEmpty == true) 'prefix': prefix,
+        if (_bounds case final bounds?)
+          'range': {'start': bounds.start, 'end': bounds.end},
         'direction': direction,
-        'window': {
-          'kind': 'page',
-          'limit': pageSize,
-          'after': ?after,
-        },
+        'window': {'kind': 'page', 'limit': pageSize, 'after': ?after},
       },
     };
   }
@@ -93,26 +101,24 @@ class RangeStore extends ChangeNotifier {
     return {
       'main': {
         'projection': projection,
-        ..._prefixOf(),
+        if (prefix?.isNotEmpty == true) 'prefix': prefix,
+        if (_bounds case final bounds?)
+          'range': {'start': bounds.start, 'end': bounds.end},
         'direction': 'forward',
-        'window': {
-          'kind': 'span',
-          'lower': ?lower,
-          'upper': ?upper,
-        },
+        'window': {'kind': 'span', 'lower': ?lower, 'upper': ?upper},
       },
     };
   }
 
-  /// 空前缀不发字段：服务端把“缺前缀”和“空前缀”都读成整条投影。
-  Map<String, dynamic> _prefixOf() {
-    final parts = prefix;
-    if (parts == null || parts.isEmpty) return const <String, dynamic>{};
-    return {'prefix': parts};
-  }
-
-  /// 打开订阅并取首屏。重连也走这里：首帧替换旧缓存。
+  /// All pages and spans in this generation share the same bounds.
   void start() {
+    _rollover?.cancel();
+    if (range case final resolve?) {
+      final now = DateTime.now();
+      final bounds = _bounds = resolve(now);
+      _rollover = Timer(bounds.expires.difference(now), start);
+    }
+    loadingMore = false;
     _gen++;
     final gen = _gen;
     _rows = [];
@@ -145,29 +151,31 @@ class RangeStore extends ChangeNotifier {
     _sub = null;
     var first = true;
     late final StreamSubscription<WatchFrame> sub;
-    sub = backend.watch(query).listen(
-      (msg) {
-        if (gen != _gen) return;
-        _onFrame(gen, msg, first: first);
-        first = false;
-      },
-      onError: (Object e) {
-        if (gen != _gen) return;
-        // 出错不断旧画面：只亮 disconnected，等用户重连。
-        disconnected = true;
-        loading = false;
-        loadingMore = false;
-        notifyListeners();
-      },
-      onDone: () {
-        if (gen != _gen) return;
-        disconnected = true;
-        loading = false;
-        loadingMore = false;
-        notifyListeners();
-      },
-      cancelOnError: false,
-    );
+    sub = backend
+        .watch(query)
+        .listen(
+          (msg) {
+            if (gen != _gen) return;
+            _onFrame(gen, msg, first: first);
+            first = false;
+          },
+          onError: (Object e) {
+            if (gen != _gen) return;
+            // 出错不断旧画面：只亮 disconnected，等用户重连。
+            disconnected = true;
+            loading = false;
+            loadingMore = false;
+            notifyListeners();
+          },
+          onDone: () {
+            if (gen != _gen) return;
+            disconnected = true;
+            loading = false;
+            loadingMore = false;
+            notifyListeners();
+          },
+          cancelOnError: false,
+        );
     _sub = sub;
   }
 
@@ -379,6 +387,7 @@ class RangeStore extends ChangeNotifier {
 
   @override
   void dispose() {
+    _rollover?.cancel();
     _gen++; // 未完成的 HTTP/订阅回调按代际丢掉。
     _sub?.cancel();
     _sub = null;

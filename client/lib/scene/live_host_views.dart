@@ -1,13 +1,12 @@
-import '../backend/workspace_pages.dart';
 import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
-import '../backend/ai_controller.dart';
 import '../backend/live_session.dart';
 import '../backend/record_actions.dart';
 import '../backend/synap_backend.dart';
+import '../backend/workspace_pages.dart';
 import '../design/synap_kit.dart';
 import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
@@ -21,7 +20,6 @@ import 'host_containers.dart';
 import 'view_types.dart';
 import 'synap_frame.dart';
 import 'view_matcher.dart';
-import 'sidebar_model.dart';
 
 part 'live_host/stage.dart';
 part 'live_host/projection_view.dart';
@@ -34,7 +32,6 @@ part 'live_host/lens_menu.dart';
 part 'live_host/embed_slots.dart';
 part 'live_host/view_composition.dart';
 part 'live_host/reference_previews.dart';
-part 'live_host/context_workspace.dart';
 
 /// Lens 菜单里「默认八槽卡框」的显式选择：与 `null`（自动匹配）区分开。
 ///

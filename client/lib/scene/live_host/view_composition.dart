@@ -140,6 +140,57 @@ class _ViewComposition {
   }
 }
 
+/// Both top-level projection pages and nested `ui.container` windows render
+/// through this one widget; `preview` retains the bounded nested row cap.
+class _ProjectionRows extends StatelessWidget {
+  const _ProjectionRows({
+    required this.host,
+    required this.projection,
+    required this.rows,
+    required this.lens,
+    required this.storeKey,
+    this.pinnedViewId,
+    this.controller,
+    this.embedded = false,
+    this.itemDensity,
+    this.onLoadMore,
+    this.onLensChanged,
+    this.preview = false,
+  });
+
+  final _ViewHost host;
+  final String? projection;
+  final List<WindowRow> rows;
+  final HostLens lens;
+  final Key storeKey;
+  final String? pinnedViewId;
+  final ScrollController? controller;
+  final bool embedded;
+  final Density? itemDensity;
+  final VoidCallback? onLoadMore;
+  final ValueChanged<HostLens>? onLensChanged;
+  final bool preview;
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = preview && rows.length > 12 ? rows.sublist(0, 12) : rows;
+    return _ProjectionRowRenderer(
+      host: host,
+      projection: projection,
+      pinnedViewId: pinnedViewId,
+    ).container(
+      key: storeKey,
+      lens: lens,
+      rows: shown,
+      controller: controller,
+      embedded: embedded,
+      itemDensity: itemDensity,
+      onLoadMore: onLoadMore,
+      onLensChanged: onLensChanged,
+    );
+  }
+}
+
 Map<String, dynamic> _traitValues(Object? raw) => raw is Map
     ? {
         for (final entry in raw.entries)

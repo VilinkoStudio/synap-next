@@ -14,11 +14,9 @@ import 'package:synap_client/design/platform_style.dart';
 import 'package:synap_client/design/synap_tokens.dart';
 import 'package:synap_client/scene/live_host_views.dart';
 import 'package:synap_client/shell/app_shell.dart';
-import 'package:synap_client/shell/mobile_workspace.dart';
-import 'package:synap_client/store/range_store.dart';
 
 /// 单轨冒烟：伪造会话 + 内存后端，验证桌面侧栏导航、实体详情、
-/// 设置框分页与移动三标签。演示内容走真实投影行（`sys/timeline`），
+/// 设置框分页与移动页面目录。演示内容走真实投影行（`sys/timeline`），
 /// 不再依赖任何内存演示模式。
 const String _noteId = '01a263a0-0000-7000-8000-000000000001';
 const String _noteRef = '01a263a0-0000-7000-8000-000000000099';
@@ -58,6 +56,89 @@ Map<String, dynamic> _timelineFrame() {
 class _FakeShellBackend extends SynapBackend {
   bool done = false;
   String? lastCallMethod;
+  final _watchers =
+      <
+        ({
+          String key,
+          String projection,
+          StreamController<WatchFrame> controller,
+        })
+      >[];
+  final _pages = <Map<String, dynamic>>[
+    {
+      'id': 'page-recent',
+      'title': '时间线',
+      'projection': 'sys/timeline',
+      'position': -40,
+      'listed': true,
+    },
+    {
+      'id': 'today',
+      'title': '今日',
+      'projection': 'sys/timeline',
+      'window': 'today',
+      'position': -30,
+      'listed': true,
+    },
+    {
+      'id': 'page-attention',
+      'title': '待处理',
+      'projection': 'synap.workspace/attention',
+      'position': -20,
+      'listed': true,
+    },
+  ];
+
+  List<Map<String, dynamic>> get _ordered {
+    final copy = [for (final page in _pages) page];
+    copy.sort((a, b) => (a['position'] as int).compareTo(b['position'] as int));
+    return copy;
+  }
+
+  ({String key, String? projection}) _query(Map<String, dynamic> queries) {
+    for (final entry in queries.entries) {
+      final value = entry.value;
+      if (value is Map && value['projection'] is String) {
+        return (key: entry.key, projection: value['projection'] as String);
+      }
+    }
+    return (key: 'main', projection: null);
+  }
+
+  List<Map<String, dynamic>> _rows(String? projection) {
+    if (projection == workspacePages || projection == workspaceAllPages) {
+      return [
+        for (final page in _ordered)
+          if (projection == workspaceAllPages || page['listed'] != false)
+            {
+              'key': page['id'],
+              'value': {
+                ...page,
+                'id': {r'$ref': page['id']},
+              },
+            },
+      ];
+    }
+    if (projection == 'sys/timeline') {
+      final rows = (_timelineFrame()['results'] as Map)['main']['rows'] as List;
+      return [for (final row in rows) Map<String, dynamic>.from(row as Map)];
+    }
+    return const [];
+  }
+
+  Map<String, dynamic> _frame(String key, String? projection) => {
+    'type': 'snapshot',
+    'results': {
+      key: {'rows': _rows(projection), 'next': null},
+    },
+  };
+
+  void _publish(String projection) {
+    for (final watch in [..._watchers]) {
+      if (watch.projection != projection || watch.controller.isClosed) continue;
+      watch.controller.add(_frame(watch.key, projection));
+    }
+  }
 
   @override
   Future<Map<String, dynamic>> status() async => {
@@ -76,31 +157,34 @@ class _FakeShellBackend extends SynapBackend {
     'traits': const [],
     'projections': const [
       {'name': 'sys/timeline'},
+      {'name': 'synap.workspace/pages'},
+      {'name': 'synap.workspace/all_pages'},
       {'name': 'synap.workspace/attention'},
-      {'name': 'synap.workspace/contexts'},
       {'name': 'mem/recent'},
     ],
   };
 
   @override
-  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async => {
-    'snapshot': 's1',
-    'results': const {},
-  };
+  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async {
+    final query = _query(queries);
+    final frame = _frame(query.key, query.projection);
+    return {'snapshot': 's1', 'results': frame['results']};
+  }
 
   @override
   Stream<WatchFrame> watch(Map<String, dynamic> queries) {
-    final timeline = '$queries'.contains('sys/timeline');
-    final frame = _timelineFrame();
-    final rows = (frame['results'] as Map)['main']['rows'];
-    // 常开流：首帧快照后不断开，避免 RangeStore 判为断连。
+    final query = _query(queries);
     final controller = StreamController<WatchFrame>();
-    controller.add({
-      'type': 'snapshot',
-      'results': {
-        'main': {'rows': timeline ? rows : [], 'next': null},
-      },
-    });
+    final watch = (
+      key: query.key,
+      projection: query.projection ?? '',
+      controller: controller,
+    );
+    _watchers.add(watch);
+    controller.onCancel = () {
+      _watchers.remove(watch);
+    };
+    controller.add(_frame(query.key, query.projection));
     return controller.stream;
   }
 
@@ -136,6 +220,17 @@ class _FakeShellBackend extends SynapBackend {
     if (trait == 'std/Checkable@1' && method == 'set_done') {
       done = args['done'] == true;
     }
+    if (method == 'set_listed' || method == 'set_position') {
+      final page = _pages.where((item) => item['id'] == id).firstOrNull;
+      if (page != null) {
+        if (method == 'set_listed') page['listed'] = args['listed'] == true;
+        if (method == 'set_position' && args['position'] is int) {
+          page['position'] = args['position'];
+        }
+        _publish(workspacePages);
+        _publish(workspaceAllPages);
+      }
+    }
   }
 
   @override
@@ -162,163 +257,18 @@ class _FakeShellBackend extends SynapBackend {
   Future<void> close() async {}
 }
 
-/// 只把宿主真正依赖的会话面替换成夹具；投影窗口仍走真实 `RangeStore`。
 class _FakeShellSession extends LiveSessionController {
   _FakeShellSession(this.fake)
     : super(
         initialNodeUrl: 'http://fake',
         initialMode: BackendMode.localFfi,
-        autoConnect: false,
-      ) {
-    _store = RangeStore(backend: fake, projection: 'sys/timeline')..start();
-  }
+        autoConnect: true,
+      );
 
   final _FakeShellBackend fake;
-  late final RangeStore _store;
-  String? _entity;
-  String _view = 'sys/timeline';
-
-  static const _allPages = <WorkspacePage>[
-    (
-      id: 'sys/timeline',
-      title: '时间线',
-      projection: 'sys/timeline',
-      viewId: null,
-      window: null,
-      tags: ['日常'],
-      position: -40,
-      listed: true,
-    ),
-    (
-      id: 'synap.workspace/attention',
-      title: '待处理',
-      projection: 'synap.workspace/attention',
-      viewId: null,
-      window: null,
-      tags: ['日常'],
-      position: -20,
-      listed: true,
-    ),
-    (
-      id: 'sys/timeline.today',
-      title: '今日',
-      projection: 'sys/timeline',
-      viewId: null,
-      window: 'today',
-      tags: ['日常'],
-      position: -30,
-      listed: true,
-    ),
-  ];
-  final _listed = {for (final page in _allPages) page.id};
 
   @override
-  SynapBackend get backend => fake;
-
-  @override
-  bool get connecting => false;
-
-  @override
-  String? get error => null;
-
-  @override
-  Map<String, dynamic>? get catalog => {
-    'plugins': const [],
-    'schemas': const [
-      {'id': 'mem/note@1'},
-      {'id': 'std/context@1'},
-      {'id': 'synap.workspace/note@1'},
-    ],
-    'traits': const [],
-    'projections': const [
-      {'name': 'sys/timeline'},
-      {'name': 'synap.workspace/attention'},
-      {'name': 'synap.workspace/contexts'},
-      {'name': 'mem/recent'},
-    ],
-  };
-
-  @override
-  List<String> get projections => [
-    'sys/timeline',
-    'synap.workspace/attention',
-    'synap.workspace/contexts',
-    'mem/recent',
-  ];
-
-  @override
-  List<WorkspacePage> get pages => [
-    for (final page in _allPages)
-      if (_listed.contains(page.id)) page,
-  ];
-
-  @override
-  List<WorkspacePage> get allPages => _allPages;
-
-  @override
-  WorkspacePage? pageById(String? id) =>
-      pages.where((p) => p.id == id).firstOrNull;
-
-  @override
-  Future<void> setPageListed(String pageId, bool listed) async {
-    fake.lastCallMethod = 'set_listed';
-    if (listed) {
-      _listed.add(pageId);
-    } else {
-      _listed.remove(pageId);
-    }
-    notifyListeners();
-  }
-
-  @override
-  String? get activeView => _view;
-
-  @override
-  RangeStore? get store => _store;
-
-  @override
-  String get projectionLens => 'row';
-
-  @override
-  String? get currentEntityId => _entity;
-
-  @override
-  List<String> get entityStack => _entity == null ? const [] : [_entity!];
-
-  @override
-  void selectPage(String pageId) {
-    if (pageById(pageId) == null) return;
-    _view = pageId;
-    _entity = null;
-    notifyListeners();
-  }
-
-  @override
-  void selectView(String viewId) => selectPage(viewId);
-
-  @override
-  void openEntity(String entityId) {
-    _entity = entityId;
-    notifyListeners();
-  }
-
-  @override
-  void popToRoot() {
-    _entity = null;
-    notifyListeners();
-  }
-
-  @override
-  void popToDepth(int depth) {
-    _entity = null;
-    notifyListeners();
-  }
-
-  @override
-  void dispose() {
-    _store.dispose();
-    super.dispose();
-  }
+  SynapBackend createBackend(String nodeUrl, String vaultDir) => fake;
 }
 
 Future<void> _pumpShell(WidgetTester tester, _FakeShellSession session) async {
@@ -385,8 +335,9 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('时间线'), findsWidgets);
+      expect(find.text('今日'), findsWidgets);
       expect(find.text('待处理'), findsWidgets);
-      expect(find.text('日常'), findsWidgets);
+      expect(find.text('日常'), findsNothing);
     }
   });
 
@@ -402,7 +353,7 @@ void main() {
     await _pumpShell(tester, session);
 
     expect(find.text('待处理'), findsWidgets);
-    await session.setPageListed('synap.workspace/attention', false);
+    await session.workspace.setPageListed('page-attention', false);
     await tester.pumpAndSettle();
     expect(session.fake.lastCallMethod, 'set_listed');
     expect(find.text('待处理'), findsNothing);
@@ -429,11 +380,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('演示随手记'), findsOneWidget);
 
-    // 点进行详情：真实 Trait 渲染。
+    expect(find.byTooltip('固定当前记录'), findsNothing);
+
+    // 点进行详情：真实 Trait 渲染，详情和目录都能固定这条记录。
     await tester.tap(find.text('演示随手记'));
     await tester.pumpAndSettle();
     expect(find.text('零插件默认详情验证'), findsWidgets);
     expect(find.text('这是通过纯 Flutter 宿主默认卡框渲染的正文。'), findsOneWidget);
+    expect(find.byTooltip('固定当前记录'), findsWidgets);
 
     // 面包屑返回。
     await tester.tap(find.byTooltip('返回'));
@@ -463,42 +417,38 @@ void main() {
     await tester.tap(find.text('关于与调试'));
     await tester.pumpAndSettle();
     expect(find.text('协议检查器 (Lab)'), findsOneWidget);
+
+    await tester.tap(find.text('侧栏'));
+    await tester.pumpAndSettle();
+    expect(find.text('列出的页面按顺序出现在侧栏。隐藏后仍可从这里打开。'), findsOneWidget);
+    expect(find.text('新建情景'), findsOneWidget);
   });
 
-  testWidgets('iPhone 三标签与当天记录流', (tester) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+  testWidgets('全部页面隐藏后仍能打开隐藏页并进入设置', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    tester.view.physicalSize = const Size(390, 844);
+    tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
 
     final session = _FakeShellSession(_FakeShellBackend());
     addTearDown(session.dispose);
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildSynapThemeData(PlatformStyle.apple, Brightness.light),
-        home: MobileWorkspace(
-          session: session,
-          ai: AiController(),
-          apple: true,
-          onSettings: () {},
-          onAiSettings: () {},
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
+    await _pumpShell(tester, session);
 
-    expect(find.text('今天'), findsWidgets);
-    expect(find.text('演示随手记'), findsOneWidget);
-
-    await tester.tap(find.text('情景').last);
+    for (final id in ['page-recent', 'today', 'page-attention']) {
+      await session.workspace.setPageListed(id, false);
+    }
     await tester.pumpAndSettle();
-    expect(find.text('还没有情景'), findsOneWidget);
+    expect(find.textContaining('侧栏里的页面都已隐藏'), findsOneWidget);
+    expect(find.text('设置'), findsWidgets);
+    expect(find.text('待处理'), findsNothing);
 
-    await tester.tap(find.text('浏览').last);
+    await tester.tap(find.text('显示隐藏页面'));
     await tester.pumpAndSettle();
-    expect(find.text('时间线'), findsWidgets);
+    expect(find.text('待处理'), findsWidgets);
+    await tester.tap(find.text('待处理').first);
+    await tester.pumpAndSettle();
+    expect(find.text('演示随手记'), findsNothing);
   });
 
   testWidgets('无 UI 插件默认兜底详情页：真实 Trait 渲染、未知 Trait 展示与 Checkable 写回', (
