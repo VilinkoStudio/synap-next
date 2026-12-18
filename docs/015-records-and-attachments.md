@@ -108,10 +108,10 @@ flowchart LR
 | 想读什么 | 谁产生行 | 有序键 | 覆盖值示例 |
 | --- | --- | --- | --- |
 | A 下直接挂了哪些用途 | B 的 `std/AttachedTo`，内置 `std/attachments`，`map` | `(A, B)` | B 的 ID、`subject`、`schema`，可用时的标题与 `done` |
-| A 直接属于哪些情景 | 从成员流按成员 `map`（工作区里是私有流 `contexts_by_member`） | 按 A 分组，覆盖值带 K | K 的 ID |
+| A 直接属于哪些情景 | 从成员流按成员 `map`（工作区公开 `synap.workspace/contexts_by_member`） | 按 A 分组，覆盖值带 K | K 的 ID |
 | K 有哪些成员 | `synap.workspace/members`，对 `std/Context.members` 做 `flat_map` | `(K, position)` | A 的 ID、`context` |
 
-内置 `synap.workspace/members` 公开按 K 读；需要对外按 A 查所属情景时，再把同型流设为 `index = true`。挂载区不需要读取 A 的私有字段，也不需要先查出全部反链再逐条 `get`。内置 `std/attachments` 已经提供第一行，覆盖值含 `id`、`subject`、`schema` 与可用时的 `title`/`done`；`synap.workspace/todos` 的覆盖值也带 `subject`，所以待办清单能直接指向来源。`sys/backlinks` 的前缀同样接受 `[{"$ref": A}]` 或 UUID，但它覆盖所有引用字段（包括情景成员），不能替代 `std/attachments`。B 没有标题或勾选能力时，覆盖值可以缺席对应字段。B 从 A 改挂到 E，撤回 `(A, B)` 并加入 `(E, B)`；只改 B 的标题，键不变，更新覆盖值。
+内置 `synap.workspace/members` 按 K 读；`synap.workspace/contexts_by_member` 按 A 查所属情景，也供 [Recall](016-search-and-recall.md) 查同情景的候选。挂载区不需要读取 A 的私有字段，也不需要先查出全部反链再逐条 `get`。内置 `std/attachments` 已经提供第一行，覆盖值含 `id`、`subject`、`schema` 与可用时的 `title`/`done`；`synap.workspace/todos` 的覆盖值也带 `subject`，所以待办清单能直接指向来源。`sys/backlinks` 的前缀同样接受 `[{"$ref": A}]` 或 UUID，但它覆盖所有引用字段（包括情景成员），不能替代 `std/attachments`。B 没有标题或勾选能力时，覆盖值可以缺席对应字段。B 从 A 改挂到 E，撤回 `(A, B)` 并加入 `(E, B)`；只改 B 的标题，键不变，更新覆盖值。
 
 ### 跨实体：哪些问题值得增加算子
 
@@ -123,7 +123,7 @@ flowchart LR
 
 让待办 B 列出能找到自己的 ID。B 自己算一个；如果 B 挂在 A 上，A 也算一个。情景 K 列出已确认的成员 ID。两边给出同一个 ID，就找到一条让 B 进入 K 的路径。
 
-第一次连接按实体引用 `x` 匹配，不读取被引用实体的内容。第二次按待办 ID `B` 取显示数据。`(K, B)` 决定清单里是哪一项。工作区插件里，`members` 公开按 `(K, position)` 给出成员；`contexts_by_member` 按成员引用分组成私有流，`todo_paths` 从每个未完成待办发出自身 ID 和 `subject` 两条路径，`todo_display` 按待办 ID 提供显示值；`todo_contexts` 连接前两者并去重，最后公开 `context_todos`：
+第一次连接按实体引用 `x` 匹配，不读取被引用实体的内容。第二次按待办 ID `B` 取显示数据。`(K, B)` 决定清单里是哪一项。工作区插件里，`members` 公开按 `(K, position)` 给出成员；`contexts_by_member` 按成员引用分组，`todo_paths` 从每个未完成待办发出自身 ID 和 `subject` 两条路径，`todo_display` 按待办 ID 提供显示值；`todo_contexts` 连接前两者并去重，最后公开 `context_todos`：
 
 ```lua
 projection "synap.workspace/todo_contexts" {

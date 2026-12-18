@@ -11,8 +11,8 @@ use synap_core::{Block, BlockHash, BlockHeader, EntityId, Hlc, SchemaId, TraitId
 use crate::error::PluginError;
 use crate::fnid::FnId;
 use crate::manifest::{
-    ComponentDef, ConstructEntry, Declarations, ImplDef, ProjectionDef, SchemaDef, TraitDef,
-    ViewDef,
+    Aggregate, ComponentDef, ConstructEntry, Declarations, ImplDef, ProjectionDef, SchemaDef,
+    TraitDef, ViewDef,
 };
 use crate::types::{parse_trait, TypeSpec, VersionedName};
 
@@ -103,6 +103,7 @@ enum Shape {
         join: Option<(String, usize)>,
         distinct: bool,
         index: bool,
+        aggregate: Option<Aggregate>,
     },
     /// 声明式视图。`render` 只经由 `source` 参与修订：布局调整就是新修订，不改形状。
     View {
@@ -564,6 +565,7 @@ fn projection_record(
             join: def.join.clone(),
             distinct: def.distinct,
             index: def.index,
+            aggregate: def.aggregate,
         },
         functions,
     ))
@@ -1063,6 +1065,7 @@ fn emit(record: &DefinitionRecord) -> String {
             join,
             distinct,
             index,
+            aggregate,
         } => {
             let from = if let Some(upstream) = upstream {
                 format!("{{ projection = {upstream:?} }}")
@@ -1084,6 +1087,9 @@ fn emit(record: &DefinitionRecord) -> String {
             }
             if *distinct {
                 out.push_str("  distinct = true,\n");
+            }
+            if let Some(Aggregate::Sum) = aggregate {
+                out.push_str("  aggregate = \"sum\",\n");
             }
             if let Some(filter) = record.functions.get("filter") {
                 out.push_str(&format!("  filter = {},\n", body_of("filter", filter)));
@@ -1239,12 +1245,17 @@ fn encode(owner: &str, shape: &Shape, functions: &BTreeMap<String, String>) -> V
             join,
             distinct,
             index,
+            aggregate,
         } => {
-            // 原有实体源投影保持旧标签与旧布局，字节和修订不变。
+            // 没有求和的投影保持旧标签与旧布局，字节和修订不变。
+            // 只有 `aggregate` 才追加名字，并因此改用 projection-v3。
             let extended = upstream.is_some() || *distinct || !*index;
+            let summed = aggregate.is_some();
             put_str(
                 &mut buf,
-                if extended {
+                if summed {
+                    "projection-v3"
+                } else if extended {
                     "projection-v2"
                 } else {
                     "projection"
@@ -1255,7 +1266,7 @@ fn encode(owner: &str, shape: &Shape, functions: &BTreeMap<String, String>) -> V
             for trait_id in traits {
                 put_trait(&mut buf, trait_id);
             }
-            if extended {
+            if extended || summed {
                 put_opt_str(&mut buf, upstream.as_deref());
                 match join {
                     None => buf.push(0),
@@ -1267,6 +1278,9 @@ fn encode(owner: &str, shape: &Shape, functions: &BTreeMap<String, String>) -> V
                 }
                 buf.push(u8::from(*distinct));
                 buf.push(u8::from(*index));
+            }
+            if let Some(Aggregate::Sum) = aggregate {
+                put_str(&mut buf, "sum");
             }
         }
         Shape::View {
@@ -1450,6 +1464,7 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
                             join: None,
                             distinct: false,
                             index: true,
+                            aggregate: None,
                         },
                         functions,
                     ));
@@ -1472,13 +1487,14 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
                             join: None,
                             distinct: false,
                             index: true,
+                            aggregate: None,
                         },
                         functions,
                     ));
                 }
             }
         }
-        "projection-v2" => {
+        kind @ ("projection-v2" | "projection-v3") => {
             let name = take_str(&mut cur)?;
             let traits = take_projection_traits(&mut cur)?;
             let upstream = take_opt_str(&mut cur)?;
@@ -1496,9 +1512,26 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
             };
             let distinct = take_bool(&mut cur)?;
             let index = take_bool(&mut cur)?;
+            let aggregate = if kind == "projection-v3" {
+                match take_str(&mut cur)?.as_str() {
+                    "sum" => Some(Aggregate::Sum),
+                    other => {
+                        return Err(PluginError::manifest(format!(
+                            "definition projection has unknown aggregate `{other}`"
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
             if traits.is_empty() != upstream.is_some() || (join.is_some() && upstream.is_none()) {
                 return Err(PluginError::manifest(
                     "definition projection has inconsistent sources",
+                ));
+            }
+            if distinct && aggregate.is_some() {
+                return Err(PluginError::manifest(
+                    "definition projection combines distinct with aggregate",
                 ));
             }
             Shape::Projection {
@@ -1508,6 +1541,7 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
                 join,
                 distinct,
                 index,
+                aggregate,
             }
         }
         "view" => {
@@ -2027,6 +2061,7 @@ projection "test.compose/joined" {
                 join,
                 distinct,
                 index,
+                aggregate,
             } => {
                 assert_eq!(name, "test.compose/joined");
                 assert!(traits.is_empty());
@@ -2037,6 +2072,7 @@ projection "test.compose/joined" {
                 );
                 assert!(*distinct);
                 assert!(*index);
+                assert!(aggregate.is_none());
             }
             other => panic!("unexpected shape: {other:?}"),
         }
@@ -2157,6 +2193,7 @@ projection "test.pair/a" { from = "std/Titled@1", map = function(t) return {t.id
                 join,
                 distinct,
                 index,
+                aggregate,
                 ..
             } => {
                 assert_eq!(traits.len(), 1);
@@ -2164,11 +2201,117 @@ projection "test.pair/a" { from = "std/Titled@1", map = function(t) return {t.id
                 assert!(join.is_none());
                 assert!(!*distinct);
                 assert!(*index);
+                assert!(aggregate.is_none());
             }
             other => panic!("unexpected shape: {other:?}"),
         }
         let encoded = encode(decoded.owner(), &decoded.shape, &decoded.functions);
         assert_eq!(encoded, bytes, "original layout must not be re-tagged");
         assert_eq!(decoded.revision(), *blake3::hash(&bytes).as_bytes());
+    }
+
+    #[test]
+    fn projection_v2_round_trips_without_an_aggregate_byte() {
+        let mut bytes = Vec::new();
+        put_str(&mut bytes, MAGIC);
+        put_str(&mut bytes, "test.compose");
+        put_str(&mut bytes, "projection-v2");
+        put_str(&mut bytes, "test.compose/flow");
+        put_u32(&mut bytes, 0);
+        put_opt_str(&mut bytes, Some("test.compose/up"));
+        bytes.push(0);
+        bytes.push(0);
+        bytes.push(0);
+        put_u32(&mut bytes, 1);
+        put_str(&mut bytes, "map");
+        put_str(&mut bytes, "function(t) return t.key, t.value end");
+        let decoded = DefinitionRecord::decode(&bytes).expect("v2 layout decodes");
+        match &decoded.shape {
+            Shape::Projection {
+                upstream,
+                join,
+                distinct,
+                index,
+                aggregate,
+                ..
+            } => {
+                assert_eq!(upstream.as_deref(), Some("test.compose/up"));
+                assert!(join.is_none());
+                assert!(!*distinct);
+                assert!(!*index);
+                assert!(aggregate.is_none());
+            }
+            other => panic!("unexpected shape: {other:?}"),
+        }
+        let encoded = encode(decoded.owner(), &decoded.shape, &decoded.functions);
+        assert_eq!(encoded, bytes, "v2 layout must not grow an aggregate byte");
+        assert_eq!(decoded.revision(), *blake3::hash(&bytes).as_bytes());
+    }
+
+    #[test]
+    fn sum_projection_synthesizes_and_keeps_older_layouts() {
+        let source = br#"
+plugin "test.sumrev" { api = 1 }
+projection "test.sumrev/plain" {
+  from = "std/Checkable@1",
+  map = function(t) return { t.id }, { id = t.id } end,
+  index = true,
+}
+projection "test.sumrev/flow" {
+  from = { projection = "test.sumrev/plain" },
+  map = function(t) return t.key, 1 end,
+  index = false,
+}
+projection "test.sumrev/total" {
+  from = { projection = "test.sumrev/flow" },
+  aggregate = "sum",
+  map = function(t) return t.key, t.value end,
+  index = true,
+}
+"#;
+        let plugin = Plugin::load(source).expect("sum plugin loads");
+        let has = |name: &str, needle: &str| {
+            projection(&plugin, name)
+                .canonical()
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        };
+        assert!(!has("test.sumrev/plain", "projection-v2"));
+        assert!(!has("test.sumrev/plain", "projection-v3"));
+        assert!(has("test.sumrev/flow", "projection-v2"));
+        assert!(!has("test.sumrev/flow", "projection-v3"));
+        assert!(has("test.sumrev/total", "projection-v3"));
+        assert!(!has("test.sumrev/total", "projection-v2"));
+        let total = projection(&plugin, "test.sumrev/total");
+        let decoded = DefinitionRecord::decode(total.canonical()).expect("total decodes");
+        assert_eq!(decoded.revision(), total.revision());
+        assert_eq!(decoded.canonical(), total.canonical());
+        match &decoded.shape {
+            Shape::Projection {
+                aggregate,
+                distinct,
+                index,
+                upstream,
+                ..
+            } => {
+                assert_eq!(*aggregate, Some(crate::manifest::Aggregate::Sum));
+                assert!(!*distinct);
+                assert!(*index);
+                assert_eq!(upstream.as_deref(), Some("test.sumrev/flow"));
+            }
+            other => panic!("unexpected shape: {other:?}"),
+        }
+
+        let out = synthesize(plugin.id(), 1, plugin.records());
+        let reloaded = Plugin::load(out.as_bytes()).expect("synthesized sum plugin reloads");
+        for record in plugin.records() {
+            let again = reloaded
+                .records()
+                .iter()
+                .find(|candidate| candidate.key() == record.key())
+                .expect("record survives synthesis");
+            assert_eq!(again.revision(), record.revision(), "{:?}", record.key());
+            assert_eq!(again.canonical(), record.canonical(), "{:?}", record.key());
+        }
     }
 }

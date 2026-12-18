@@ -14,6 +14,7 @@ path = "src/main.rs"
 synap-core.workspace = true
 synap-http = { path = "../synap-http" }
 synap-mcp = { path = "../synap-mcp" }
+synap-recall = { path = "../synap-recall" }
 synap-surface = { path = "../synap-surface" }
 synap-engine = { path = "../synap-engine" }
 synap-net = { path = "../synap-net" }

@@ -29,6 +29,7 @@ pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
         .route("/v1/search", get(search))
         .route("/v1/rows", get(rows))
         .route("/v1/read", post(read_group))
+        .route("/v1/read/entities", post(read_entities))
         .route("/v1/watch", get(crate::watch::ws_handler))
         .route("/v1/describe", get(describe))
         .route("/v1/catalog", get(catalog))
@@ -273,6 +274,27 @@ async fn rows(
         .map(|row| row.get("value").cloned().unwrap_or(serde_json::Value::Null))
         .collect::<Vec<_>>();
     Ok(Json(serde_json::json!({ "rows": rows })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntityReadBody {
+    entities: Vec<String>,
+    #[serde(default)]
+    expected_heads: std::collections::BTreeMap<String, Vec<String>>,
+    draft: Option<String>,
+}
+
+async fn read_entities(
+    State(state): State<Arc<NodeState>>,
+    Json(body): Json<EntityReadBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let draft = draft_target(body.draft.as_deref()).map_err(fail)?;
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    library
+        .get_many(&body.entities, &body.expected_heads, draft)
+        .map(Json)
+        .map_err(fail)
 }
 
 /// 一次性整组快照读。组内所有查询来自同一个 `View`，`snapshot` 标明该状态，

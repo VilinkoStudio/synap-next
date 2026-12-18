@@ -29,6 +29,9 @@ flowchart TB
     MCP[synap-mcp · MCP]
   end
 
+  RC[synap-recall · 节点只读检索]
+  DM[决策服务]
+
   subgraph rt [synap-runtime · 语义层]
     LP[类型系统 · Schema/组件/Trait/Impl · LuaJIT 沙箱]
     CG[投影管道 · 有序索引 · GC]
@@ -48,6 +51,9 @@ flowchart TB
   BR <--> CG
   HTTP <--> CG
   MCP <--> CG
+  MCP <-->|recall| RC
+  RC -->|读取同一快照| CG
+  RC -.->|当次授权评分| DM
   LP <--> CG
   CG <--> BL
   BL <--> SY
@@ -90,13 +96,13 @@ Rust 负责类型系统、调度与状态维护，嵌入 LuaJIT（`mlua`）运�
 
 ## 二、对外接口层：一套契约，两种传输
 
-内核面向的调用方——官方客户端、宿主内置的 AI 面板、外部脚本、AI Agent——在权限和能力上完全平等，看到的是同一组入口：打开库、读取原语（`get` / `range` / `watch`）、唯一写入口（Trait 写方法或构造）、实体自省、同步与导入导出。区别只在传输：
+官方客户端、宿主内置的 AI 面板、外部脚本和 AI Agent 遵守同一套读写契约。共享契约不等于每个入口都提供所有操作，更不表示 Agent 有额外权限。当前支持范围见 [008 各入口能做什么](008-synap-node.md#同一个库各入口能做什么)。
 
 * **`synap-bridge`（进程内 FFI）：** 内核嵌在本机进程里时使用。`flutter_rust_bridge` 的代码生成只扫描这里的公开函数；它严禁写业务逻辑，只负责类型翻译与转发，把 `watch` 封装成异步 `Stream` 推给 Dart。
 * **`synap-http`（App 网络）：** 内核运行在节点上时使用。同一组入口映射为 HTTP 请求，`watch` 走 WebSocket。Flutter Web 客户端和外部应用走这一层，形状与 `synap-bridge` 对齐。
 * **`synap-mcp`（AI 网络）：** 独立 listener，只提供工具面：几个通用工具加上自省，供 AI Agent 使用（见 006 §12）。`synap-cli` 把 stdio 上的 MCP 转发到这一层。它不镜像 App REST，进程和库仍与 App 网络共用。
 
-两层都只是翻译，不各自扩展语义；任何新能力先进契约，再同时出现在两种传输上。外部写入与本地写入一样经过沙箱校验与 CoW 不可变块保护，随时可回滚。
+**以搜索为例。** 搜索插件把可检索的原文、倒排和统计维护成普通投影。`search` 在 `synap-runtime` 里做确定性读取，草稿重放时可以复核。节点另外装配 `synap-recall`，通过 MCP 提供 `recall` 实验：针对这一次问题，沿词项和已有实体关系找证据，必要时经授权请模型判断下一步从哪些片段出发。它不改投影，不把模型判断写成关系。由 Agent 决定是否继续问、如何作答。这样的分层让没有模型、没有节点的本地库也能维护和使用同一份索引。见 [016 搜索与回忆](016-search-and-recall.md)。
 
 ---
 

@@ -156,6 +156,13 @@ pub struct ImplDef {
     pub doc: String,
 }
 
+/// 投影聚合。目前只有按完整逻辑键求和。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aggregate {
+    /// 每份贡献是一个有符号整数。组内仍有贡献时覆盖值为 `{ count, sum }`。
+    Sum,
+}
+
 /// 一条投影声明。实体源的 `from` 是一个或一组 Trait，组合源读取上游投影。
 #[derive(Debug)]
 pub struct ProjectionDef {
@@ -169,6 +176,9 @@ pub struct ProjectionDef {
     pub join: Option<(String, usize)>,
     /// 映射后按完整（逻辑键元组，覆盖值）去重。
     pub distinct: bool,
+    /// 按完整逻辑键把映射出的有符号整数累加。
+    /// 每个非空组只留一行 `{ count, sum }`，和 `distinct` 互斥。
+    pub aggregate: Option<Aggregate>,
     /// 是否作为可读索引暴露给查询与目录；`false` 是插件内部流。
     pub index: bool,
     /// 先过滤，可选。
@@ -469,6 +479,11 @@ fn install(lua: &Lua, sink: &Sink) -> mlua::Result<()> {
     // nil 删除表项；开放映射内的显式空值必须能通过 Lua 往返。
     synap.set("null", Value::NULL)?;
     synap.set("patch", lua.create_function(crate::lua_value::patch_map)?)?;
+    synap.set("segments", lua.create_function(crate::search::segments)?)?;
+    synap.set(
+        "frequencies",
+        lua.create_function(crate::search::frequencies)?,
+    )?;
     synap.set("api", crate::HOST_API)?;
     globals.set("synap", synap)?;
 
@@ -1498,7 +1513,7 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
         let (key, _) = pair?;
         if !matches!(
             key.as_str(),
-            "from" | "filter" | "map" | "flat_map" | "index" | "join" | "distinct"
+            "from" | "filter" | "map" | "flat_map" | "index" | "join" | "distinct" | "aggregate"
         ) {
             return Err(PluginError::manifest(format!(
                 "{prefix}: unknown field `{key}`"
@@ -1545,6 +1560,12 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
             )));
         }
     };
+    let aggregate = parse_aggregate(&prefix, spec)?;
+    if distinct && aggregate.is_some() {
+        return Err(PluginError::manifest(format!(
+            "{prefix}: `aggregate` cannot be combined with `distinct`"
+        )));
+    }
     let index = match opt_value(spec, "index")? {
         Some(Value::Boolean(value)) => value,
         Some(other) => {
@@ -1621,12 +1642,29 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
             upstream,
             join,
             distinct,
+            aggregate,
             index,
             filter,
             map,
             flat_map,
         });
     Ok(())
+}
+
+fn parse_aggregate(prefix: &str, spec: &Table) -> Result<Option<Aggregate>, PluginError> {
+    match opt_value(spec, "aggregate")? {
+        None => Ok(None),
+        Some(Value::String(text)) => match text.to_str()?.as_ref() {
+            "sum" => Ok(Some(Aggregate::Sum)),
+            other => Err(PluginError::manifest(format!(
+                "{prefix}: `aggregate` must be \"sum\", got `{other}`"
+            ))),
+        },
+        Some(other) => Err(PluginError::manifest(format!(
+            "{prefix}: `aggregate` must be \"sum\", got `{}`",
+            other.type_name()
+        ))),
+    }
 }
 
 /// 解析投影的 `from`：Trait 数组或 `{ projection = "ns/name" }`。
@@ -2309,7 +2347,7 @@ fn doc_of(table: &Table) -> Result<String, PluginError> {
 
 #[cfg(test)]
 mod projection_syntax_tests {
-    use super::ProjectionDef;
+    use super::{Aggregate, ProjectionDef};
     use crate::error::PluginError;
     use crate::plugin::Plugin;
 
@@ -2344,6 +2382,7 @@ index = true,"#,
         assert!(def.upstream.is_none());
         assert!(def.join.is_none());
         assert!(!def.distinct);
+        assert!(def.aggregate.is_none());
         assert!(def.index);
     }
 
@@ -2367,6 +2406,7 @@ index = false,"#,
             Some(("test.proj/right", 2))
         );
         assert!(def.distinct);
+        assert!(def.aggregate.is_none());
         assert!(!def.index);
     }
 
@@ -2420,6 +2460,13 @@ index = false,"#,
             ),
             (TRAIT, r#"distinct = "true""#, "must be a boolean"),
             (TRAIT, "distinct = 1", "must be a boolean"),
+            (TRAIT, r#"aggregate = "mean""#, "must be \"sum\""),
+            (TRAIT, "aggregate = true", "must be \"sum\""),
+            (
+                TRAIT,
+                r#"aggregate = "sum", distinct = true"#,
+                "cannot be combined with `distinct`",
+            ),
         ] {
             let body = format!(
                 "from = {from}, map = function(t) return t.key, t.value end, index = true, {extra}"
@@ -2440,5 +2487,20 @@ index = false,"#,
             let error = load(&body).expect_err("bad visibility").to_string();
             assert!(error.contains("index"), "{index}: {error}");
         }
+    }
+
+    #[test]
+    fn sum_aggregate_names_the_only_supported_fold() {
+        let plugin = load(
+            r#"from = "std/Checkable@1",
+aggregate = "sum",
+map = function(t) return { t.id }, 1 end,
+index = true,"#,
+        )
+        .expect("sum syntax loads");
+        let def = declaration(&plugin);
+        assert_eq!(def.aggregate, Some(Aggregate::Sum));
+        assert!(!def.distinct);
+        assert!(def.index);
     }
 }

@@ -17,9 +17,9 @@ use rmcp::transport::streamable_http_server::{
 use synap_surface::NodeState;
 
 /// Router for the MCP listener. Mounted at `/mcp`.
-pub fn build_router(state: Arc<NodeState>) -> Router {
+pub fn build_router(state: Arc<NodeState>, recall: Option<synap_recall::Recall>) -> Router {
     let service: StreamableHttpService<NodeMcp, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(NodeMcp::new(state.clone())),
+        move || Ok(NodeMcp::new(state.clone(), recall.clone())),
         Default::default(),
         StreamableHttpServerConfig::default(),
     );

@@ -120,8 +120,8 @@ $N draft --url $U apply --id <id>
 
 ## 已知限制
 
-- 没有全文索引：召回靠 `rows` 的 `excerpt`、按 `subject`/`kind` 的前缀窗口、或导出后 grep。写正文时把关键词放进标题和标签。
-- `rows` 只有前缀窗口与条数上限（HTTP 与 MCP 都是 1000），没有游标翻页。
+- 已知词用 `mcp__synap_search`，探索原文用 `mcp__synap_recall`（默认本地）。只查导入笔记用 `scope: {"projection":"legacy/notes"}`。显式开启 `decision` 会向配置的服务发送问题和候选；只评已看过的片段要带 `reviewed`，见 [016](docs/016-search-and-recall.md)。
+- `rows` 和普通 `query` 每次最多 1000 行。新版 MCP 的 `query.window` 支持续页和围绕锚点读前后文，`get.entities` 可批读并核对版本，见 [008](docs/008-synap-node.md)。先从工具的 `--help` 确认当前节点支持哪些参数。
 - 没有合并与冲突中心：多 Head 时读取取 Hlc 最新并记 issue；多端同步未启用。
 - 库内数据静态加密（embedded key），但记忆是明文语义——别往里写密钥、令牌、密码。
 

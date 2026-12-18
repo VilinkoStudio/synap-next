@@ -20,7 +20,7 @@ use rmcp::{
 use synap_tools::descriptions;
 use synap_tools::{
     execute::ToolCall, AttachArgs, CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs,
-    PluginArgs, QueryArgs, SearchArgs, StatusArgs,
+    PluginArgs, QueryArgs, RecallArgs, SearchArgs, StatusArgs,
 };
 
 use synap_surface::NodeState;
@@ -28,14 +28,16 @@ use synap_surface::NodeState;
 #[derive(Debug, Clone)]
 pub struct NodeMcp {
     state: Arc<NodeState>,
+    recall: Option<synap_recall::Recall>,
     tool_router: ToolRouter<Self>,
 }
 
 impl NodeMcp {
-    pub fn new(state: Arc<NodeState>) -> Self {
+    pub fn new(state: Arc<NodeState>, recall: Option<synap_recall::Recall>) -> Self {
         Self {
             tool_router: Self::tool_router(),
             state,
+            recall,
         }
     }
 }
@@ -81,15 +83,36 @@ impl NodeMcp {
     #[tool(description = descriptions::GET)]
     async fn get(
         &self,
-        Parameters(GetArgs { entity, draft }): Parameters<GetArgs>,
+        Parameters(GetArgs {
+            entity,
+            entities,
+            expected_heads,
+            draft,
+        }): Parameters<GetArgs>,
     ) -> Result<String, String> {
-        self.with_call(ToolCall::Get(GetArgs { entity, draft }))
-            .await
+        self.with_call(ToolCall::Get(GetArgs {
+            entity,
+            entities,
+            expected_heads,
+            draft,
+        }))
+        .await
     }
 
     #[tool(description = descriptions::SEARCH)]
     async fn search(&self, Parameters(args): Parameters<SearchArgs>) -> Result<String, String> {
         self.with_call(ToolCall::Search(args)).await
+    }
+
+    #[tool(description = descriptions::RECALL)]
+    async fn recall(&self, Parameters(args): Parameters<RecallArgs>) -> Result<String, String> {
+        let recall = self
+            .recall
+            .as_ref()
+            .ok_or("recall is unavailable on this node")?;
+        let mut value = recall.run(args).await?;
+        synap_tools::redact::redact_result("recall", &mut value);
+        serde_json::to_string(&value).map_err(|err| err.to_string())
     }
 
     #[tool(description = descriptions::QUERY)]
@@ -99,15 +122,23 @@ impl NodeMcp {
             projection,
             limit,
             key,
+            window,
+            direction,
+            range,
+            text_prefix,
             draft,
         }): Parameters<QueryArgs>,
     ) -> Result<String, String> {
-        self.with_call(ToolCall::Query(QueryArgs {
+        self.with_call(ToolCall::Query(Box::new(QueryArgs {
             projection,
             limit,
             key,
+            window,
+            direction,
+            range,
+            text_prefix,
             draft,
-        }))
+        })))
         .await
     }
 

@@ -147,6 +147,16 @@ impl View {
         )
     }
 
+    /// Whether this root records the namespace, including an attached empty tree.
+    pub fn projection_exists(&self, namespace: &ProjNamespace) -> Result<bool, StoreError> {
+        Ok(tree::get(
+            &self.sealed_nodes(),
+            self.record.projections,
+            &map_key(namespace)?,
+        )?
+        .is_some())
+    }
+
     /// 按窗口扫描一页。`limit` 为 0 时返回空页。
     pub fn projection_range(
         &self,

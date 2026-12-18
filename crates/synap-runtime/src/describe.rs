@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
-use synap_core::{Block, BlockHash, CanonicalValue, EntityId, SchemaId};
+use synap_core::{Block, BlockHash, EntityId, SchemaId};
 
 use crate::engine::{is_runtime_block, schema_for_block, Engine, EngineError};
 use crate::registry::Registry;
@@ -66,6 +66,11 @@ projection "me.course/failing" {
 -- Or use from = { projection = "ns/left" }: t.key (tuple) and t.value (cover).
 -- Add join = { projection = "ns/right", on = 1 } to pair equal first key components;
 -- t.left and t.right each have key/value. distinct = true merges equal mapped (key,value).
+-- aggregate = "sum" folds signed integer covers by the full key into one { count, sum } row.
+-- It cannot combine with distinct. A private sum read by another projection is stored.
+-- Use t["std/Titled@1"] for an exact `from` trait: nil if undeclared, false if absent on this instance.
+-- std/Searchable@1 can expose title, corpus and tags. An empty result opts out of search and recall.
+-- synap.segments(text) returns {start, text, length} rows. synap.frequencies(segment.text) returns {term, count} pairs.
 -- index = false declares a plugin-local intermediate, not a query or view source.
 -- A `view` is pure UI data: `render` must be a ui.* tree, never a Lua function.
 -- To publish a workspace page when synap.workspace/page@2 is installed, construct it in the
@@ -101,7 +106,7 @@ projection "me.course/failing" {
 --   compose  ui.embed({ref, density}) ui.container({projection, key_prefix, lens, item_density})
 -- gap: xs|sm|md|lg  align: start|center|end|stretch  role: title|subtitle|body|caption|code
 -- tone: neutral|accent|ok|warn|danger  kind: primary|secondary|ghost|danger
--- No os/io/time/random/coroutine; pairs() is sorted. Errors in one entity never block the vault."#;
+-- No os/io/time/random/coroutine; pairs() is sorted. Invalid sums abort the write, not just one row."#;
 
 impl Engine {
     /// 库里的全部定义和每个 Schema 的实体数。
@@ -369,69 +374,8 @@ impl Engine {
         let draft_registry = self.registry_on(root)?;
         let registry = draft_registry.as_ref().unwrap_or_else(|| self.registry());
         let view = self.volume().view(root)?;
-        let mut heads = Vec::new();
-        for hash in view.heads(&entity)? {
-            if let Some(block) = view.block(&hash)? {
-                heads.push(block);
-            }
-        }
-        let latest = heads
-            .iter()
-            .max_by_key(|block| block.header.hlc)
-            .ok_or(EngineError::EntityNotFound(entity))?
-            .clone();
-        let mut history = Vec::new();
-        let mut cursor = Some(latest.clone());
-        while let Some(block) = cursor.take() {
-            if history.len() >= 50 {
-                break;
-            }
-            history.push(json!({
-                "block": block.hash()?.to_string(),
-                "at_ms": block.header.hlc.physical_ms,
-                "deleted": block.header.is_tombstone,
-            }));
-            if let Some(parent) = block.header.parents.first() {
-                cursor = view.block(parent)?;
-            }
-        }
-        let schema = if root == synap_store::MAIN_ROOT {
-            self.schema_of(&latest)?
-        } else {
-            registry.sole_schema(&latest.header.schema_id)
-        };
-        let mut out = json!({
-            "id": entity.to_string(),
-            "schema_id": latest.header.schema_id.to_string(),
-            "deleted": latest.header.is_tombstone,
-            "heads": heads.len(),
-            "history": history,
-        });
-        if latest.header.is_tombstone {
-            return Ok(out);
-        }
-        let Some(schema) = schema else {
-            out["error"] = json!("its plugin is not loaded");
-            return Ok(out);
-        };
-        out["schema"] = json!(schema.to_string());
-        let payload = CanonicalValue::decode(&latest.payload)?;
-        let fields = registry.fields(&schema, &payload)?;
-        out["fields"] = to_json(&CanonicalValue::Map(fields));
-        let mut traits = serde_json::Map::new();
-        for trait_id in registry.schema_traits(&schema) {
-            match registry.extract(&schema, &trait_id, &payload) {
-                Ok(Some(value)) => {
-                    traits.insert(trait_id.to_string(), to_json(&value));
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    traits.insert(trait_id.to_string(), json!({ "error": error.to_string() }));
-                }
-            }
-        }
-        out["traits"] = Value::Object(traits);
-        Ok(out)
+        let heads = view.heads(&entity)?;
+        self.entity_doc(&view, registry, root, entity, &heads)
     }
 
     /// 这个根上的注册表：main 用引擎缓存的（`None`），草稿按它自己的定义现建。
@@ -772,6 +716,9 @@ fn projection_entry(registry: &Registry, meta: crate::registry::ProjectionMeta) 
     }
     if def.distinct {
         entry["distinct"] = json!(true);
+    }
+    if def.aggregate == Some(crate::manifest::Aggregate::Sum) {
+        entry["aggregate"] = json!("sum");
     }
     entry
 }

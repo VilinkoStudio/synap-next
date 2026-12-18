@@ -12,6 +12,7 @@ mod error;
 mod fnid;
 mod lua_value;
 mod manifest;
+mod membership;
 mod plugin;
 mod pool;
 mod projection;
@@ -28,13 +29,13 @@ mod view_validate;
 pub use describe::AUTHORING_GUIDE;
 pub use engine::{
     sys_backlinks_namespace, BatchOp, DraftApply, Engine, EngineError, Issue, BATCH_OP_LIMIT,
-    SYS_BACKLINKS, SYS_TIMELINE,
+    MAX_BATCH_ENTITIES, SYS_BACKLINKS, SYS_TIMELINE,
 };
 pub use error::PluginError;
 pub use fnid::FnId;
 pub use manifest::{
-    ComponentDef, ComponentRef, ConstructEntry, Declarations, ImplDef, MethodDef, ProjectionDef,
-    SchemaDef, TraitDef, ViewDef, ViewDensity, ViewMatch, ViewSlot,
+    Aggregate, ComponentDef, ComponentRef, ConstructEntry, Declarations, ImplDef, MethodDef,
+    ProjectionDef, SchemaDef, TraitDef, ViewDef, ViewDensity, ViewMatch, ViewSlot,
 };
 pub use plugin::{Interpreter, Limits, Plugin, HOST_API};
 pub use pool::{Pool, PoolError};
@@ -48,6 +49,7 @@ pub use resolve::{
     resolve as validate_definitions, RejectKind, Rejection, Resolution,
 };
 pub use revision::{DefKey, DefinitionRecord};
+pub use search::{Passage, PassageId, SearchSnapshot};
 pub use task::{Budget, Task, TaskOutcome};
 pub use text::{from_json, to_json, ExportReport, ImportOptions, ImportPlan, ImportReport};
 pub use types::{parse_trait, IntType, TypeSpec, VersionedName};
@@ -55,8 +57,8 @@ pub use types::{parse_trait, IntType, TypeSpec, VersionedName};
 /// 随运行时发行的标准库源码。它和第三方插件走同一条加载路径。
 pub const STDLIB: &str = include_str!("../stdlib/std.lua");
 
-/// 随运行时发行的全文搜索插件：对可检索文本建一条覆盖倒排投影。
+/// 随运行时发行的全文搜索插件：片段、紧凑倒排与语料统计。
 pub const SEARCH_PLUGIN: &str = include_str!("../stdlib/search.lua");
 
-/// 搜索插件的投影名。`Engine::search` 只读这条命名空间。
+/// 搜索倒排的名字。它的定义指纹包含上游片段投影。
 pub const SEARCH_PROJECTION: &str = "synap.search/terms";

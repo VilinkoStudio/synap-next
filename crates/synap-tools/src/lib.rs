@@ -8,6 +8,8 @@
 //! This crate has no runtime, storage or transport dependency. Implementations
 //! map the trait onto the narrow waist (`get` / `range` / `dispatch`).
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
@@ -37,12 +39,13 @@ pub mod descriptions {
     /// `describe`.
     pub const DESCRIBE: &str = "Start here. Everything the vault at one explicit target knows: plugins, schemas (fields, components, traits, constructor arguments, attach entry declarations under construct.entry such as provides/subject/requires, entity counts), traits (read shape, write methods), projections, current issues, and a short guide to writing plugins. Pass `draft` to read that draft; omit it for main.";
     /// `get`.
-    pub const GET: &str =
-        "One entity: schema, flat fields, the value of every trait it has, and recent history.";
+    pub const GET: &str = "One entity: schema, flat fields, the value of every trait it has, and recent history. Pass `entities` (an array of UUIDs) instead of `entity` to read several in one snapshot; optional `expected_heads` maps an id to the head hashes it expects, reporting `missing`, `changed`, or `error` per id without aborting the batch.";
     /// `search`.
-    pub const SEARCH: &str = "Search user text on main or a draft. All query terms must match. Title matches rank first.";
+    pub const SEARCH: &str = "Local search on main or a draft. All query terms must match the same entity, possibly in different passages. BM25 ranking with a title boost. No model calls.";
+    /// Node-only MCP experiment, not part of the in-process agent's catalog.
+    pub const RECALL: &str = "Find passages by query (optional local hints) OR source UUID, on one snapshot. Optional scope: {projection,key?} restricts seeds, paths and results. Use group_by=entity for distinct sources. Re-read heads before editing. Local unless decision=true permits sending the question and dynamically discovered evidence, including context not in the preview. decision_scope further narrows that search. To score only reviewed passages, supply reviewed={snapshot,passages:[{id,segment}]} with query and decision=true. A draft cannot change the destination.";
     /// `query`.
-    pub const QUERY: &str = "Rows of a projection in key order, optionally restricted to a sort-key prefix. Each row is the projection's covering value.";
+    pub const QUERY: &str = "Rows of a projection in key order, optionally restricted to a sort-key prefix. Each row is the projection's covering value. Pass `window` (`page`, `span`, or `around`) for a snapshot read returning `{snapshot, definition, rows, next}`; a page window takes `limit` and optional `after`, a span takes optional `lower`/`upper` cursors, and an around window takes an `anchor` (a key cursor string or `{\"$ref\":\"<uuid>\"}`) plus optional `before`/`after` counts. With a window, `direction`, `range`, and `text_prefix` narrow or order the read (`text_prefix` excludes `key` and `range`); do not also pass the legacy `limit`.";
     /// `construct`.
     pub const CONSTRUCT: &str = "Create an entity of a schema. Returns its id. Call `describe` first to see the schema's constructor arguments. Use this for independent entities, including titled ones that may optionally reference a source.";
     /// `attach`.
@@ -124,27 +127,171 @@ pub struct SearchArgs {
     pub draft: Option<String>,
 }
 
+/// A public projection whose rows identify members by a top-level typed id reference.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecallScope {
+    pub projection: String,
+    /// Ascending sort-key prefix, as in query. Omit for all members.
+    #[serde(default)]
+    pub key: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedPassage {
+    pub id: String,
+    pub segment: i64,
+}
+
+/// Exact, already reviewed evidence. A root mismatch invalidates the whole request.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedEvidence {
+    pub snapshot: String,
+    pub passages: Vec<ReviewedPassage>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallGroup {
+    #[default]
+    Passage,
+    Entity,
+}
+
+/// Arguments of the node's read-only MCP retrieval experiment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecallArgs {
+    /// A question, mutually exclusive with source.
+    pub query: Option<String>,
+    /// Use this entity's indexed passages as seeds; omit query.
+    pub source: Option<String>,
+    /// Read only this draft instead of main.
+    pub draft: Option<String>,
+    /// Entity UUIDs to exclude from seeds, paths, model inputs and results (at most 64).
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Up to eight local search clues. Only query is sent as the question.
+    #[serde(default)]
+    pub hints: Vec<String>,
+    /// Restrict all discovery, context and results to members of this projection.
+    pub scope: Option<RecallScope>,
+    /// Additional membership restriction when decision=true, before either round.
+    pub decision_scope: Option<RecallScope>,
+    /// With query and decision=true, score only these 1..20 passages; no expansion or hints.
+    pub reviewed: Option<ReviewedEvidence>,
+    /// Passage (default), or entity to show supporting passages and repeated records together.
+    #[serde(default)]
+    pub group_by: RecallGroup,
+    /// Return 1 to 20 passages or groups. Defaults to 8.
+    pub limit: Option<usize>,
+    /// Permit sending this request's evidence to the saved decision service or node override.
+    #[serde(default)]
+    pub decision: bool,
+}
+
 /// Arguments of `query`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct QueryArgs {
     /// Projection name, as listed by `describe`.
     pub projection: String,
     /// Max rows. Defaults to 50; values above 1000 are an error, not a clamp.
+    /// Legacy simple queries only; a window carries its own page limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// Optional sort-key prefix: a JSON array of scalars, e.g. `["fact"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<Value>,
+    /// Full snapshot window (`page`, `span`, or `around`). When present the
+    /// result is `{snapshot, definition, rows, next}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<QueryWindow>,
+    /// Window scan direction: `forward` or `backward`. Requires `window`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<QueryDirection>,
+    /// Half-open integer range `[start, end)` on the first ascending integer
+    /// key component. Requires `window`; mutually exclusive with `text_prefix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<QueryRange>,
+    /// First-text-component prefix window. Requires `window`; mutually
+    /// exclusive with `key` and `range`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_prefix: Option<String>,
     /// Operate on this draft instead of main.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
 }
 
+/// Scan direction for a query window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryDirection {
+    Forward,
+    Backward,
+}
+
+/// Half-open range on the first ascending integer key component.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryRange {
+    /// Inclusive lower bound.
+    pub start: i64,
+    /// Exclusive upper bound.
+    pub end: i64,
+}
+
+/// Snapshot window shape. Each kind uses its own fields; other fields are
+/// rejected rather than silently ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryWindowKind {
+    Page,
+    Span,
+    Around,
+}
+
+/// A `read_group` window for one projection query.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryWindow {
+    /// `page`, `span`, or `around`.
+    pub kind: QueryWindowKind,
+    /// Page only: max rows (1..=1000), default 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Page: opaque key cursor to continue after. Around: non-negative count
+    /// of rows after the anchor. Never both in one window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Value>,
+    /// Span only: inclusive lower key cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower: Option<String>,
+    /// Span only: inclusive upper key cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper: Option<String>,
+    /// Around only: a key cursor string or `{"$ref":"<uuid>"}` anchor row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Value>,
+    /// Around only: non-negative count of rows before the anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<usize>,
+}
+
 /// Arguments of `get`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GetArgs {
-    /// Entity id (UUIDv7).
-    pub entity: String,
+    /// Entity id (UUIDv7). Provide exactly one of `entity` or `entities`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    /// Read several UUIDs in one snapshot instead of one entity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entities: Option<Vec<String>>,
+    /// For `entities`: expected head block hashes per entity id. Rows whose
+    /// heads differ report `changed` instead of being returned. Needs `entities`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_heads: Option<BTreeMap<String, Vec<String>>>,
     /// Operate on this draft instead of main.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
@@ -383,7 +530,7 @@ pub trait ToolHost: Send + Sync {
             other => match execute::ToolCall::decode(other, args)? {
                 execute::ToolCall::Describe { draft } => self.describe_in(draft.as_deref()).await,
                 execute::ToolCall::Search(parsed) => self.search(parsed).await,
-                execute::ToolCall::Query(parsed) => self.query(parsed).await,
+                execute::ToolCall::Query(parsed) => self.query(*parsed).await,
                 execute::ToolCall::Get(parsed) => self.get(parsed).await,
                 execute::ToolCall::Construct(parsed) => self.construct(parsed).await,
                 execute::ToolCall::Attach(parsed) => self.attach(parsed).await,
@@ -585,5 +732,110 @@ mod tests {
             .expect("properties object");
         assert!(properties.contains_key("key"));
         assert!(properties.contains_key("projection"));
+    }
+
+    #[test]
+    fn query_schema_publishes_window_options() {
+        let spec = specs()
+            .into_iter()
+            .find(|spec| spec.name == names::QUERY)
+            .expect("query spec");
+        let properties = spec.parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        for field in [
+            "window",
+            "direction",
+            "range",
+            "text_prefix",
+            "key",
+            "limit",
+        ] {
+            assert!(
+                properties.contains_key(field),
+                "missing `{field}`: {properties:?}"
+            );
+        }
+        let text = serde_json::to_string(&spec.parameters).expect("schema serializes");
+        for token in [
+            "\"page\"",
+            "\"span\"",
+            "\"around\"",
+            "\"anchor\"",
+            "\"before\"",
+        ] {
+            assert!(text.contains(token), "window schema misses {token}: {text}");
+        }
+    }
+
+    #[test]
+    fn get_schema_publishes_batch_options() {
+        let spec = specs()
+            .into_iter()
+            .find(|spec| spec.name == names::GET)
+            .expect("get spec");
+        let properties = spec.parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        for field in ["entity", "entities", "expected_heads", "draft"] {
+            assert!(
+                properties.contains_key(field),
+                "missing `{field}`: {properties:?}"
+            );
+        }
+        let required = spec.parameters["required"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !required.iter().any(|value| value == "entity"),
+            "neither entity nor entities is individually required: {required:?}"
+        );
+    }
+
+    #[test]
+    fn batch_get_and_window_arguments_keep_their_wire_shape() {
+        let args: GetArgs = serde_json::from_value(json!({
+            "entity": "0193a-set",
+        }))
+        .expect("single get");
+        assert_eq!(args.entity.as_deref(), Some("0193a-set"));
+        assert_eq!(args.entities, None);
+        assert_eq!(args.expected_heads, None);
+        let wire = serde_json::to_value(&args).expect("serializes");
+        assert_eq!(wire.get("entities"), None);
+        assert_eq!(wire.get("expected_heads"), None);
+
+        let args: GetArgs = serde_json::from_value(json!({
+            "entities": ["0193a-a", "0193a-b"],
+            "expected_heads": { "0193a-a": ["head"] },
+        }))
+        .expect("batch get");
+        assert_eq!(args.entity, None);
+        assert_eq!(
+            args.expected_heads
+                .as_ref()
+                .and_then(|heads| heads.get("0193a-a"))
+                .map(Vec::as_slice),
+            Some(&["head".to_owned()][..])
+        );
+
+        let window: QueryWindow = serde_json::from_value(json!({
+            "kind": "around",
+            "anchor": { "$ref": "0193a-a" },
+            "before": 2,
+            "after": 3,
+        }))
+        .expect("around window");
+        assert_eq!(window.kind, QueryWindowKind::Around);
+        assert!(serde_json::from_value::<QueryWindow>(json!({
+            "kind": "page",
+            "bogus": true,
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<QueryWindow>(json!({
+            "kind": "sideways",
+        }))
+        .is_err());
     }
 }
