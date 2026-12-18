@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../backend/live_session.dart';
+import '../backend/sync_pool.dart';
 import '../backend/vault_maintenance.dart';
 import '../design/synap_kit.dart';
+import '../design/synap_tokens.dart';
+import 'pool_pairing.dart';
 import 'vault_directory_field.dart';
 
 class VaultLibraryPane extends StatefulWidget {
@@ -52,8 +55,29 @@ class _VaultLibraryPaneState extends State<VaultLibraryPane> {
     }
   }
 
+  Future<void> _joinPool(SyncPool pool) async {
+    if (_busy || widget.session.connecting) return;
+    try {
+      await showPoolPairing(
+        context,
+        session: widget.session,
+        pool: pool,
+        outgoing: false,
+      );
+    } catch (error) {
+      if (mounted) setState(() => _message = '$error');
+      return;
+    }
+    if (!mounted) return;
+    final currentDir = widget.session.localVaultDir;
+    if (_path.text != currentDir) {
+      setState(() => _path.text = currentDir);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final t = SynapTokens.of(context);
     final session = widget.session;
     final busy = _busy || session.connecting;
     return Column(
@@ -156,6 +180,44 @@ class _VaultLibraryPaneState extends State<VaultLibraryPane> {
             ),
           ],
         ),
+        if (session.mode == BackendMode.localFfi) ...[
+          const SizedBox(height: 16),
+          const Text('加入资料库'),
+          const SizedBox(height: 6),
+          Text(
+            '通过另一台设备的邀请，在新的空目录中建立资料库副本；不会打开或覆盖当前资料库。',
+            style: t.textStyle(SynapTextRole.caption),
+          ),
+          const SizedBox(height: 8),
+          ListenableBuilder(
+            listenable: session,
+            builder: (context, _) {
+              final pool = syncPoolOf(session);
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SynapButton(
+                    key: const ValueKey('vault-join-pool'),
+                    label: '加入资料库…',
+                    icon: Icons.group_add_outlined,
+                    onPressed: busy || pool == null
+                        ? null
+                        : () => _joinPool(pool),
+                  ),
+                  if (pool == null) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      session.connecting
+                          ? '正在准备本地库，连接完成后即可加入。'
+                          : '当前本地库尚未就绪或此构建不支持通过邀请加入。',
+                      style: t.textStyle(SynapTextRole.caption),
+                    ),
+                  ],
+                ],
+              );
+            },
+          ),
+        ],
         if (busy) const LinearProgressIndicator(),
         if (_message != null)
           Padding(
