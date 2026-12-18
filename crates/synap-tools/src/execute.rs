@@ -35,7 +35,7 @@ use synap_surface::{page_limit, DraftCommand, Library, DEFAULT_ROWS_LIMIT, DEFAU
 
 use crate::{
     names, AttachArgs, CallArgs, ConstructArgs, DescribeArgs, DraftArgs, GetArgs, PluginArgs,
-    QueryArgs, SearchArgs, ToolError,
+    QueryArgs, QueryDirection, QueryWindow, QueryWindowKind, SearchArgs, ToolError,
 };
 
 /// One decoded tool call, ready to run against a [`Library`].
@@ -164,10 +164,8 @@ fn dispatch(library: &dyn Library, call: ToolCall) -> Result<Value, ToolError> {
                 .map(Value::Array)
                 .map_err(ToolError::from_library)
         }
-        ToolCall::Query(args) => query(library, args).map(Value::Array),
-        ToolCall::Get(args) => library
-            .get_in(&args.entity, args.draft.as_deref())
-            .map_err(ToolError::from_library),
+        ToolCall::Query(args) => query(library, args),
+        ToolCall::Get(args) => get(library, args),
         ToolCall::Construct(args) => {
             let id = library
                 .create_in(&args.schema, args.args, args.draft.as_deref())
@@ -206,17 +204,106 @@ fn dispatch(library: &dyn Library, call: ToolCall) -> Result<Value, ToolError> {
     }
 }
 
-/// One query window, read exactly the way the node's rows route reads it: a
-/// draft uses `rows_in`; main goes through the shared `read_group` snapshot and
-/// takes each row's covering value. `limit = 0` on main is the one legacy
-/// empty-page request; every other limit goes through [`page_limit`].
-fn query(library: &dyn Library, args: QueryArgs) -> Result<Vec<Value>, ToolError> {
+/// Read one projection. A simple query keeps the legacy covering-value list;
+/// a query with an explicit `window` goes through the shared `read_group`
+/// snapshot and returns `{snapshot, definition, rows, next}` for one projection.
+fn query(library: &dyn Library, args: QueryArgs) -> Result<Value, ToolError> {
     let QueryArgs {
         projection,
         limit,
         key,
+        window,
+        direction,
+        text_prefix,
         draft,
     } = args;
+    let Some(window) = window else {
+        if direction.is_some() || text_prefix.is_some() {
+            return Err(ToolError::status(
+                400,
+                "`direction` and `text_prefix` require `window`",
+            ));
+        }
+        return simple_query(library, projection, limit, key, draft).map(Value::Array);
+    };
+
+    let queries = build_window_query(projection, limit, key, window, direction, text_prefix)?;
+    // `draft` travels beside the query body, never inside it, and decides
+    // which root the whole snapshot is read from.
+    let out = match draft.as_deref() {
+        Some(draft) => library.read_group_in(queries, Some(draft)),
+        None => library.read_group(queries),
+    }
+    .map_err(ToolError::from_library)?;
+    window_result(out)
+}
+
+/// Build the single-query `read_group` body for an explicit window query.
+/// Validation lives here so a transport calling the node directly rejects the
+/// same ambiguous or malformed options as the shared execution mapping.
+///
+/// # Errors
+///
+/// A missing window, ambiguous options, or a window shape that does not match
+/// its kind is a 400 [`ToolError`].
+pub fn window_query(args: QueryArgs) -> Result<Value, ToolError> {
+    let QueryArgs {
+        projection,
+        limit,
+        key,
+        window,
+        direction,
+        text_prefix,
+        draft: _,
+    } = args;
+    let window = window.ok_or_else(|| ToolError::status(400, "`window` is required"))?;
+    build_window_query(projection, limit, key, window, direction, text_prefix)
+}
+
+fn build_window_query(
+    projection: String,
+    limit: Option<usize>,
+    key: Option<Value>,
+    window: QueryWindow,
+    direction: Option<QueryDirection>,
+    text_prefix: Option<String>,
+) -> Result<Value, ToolError> {
+    if limit.is_some() {
+        return Err(ToolError::status(
+            400,
+            "`limit` cannot be combined with `window`; set `window.limit` on a page window",
+        ));
+    }
+    if key.is_some() && text_prefix.is_some() {
+        return Err(ToolError::status(
+            400,
+            "`key` and `text_prefix` are mutually exclusive",
+        ));
+    }
+    let window = validate_window(window)?;
+    let mut spec = serde_json::Map::new();
+    spec.insert("projection".to_owned(), Value::String(projection));
+    spec.insert("prefix".to_owned(), key.unwrap_or(Value::Null));
+    spec.insert("window".to_owned(), window);
+    if let Some(direction) = direction {
+        spec.insert(
+            "direction".to_owned(),
+            serde_json::to_value(direction).map_err(|err| ToolError::new(err.to_string()))?,
+        );
+    }
+    if let Some(text_prefix) = text_prefix {
+        spec.insert("text_prefix".to_owned(), Value::String(text_prefix));
+    }
+    Ok(json!({ "q": Value::Object(spec) }))
+}
+
+fn simple_query(
+    library: &dyn Library,
+    projection: String,
+    limit: Option<usize>,
+    key: Option<Value>,
+    draft: Option<String>,
+) -> Result<Vec<Value>, ToolError> {
     let limit = match limit {
         Some(0) => 0,
         other => page_limit(other, DEFAULT_ROWS_LIMIT).map_err(ToolError::from_library)?,
@@ -251,6 +338,177 @@ fn query(library: &dyn Library, args: QueryArgs) -> Result<Vec<Value>, ToolError
         .into_iter()
         .map(|row| row.get("value").cloned().unwrap_or(Value::Null))
         .collect())
+}
+
+fn validate_window(window: QueryWindow) -> Result<Value, ToolError> {
+    match window.kind {
+        QueryWindowKind::Page => {
+            if window.lower.is_some()
+                || window.upper.is_some()
+                || window.anchor.is_some()
+                || window.before.is_some()
+            {
+                return Err(ToolError::status(
+                    400,
+                    "`lower`, `upper`, `anchor`, and `before` are not valid on a page window",
+                ));
+            }
+            if let Some(after) = &window.after {
+                if !after.is_string() {
+                    return Err(ToolError::status(
+                        400,
+                        "window.after must be a key cursor string on a page window",
+                    ));
+                }
+            }
+        }
+        QueryWindowKind::Span => {
+            if window.limit.is_some()
+                || window.after.is_some()
+                || window.anchor.is_some()
+                || window.before.is_some()
+            {
+                return Err(ToolError::status(
+                    400,
+                    "`limit`, `after`, `anchor`, and `before` are not valid on a span window",
+                ));
+            }
+        }
+        QueryWindowKind::Around => {
+            if window.limit.is_some() || window.lower.is_some() || window.upper.is_some() {
+                return Err(ToolError::status(
+                    400,
+                    "`limit`, `lower`, and `upper` are not valid on an around window",
+                ));
+            }
+            let Some(anchor) = &window.anchor else {
+                return Err(ToolError::status(
+                    400,
+                    "window.anchor is required on an around window",
+                ));
+            };
+            let anchor_ok = match anchor {
+                Value::String(text) => !text.is_empty(),
+                Value::Object(map) => {
+                    map.len() == 1
+                        && map
+                            .get("$ref")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| !id.is_empty())
+                }
+                _ => false,
+            };
+            if !anchor_ok {
+                return Err(ToolError::status(
+                    400,
+                    "window.anchor must be a key cursor string or {\"$ref\":\"<uuid>\"}",
+                ));
+            }
+            if let Some(after) = &window.after {
+                if after.as_u64().is_none() {
+                    return Err(ToolError::status(
+                        400,
+                        "window.after must be a non-negative integer count on an around window",
+                    ));
+                }
+            }
+        }
+    }
+    serde_json::to_value(&window).map_err(|err| ToolError::new(err.to_string()))
+}
+
+fn malformed_window(message: &str) -> ToolError {
+    ToolError::status(
+        500,
+        format!("read_group returned a malformed window result: {message}"),
+    )
+}
+
+/// Project the shared `read_group` envelope for one projection (`q`) into the
+/// window-mode tool shape `{snapshot, definition, rows, next}`.
+///
+/// # Errors
+///
+/// A response missing any of those fields, or carrying the wrong JSON type,
+/// is a 500 [`ToolError`] rather than a silent empty result.
+pub fn window_result(out: Value) -> Result<Value, ToolError> {
+    let Value::Object(mut out) = out else {
+        return Err(malformed_window("not an object"));
+    };
+    let snapshot = out
+        .remove("snapshot")
+        .ok_or_else(|| malformed_window("missing snapshot"))?;
+    if !snapshot.is_string() {
+        return Err(malformed_window("snapshot is not a string"));
+    }
+    let results = match out.remove("results") {
+        Some(Value::Object(mut results)) => results.remove("q"),
+        _ => None,
+    }
+    .ok_or_else(|| malformed_window("missing results.q"))?;
+    let Value::Object(mut result) = results else {
+        return Err(malformed_window("results.q is not an object"));
+    };
+    let definition = result
+        .remove("definition")
+        .ok_or_else(|| malformed_window("missing definition"))?;
+    if !definition.is_string() {
+        return Err(malformed_window("definition is not a string"));
+    }
+    let rows = result
+        .remove("rows")
+        .ok_or_else(|| malformed_window("missing rows"))?;
+    if !rows.is_array() {
+        return Err(malformed_window("rows is not an array"));
+    }
+    let next = result
+        .remove("next")
+        .ok_or_else(|| malformed_window("missing next"))?;
+    if !next.is_null() && !next.is_string() {
+        return Err(malformed_window("next is not a cursor string or null"));
+    }
+    Ok(json!({
+        "snapshot": snapshot,
+        "definition": definition,
+        "rows": rows,
+        "next": next,
+    }))
+}
+
+fn get(library: &dyn Library, args: GetArgs) -> Result<Value, ToolError> {
+    let GetArgs {
+        entity,
+        entities,
+        expected_heads,
+        draft,
+    } = args;
+    match (entity, entities) {
+        (Some(_), Some(_)) => Err(ToolError::status(
+            400,
+            "provide either `entity` or `entities`, not both",
+        )),
+        (None, None) => Err(ToolError::status(400, "`get` needs `entity` or `entities`")),
+        (Some(entity), None) => {
+            if expected_heads.is_some() {
+                return Err(ToolError::status(
+                    400,
+                    "`expected_heads` requires `entities`",
+                ));
+            }
+            library
+                .get_in(&entity, draft.as_deref())
+                .map_err(ToolError::from_library)
+        }
+        (None, Some(entities)) => {
+            if entities.is_empty() {
+                return Err(ToolError::status(400, "`entities` must not be empty"));
+            }
+            let expected_heads = expected_heads.unwrap_or_default();
+            library
+                .get_many(&entities, &expected_heads, draft.as_deref())
+                .map_err(ToolError::from_library)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -397,15 +655,26 @@ mod tests {
             Ok(())
         }
 
-        fn read_group_in(&self, queries: Value, _: Option<&str>) -> Result<Value, LibraryError> {
+        fn read_group_in(
+            &self,
+            queries: Value,
+            draft: Option<&str>,
+        ) -> Result<Value, LibraryError> {
             self.log
                 .lock()
                 .expect("lock poisoned")
-                .push(format!("read_group:{queries}"));
-            Ok(json!({ "results": { "q": { "rows": [
-                { "value": { "id": "row-1" } },
-                { "value": { "id": "row-2" } },
-            ] } } }))
+                .push(format!("read_group:{draft:?}:{queries}"));
+            Ok(json!({
+                "snapshot": "snap-1",
+                "results": { "q": {
+                    "definition": "def-1",
+                    "rows": [
+                        { "key": "key-1", "value": { "id": "row-1" } },
+                        { "key": "key-2", "value": { "id": "row-2" } },
+                    ],
+                    "next": "key-2",
+                } }
+            }))
         }
 
         fn rows_in(
@@ -436,6 +705,49 @@ mod tests {
                 "schema_id": "synap.settings/model_service@1",
                 "fields": { "api_key": "sentinel-secret", "model": "first" },
                 "traits": {},
+            }))
+        }
+
+        fn get_many(
+            &self,
+            entities: &[String],
+            expected_heads: &std::collections::BTreeMap<String, Vec<String>>,
+            draft: Option<&str>,
+        ) -> Result<Value, LibraryError> {
+            self.log.lock().expect("lock poisoned").push(format!(
+                "get_many:{entities:?}:{expected_heads:?}:{draft:?}"
+            ));
+            let results: Vec<Value> = entities
+                .iter()
+                .map(|id| -> Result<Value, LibraryError> {
+                    if let Some(expected) = expected_heads.get(id) {
+                        let unchanged = expected.len() == 1 && expected[0] == "head-1";
+                        if !unchanged {
+                            return Ok(json!({
+                                "id": id,
+                                "status": "changed",
+                                "expected_heads": expected,
+                            }));
+                        }
+                    }
+                    Ok(match id.as_str() {
+                        "missing" => json!({ "id": id, "status": "missing" }),
+                        "broken" => json!({
+                            "id": id,
+                            "status": "error",
+                            "message": "entity could not be read",
+                        }),
+                        _ => json!({
+                            "id": id,
+                            "status": "ok",
+                            "entity": self.get_in(id, draft)?,
+                        }),
+                    })
+                })
+                .collect::<Result<Vec<_>, LibraryError>>()?;
+            Ok(json!({
+                "snapshot": "snap-1",
+                "results": results,
             }))
         }
 
@@ -644,6 +956,222 @@ mod tests {
     fn status_is_not_part_of_the_library_mapping() {
         let error = ToolCall::decode(names::STATUS, json!({})).expect_err("status is transport");
         assert!(error.message.contains("unknown tool"));
+    }
+
+    #[test]
+    fn query_window_returns_the_shared_snapshot_shape_and_forwards_options() {
+        let library = RecordingLibrary::default();
+        let out = run_json(
+            &library,
+            names::QUERY,
+            json!({
+                "projection": "mem/recent",
+                "key": ["fact"],
+                "window": { "kind": "around", "anchor": { "$ref": "0193a-anchor" }, "before": 2, "after": 3 },
+                "direction": "backward",
+                "draft": "d1",
+            }),
+        )
+        .expect("window query");
+        assert_eq!(
+            out,
+            json!({
+                "snapshot": "snap-1",
+                "definition": "def-1",
+                "rows": [
+                    { "key": "key-1", "value": { "id": "row-1" } },
+                    { "key": "key-2", "value": { "id": "row-2" } },
+                ],
+                "next": "key-2",
+            })
+        );
+        let log = library.log();
+        let call = log
+            .iter()
+            .find(|line| line.starts_with("read_group:Some(\"d1\"):"))
+            .expect("draft read group");
+        assert!(call.contains("\"kind\":\"around\""), "{call}");
+        assert!(call.contains("\"$ref\":\"0193a-anchor\""), "{call}");
+        assert!(call.contains("\"before\":2"), "{call}");
+        assert!(call.contains("\"after\":3"), "{call}");
+        assert!(call.contains("\"direction\":\"backward\""), "{call}");
+        assert!(call.contains("\"prefix\":[\"fact\"]"), "{call}");
+        assert!(
+            !call.contains("\"draft\""),
+            "draft is out-of-band, never in the query body: {call}"
+        );
+
+        let out = run_json(
+            &library,
+            names::QUERY,
+            json!({
+                "projection": "mem/recent",
+                "window": { "kind": "span", "lower": "lo", "upper": "hi" },
+                "text_prefix": "hom",
+            }),
+        )
+        .expect("main span");
+        assert_eq!(out["snapshot"], "snap-1");
+        assert!(
+            library
+                .log()
+                .iter()
+                .any(|line| line.starts_with("read_group:None:")
+                    && line.contains("\"kind\":\"span\""))
+        );
+    }
+
+    #[test]
+    fn query_window_rejects_ambiguous_or_malformed_options() {
+        let library = RecordingLibrary::default();
+        let cases = [
+            json!({ "projection": "p", "limit": 2, "window": { "kind": "page", "limit": 2 } }),
+            json!({ "projection": "p", "window": { "kind": "page" }, "key": ["a"], "text_prefix": "b" }),
+            json!({ "projection": "p", "direction": "backward" }),
+            json!({ "projection": "p", "text_prefix": "x" }),
+            json!({ "projection": "p", "window": { "kind": "page", "lower": "x" } }),
+            json!({ "projection": "p", "window": { "kind": "span", "after": "x" } }),
+            json!({ "projection": "p", "window": { "kind": "around" } }),
+            json!({ "projection": "p", "window": { "kind": "around", "anchor": { "id": "x" } } }),
+            json!({ "projection": "p", "window": { "kind": "around", "anchor": "k", "after": "2" } }),
+            json!({ "projection": "p", "window": { "kind": "page", "bogus": true } }),
+            json!({ "projection": "p", "window": { "kind": "sideways" } }),
+        ];
+        for args in cases {
+            let error = run_json(&library, names::QUERY, args.clone())
+                .expect_err(&format!("must reject {args}"));
+            assert!(
+                error.status == Some(400) || error.message.starts_with("bad arguments"),
+                "{args}: {error:?}"
+            );
+        }
+        assert!(
+            library.log().is_empty(),
+            "bad options are rejected before the library"
+        );
+    }
+
+    #[test]
+    fn get_batch_calls_get_many_with_expected_heads_and_draft_and_redacts() {
+        let library = RecordingLibrary::default();
+        let out = run_json(
+            &library,
+            names::GET,
+            json!({
+                "entities": ["0193a-ok", "missing", "broken", "0193a-changed"],
+                "expected_heads": { "0193a-changed": ["stale"] },
+                "draft": "d1",
+            }),
+        )
+        .expect("batch get");
+        assert_eq!(out["snapshot"], "snap-1");
+        let results = out["results"].as_array().expect("results");
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0]["status"], "ok");
+        assert_eq!(
+            results[0]["entity"]["fields"]["api_key"],
+            crate::redact::REDACTED
+        );
+        assert_eq!(results[0]["entity"]["fields"]["model"], "first");
+        assert_eq!(results[1]["status"], "missing");
+        assert_eq!(results[2]["status"], "error");
+        assert_eq!(results[3]["status"], "changed");
+        assert_eq!(
+            results[3]["expected_heads"],
+            json!(["stale"]),
+            "expected_heads reach get_many"
+        );
+        assert!(
+            !out.to_string().contains("sentinel-secret"),
+            "nested batch entities leave through redaction"
+        );
+        assert!(library.log().iter().any(|line| {
+            line == "get_many:[\"0193a-ok\", \"missing\", \"broken\", \"0193a-changed\"]:{\"0193a-changed\": [\"stale\"]}:Some(\"d1\")"
+        }));
+
+        let out = run_json(&library, names::GET, json!({ "entities": ["0193a-ok"] }))
+            .expect("main batch get");
+        assert_eq!(out["results"][0]["status"], "ok");
+    }
+
+    #[test]
+    fn get_rejects_missing_or_ambiguous_targets_and_options() {
+        let library = RecordingLibrary::default();
+        for args in [
+            json!({}),
+            json!({ "entity": "a", "entities": ["b"] }),
+            json!({ "entity": "a", "expected_heads": {} }),
+            json!({ "entities": [] }),
+        ] {
+            let error = run_json(&library, names::GET, args.clone())
+                .expect_err(&format!("must reject {args}"));
+            assert_eq!(error.status, Some(400), "{args}: {error:?}");
+        }
+        assert!(library.log().is_empty());
+    }
+
+    #[test]
+    fn window_query_builder_rejects_missing_window_and_moves_spec() {
+        let mut args: QueryArgs = serde_json::from_value(json!({
+            "projection": "mem/recent",
+            "window": { "kind": "page", "limit": 2 },
+            "draft": "d1",
+        }))
+        .expect("query args");
+        args.window = None;
+        let error = window_query(args).expect_err("window is required");
+        assert_eq!(error.status, Some(400));
+
+        let queries = window_query(
+            serde_json::from_value(json!({
+                "projection": "mem/recent",
+                "window": { "kind": "page", "limit": 2, "after": "cursor" },
+                "direction": "forward",
+                "draft": "d1",
+            }))
+            .expect("query args"),
+        )
+        .expect("window queries");
+        assert_eq!(
+            queries,
+            json!({ "q": {
+                "projection": "mem/recent",
+                "prefix": null,
+                "direction": "forward",
+                "window": { "kind": "page", "limit": 2, "after": "cursor" },
+            } })
+        );
+        assert!(queries.to_string().find("draft").is_none());
+    }
+
+    #[test]
+    fn window_result_projects_and_rejects_malformed_envelopes() {
+        assert_eq!(
+            window_result(json!({
+                "snapshot": "snap",
+                "results": { "q": {
+                    "definition": "def",
+                    "rows": [],
+                    "next": null,
+                } }
+            }))
+            .expect("valid envelope"),
+            json!({
+                "snapshot": "snap",
+                "definition": "def",
+                "rows": [],
+                "next": null,
+            })
+        );
+        for bad in [
+            json!(null),
+            json!({ "results": { "q": { "definition": "d", "rows": [], "next": null } } }),
+            json!({ "snapshot": "s", "results": { "q": { "definition": "d", "rows": "x", "next": null } } }),
+            json!({ "snapshot": "s", "results": { "q": { "definition": "d", "rows": [], "next": 3 } } }),
+        ] {
+            let error = window_result(bad.clone()).expect_err(&format!("must reject {bad}"));
+            assert_eq!(error.status, Some(500), "{bad}: {error:?}");
+        }
     }
 
     #[test]

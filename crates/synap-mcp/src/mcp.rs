@@ -83,10 +83,20 @@ impl NodeMcp {
     #[tool(description = descriptions::GET)]
     async fn get(
         &self,
-        Parameters(GetArgs { entity, draft }): Parameters<GetArgs>,
+        Parameters(GetArgs {
+            entity,
+            entities,
+            expected_heads,
+            draft,
+        }): Parameters<GetArgs>,
     ) -> Result<String, String> {
-        self.with_call(ToolCall::Get(GetArgs { entity, draft }))
-            .await
+        self.with_call(ToolCall::Get(GetArgs {
+            entity,
+            entities,
+            expected_heads,
+            draft,
+        }))
+        .await
     }
 
     #[tool(description = descriptions::SEARCH)]
@@ -112,6 +122,9 @@ impl NodeMcp {
             projection,
             limit,
             key,
+            window,
+            direction,
+            text_prefix,
             draft,
         }): Parameters<QueryArgs>,
     ) -> Result<String, String> {
@@ -119,6 +132,9 @@ impl NodeMcp {
             projection,
             limit,
             key,
+            window,
+            direction,
+            text_prefix,
             draft,
         }))
         .await

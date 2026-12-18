@@ -12,6 +12,7 @@ use synap_store::{NamespaceWrite, ProjChange, ProjRow, StoreError, World};
 
 use crate::engine::{note, Issue};
 use crate::manifest::Aggregate;
+use crate::membership;
 use crate::registry::{Definitions, ProjectionMeta, Registry};
 use crate::{resolve, PluginError, Pool};
 
@@ -50,6 +51,8 @@ pub(crate) struct Stage {
     materialized: bool,
     counts: Option<ProjNamespace>,
     aggregate: Option<Aggregate>,
+    /// 公开投影的成员反查伴随树（聚合投影保持空树，成员判定仍只看覆盖值）。
+    membership: Option<ProjNamespace>,
 }
 
 impl Stage {
@@ -57,6 +60,7 @@ impl Stage {
         self.materialized
             .then_some(&self.namespace)
             .into_iter()
+            .chain(&self.membership)
             .chain(&self.counts)
     }
 
@@ -143,6 +147,7 @@ pub(crate) fn compile(
         };
         let slot = stages.len();
         slots.insert(name.clone(), slot);
+        let member_index = def.index.then(|| membership::companion(&namespace));
         stages.push(Stage {
             slot,
             meta,
@@ -154,6 +159,7 @@ pub(crate) fn compile(
                 def_hash,
             }),
             aggregate: def.aggregate,
+            membership: member_index,
         });
     }
     // 不为无人消费的私有流建树。只有连接的输入需要按前缀取回未变的另一侧。
@@ -348,18 +354,99 @@ pub(crate) fn plan(
         }
         deltas.push(delta);
     }
-    for (i, (stage, delta)) in stages.iter().zip(deltas).enumerate() {
-        if stage.materialized {
-            let build = !demand[i].stored;
-            let output = if build {
-                std::mem::take(&mut full[i])
-            } else {
-                delta
-            };
-            output.write(&stage.namespace, build, writes);
+    for (i, stage) in stages.iter().enumerate() {
+        if !stage.materialized {
+            continue;
+        }
+        let delta = std::mem::take(&mut deltas[i]);
+        let build = !demand[i].stored;
+        let output = if build {
+            std::mem::take(&mut full[i])
+        } else {
+            delta
+        };
+        let complete = if build {
+            None
+        } else {
+            full.get(i).map(|snapshot| &snapshot.added)
+        };
+        let companion = if let Some(namespace) = &stage.membership {
+            Some((
+                namespace,
+                companion_changes(world, namespace, &output, build, complete)?,
+            ))
+        } else {
+            None
+        };
+        output.write(&stage.namespace, build, writes);
+        if let Some((namespace, (changes, build_index))) = companion {
+            changes.write(namespace, build_index, writes);
         }
     }
     Ok(())
+}
+
+fn companion_rows(rows: &Rows) -> Rows {
+    rows.iter()
+        .filter_map(|(key, value)| {
+            membership::covering_id(value)
+                .map(|member| (membership::entry(key, member), Vec::new()))
+        })
+        .collect()
+}
+
+fn companion_delta(public: &Delta) -> Delta {
+    let before: Rows = public
+        .removed
+        .iter()
+        .filter_map(|(key, value)| {
+            membership::covering_id(value)
+                .map(|member| (membership::entry(key, member), Vec::new()))
+        })
+        .collect();
+    let after: Rows = public
+        .added
+        .iter()
+        .filter_map(|(key, value)| {
+            membership::covering_id(value)
+                .map(|member| (membership::entry(key, member), Vec::new()))
+        })
+        .collect();
+    let mut delta = Delta::default();
+    delta.extend(before, after);
+    delta
+}
+
+/// 公开投影缺伴随树时从它现有的整组行一次性补建；已有伴随树时只跟随差分。
+fn companion_changes(
+    world: &World<'_>,
+    namespace: &ProjNamespace,
+    public: &Delta,
+    build_public: bool,
+    complete: Option<&Rows>,
+) -> Result<(Delta, bool), StoreError> {
+    let existing = world.has(namespace);
+    let mut delta = Delta::default();
+    if build_public || !existing {
+        let after = if build_public {
+            companion_rows(&public.added)
+        } else {
+            companion_rows(complete.ok_or(StoreError::CorruptValue)?)
+        };
+        let before = if build_public && existing {
+            world
+                .rows(namespace)?
+                .into_iter()
+                .map(|row| (row.key, row.value))
+                .collect()
+        } else {
+            Rows::new()
+        };
+        delta.extend(before, after);
+    } else {
+        delta = companion_delta(public);
+    }
+    Ok((delta, !existing))
 }
 
 fn distinct(

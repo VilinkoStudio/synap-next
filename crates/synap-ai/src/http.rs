@@ -145,6 +145,13 @@ impl ToolHost for HttpToolHost {
     }
 
     async fn query(&self, args: QueryArgs) -> Result<Value, ToolError> {
+        if args.window.is_some() || args.direction.is_some() || args.text_prefix.is_some() {
+            let draft = args.draft.clone();
+            let queries = synap_tools::execute::window_query(args)?;
+            let body = serde_json::json!({"queries": queries, "draft": draft});
+            let out = self.post_json("/v1/read", &body).await?;
+            return synap_tools::execute::window_result(out);
+        }
         let mut url = Url::parse(&format!("{}/v1/rows", self.base))
             .map_err(|error| ToolError::new(error.to_string()))?;
         {
@@ -171,11 +178,23 @@ impl ToolHost for HttpToolHost {
     }
 
     async fn get(&self, args: GetArgs) -> Result<Value, ToolError> {
-        self.get_url(self.url(
-            &format!("/v1/entities/{}", args.entity),
-            args.draft.as_deref(),
-        )?)
-        .await
+        match (&args.entity, &args.entities, &args.expected_heads) {
+            (Some(entity), None, None) => {
+                let mut url = self.entity_url(entity, None)?;
+                if let Some(draft) = &args.draft {
+                    url.query_pairs_mut().append_pair("draft", draft);
+                }
+                self.get_url(url).await
+            }
+            (None, Some(_), _) => {
+                let body = serde_json::to_value(args).map_err(|e| ToolError::new(e.to_string()))?;
+                self.post_json("/v1/read/entities", &body).await
+            }
+            _ => Err(ToolError::status(
+                400,
+                "provide either entity or entities with optional expected_heads",
+            )),
+        }
     }
 
     async fn construct(&self, args: ConstructArgs) -> Result<Value, ToolError> {

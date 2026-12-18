@@ -582,4 +582,59 @@ mod tests {
         assert!(nested[2]["args"].get("api_key").is_none());
         assert_eq!(nested[3]["args"]["api_key"], "kept");
     }
+
+    #[test]
+    fn nested_batch_and_window_responses_are_projected() {
+        let mut batch = json!({
+            "snapshot": "snap-1",
+            "results": [
+                {
+                    "id": "0193a-set",
+                    "status": "ok",
+                    "entity": settings_get(),
+                },
+                {
+                    "id": "0193a-missing",
+                    "status": "missing",
+                },
+            ],
+        });
+        redact_result("get", &mut batch);
+        assert!(!batch.to_string().contains(SENTINEL), "{batch}");
+        assert_eq!(batch["results"][0]["entity"]["fields"]["api_key"], REDACTED);
+        assert_eq!(
+            batch["results"][0]["entity"]["fields"]["base_url"],
+            "https://a.example"
+        );
+        assert_eq!(batch["results"][1]["status"], "missing");
+
+        let mut window = json!({
+            "snapshot": "snap-1",
+            "definition": "def-1",
+            "rows": [{
+                "key": "cursor-1",
+                "value": {
+                    "id": "0193a-set",
+                    "schema_id": "synap.settings/model_service@1",
+                    "fields": { "api_key": SENTINEL, "model": "first" },
+                    "traits": { "synap.settings/ModelService@1": { "api_key": SENTINEL } },
+                },
+            }, {
+                "key": "cursor-2",
+                "value": { "$self": {
+                    "base_url": "https://a.example",
+                    "model": "first",
+                    "api_key": SENTINEL,
+                    "revision": 1,
+                }},
+            }],
+            "next": "cursor-2",
+        });
+        redact_result("query", &mut window);
+        assert!(!window.to_string().contains(SENTINEL), "{window}");
+        assert_eq!(window["rows"][0]["value"]["fields"]["api_key"], REDACTED);
+        assert_eq!(window["rows"][1]["value"]["$self"]["api_key"], REDACTED);
+        assert_eq!(window["rows"][1]["value"]["$self"]["model"], "first");
+        assert_eq!(window["next"], "cursor-2");
+    }
 }

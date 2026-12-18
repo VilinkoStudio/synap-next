@@ -53,6 +53,8 @@ impl Passage {
 pub struct SearchSnapshot {
     view: View,
     defs: Arc<Definitions>,
+    scopes: Vec<(ProjNamespace, Vec<KeyComponent>)>,
+    members: std::cell::RefCell<BTreeMap<EntityId, bool>>,
     documents: i64,
     average: f64,
 }
@@ -115,6 +117,8 @@ impl Engine {
         let mut snapshot = SearchSnapshot {
             view,
             defs,
+            scopes: Vec::new(),
+            members: Default::default(),
             documents: 0,
             average: 0.0,
         };
@@ -134,6 +138,41 @@ impl Engine {
 }
 
 impl SearchSnapshot {
+    /// Intersect the current evidence set with the member rows in one named projection.
+    /// Resolve the definition and validate the prefix even if no word matches.
+    pub fn restrict_to(&mut self, projection: &str, key: Vec<Value>) -> Result<(), EngineError> {
+        let namespace = match projection {
+            crate::SYS_TIMELINE => crate::engine::sys_timeline_namespace(),
+            SYS_BACKLINKS => sys_backlinks_namespace(),
+            _ => self.namespace(projection)?.clone(),
+        };
+        let mut prefix = crate::read::parse_prefix(Some(&Value::Array(key)))
+            .map_err(|error| PluginError::manifest(error.message))?;
+        crate::engine::normalize_prefix(projection, &mut prefix);
+        self.scopes.push((namespace, prefix));
+        self.members.get_mut().clear();
+        Ok(())
+    }
+
+    // A fragment may match many words. Membership belongs to the entity on this root.
+    fn permits(&self, entity: EntityId) -> Result<bool, EngineError> {
+        if self.scopes.is_empty() {
+            return Ok(true);
+        }
+        if let Some(&allowed) = self.members.borrow().get(&entity) {
+            return Ok(allowed);
+        }
+        let mut allowed = true;
+        for (namespace, prefix) in &self.scopes {
+            if !crate::membership::contains(&self.view, namespace, prefix, entity)? {
+                allowed = false;
+                break;
+            }
+        }
+        self.members.borrow_mut().insert(entity, allowed);
+        Ok(allowed)
+    }
+
     /// Stable root for provenance, not part of a replayable search result.
     pub fn root(&self) -> String {
         self.view.root().hex()
@@ -168,7 +207,7 @@ impl SearchSnapshot {
 
     /// Fetch evidence only through the corpus, including when reached from a relation.
     pub fn passage(&self, id: PassageId) -> Result<Option<Passage>, EngineError> {
-        if self.documents == 0 {
+        if self.documents == 0 || !self.permits(id.entity)? {
             return Ok(None);
         }
         let Some(mut part) = self.segment(id)? else {
@@ -274,7 +313,7 @@ impl SearchSnapshot {
                 entity: *entity,
                 segment: *segment,
             };
-            if !eligible(id) {
+            if !eligible(id) || !self.permits(id.entity)? {
                 return Ok(());
             }
             let Cv::List(row) = Cv::decode(value)? else {
@@ -372,23 +411,15 @@ impl SearchSnapshot {
         query: &str,
         text: &str,
     ) -> Result<Vec<(String, f64)>, EngineError> {
-        let question = terms::query_terms(query);
         let mut out = Vec::new();
         // 片段本身有界。先查每个候选词的 df，不能按字典序或词频截掉唯一的桥接词。
-        for (term, tf) in terms::counts(text) {
-            if term.chars().nth(1).is_none()
-                || question
-                    .iter()
-                    .any(|q| q == &term || (!q.chars().all(terms::han) && term.starts_with(q)))
-            {
-                continue;
-            }
+        for (term, weight) in terms::activation_terms(query, text) {
             let Some(bytes) = self.group(DF, KeyScalar::Text(term.clone()))? else {
                 continue;
             };
             let df = document_frequency(&bytes)?;
             if df > 1 {
-                out.push((term, (1.0 + (tf as f64).ln()) * self.idf(df)?));
+                out.push((term, weight * self.idf(df)?));
             }
         }
         Ok(out)

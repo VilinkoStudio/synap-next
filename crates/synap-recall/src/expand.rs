@@ -50,28 +50,38 @@ fn lexical(
     for seed in seeds {
         for (term, tf_idf) in view.activation_terms(&question.text, &seed.passage.text)? {
             let weight = seed.score() * tf_idf;
-            let best = weights.entry(term).or_insert((weight, seed.passage.id));
+            let activation = (weight, seed.passage.id, tf_idf);
+            let best = weights.entry(term).or_insert(activation);
             if weight > best.0 {
-                *best = (weight, seed.passage.id);
+                *best = activation;
             }
         }
     }
     let mut terms: Vec<_> = weights.into_iter().collect();
     terms.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
-    let mut lanes = Vec::new();
-    for (term, (_, seed)) in terms.into_iter().take(ACTIVATED) {
+    let mut lanes: Vec<Lane> = Vec::new();
+    // Normalizing only within a posting list makes every bridge equally good.
+    // Compare productive terms locally, without leaking model scores into fallback.
+    let mut strongest = 0.0_f64;
+    for (term, (_, seed, strength)) in terms.into_iter().take(ACTIVATED) {
         let hits = view.term_candidates(&term, &question.exclude, seen, ADDED)?;
-        let top = hits.first().map_or(1.0, |hit| hit.1);
+        let Some(&(_, top)) = hits.first() else {
+            continue;
+        };
+        strongest = strongest.max(strength);
         lanes.push(
             hits.into_iter()
                 .map(|(id, score)| Offer {
                     id,
                     seed,
-                    weight: 0.75 * score / top,
+                    weight: strength * (score / top),
                     via: Via::Term(term.clone()),
                 })
                 .collect(),
         );
+    }
+    for offer in lanes.iter_mut().flatten() {
+        offer.weight = 0.75 * (offer.weight / strongest);
     }
     Ok(lanes)
 }
@@ -156,51 +166,55 @@ fn structural(
     Ok(lanes)
 }
 
-// Rotate after every offer. A missing or duplicate passage consumes no result slot.
-fn take(
-    lanes: &mut VecDeque<Lane>,
-    seen: &mut BTreeSet<PassageId>,
-    question: &Question,
-    view: &SearchSnapshot,
-) -> Result<Option<Evidence>, EngineError> {
+// Rotate after each offer. Continue merging reasons for admitted passages even
+// after all slots are occupied, without reading additional passages past the cap.
+fn next_offer(lanes: &mut VecDeque<Lane>) -> Option<Offer> {
     while let Some(mut lane) = lanes.pop_front() {
-        let Some(offer) = lane.pop_front() else {
-            continue;
-        };
-        if !lane.is_empty() {
-            lanes.push_back(lane);
-        }
-        if question.exclude.contains(&offer.id.entity) || !seen.insert(offer.id) {
-            continue;
-        }
-        if let Some(passage) = view.passage(offer.id)? {
-            return Evidence::new(view, passage, offer.weight, offer.path()).map(Some);
+        if let Some(offer) = lane.pop_front() {
+            if !lane.is_empty() {
+                lanes.push_back(lane);
+            }
+            return Some(offer);
         }
     }
-    Ok(None)
+    None
 }
 
 pub(super) fn expand(
     view: &SearchSnapshot,
     question: &Question,
-    items: &[Evidence],
+    items: &mut [Evidence],
 ) -> Result<Vec<Evidence>, EngineError> {
     let seeds = &items[..SEEDS.min(items.len())];
-    let mut seen = items.iter().map(|item| item.passage.id).collect();
+    let seen = items.iter().map(|item| item.passage.id).collect();
     let mut sources: [VecDeque<Lane>; 2] = [
         lexical(view, question, seeds, &seen)?.into(),
         structural(view, question, seeds)?.into(),
     ];
-    let mut extra = Vec::new();
-    while extra.len() < ADDED && sources.iter().any(|s| !s.is_empty()) {
+    let mut admitted: BTreeMap<_, _> = items
+        .iter_mut()
+        .map(|item| (item.passage.id, item))
+        .collect();
+    let mut extra: BTreeMap<PassageId, Evidence> = BTreeMap::new();
+    while sources.iter().any(|s| !s.is_empty()) {
         for lanes in &mut sources {
-            if let Some(item) = take(lanes, &mut seen, question, view)? {
-                extra.push(item);
-                if extra.len() == ADDED {
-                    break;
+            while let Some(offer) = next_offer(lanes) {
+                if question.exclude.contains(&offer.id.entity) || offer.id == offer.seed {
+                    continue;
+                }
+                if let Some(item) = admitted.get_mut(&offer.id) {
+                    item.support(offer.weight, offer.path());
+                } else if let Some(item) = extra.get_mut(&offer.id) {
+                    item.support(offer.weight, offer.path());
+                } else if extra.len() < ADDED {
+                    if let Some(passage) = view.passage(offer.id)? {
+                        let item = Evidence::new(view, passage, offer.weight, offer.path())?;
+                        extra.insert(offer.id, item);
+                        break;
+                    }
                 }
             }
         }
     }
-    Ok(extra)
+    Ok(extra.into_values().collect())
 }

@@ -12,6 +12,7 @@ mod error;
 mod fnid;
 mod lua_value;
 mod manifest;
+mod membership;
 mod plugin;
 mod pool;
 mod projection;
@@ -28,7 +29,7 @@ mod view_validate;
 pub use describe::AUTHORING_GUIDE;
 pub use engine::{
     sys_backlinks_namespace, BatchOp, DraftApply, Engine, EngineError, Issue, BATCH_OP_LIMIT,
-    SYS_BACKLINKS, SYS_TIMELINE,
+    MAX_BATCH_ENTITIES, SYS_BACKLINKS, SYS_TIMELINE,
 };
 pub use error::PluginError;
 pub use fnid::FnId;

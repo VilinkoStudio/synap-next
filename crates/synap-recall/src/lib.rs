@@ -1,15 +1,18 @@
 //! Read-only discovery on a pinned Synap snapshot. Model calls never run on the engine thread.
 mod decision;
 mod expand;
+mod group;
+mod question;
+
+use question::Question;
 
 pub use decision::Decision;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use synap_core::EntityId;
 use synap_engine::EngineLibrary;
 use synap_runtime::{EngineError, Passage, PassageId, SearchSnapshot};
-use synap_tools::RecallArgs;
+use synap_tools::{RecallArgs, RecallGroup};
 use tokio::task::spawn_blocking;
 
 const INITIAL: usize = 24;
@@ -46,88 +49,11 @@ impl std::fmt::Debug for Recall {
     }
 }
 
-struct Question {
-    text: String,
-    source: Option<EntityId>,
-    exclude: BTreeSet<EntityId>,
-    limit: usize,
-}
-
-fn entity(text: &str) -> Result<EntityId, String> {
-    text.parse()
-        .map_err(|_| "expected an entity UUIDv7".to_owned())
-}
-
-impl Question {
-    fn parse(args: &RecallArgs) -> Result<Self, String> {
-        let limit = args.limit.unwrap_or(8);
-        if !(1..=20).contains(&limit) {
-            return Err("limit must be between 1 and 20".into());
-        }
-        if args.exclude.len() > 64 {
-            return Err("exclude accepts at most 64 entities".into());
-        }
-        let mut exclude = args
-            .exclude
-            .iter()
-            .map(|s| entity(s))
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        let (text, source) = match (&args.query, &args.source) {
-            (Some(text), None) if !text.trim().is_empty() && text.len() <= 4096 => {
-                (text.trim().to_owned(), None)
-            }
-            (None, Some(id)) => {
-                let id = entity(id)?;
-                // Exclude the whole source from expansion, including passages beyond the seeds.
-                if !exclude.insert(id) {
-                    return Err("source is excluded".into());
-                }
-                (String::new(), Some(id))
-            }
-            _ => {
-                return Err(
-                    "provide either a nonempty query (at most 4096 bytes) or a source UUID".into(),
-                )
-            }
-        };
-        Ok(Self {
-            text,
-            source,
-            exclude,
-            limit,
-        })
-    }
-
-    fn initial(&self, view: &SearchSnapshot) -> Result<Vec<Evidence>, EngineError> {
-        if let Some(entity) = self.source {
-            let mut items = Vec::new();
-            for segment in 0..SEEDS as i64 {
-                let Some(passage) = view.passage(PassageId { entity, segment })? else {
-                    break;
-                };
-                items.push(Evidence::new(view, passage, 1.0, json!({"kind":"source"}))?);
-            }
-            return Ok(items);
-        }
-        let hits = view.candidates(&self.text, &self.exclude, INITIAL)?;
-        let top = hits.first().map_or(1.0, |hit| hit.1);
-        hits.into_iter()
-            .map(|(passage, score)| {
-                Evidence::new(
-                    view,
-                    passage,
-                    score / top,
-                    json!({"kind":"bm25", "bm25":score}),
-                )
-            })
-            .collect()
-    }
-}
-
 struct Evidence {
     passage: Passage,
     heads: Vec<String>,
     path: Value,
+    extra_paths: Vec<Value>,
     local: f64,
     decision: Option<f64>,
 }
@@ -148,9 +74,22 @@ impl Evidence {
             passage,
             heads,
             path,
+            extra_paths: Vec::new(),
             local,
             decision: None,
         })
+    }
+
+    // Preserve distinct reasons without treating two views of one fact as two votes.
+    fn support(&mut self, weight: f64, mut path: Value) {
+        if self.path == path || self.extra_paths.contains(&path) {
+            return;
+        }
+        if weight > self.local {
+            self.local = weight;
+            std::mem::swap(&mut self.path, &mut path);
+        }
+        self.extra_paths.push(path);
     }
 
     fn score(&self) -> f64 {
@@ -162,6 +101,9 @@ impl Evidence {
         value["score"] = json!(self.score());
         value["heads"] = Value::Array(self.heads.into_iter().map(Value::String).collect());
         value["path"] = self.path;
+        if !self.extra_paths.is_empty() {
+            value["other_paths"] = Value::Array(self.extra_paths);
+        }
         value
     }
 }
@@ -254,10 +196,11 @@ impl Recall {
 
     /// Read one snapshot. Invalid inputs and storage failures are errors; scorer failures are
     /// reported with the local ranking, never by reissuing a query against another root.
-    pub async fn run(&self, args: RecallArgs) -> Result<Value, String> {
-        let question = Question::parse(&args)?;
+    pub async fn run(&self, mut args: RecallArgs) -> Result<Value, String> {
         let model = self.decision_override.as_deref().filter(|_| args.decision);
         let use_saved = args.decision && model.is_none();
+        let draft = args.draft.take();
+        let mut question = Question::parse(args)?;
         let permit = self
             .slots
             .clone()
@@ -268,8 +211,8 @@ impl Recall {
         // Take the service from main in the same worker job that pins the evidence.
         // Even if a setting changes between the two judgments, neither round can switch hosts.
         let (view, saved, question, mut items, permit) = spawn_blocking(move || {
-            let (view, service) = library
-                .recall_snapshot(args.draft.as_deref(), use_saved)
+            let (mut view, service) = library
+                .recall_snapshot(draft.as_deref(), use_saved)
                 .map_err(|e| e.message)?;
             let saved = match transport {
                 Some(pool) => {
@@ -279,7 +222,7 @@ impl Recall {
                 }
                 None => None,
             };
-            let items = question.initial(&view).map_err(|e| e.to_string())?;
+            let items = question.initial(&mut view)?;
             Ok::<_, String>((view, saved, question, items, permit))
         })
         .await
@@ -292,6 +235,8 @@ impl Recall {
         let root = view.root();
         let initial = items.len();
         let mut added = 0;
+        let limit = question.limit;
+        let grouping = question.group_by;
         if initial > 0 {
             let mut protected = BTreeSet::new();
             if scoring.model.is_some() && question.source.is_none() {
@@ -308,7 +253,11 @@ impl Recall {
                 }
             }
             let (question, mut retained, mut fresh, _permit) = spawn_blocking(move || {
-                let fresh = expand::expand(&view, &question, &items).map_err(|e| e.to_string())?;
+                let fresh = if question.reviewed.is_some() {
+                    Vec::new()
+                } else {
+                    expand::expand(&view, &question, &mut items).map_err(|e| e.to_string())?
+                };
                 Ok::<_, String>((question, items, fresh, permit))
             })
             .await
@@ -326,7 +275,6 @@ impl Recall {
             retained.append(&mut fresh);
             items = retained;
             rank(&mut items);
-            items.truncate(question.limit);
         }
         let mode = if scoring.warning.is_some() {
             "fallback"
@@ -337,7 +285,11 @@ impl Recall {
         };
         let mut result = json!({"snapshot":root,"scoring":mode,"warning":scoring.warning,"initial":initial,
             "expanded":added,"rounds":usize::from(added != 0),"judgments":scoring.judgments});
-        result["results"] = Value::Array(items.into_iter().map(Evidence::into_json).collect());
+        let results = match grouping {
+            RecallGroup::Entity => group::grouped(items, limit),
+            RecallGroup::Passage => group::passages(items, limit),
+        };
+        result["results"] = Value::Array(results);
         Ok(result)
     }
 }

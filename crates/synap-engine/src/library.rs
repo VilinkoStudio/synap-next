@@ -3,16 +3,17 @@
 //! `Engine` 里的 Lua 状态不能跨线程。它住在自己的线程上，请求排队进去，做完再回来。
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
-use synap_core::{CanonicalValue, EntityId, KeyScalar, NodeHash, SyncId, TraitId};
+use synap_core::{BlockHash, CanonicalValue, EntityId, KeyScalar, NodeHash, SyncId, TraitId};
 use synap_runtime::{Engine, EngineError, Issue, VersionedName, SEARCH_PLUGIN, STDLIB};
 use synap_store::{StoreError, Volume};
 use synap_surface::{
     draft_target as shared_draft_target, page_limit, DraftAction, DraftCommand, ErrorCode, Library,
-    LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT,
+    LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT, MAX_BATCH_ENTITIES,
 };
 
 use crate::vault::{self, VaultError};
@@ -134,6 +135,12 @@ enum Job {
     },
     Get {
         entity: EntityId,
+        draft: Option<String>,
+        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
+    },
+    GetMany {
+        entities: Vec<EntityId>,
+        expected_heads: BTreeMap<EntityId, BTreeSet<BlockHash>>,
         draft: Option<String>,
         reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
@@ -546,6 +553,24 @@ fn engine_thread(
                     Ok(value)
                 })();
                 let _ = reply.send(result.map_err(engine_error));
+            }
+            Job::GetMany {
+                entities,
+                expected_heads,
+                draft,
+                reply,
+            } => {
+                let root = root_name(draft.as_deref());
+                let result: Result<serde_json::Value, LibraryError> = (|| {
+                    let value = engine
+                        .get_many_at(&root, &entities, &expected_heads)
+                        .map_err(engine_error)?;
+                    if let Some(id) = draft.as_deref() {
+                        engine.note_read_many(id, &entities).map_err(engine_error)?;
+                    }
+                    Ok(value)
+                })();
+                let _ = reply.send(result);
             }
             Job::Draft { command, reply } => {
                 // 应用可能改变 main；其余草稿动作只动草稿，不唤醒 main 订阅。
@@ -1777,6 +1802,65 @@ impl Library for EngineLibrary {
         )
     }
 
+    fn get_many(
+        &self,
+        entities: &[String],
+        expected_heads: &BTreeMap<String, Vec<String>>,
+        draft: Option<&str>,
+    ) -> Result<serde_json::Value, LibraryError> {
+        let draft = draft_target(draft)?;
+        if entities.is_empty() {
+            return Err(LibraryError::invalid(
+                "entities must contain at least one uuid v7",
+            ));
+        }
+        if entities.len() > MAX_BATCH_ENTITIES {
+            return Err(LibraryError::coded(
+                413,
+                ErrorCode::QueryTooLarge,
+                format!("entities accepts at most {MAX_BATCH_ENTITIES} ids"),
+            ));
+        }
+        let parsed: Vec<EntityId> = entities
+            .iter()
+            .map(|entity| parse_entity(entity))
+            .collect::<Result<_, _>>()?;
+        let requested: BTreeSet<EntityId> = parsed.iter().copied().collect();
+        let mut checked: BTreeMap<EntityId, BTreeSet<BlockHash>> = BTreeMap::new();
+        for (id_text, heads) in expected_heads {
+            let id = parse_entity(id_text)?;
+            if !requested.contains(&id) {
+                return Err(LibraryError::invalid(format!(
+                    "expected_heads names entity `{id_text}` that is not in entities"
+                )));
+            }
+            let mut hashes = BTreeSet::new();
+            for head in heads {
+                let hash = parse_head_hash(head).ok_or_else(|| {
+                    LibraryError::invalid(format!(
+                        "expected_heads for `{id_text}` must contain 64-character hex block hashes"
+                    ))
+                })?;
+                hashes.insert(hash);
+            }
+            if checked.insert(id, hashes).is_some() {
+                return Err(LibraryError::invalid(format!(
+                    "expected_heads repeats entity `{id_text}`"
+                )));
+            }
+        }
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::GetMany {
+                entities: parsed,
+                expected_heads: checked,
+                draft,
+                reply,
+            },
+            rx,
+        )
+    }
+
     fn draft(&self, command: DraftCommand) -> Result<serde_json::Value, LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(Job::Draft { command, reply }, rx)
@@ -1787,6 +1871,29 @@ fn parse_entity(entity: &str) -> Result<EntityId, LibraryError> {
     entity
         .parse()
         .map_err(|_| LibraryError::invalid(format!("entity id `{entity}` is not a uuid v7")))
+}
+
+fn parse_head_hash(text: &str) -> Option<BlockHash> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut raw = [0u8; 32];
+    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+        let hi = hex_val(pair[0])?;
+        let lo = hex_val(pair[1])?;
+        raw[index] = (hi << 4) | lo;
+    }
+    Some(BlockHash::from_bytes(raw))
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn stopped() -> LibraryError {
@@ -1844,8 +1951,12 @@ fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
         synap_runtime::EngineError::AmbiguousSchema(_)
         | synap_runtime::EngineError::Plugin(_)
         | synap_runtime::EngineError::Draft(_)
+        | synap_runtime::EngineError::InvalidInput(_)
         | synap_runtime::EngineError::Codec(_)
         | synap_runtime::EngineError::ImportRefused(_) => LibraryError::invalid(message),
+        synap_runtime::EngineError::TooLarge(_) => {
+            LibraryError::coded(413, ErrorCode::QueryTooLarge, message)
+        }
         synap_runtime::EngineError::AppliedReload { .. } => LibraryError::applied_reload(message),
         synap_runtime::EngineError::Store(_)
         | synap_runtime::EngineError::Pool(_)

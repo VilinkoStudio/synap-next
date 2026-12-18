@@ -142,6 +142,25 @@ fn record(library: &EngineLibrary, body: &str) -> String {
         .expect("create indexed record")
 }
 
+#[tokio::test]
+async fn useful_bridge_precedes_unrelated_sentence_without_hiding_the_other_hit() {
+    let (_temp, session) = open_vault("sentence-bridge");
+    let library = session.library;
+    record(&library, "赛博仓鼠 产品。但是 想过。");
+    let other = record(&library, "但是 选表");
+    let useful = record(&library, "产品 初心");
+    let result = Recall::new(library, None)
+        .run(RecallArgs {
+            query: Some("赛博仓鼠".into()),
+            ..RecallArgs::default()
+        })
+        .await
+        .unwrap();
+    let results = result["results"].as_array().unwrap();
+    assert_eq!(results[1]["id"], useful);
+    assert_eq!(results[2]["id"], other);
+    assert!(results[1]["score"].as_f64().unwrap() > results[2]["score"].as_f64().unwrap());
+}
 fn flat_scores(body: &Value, score: f64) -> Reply {
     let candidates = body["state"]["candidates"].as_object().map_or(0, Map::len);
     Reply::Scores(vec![score; candidates])

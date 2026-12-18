@@ -1040,6 +1040,9 @@ async fn collect_notes(host: &dyn ToolHost, attempt: &Attempt) -> Vec<CollectedN
                     projection: "mem/by_kind".to_owned(),
                     limit: Some(1000),
                     key: Some(serde_json::json!([kind])),
+                    window: None,
+                    direction: None,
+                    text_prefix: None,
                     draft: scope.clone(),
                 })
                 .await
@@ -1076,7 +1079,9 @@ async fn collect_notes(host: &dyn ToolHost, attempt: &Attempt) -> Vec<CollectedN
                     .to_owned();
                 let text = match host
                     .get(GetArgs {
-                        entity: id.to_owned(),
+                        entity: Some(id.to_owned()),
+                        entities: None,
+                        expected_heads: None,
                         draft: scope.clone(),
                     })
                     .await
