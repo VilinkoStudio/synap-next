@@ -37,6 +37,7 @@ Synap.Client 的 MSBuild 目标自动构建 crates/synap-native 并复制 synap_
 - 待办页只列出未完成项。勾选后可在「最近」或「今日」取消完成。编辑弹窗内的删除操作需要二次确认，取消确认会保留输入。确认删除会调用内核的逻辑删除接口，客户端目前没有回收站。
 - Ctrl+K 搜索全库，Esc 清空搜索，Alt+左箭头返回。
 - 导航来自 synap.workspace/pages。按本地自然日读取今日，列表最多显示首批 100 项，搜索最多显示 50 项。
+- 「设置 → 插件管理 → 导航页面」从内核目录选择插件投影，通过 synap.workspace/all_pages 查找已有入口，创建 page@2 或调用 set_listed 隐藏及恢复。插件页的 Ctrl+N 使用投影所属插件的 Schema 构造表单。
 - 打开库后先用 synap_watch 订阅当前会话的 MainWatcher，再读取页面。后台线程通过 synap_wait 等待主根变化，按原页面和搜索条件刷新结果与资料库状态。连续提交可合并成一次刷新。退出时 synap_cancel_watch 唤醒等待者，再释放订阅和会话。
 - 「设置 → 插件管理」支持按 ID 搜索、按定义筛选、查看和导出源码、粘贴或导入单文件 Lua 插件。`.lua` 和 `.synap` 均为 UTF-8 源码。跨设备同步尚未接入。
 - `plugin_source` 读取源码，`stage_plugin` 在当前会话的独立草稿中校验。确认时 `finish_plugin` 使用预览中的草稿 ID 和根哈希提交，主库变化时要求重新预览。取消或正常关闭会话会丢弃待确认草稿。专项验证可运行 `dotnet test client-windows/Synap.Tests --filter FullyQualifiedName~PluginTests`。
@@ -47,7 +48,7 @@ Synap.Client 的 MSBuild 目标自动构建 crates/synap-native 并复制 synap_
 
 「插件开发 → 待办视图示例」通过 `synap_preview` 在内存中用标准库校验 Lua，预览只操作样例值。工作区通过 `catalog` 选择 row 密度的 root、title 和 trail 视图，按 ID 和修订读取 `view`。有实体引用的行可通过 `get_many` 批量获取能力，通过 `schema` 读取新建表单。支持的声明和限制见「控件与布局 → Windows 支持范围」。示例安装方法见「插件开发 → 在 Windows 试用」。
 
-「控件与布局」中的每个 Lua 表达式由 ControlSample 包装为独立视图并交给 Rust 解析。修改手册示例时，请同时检查 SampleVisuals 中的数据字段。仅文档可用的样式通过预览专用回调绘制，工作区没有这个回调。样式下拉框会同步更新可复制的源代码。密度和槽位示意图由 SlotPreview 提供。
+「控件与布局」中的每个 Lua 表达式由 ControlSample 包装为独立视图并交给 Rust 解析。修改手册示例时，请同时检查 SampleVisuals 中的数据字段。手册用模拟数据演示交互，工作区通过 ViewActions 和 NestedViews 读写实际记录。样式下拉框会同步更新可复制的源代码。密度和槽位示意图由 SlotPreview 提供。
 
 内容更新后，从仓库根目录运行 `cargo test --locked -p synap-native --test guide` 校验手册中的完整 Lua 文件和控件表达式。重新构建 Debug 客户端后，运行 `./client-windows/Synap.Tests/WindowSmoke.ps1` 检查搜索、预览和测试库中的待办与笔记视图。
 

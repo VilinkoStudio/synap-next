@@ -83,6 +83,52 @@ public class PluginTests
     }
 
     [Fact]
+    public async Task PluginPagePersistsAndRestoresTheSameRecords()
+    {
+        const string projection = "demo.data/list";
+        using var dir = new ScratchVault();
+        string pageId;
+        string noteId;
+        using (var model = new WorkspaceModel(dir.Path))
+        {
+            var defaults = await model.OpenAsync();
+            Assert.Empty(model.Info!.PluginProjections);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => model.SetPluginPageAsync("sys/timeline", "测试", true));
+            await using var preview = await model.StagePluginAsync(Data + "\n" + """
+                projection "demo.data/list" {
+                  from = "std/Titled@1",
+                  map = function(t) return { t.id }, { id = t.id, title = t.Titled.title } end,
+                  index = true,
+                }
+                """);
+            await preview.ApplyAsync();
+            var info = await model.RefreshInfoAsync();
+            Assert.Equal(projection, Assert.Single(info.PluginProjections).Name);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => model.SetPluginPageAsync(projection, defaults[0].Title, true));
+            await model.SetPluginPageAsync(projection, "演示笔记", true);
+            await model.SetPluginPageAsync(projection, "演示笔记", true);
+            var page = Assert.Single(await model.PagesAsync(), p => p.Projection == projection);
+            pageId = page.Id;
+            await model.DisplayAsync(page, "");
+            Assert.True(model.CanCreate);
+            Assert.Equal("demo.data/note@1", Assert.Single(model.CreationSchemas).Id);
+            noteId = await model.ConstructAsync("demo.data/note@1", new() { ["title"] = "测试原文" });
+            await model.SetPluginPageAsync(projection, page.Title, false);
+            Assert.DoesNotContain(await model.PagesAsync(), p => p.Id == pageId);
+        }
+        using var reopened = new WorkspaceModel(dir.Path);
+        Assert.DoesNotContain(await reopened.OpenAsync(), p => p.Id == pageId);
+        var hidden = Assert.Single(await reopened.PagesAsync(includeHidden: true), p => p.Id == pageId);
+        Assert.False(hidden.Listed);
+        await reopened.SetPluginPageAsync(projection, hidden.Title, true);
+        var restored = Assert.Single(await reopened.PagesAsync(), p => p.Projection == projection);
+        Assert.Equal(pageId, restored.Id);
+        await reopened.DisplayAsync(restored, "");
+        Assert.Null(reopened.Error);
+        Assert.Contains(reopened.Entries, row => row.Id == noteId && row.Title == "测试原文");
+    }
+
+    [Fact]
     public async Task RejectMovedMainAndInstallDataAfterReviewingAgain()
     {
         using var dir = new ScratchVault();

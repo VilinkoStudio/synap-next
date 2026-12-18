@@ -15,7 +15,30 @@ public sealed partial class MainWindow
 
     internal async Task CaptureAsync()
     {
-        if (_dialogOpen || Model.Current is not { } page) return;
+        if (_dialogOpen || !Model.CanCreate || Model.Current is not { } page) return;
+        if (Model.IsPluginPage)
+        {
+            try
+            {
+                var schemas = Model.CreationSchemas;
+                if (schemas.Length == 0) return;
+                var id = schemas[0].Id;
+                if (schemas.Length > 1)
+                {
+                    var picker = new ComboBox { ItemsSource = schemas.Select(s => s.Id).ToArray(), SelectedIndex = 0,
+                        HorizontalAlignment = HorizontalAlignment.Stretch };
+                    var dialog = Dialog("选择数据类型", picker);
+                    dialog.PrimaryButtonText = "下一步";
+                    _dialogOpen = true;
+                    try { if (await dialog.ShowAsync() != ContentDialogResult.Primary) return; }
+                    finally { _dialogOpen = false; }
+                    id = (string)picker.SelectedItem;
+                }
+                await ConstructAsync(id, new());
+            }
+            catch (Exception e) { Model.Error = e.Message; }
+            return;
+        }
         _dialogOpen = true;
         try
         {

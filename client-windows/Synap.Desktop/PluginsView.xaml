@@ -14,9 +14,10 @@
                 </Button>
             </StackPanel>
         </Grid>
-        <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+        <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
             <TextBlock x:Name="Summary" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
-            <ComboBox x:Name="Kind" Grid.Column="1" MinWidth="126" AutomationProperties.Name="插件类型" SelectionChanged="ChangeKind">
+            <Button Grid.Column="1" Content="导航页面" Click="ManagePages"/>
+            <ComboBox x:Name="Kind" Grid.Column="2" MinWidth="126" AutomationProperties.Name="插件类型" SelectionChanged="ChangeKind">
                 <x:String>全部类型</x:String>
                 <x:String>UI 插件</x:String>
                 <x:String>数据插件</x:String>

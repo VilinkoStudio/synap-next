@@ -71,6 +71,18 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (_closed) return;
+        PopulateNavigation(pages);
+        Spinner.IsActive = false;
+        StartupPanel.Visibility = Visibility.Collapsed;
+        SearchBox.IsEnabled = pages.Length > 0;
+        _ = Model.ObserveAsync(_watchStop.Token);
+        Navigate(pages.Length > 0 ? typeof(WorkspaceView) : typeof(SettingsView), pages.FirstOrDefault(),
+            new SuppressNavigationTransitionInfo());
+    }
+
+    private void PopulateNavigation(WorkspacePage[] pages)
+    {
+        Nav.MenuItems.Clear();
         foreach (var page in pages)
         {
             Nav.MenuItems.Add(new NavigationViewItem
@@ -84,17 +96,12 @@ public sealed partial class MainWindow : Window
                         "today" => "\uE787",
                         "todos" => "\uE73A",
                         "attention" => "\uEA8F",
+                        "plugin" => "\uEA86",
                         _ => "\uE8A5"
                     }
                 }
             });
         }
-        Spinner.IsActive = false;
-        StartupPanel.Visibility = Visibility.Collapsed;
-        SearchBox.IsEnabled = pages.Length > 0;
-        _ = Model.ObserveAsync(_watchStop.Token);
-        Navigate(pages.Length > 0 ? typeof(WorkspaceView) : typeof(SettingsView), pages.FirstOrDefault(),
-            new SuppressNavigationTransitionInfo());
     }
 
     private async void Retry(object sender, RoutedEventArgs args) => await ConnectAsync();
@@ -145,7 +152,7 @@ public sealed partial class MainWindow : Window
         if (SearchBox.IsEnabled && FocusManager.FindFirstFocusableElement(SearchBox) is TextBox editor)
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(editor, SearchBox.PlaceholderText);
         Nav.SelectedItem = docs ? DocsMenu : page == null ? Nav.SettingsItem :
-            Nav.MenuItems.OfType<NavigationViewItem>().First(item => page.Equals(item.Tag));
+            Nav.MenuItems.OfType<NavigationViewItem>().FirstOrDefault(item => (item.Tag as WorkspacePage)?.Id == page.Id);
         if (page != null) await Model.DisplayAsync(page, SearchBox.Text.Trim());
     }
 
@@ -190,13 +197,15 @@ public sealed partial class MainWindow : Window
             docs.Search(query);
             return;
         }
-        if (Model.Current is not { } page) return;
+        var page = Model.Current;
         if (Pages.Content is SettingsView)
         {
-            if (query.Length > 0) Navigate(typeof(WorkspaceView), page, new EntranceNavigationTransitionInfo());
+            var visible = Nav.MenuItems.OfType<NavigationViewItem>().Select(item => item.Tag).OfType<WorkspacePage>();
+            var target = visible.FirstOrDefault(p => p.Id == page?.Id) ?? visible.FirstOrDefault();
+            if (query.Length > 0 && target != null) Navigate(typeof(WorkspaceView), target, new EntranceNavigationTransitionInfo());
             return;
         }
-        await Model.DisplayAsync(page, query);
+        if (page != null) await Model.DisplayAsync(page, query);
     }
 
     private async void SearchKeyDown(object sender, KeyRoutedEventArgs args)

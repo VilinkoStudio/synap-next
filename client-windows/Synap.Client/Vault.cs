@@ -12,14 +12,20 @@ public record PluginInfo(string Id, string Version, int Views, int DataDefinitio
     public string Revision => Version[..Math.Min(12, Version.Length)];
 }
 public record SchemaInfo(string Id, string Plugin, long Entities);
+public record ProjectionInfo(string Name, string Plugin);
 
 public record VaultInfo(bool Created, string Version, PluginInfo[] Plugins, SchemaInfo[] Schemas,
-    string[] Views, string Name, string Root, string Custody, int Issues);
+    string[] Views, string Name, string Root, string Custody, int Issues)
+{
+    public ProjectionInfo[] PluginProjections { get; init; } = [];
+}
 
 public record WorkspacePage(string Id, string Title, string? Icon, string? Projection,
     string? EntityId, JsonElement? Prefix, bool Today)
 {
     public bool IsTodo => Projection == "synap.workspace/todos";
+    public bool Listed { get; init; } = true;
+    public bool ShowsProjection(string name) => Projection == name && Prefix == null && !Today;
 }
 
 public record Entry(string? Id, string Title, string Text, DateTime? Time = null,
@@ -102,7 +108,14 @@ public sealed partial class Vault : IDisposable
         return new VaultInfo(status.GetProperty("created").GetBoolean(),
             status.GetProperty("version").GetString()!, plugins, schemas, views,
             status.Str("name")!, status.Str("root") ?? "", status.Str("custody")!,
-            catalog.GetProperty("issues").GetArrayLength());
+            catalog.GetProperty("issues").GetArrayLength())
+        {
+            PluginProjections = catalog.GetProperty("projections").EnumerateArray()
+                .Where(p => p.Str("plugin") is not (null or "sys" or "std" or "synap.search" or
+                    "synap.workspace" or "synap.settings" or "synap.terminal"))
+                .Select(p => new ProjectionInfo(p.Str("name")!, p.Str("plugin")!))
+                .OrderBy(p => p.Name, StringComparer.Ordinal).ToArray()
+        };
     });
 
     private JsonElement ReadWindow(string projection, JsonElement? prefix, bool today, string? after = null, int limit = 100)
@@ -124,19 +137,19 @@ public sealed partial class Vault : IDisposable
         return Send(new { op = "read", queries = new { main = query } }).GetProperty("results").GetProperty("main");
     }
 
-    public Task<WorkspacePage[]> PagesAsync() => Task.Run(() =>
+    public Task<WorkspacePage[]> PagesAsync(bool includeHidden = false) => Task.Run(() =>
     {
         var pages = new List<WorkspacePage>();
         string? after = null;
         do
         {
-            var result = ReadWindow("synap.workspace/pages", null, false, after);
+            var result = ReadWindow(includeHidden ? "synap.workspace/all_pages" : "synap.workspace/pages", null, false, after);
             foreach (var row in result.GetProperty("rows").EnumerateArray())
             {
                 var v = row.GetProperty("value");
                 pages.Add(new WorkspacePage(v.Ref("id")!, v.Str("title")!, v.Str("icon"), v.Str("projection"),
                     v.Ref("entity"), v.Field("prefix") is { ValueKind: JsonValueKind.Array } p ? p : null,
-                    v.Str("window") == "today"));
+                    v.Str("window") == "today") { Listed = v.Field("listed").ValueKind != JsonValueKind.False });
             }
             after = result.Str("next");
         } while (after != null);

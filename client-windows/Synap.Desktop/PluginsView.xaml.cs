@@ -58,6 +58,7 @@ public sealed partial class PluginsView : Page
 
     private async void Import(object sender, RoutedEventArgs args) => await _window.PluginActionAsync(this, null, false);
     private async void Paste(object sender, RoutedEventArgs args) => await _window.PluginActionAsync(this, null, true);
+    private async void ManagePages(object sender, RoutedEventArgs args) => await _window.ManagePluginPagesAsync(this);
     private async void Details(object sender, RoutedEventArgs args)
     {
         if (sender is Button { DataContext: PluginInfo plugin })
