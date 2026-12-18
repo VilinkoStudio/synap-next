@@ -13,6 +13,8 @@ repository = "https://github.com/VilinkoStudio/synap-next"
 [workspace.dependencies]
 blake3 = "1"
 chacha20poly1305 = "0.10"
+ed25519-dalek = "3"
+iroh = { version = "1.7", default-features = false, features = ["tls-aws-lc-rs"] }
 hkdf = "0.12"
 postcard = { version = "1", features = ["alloc"] }
 rand = "0.8"
@@ -28,6 +30,7 @@ zeroize = { version = "1", features = ["derive"] }
 zrip = "0.8"
 redb = "5"
 synap-core = { path = "crates/synap-core" }
+synap-pool = { path = "crates/synap-pool" }
 synap-store = { path = "crates/synap-store" }
 synap-runtime = { path = "crates/synap-runtime" }
 

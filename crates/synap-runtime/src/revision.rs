@@ -40,7 +40,7 @@ pub enum DefKey {
 
 impl DefKey {
     /// 在根的 `defs` 树里的键。就是它的显示形式：种类前缀让不同种类不会撞。
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         self.to_string().into_bytes()
     }
 }

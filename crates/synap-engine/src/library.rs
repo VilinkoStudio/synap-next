@@ -138,6 +138,13 @@ enum Job {
         frames: Vec<(SyncId, Vec<u8>)>,
         reply: mpsc::Sender<Result<usize, LibraryError>>,
     },
+    PoolSnapshot(mpsc::Sender<Result<(Vec<SyncId>, Vec<synap_core::BlockHash>), LibraryError>>),
+    PoolStorageKey(mpsc::Sender<Result<zeroize::Zeroizing<[u8; 32]>, LibraryError>>),
+    SealPoolKey {
+        peer: synap_store::DeviceId,
+        context: Vec<u8>,
+        reply: mpsc::Sender<Result<Vec<u8>, LibraryError>>,
+    },
 }
 
 /// 打开或新建卷，装上标准库和 `plugins` 目录里的源码。
@@ -530,6 +537,36 @@ fn engine_thread(
                 if install && draft.is_none() {
                     broadcast_main(&engine, &watch_tx);
                 }
+            }
+            Job::PoolSnapshot(reply) => {
+                let result =
+                    (|| -> Result<(Vec<SyncId>, Vec<synap_core::BlockHash>), StoreError> {
+                        let volume = engine.volume();
+                        let ids = volume.blockset_ids()?;
+                        let defs: Vec<synap_core::BlockHash> = volume
+                            .view(synap_store::MAIN_ROOT)?
+                            .defs()?
+                            .into_iter()
+                            .map(|(_, hash)| hash)
+                            .collect();
+                        Ok((ids, defs))
+                    })()
+                    .map_err(store_error);
+                let _ = reply.send(result);
+            }
+            Job::PoolStorageKey(reply) => {
+                let _ = reply.send(Ok(engine.volume().pool_storage_key()));
+            }
+            Job::SealPoolKey {
+                peer,
+                context,
+                reply,
+            } => {
+                let result = engine
+                    .volume()
+                    .seal_pool_key(&peer, &context)
+                    .map_err(store_error);
+                let _ = reply.send(result);
             }
             Job::SyncRoot(reply) => {
                 let _ = reply.send(engine.volume().blockset_root().map_err(store_error));
@@ -1229,6 +1266,35 @@ impl EngineLibrary {
     pub fn sync_leaves(&self) -> Result<Vec<SyncId>, LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(Job::SyncLeaves(reply), rx)
+    }
+
+    /// 本库设备的池存储密钥，由设备种子派生。
+    pub fn pool_storage_key(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::PoolStorageKey(reply), rx)
+    }
+
+    /// 用现有内容密钥给 `peer` 做认证 HPKE 密封。
+    pub fn seal_pool_key(
+        &self,
+        peer: synap_store::DeviceId,
+        context: Vec<u8>,
+    ) -> Result<Vec<u8>, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::SealPoolKey {
+                peer,
+                context,
+                reply,
+            },
+            rx,
+        )
+    }
+
+    /// main 的同步身份和生效定义块哈希，同一次库线程操作读出。
+    pub fn pool_snapshot(&self) -> Result<(Vec<SyncId>, Vec<synap_core::BlockHash>), LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::PoolSnapshot(reply), rx)
     }
 
     /// 按身份取密文帧（relay 只见不透明字节）。

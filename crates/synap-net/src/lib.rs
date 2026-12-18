@@ -1,8 +1,8 @@
 //! relay 长连接同步：WS 对账 + 订阅推送 + 断线重连。
 //!
 //! 一轮对账 = `Hello→Root→(NodesReq→Nodes)*→WantReq→Frames→Batch→Ack`；
-//! 对账完成后发 `Subscribe` 保持长连接：远端 `Batch` 直接入库，本地 poll 到
-//! 新根就再对账一轮推出去。集合幂等，乱序/重发/回声都无害；断线重连后整轮
+//! 对账完成后发 `Subscribe` 保持长连接：远端 `Batch` 直接入库，本地提交由
+//! `MainWatcher` 唤醒，定时对账兜底。集合幂等，断线重连后整轮
 //! 重对账补齐。
 //!
 //! 对账先拉后推：远端有、本地缺的帧先全部取回并通过入库时的自证
@@ -22,7 +22,7 @@ use futures_util::{SinkExt, StreamExt};
 use http::{HeaderValue, Request, Uri};
 use serde::Serialize;
 use synap_core::{NodeHash, SyncId};
-use synap_engine::EngineLibrary;
+use synap_engine::{EngineLibrary, MainWatcher};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
@@ -172,6 +172,7 @@ async fn sync_session(
     status: &watch::Sender<SyncState>,
     reached_live: &mut bool,
 ) -> Result<(), String> {
+    let mut changes = library.subscribe_main();
     let ws = connect(cfg).await?;
     let (mut write, mut read) = ws.split();
     status.send_replace(SyncState::Syncing);
@@ -227,14 +228,14 @@ async fn sync_session(
             _ = tokio::time::sleep_until(read_deadline) => {
                 return Err(format!("relay read timed out after {READ_TIMEOUT_SECS}s"));
             }
-            _ = poll.tick() => {
-                let current = root_of(library).await?;
-                if current != last {
+            // 唤醒只说明 main 变了。投影重建不改变 blockset，不能因此上行。
+            _ = async { tokio::select! { _ = poll.tick() => (), _ = changes.changed() => () } } => {
+                if root_of(library).await? != last {
                     status.send_replace(SyncState::Syncing);
                     last = reconcile(library, &mut write, &mut read).await?;
                     status.send_replace(SyncState::Live);
+                    read_deadline = Instant::now() + Duration::from_secs(READ_TIMEOUT_SECS);
                 }
-                read_deadline = Instant::now() + Duration::from_secs(READ_TIMEOUT_SECS);
             }
             _ = ping.tick() => {
                 send(&mut write, serde_json::json!({"t": "ping"})).await?;
@@ -940,7 +941,10 @@ mod live_tests {
                 .expect("open");
 
         let (base, relay_url) = serve_relay().await;
-        let config = config(relay_url);
+        let config = SyncConfig {
+            poll_secs: 3600,
+            ..config(relay_url)
+        };
 
         let (stop_tx, stop_rx) = watch::channel(());
         let (status_tx, _status_rx) = watch::channel(SyncState::Connecting);
@@ -954,7 +958,7 @@ mod live_tests {
         // 先等长连接建好。
         wait_status(&base, "live_subscribers", 1).await;
 
-        // 本地建一个实体，下一轮 poll 就该推出去。
+        // 轮询远晚于测试截止；新帧必须由本地提交唤醒并推出去。
         let library = session.library.clone();
         tokio::task::spawn_blocking(move || {
             library
@@ -970,7 +974,8 @@ mod live_tests {
         .await
         .expect("spawn");
         // 插件安装与建实体都会落块，帧数 ≥1 即可（具体几块随实现变）。
-        wait_status_min(&base, "frames", 1).await;
+        let expected = session.library.sync_leaves().unwrap().len() as u64;
+        wait_status_min(&base, "frames", expected).await;
 
         let _ = stop_tx.send(());
         tokio::time::timeout(Duration::from_secs(10), handle)

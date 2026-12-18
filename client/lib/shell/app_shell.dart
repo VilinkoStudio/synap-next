@@ -20,6 +20,7 @@ import 'connection_sheet.dart';
 import 'desktop_search.dart';
 import 'live_terminal.dart';
 import 'mobile_workspace.dart';
+import 'sync_presence.dart';
 import 'workspace_directory.dart';
 import 'workspace_history.dart';
 
@@ -350,6 +351,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
                         PlatformStyle.apple,
                     onSettings: _openSettings,
                     onAiSettings: () => _openSettings(SettingsTab.ai),
+                    onSyncSettings: () => _openSettings(SettingsTab.sync),
                   );
                 }
                 WidgetsBinding.instance.addPostFrameCallback(
@@ -430,6 +432,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
                     onToggleSidebar: _toggleSidebar,
                     onSearch: _openSearch,
                     onBack: _back,
+                    onOpenSync: () => _openSettings(SettingsTab.sync),
                   ),
                 if (_searchVisible)
                   ConstrainedBox(
@@ -466,6 +469,7 @@ class _HeaderChrome extends StatelessWidget {
     required this.onToggleSidebar,
     required this.onSearch,
     required this.onBack,
+    required this.onOpenSync,
     required this.nativeCommands,
     this.entityHeading,
   });
@@ -473,7 +477,7 @@ class _HeaderChrome extends StatelessWidget {
   final LiveSessionController liveSession;
   final bool sidebarVisible;
   final VoidCallback onToggleSidebar;
-  final VoidCallback onSearch, onBack;
+  final VoidCallback onSearch, onBack, onOpenSync;
   final bool nativeCommands;
   final String? entityHeading;
 
@@ -554,8 +558,13 @@ class _HeaderChrome extends StatelessWidget {
                   : '搜索 (Ctrl+K)',
               onPressed: onSearch,
             ),
+          const SizedBox(width: 2),
+          SyncPresenceEntry.button(
+            session: liveSession,
+            onOpenSync: onOpenSync,
+          ),
           if (showLens) ...[
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
             HostLensMenu(
               value: liveSession.projectionLens,
               onChanged: liveSession.setProjectionLens,
@@ -744,19 +753,29 @@ class _SceneSidebar extends StatelessWidget {
 
           const SynapDivider(),
 
-          // 底部精简入口：统一进入多页设置框（外观 / 暗色模式 / 连接与库）
+          // 底部精简入口：同步与设备状态直达 + 统一设置框
           Padding(
             padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
-            child: SynapNavTile(
-              icon: Icons.settings_outlined,
-              label: '设置',
-              selected: false,
-              compact: true,
-              trailing: Text(
-                styleController.effectiveStyle.shortLabel,
-                style: t.textStyle(SynapTextRole.caption),
-              ),
-              onTap: () => onOpenSettings(SettingsTab.appearance),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SyncPresenceEntry.sidebar(
+                  session: liveSession,
+                  onOpenSync: () => onOpenSettings(SettingsTab.sync),
+                ),
+                const SizedBox(height: 2),
+                SynapNavTile(
+                  icon: Icons.settings_outlined,
+                  label: '设置',
+                  selected: false,
+                  compact: true,
+                  trailing: Text(
+                    styleController.effectiveStyle.shortLabel,
+                    style: t.textStyle(SynapTextRole.caption),
+                  ),
+                  onTap: () => onOpenSettings(SettingsTab.appearance),
+                ),
+              ],
             ),
           ),
         ],
