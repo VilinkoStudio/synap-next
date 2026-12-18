@@ -464,6 +464,94 @@ mod tests {
     }
 
     #[test]
+    fn watch_range_filters_inclusive_start_exclusive_end_and_prefix() {
+        use synap_core::KeyScalar;
+
+        struct PayloadLenRow {
+            namespace: ProjNamespace,
+        }
+
+        impl ProjectionDriver for PayloadLenRow {
+            fn namespaces(&self) -> BTreeSet<ProjNamespace> {
+                BTreeSet::from([self.namespace.clone()])
+            }
+
+            fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+                let ops = world
+                    .changed()
+                    .iter()
+                    .map(|unit| {
+                        let len = unit
+                            .after
+                            .first()
+                            .map_or(0, |head| head.payload.len() as i64);
+                        ProjChange::Put {
+                            key: key(unit.entity, len),
+                            value: Vec::new(),
+                        }
+                    })
+                    .collect();
+                Ok(vec![NamespaceWrite {
+                    namespace: self.namespace.clone(),
+                    ops,
+                }])
+            }
+        }
+
+        let dir = TempDir::new("round-range");
+        let volume = dir.volume();
+        let namespace = ns("notes");
+        volume
+            .set_driver(Some(Arc::new(PayloadLenRow {
+                namespace: namespace.clone(),
+            })))
+            .unwrap();
+        let watch = volume
+            .watch(
+                namespace.clone(),
+                KeyWindow::Range {
+                    prefix: Vec::new(),
+                    start: 2,
+                    end: 3,
+                },
+            )
+            .unwrap();
+        let disjoint = volume
+            .watch(
+                namespace.clone(),
+                KeyWindow::Range {
+                    prefix: vec![KeyComponent::asc(KeyScalar::Int(9))],
+                    start: 2,
+                    end: 3,
+                },
+            )
+            .unwrap();
+
+        // 首分量 1：在下界之外。
+        volume
+            .commit(MAIN_ROOT, None, batch(vec![block(eid(1), vec![], b"x")]))
+            .unwrap();
+        assert!(watch.try_recv().is_none());
+        assert!(disjoint.try_recv().is_none());
+
+        // 首分量 2：含下界，命中。
+        volume
+            .commit(MAIN_ROOT, None, batch(vec![block(eid(2), vec![], b"xx")]))
+            .unwrap();
+        let event = watch.try_recv().expect("range must fire");
+        assert_eq!(event.namespace, namespace);
+        assert_eq!(event.changes.len(), 1);
+        assert!(disjoint.try_recv().is_none());
+
+        // 首分量 3：不含上界。
+        volume
+            .commit(MAIN_ROOT, None, batch(vec![block(eid(3), vec![], b"xxx")]))
+            .unwrap();
+        assert!(watch.try_recv().is_none());
+        assert!(disjoint.try_recv().is_none());
+    }
+
+    #[test]
     fn empty_commit_on_fresh_vault_establishes_root() {
         let dir = TempDir::new("round");
         let volume = dir.volume();

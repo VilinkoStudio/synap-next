@@ -90,6 +90,8 @@ struct SingleQuery {
     prefix: Vec<KeyComponent>,
     /// 文本前缀：命中投影键里第一个文本分量的字符串前缀。
     text_prefix: Option<String>,
+    /// 首个升序整数分量的半开区间 `[start, end)`。
+    range: Option<(i64, i64)>,
     direction: ScanDir,
     window: Window,
 }
@@ -235,6 +237,34 @@ fn parse_direction(value: Option<&Value>) -> Result<ScanDir, QueryError> {
     }
 }
 
+fn parse_range(value: Option<&Value>) -> Result<Option<(i64, i64)>, QueryError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if *value == Value::Null {
+        return Ok(None);
+    }
+    let obj = value
+        .as_object()
+        .ok_or_else(|| QueryError::invalid("range must be an object"))?;
+    let bound = |field: &str| -> Result<i64, QueryError> {
+        match obj.get(field) {
+            Some(Value::Number(n)) => n
+                .as_i64()
+                .ok_or_else(|| QueryError::invalid(format!("range.{field} must be an integer"))),
+            _ => Err(QueryError::invalid(format!(
+                "range.{field} must be an integer"
+            ))),
+        }
+    };
+    let start = bound("start")?;
+    let end = bound("end")?;
+    if start >= end {
+        return Err(QueryError::invalid("range.start must be below range.end"));
+    }
+    Ok(Some((start, end)))
+}
+
 /// `window` 的解码：不透明键需要当前命名空间校验身份与修订。
 fn parse_window_with_ns(
     value: Option<&Value>,
@@ -374,6 +404,7 @@ pub fn read_group_at(engine: &Engine, body: &Value, root: &str) -> Result<Value,
                 )));
             }
         };
+        let range = parse_range(spec_obj.get("range"))?;
         let direction = parse_direction(spec_obj.get("direction"))?;
         // 不透明键的解码需要当前命名空间（校验身份与修订），一次解完。
         let window = parse_window_with_ns(spec_obj.get("window"), &namespace, projection)?;
@@ -395,6 +426,7 @@ pub fn read_group_at(engine: &Engine, body: &Value, root: &str) -> Result<Value,
                 definition,
                 prefix,
                 text_prefix,
+                range,
                 direction,
                 window,
             },
@@ -447,8 +479,21 @@ pub fn read_group_at(engine: &Engine, body: &Value, root: &str) -> Result<Value,
 }
 
 /// 查询的前缀窗口：`prefix` 是分量数组，`text_prefix` 是文本串；都没有就是整棵。
+/// `range` 为首个升序整数分量的半开区间，与 `prefix` 取交集。
 fn key_window(query: &SingleQuery) -> KeyWindow {
-    if !query.prefix.is_empty() {
+    if let Some((start, end)) = query.range {
+        // A first key cannot be both text and integer. Use the empty interval
+        // for this intersection so every window and anchor sees the same bounds.
+        KeyWindow::Range {
+            prefix: query.prefix.clone(),
+            start,
+            end: if query.text_prefix.is_some() {
+                start
+            } else {
+                end
+            },
+        }
+    } else if !query.prefix.is_empty() {
         KeyWindow::Prefix(query.prefix.clone())
     } else if let Some(text) = &query.text_prefix {
         KeyWindow::TextPrefix(text.clone())

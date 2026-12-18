@@ -382,6 +382,212 @@ fn span_endpoints_are_inclusive() {
 }
 
 #[test]
+fn range_filters_before_paging_spans_and_reverse() {
+    let file = TempFile::new("range");
+    let mut engine = open_engine(&file.path);
+    seed5(&mut engine);
+    let page = |limit: usize, after: Option<&str>, direction: &str, start: i64, end: i64| {
+        let mut window = json!({ "kind": "page", "limit": limit });
+        if let Some(after) = after {
+            window["after"] = json!(after);
+        }
+        json!({
+            "main": {
+                "projection": PROJ,
+                "direction": direction,
+                "range": { "start": start, "end": end },
+                "window": window,
+            }
+        })
+    };
+    let titles = |out: &Value| -> Vec<String> {
+        main_rows(out)
+            .iter()
+            .map(|row| row["value"]["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // [110, 131) includes 110 and 130, excludes everything outside.
+    let p1 = read(&engine, page(2, None, "forward", 110, 131));
+    assert_eq!(titles(&p1), vec!["t1".to_owned(), "t2".to_owned()]);
+    let next = p1["results"]["main"]["next"].as_str().unwrap().to_owned();
+    let p2 = read(&engine, page(2, Some(&next), "forward", 110, 131));
+    assert_eq!(titles(&p2), vec!["t3".to_owned()]);
+    assert_eq!(p2["results"]["main"]["next"], Value::Null);
+
+    // Backward pages through the same range, newest to oldest.
+    let back1 = read(&engine, page(2, None, "backward", 110, 131));
+    assert_eq!(titles(&back1), vec!["t3".to_owned(), "t2".to_owned()]);
+    let back_next = back1["results"]["main"]["next"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let back2 = read(&engine, page(2, Some(&back_next), "backward", 110, 131));
+    assert_eq!(titles(&back2), vec!["t1".to_owned()]);
+    assert_eq!(back2["results"]["main"]["next"], Value::Null);
+
+    let all = read(
+        &engine,
+        json!({ "main": {
+            "projection": PROJ,
+            "window": { "kind": "page", "limit": 10 },
+        }}),
+    );
+    let rows = main_rows(&all);
+    assert_eq!(rows.len(), 5);
+    let lower = rows[0]["key"].clone();
+    let upper = rows[4]["key"].clone();
+    let span = |direction: &str, range: Value, lower: Value, upper: Value| {
+        json!({
+            "main": {
+                "projection": PROJ,
+                "direction": direction,
+                "range": range,
+                "window": { "kind": "span", "lower": lower, "upper": upper },
+            }
+        })
+    };
+    // Span bounds are inclusive, but the top-level range is applied as an
+    // intersection before the span's output direction.
+    let ranged = read(
+        &engine,
+        span(
+            "forward",
+            json!({ "start": 110, "end": 131 }),
+            lower.clone(),
+            upper.clone(),
+        ),
+    );
+    assert_eq!(
+        titles(&ranged),
+        vec!["t1".to_owned(), "t2".to_owned(), "t3".to_owned()]
+    );
+    let reversed = read(
+        &engine,
+        span(
+            "backward",
+            json!({ "start": 110, "end": 131 }),
+            lower,
+            upper,
+        ),
+    );
+    assert_eq!(
+        titles(&reversed),
+        vec!["t3".to_owned(), "t2".to_owned(), "t1".to_owned()]
+    );
+    // Whichever side is tighter still bounds the same intersection.
+    let tight_span = read(
+        &engine,
+        span(
+            "forward",
+            json!({ "start": 110, "end": 131 }),
+            rows[0]["key"].clone(),
+            rows[2]["key"].clone(),
+        ),
+    );
+    assert_eq!(titles(&tight_span), vec!["t1".to_owned(), "t2".to_owned()]);
+    let tight_range = read(
+        &engine,
+        span(
+            "forward",
+            json!({ "start": 120, "end": 131 }),
+            rows[0]["key"].clone(),
+            rows[4]["key"].clone(),
+        ),
+    );
+    assert_eq!(titles(&tight_range), vec!["t2".to_owned(), "t3".to_owned()]);
+
+    // Top-level prefix combines with range.
+    let prefixed = read(
+        &engine,
+        json!({ "main": {
+            "projection": PROJ,
+            "prefix": [120],
+            "range": { "start": 110, "end": 131 },
+            "window": { "kind": "page", "limit": 10 },
+        }}),
+    );
+    assert_eq!(titles(&prefixed), vec!["t2".to_owned()]);
+    let disjoint = read(
+        &engine,
+        json!({ "main": {
+            "projection": PROJ,
+            "prefix": [100],
+            "range": { "start": 110, "end": 131 },
+            "window": { "kind": "page", "limit": 10 },
+        }}),
+    );
+    assert!(main_rows(&disjoint).is_empty());
+}
+
+#[test]
+fn range_validation_and_limits() {
+    let file = TempFile::new("range-errors");
+    let mut engine = open_engine(&file.path);
+    seed5(&mut engine);
+    let query = |range: Value| {
+        json!({ "main": {
+            "projection": PROJ,
+            "range": range,
+            "window": { "kind": "page", "limit": 10 },
+        }})
+    };
+    let too_big = 9_223_372_036_854_775_808u64;
+    for bad in [
+        json!("range"),
+        json!([]),
+        json!({}),
+        json!({ "start": 1 }),
+        json!({ "end": 2 }),
+        json!({ "start": "1", "end": 2 }),
+        json!({ "start": 1.5, "end": 2 }),
+        json!({ "start": 1, "end": 2.5 }),
+        json!({ "start": 2, "end": 2 }),
+        json!({ "start": 3, "end": 2 }),
+        json!({ "start": 1, "end": too_big }),
+    ] {
+        let err = read_err(&engine, query(bad.clone()));
+        assert_eq!(
+            (err.status, err.code),
+            (400, "invalid_query"),
+            "{bad}: {err}"
+        );
+    }
+    // `text_prefix` targets a first text component, so combining it with the
+    // integer range is a valid but empty intersection.
+    let empty = read(
+        &engine,
+        json!({ "main": {
+            "projection": PROJ,
+            "text_prefix": "t",
+            "range": { "start": 1, "end": 3 },
+            "window": { "kind": "page", "limit": 10 },
+        }}),
+    );
+    assert!(main_rows(&empty).is_empty());
+    assert_eq!(empty["results"]["main"]["next"], Value::Null);
+
+    // Null means absent; valid i64 extremes stay accepted.
+    let out = read(&engine, query(Value::Null));
+    assert_eq!(main_rows(&out).len(), 5);
+    let min = i64::MIN;
+    let max = i64::MAX;
+    let out = read(&engine, query(json!({ "start": min, "end": max })));
+    assert_eq!(main_rows(&out).len(), 5);
+
+    // Existing page limits are still enforced with a range.
+    let err = read_err(
+        &engine,
+        json!({ "main": {
+            "projection": PROJ,
+            "range": { "start": 110, "end": 131 },
+            "window": { "kind": "page", "limit": 1001 },
+        }}),
+    );
+    assert_eq!((err.status, err.code), (413, "query_too_large"), "{err}");
+}
+
+#[test]
 fn cursor_after_deleted_row_still_pages() {
     let file = TempFile::new("delcur");
     let mut engine = open_engine(&file.path);

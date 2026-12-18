@@ -565,7 +565,12 @@ HTTP 上的落定形状（task1）：`POST /v1/read` 与 `WS /v1/watch` 共用�
 和 `next`。窗口两种：`page`（`limit` 1～1000，`after` 为完整键之后，删掉的行也能用；
 `next` 是还有后续时最后一行的完整键）与 `span`（`lower`/`upper` 皆包含、可省略，
 始终按索引正向定界，与输出方向无关；`next` 恒为 `null`，不补位、不截断，超 1000 行
-直接 `query_too_large`）。行的 `key` 是不透明游标（含投影身份与修订）：
+直接 `query_too_large`）。与 `window` 并列的 `range` 是 `{start, end}`，两个 `i64`，约束第一个升序整数键分量，半开区间 `[start, end)`。
+`start >= end` 是 `invalid_query`。范围与 `prefix` 和所选窗口取交集。`text_prefix` 只匹配首个升序文本分量，与整数区间的交集为空。
+第一个升序分量不是整数时，交集为空。`sys/timeline` 的这个分量是 `-at_ms`（最新头，含后来的修改）：
+本地时间 `[startLocalMs, endLocalMs)` 要写成 `[1 - endLocalMs, 1 - startLocalMs)`。
+
+行的 `key` 是不透明游标（含投影身份与修订）：
 客户端只管存、比、原样传；修订变了而用旧键即 `stale_cursor`（409）。
 错误形状统一为 `{"error":{"code","message"}}`：`invalid_query`（400）、
 `unknown_projection`（404）、`stale_cursor`（409）、`query_too_large`（413）。
