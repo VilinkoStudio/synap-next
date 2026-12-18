@@ -530,7 +530,7 @@ pub trait ToolHost: Send + Sync {
             other => match execute::ToolCall::decode(other, args)? {
                 execute::ToolCall::Describe { draft } => self.describe_in(draft.as_deref()).await,
                 execute::ToolCall::Search(parsed) => self.search(parsed).await,
-                execute::ToolCall::Query(parsed) => self.query(parsed).await,
+                execute::ToolCall::Query(parsed) => self.query(*parsed).await,
                 execute::ToolCall::Get(parsed) => self.get(parsed).await,
                 execute::ToolCall::Construct(parsed) => self.construct(parsed).await,
                 execute::ToolCall::Attach(parsed) => self.attach(parsed).await,

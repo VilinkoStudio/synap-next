@@ -183,14 +183,14 @@ fn get_many_rejects_invalid_inputs_and_draft_targets() {
     let mut bad_head = BTreeMap::new();
     bad_head.insert(target.clone(), vec!["zz".to_owned()]);
     let err = library
-        .get_many(&[target.clone()], &bad_head, None)
+        .get_many(std::slice::from_ref(&target), &bad_head, None)
         .unwrap_err();
     assert_eq!((err.status, err.code), (400, ErrorCode::InvalidQuery));
 
     let mut bad_key = BTreeMap::new();
     bad_key.insert("not-a-uuid".to_owned(), Vec::new());
     let err = library
-        .get_many(&[target.clone()], &bad_key, None)
+        .get_many(std::slice::from_ref(&target), &bad_key, None)
         .unwrap_err();
     assert_eq!((err.status, err.code), (400, ErrorCode::InvalidQuery));
 
@@ -200,12 +200,12 @@ fn get_many_rejects_invalid_inputs_and_draft_targets() {
         vec![head_hex(library, &target)],
     );
     let err = library
-        .get_many(&[target.clone()], &stray, None)
+        .get_many(std::slice::from_ref(&target), &stray, None)
         .unwrap_err();
     assert_eq!((err.status, err.code), (400, ErrorCode::InvalidQuery));
 
     let err = library
-        .get_many(&[target.clone()], &empty, Some(" "))
+        .get_many(std::slice::from_ref(&target), &empty, Some(" "))
         .unwrap_err();
     assert_eq!((err.status, err.code), (400, ErrorCode::InvalidQuery));
 
