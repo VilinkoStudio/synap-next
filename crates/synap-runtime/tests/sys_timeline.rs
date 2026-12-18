@@ -170,3 +170,87 @@ fn sys_timeline_excludes_client_internals_but_keeps_notes_and_user_schemas() {
         .collect();
     assert_eq!(schemas, ["user/page", "synap.workspace/note"]);
 }
+
+#[test]
+fn sys_timeline_range_uses_negative_ms_first_key() {
+    let src = r#"
+plugin "demo" { api = 1 }
+schema "demo/item" {
+  fields = { title = "text" },
+  args = { title = "text" },
+  construct = function(args) return { title = args.title } end,
+}
+"#;
+    let temp = TempFile::new();
+    let created = Volume::create(&temp.path, MasterCustody::Embedded).unwrap();
+    let mut engine =
+        Engine::open_with_workers(created.volume, &[STDLIB.as_bytes(), src.as_bytes()], 1, 1)
+            .unwrap();
+    let schema = VersionedName::parse("demo/item@1").unwrap();
+    for title in ["一", "二", "三"] {
+        engine
+            .create(
+                &schema,
+                &synap_runtime::from_json(&json!({ "title": title })).unwrap(),
+            )
+            .unwrap();
+    }
+
+    let all = read_group(
+        &engine,
+        &json!({"queries": {"main": {
+            "projection": SYS_TIMELINE,
+            "window": {"kind": "page", "limit": 20}
+        }}}),
+    )
+    .unwrap();
+    let rows = all["results"]["main"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{all}");
+    let at_ms = rows[0]["value"]["at_ms"].as_i64().unwrap();
+
+    // Stored first key is -at_ms. Caller turns [at_ms, at_ms + 1) ms into
+    // [1 - (at_ms + 1), 1 - at_ms) so the integer key selects exactly -at_ms.
+    let ranged = read_group(
+        &engine,
+        &json!({"queries": {"main": {
+            "projection": SYS_TIMELINE,
+            "range": { "start": 1 - (at_ms + 1), "end": 1 - at_ms },
+            "window": {"kind": "page", "limit": 20}
+        }}}),
+    )
+    .unwrap();
+    let selected = ranged["results"]["main"]["rows"].as_array().unwrap();
+    assert!(!selected.is_empty(), "{ranged}");
+    assert!(
+        selected
+            .iter()
+            .all(|row| row["value"]["at_ms"].as_i64() == Some(at_ms)),
+        "{ranged}"
+    );
+
+    // A converted range covering every row's timestamp still returns them all.
+    let min_ms = rows
+        .iter()
+        .map(|row| row["value"]["at_ms"].as_i64().unwrap())
+        .min()
+        .unwrap();
+    let max_ms = rows
+        .iter()
+        .map(|row| row["value"]["at_ms"].as_i64().unwrap())
+        .max()
+        .unwrap();
+    let wide = read_group(
+        &engine,
+        &json!({"queries": {"main": {
+            "projection": SYS_TIMELINE,
+            "range": { "start": 1 - (max_ms + 1), "end": 1 - min_ms },
+            "window": {"kind": "page", "limit": 20}
+        }}}),
+    )
+    .unwrap();
+    assert_eq!(
+        wide["results"]["main"]["rows"].as_array().unwrap().len(),
+        3,
+        "{wide}"
+    );
+}
