@@ -108,6 +108,8 @@ public sealed partial class WorkspaceModel(string path) : ObservableObject, IDis
         }
     }
 
+    public Task<PluginReview> StagePluginAsync(string source) => _vault!.StagePluginAsync(source);
+    public Task<string> PluginSourceAsync(string id) => _vault!.PluginSourceAsync(id);
     public Task SaveAsync(string text, bool todo) => _vault!.CreateAsync(text, todo);
     public Task UpdateAsync(Entry entry, string text) => _vault!.UpdateAsync(entry, text);
     public Task DeleteAsync(Entry entry) => _vault!.DeleteAsync(entry);

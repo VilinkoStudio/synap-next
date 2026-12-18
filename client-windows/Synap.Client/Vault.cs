@@ -5,7 +5,12 @@ namespace Synap.Client;
 
 public sealed class VaultException(string message) : Exception(message);
 
-public record PluginInfo(string Id, string Version);
+public record PluginInfo(string Id, string Version, int Views, int DataDefinitions)
+{
+    public string Kind => Views == 0 ? "数据插件" : DataDefinitions == 0 ? "UI 插件" : "UI 与数据插件";
+    public string Summary => $"{Kind}  ·  {Views} 个视图  ·  {DataDefinitions} 项数据定义";
+    public string Revision => Version[..Math.Min(12, Version.Length)];
+}
 public record SchemaInfo(string Id, string Plugin, long Entities);
 
 public record VaultInfo(bool Created, string Version, PluginInfo[] Plugins, SchemaInfo[] Schemas,
@@ -46,7 +51,7 @@ internal static class Fields
     };
 }
 
-public sealed class Vault : IDisposable
+public sealed partial class Vault : IDisposable
 {
     private readonly SessionHandle _handle;
     private ViewCatalog _views = ViewCatalog.Empty;
@@ -87,8 +92,7 @@ public sealed class Vault : IDisposable
         var status = Send(new { op = "status" });
         var catalog = Send(new { op = "catalog" });
         _views = _views.Refresh(catalog, id => Send(new { op = "view", id }));
-        var plugins = catalog.GetProperty("plugins").EnumerateArray()
-            .Select(p => new PluginInfo(p.GetProperty("id").GetString()!, p.Str("version") ?? "")).ToArray();
+        var plugins = ReadPlugins(catalog);
         var schemas = catalog.GetProperty("schemas").EnumerateArray()
             .Select(s => new SchemaInfo(s.GetProperty("id").GetString()!, s.GetProperty("plugin").GetString()!,
                 s.GetProperty("entities").GetInt64())).ToArray();
