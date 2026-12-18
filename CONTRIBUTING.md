@@ -73,13 +73,13 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 git push origin dev/alice
 ```
 
-CI 在推到 `main`、开发线和每个到 `main` 的 PR 上跑：
+推到 `main` 或开发线时跑全量检查；到 `main` 的 PR 按改动路径选检查。启用 GitHub 合并队列后，PR 入队前仍要通过标题和代码检查，队列再对包含前序 PR 的合并结果跑全量检查：
 
-- `cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`（`Cargo.toml` 存在时）；
-- `flutter analyze`、`flutter test`（`client/pubspec.yaml` 存在时）；
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo nextest run --workspace --all-targets`（`Cargo.toml` 存在时）；
+- `flutter analyze`（`client/pubspec.yaml` 存在时）；
 - `design/source/*.py` 语法校验与 `synap_logo_2d.py --all` 产物一致性检查（`design/source/synap_logo_2d.py` 存在时）。
 
-纯文档改动不跑构建。依赖真实 redis 的 relay 集成测试默认跳过，设了 `SYNAP_RELAY_TEST_REDIS` 才跑。
+纯文档 push 和 PR 不跑构建。依赖真实 redis 的 relay 集成测试默认跳过，设了 `SYNAP_RELAY_TEST_REDIS` 才跑。
 
 ## 送进 main
 
