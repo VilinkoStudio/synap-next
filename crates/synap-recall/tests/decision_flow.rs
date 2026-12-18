@@ -10,7 +10,7 @@ use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 use synap_engine::{open_session, EngineLibrary, Session};
 use synap_recall::{Decision, Recall};
-use synap_surface::{DraftCommand, Library, VaultFacts};
+use synap_surface::{DraftCommand, Library, MetadataQuery, VaultFacts};
 use synap_tools::RecallArgs;
 use tempfile::TempDir;
 
@@ -136,6 +136,23 @@ fn open_vault(name: &str) -> (TempDir, Session) {
     (temp, session)
 }
 
+fn opted_out_page(library: &EngineLibrary, title: &str) -> String {
+    let catalog = library.metadata(MetadataQuery::Describe, None).unwrap();
+    let schema = catalog["schemas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|schema| schema["id"].as_str())
+        .find(|id| id.starts_with("synap.workspace/page@"))
+        .expect("installed workspace page schema");
+    library
+        .create_entity(
+            schema,
+            json!({"title": title, "projection": "sys/timeline"}),
+        )
+        .expect("create opted-out page")
+}
+
 fn record(library: &EngineLibrary, body: &str) -> String {
     library
         .create_entity("std/record@1", json!({"body": body}))
@@ -214,12 +231,7 @@ async fn decision_flow_expands_shared_rare_word_on_pinned_snapshot() {
     let seed = record(&library, SEED_TEXT);
     let second = record(&library, SECOND_TEXT);
     let excluded = record(&library, EXCLUDED_TEXT);
-    library
-        .create_entity(
-            "synap.workspace/page@1",
-            json!({"title": OPTOUT_TITLE, "projection": "sys/timeline"}),
-        )
-        .expect("create opted-out page");
+    opted_out_page(&library, OPTOUT_TITLE);
     assert_eq!(
         library
             .search("excludedmarker", 20, None)
@@ -323,14 +335,7 @@ async fn decision_flow_expands_shared_rare_word_on_pinned_snapshot() {
 async fn source_follows_draft_links_without_exporting_hidden_or_excluded_neighbors() {
     let (_temp, session) = open_vault("recall-links");
     let library = session.library;
-    let hidden = library
-        .create_entity(
-            "synap.workspace/page@1",
-            json!({
-                "title": "optoutmarker", "projection": "sys/timeline"
-            }),
-        )
-        .unwrap();
+    let hidden = opted_out_page(&library, "optoutmarker");
     let excluded = record(&library, "excludedmarker");
     let target = record(&library, "reference");
     let source = library.create_entity("std/record@1", json!({
