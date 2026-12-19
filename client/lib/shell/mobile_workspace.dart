@@ -37,19 +37,75 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
   final search = TextEditingController();
   final searchFocus = FocusNode();
   final captureDraft = TextEditingController();
+  final _drafts = <String, String>{};
   bool _cover = true;
+  bool _capturing = false;
+  int? _draftGeneration;
+  Object? _draftBackend;
   String? _titledFor;
   String _entityTitle = '';
+  ({String id, Object backend, int generation})? _saved;
 
   LiveSessionController get live => widget.session;
   WorkspaceController get workspace => live.workspace;
 
   @override
+  void initState() {
+    super.initState();
+    live.addListener(_syncVault);
+    _draftGeneration = live.generation;
+    _draftBackend = live.backend;
+  }
+
+  @override
+  void didUpdateWidget(MobileWorkspace oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.session != widget.session) {
+      oldWidget.session.removeListener(_syncVault);
+      live.addListener(_syncVault);
+      _clearVaultDrafts();
+    }
+  }
+
+  @override
   void dispose() {
+    live.removeListener(_syncVault);
     searchFocus.dispose();
     search.dispose();
     captureDraft.dispose();
     super.dispose();
+  }
+
+  void _syncVault() {
+    if (live.generation == _draftGeneration &&
+        identical(live.backend, _draftBackend)) {
+      return;
+    }
+    _clearVaultDrafts();
+  }
+
+  void _clearVaultDrafts() {
+    _draftGeneration = live.generation;
+    _draftBackend = live.backend;
+    _drafts.clear();
+    captureDraft.clear();
+    _saved = null;
+  }
+
+  String _draftKey({required bool narrow}) {
+    if (_cover && narrow) return 'directory';
+    final page = workspace.currentPage?.id ?? '';
+    final entity = workspace.currentEntityId;
+    return entity == null ? 'page:$page' : 'page:$page/entity:$entity';
+  }
+
+  void _storeDraft(String key) {
+    final text = captureDraft.text;
+    if (text.isEmpty) {
+      _drafts.remove(key);
+    } else {
+      _drafts[key] = text;
+    }
   }
 
   bool _narrow(BuildContext context) =>
@@ -113,48 +169,144 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
   }
 
   Future<void> _capture() async {
-    String? initial;
+    if (_capturing || live.backend == null) return;
+    _capturing = true;
     try {
-      if (!_cover || !_narrow(context)) {
-        initial = await workspace.resolveCaptureContext();
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('$e')));
-      }
-      return;
-    }
-    if (!mounted) return;
-    final page = workspace.currentPage;
-    final result = await showModalBottomSheet<Object?>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (ctx) => MobileCaptureSheet(
-        controller: captureDraft,
-        session: live,
-        initialContext: initial,
-        initialLabel: page?.entityId == initial ? page?.title : null,
-      ),
-    );
-    if (!mounted || result is! MobileTerminalRequest) return;
-    final chosen = result.contextId;
-    if (chosen != null && chosen.isNotEmpty) {
-      final match = workspace.allPages
-          .where((item) => item.entityId == chosen)
-          .firstOrNull;
-      if (match == null) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('这个情景还没有页面，请先在详情里固定它。')));
+      final backend = live.backend;
+      final generation = live.generation;
+      final narrow = _narrow(context);
+      final pageId = workspace.currentPage?.id;
+      final entityId = workspace.currentEntityId;
+      final cover = _cover;
+      final key = _draftKey(narrow: narrow);
+      String? initial;
+      try {
+        if (!cover || !narrow) {
+          initial = await workspace.resolveCaptureContext();
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text('$e')));
+        }
         return;
       }
-      workspace.selectPage(match.id);
+      if (!mounted ||
+          live.generation != generation ||
+          !identical(live.backend, backend) ||
+          workspace.currentPage?.id != pageId ||
+          workspace.currentEntityId != entityId ||
+          _cover != cover) {
+        return;
+      }
+      final restored = _drafts[key] ?? '';
+      captureDraft.value = TextEditingValue(
+        text: restored,
+        selection: TextSelection.collapsed(offset: restored.length),
+      );
+      final page = workspace.currentPage;
+      final result = await showModalBottomSheet<Object?>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (ctx) => MobileCaptureSheet(
+          controller: captureDraft,
+          session: live,
+          workspace: workspace,
+          initialContext: initial,
+          initialLabel: page?.entityId == initial ? page?.title : null,
+        ),
+      );
+      if (!mounted) return;
+      if (live.generation != generation || !identical(live.backend, backend)) {
+        captureDraft.clear();
+        return;
+      }
+      if (result is String && result.isNotEmpty) {
+        _storeDraft(key);
+        captureDraft.clear();
+        setState(() {
+          _saved = (id: result, backend: backend!, generation: generation);
+        });
+        return;
+      }
+      _storeDraft(key);
+      if (result is! MobileTerminalRequest) return;
+      final chosen = result.contextId;
+      if (chosen != null && chosen.isNotEmpty) {
+        final match = workspace.allPages
+            .where((item) => item.entityId == chosen)
+            .firstOrNull;
+        if (match == null) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('这个情景还没有页面，请先在详情里固定它。')));
+          return;
+        }
+        if (workspace.currentPage?.id != match.id) {
+          workspace.selectPage(match.id);
+        }
+      }
+      setState(() => _cover = false);
+    } finally {
+      _capturing = false;
     }
-    setState(() => _cover = false);
   }
+
+  void _openSaved() {
+    final saved = _saved;
+    if (saved == null) return;
+    if (live.generation != saved.generation ||
+        !identical(live.backend, saved.backend)) {
+      setState(() => _saved = null);
+      return;
+    }
+    workspace.openEntity(saved.id);
+    setState(() {
+      _saved = null;
+      _cover = false;
+    });
+  }
+
+  Widget _savedBar() {
+    final saved = _saved;
+    if (saved == null ||
+        live.generation != saved.generation ||
+        !identical(live.backend, saved.backend)) {
+      return const SizedBox.shrink();
+    }
+    return Material(
+      color: Theme.of(context).colorScheme.surfaceContainerHighest,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+          child: Row(
+            children: [
+              const Icon(Icons.check_circle_outline, size: 16),
+              const SizedBox(width: 8),
+              const Text('已记下'),
+              const Spacer(),
+              TextButton(onPressed: _openSaved, child: const Text('查看')),
+              IconButton(
+                tooltip: '收起保存提示',
+                onPressed: () => setState(() => _saved = null),
+                icon: const Icon(Icons.close, size: 16),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _withSaved(Widget body) => Column(
+    children: [
+      Expanded(child: body),
+      _savedBar(),
+    ],
+  );
 
   void _openSyncSettings() => (widget.onSyncSettings ?? widget.onSettings)();
 
@@ -409,7 +561,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
           },
           child: Focus(
             autofocus: true,
-            child: narrow ? _narrowBody() : _wideBody(),
+            child: _withSaved(narrow ? _narrowBody() : _wideBody()),
           ),
         );
       },

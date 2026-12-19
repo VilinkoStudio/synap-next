@@ -27,6 +27,8 @@ $N rows --url $U --projection mem/open                       # 还开着的线
 
 按项目挑：`--projection mem/by_subject --key '["synap-next"]'`。行里只有摘要；要全文就 `$N get --url $U <id>`。节点起不来时先看 `~/.local/share/synap/memory/vault.json` 是否存在，别去动别的数据目录。
 
+要接着用户在「Synap 开发」里写的原文往下做，先在 `synap.workspace/pages` 找到该页，取 `entity`（不是页面 `id`）。把这个引用对象原样放进单元素数组，作为 `project/feed`、`project/open` 或 `project/decisions` 的 `key`。`mem/note@1` 的 `subject` 用 `synap-next` 就会自动收录；不要再把这些记忆逐条加入成员表。
+
 ## 一条记忆是什么
 
 `mem/note` = 标题 + 正文 + 可选标签 + 可选勾选 + `kind` / `at_ms` / `subject`。`kind` 只有这几种语义：

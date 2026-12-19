@@ -11,10 +11,12 @@ class LiveEntityPageView extends StatefulWidget {
     required this.onOpenEntity,
     this.catalog,
     this.onTitle,
+    this.showStreamHeading = true,
     this.pinnedViewId,
   });
 
   final ValueChanged<String>? onTitle;
+  final bool showStreamHeading;
   final SynapBackend backend;
   final String entityId;
   final ValueChanged<String> onOpenEntity;
@@ -520,6 +522,31 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         ],
       ),
     );
+
+    // A stream needs the viewport itself for its live, paged list. Keep
+    // explicit lens choices and the ordinary entity frame as the fallback.
+    final stream = traits[streamTrait];
+    final tabs = stream is Map ? stream['tabs'] : null;
+    if (traits['std/Context@1']?['members'] is List &&
+        tabs is List &&
+        tabs.isNotEmpty &&
+        tabs.every(
+          (tab) =>
+              tab is Map &&
+              tab['label'] is String &&
+              tab['projection'] is String,
+        ) &&
+        _pinnedViewId == null &&
+        !unknownPlugin &&
+        heads == 1) {
+      return _SceneStream(
+        key: ValueKey((ObjectKey(widget.backend), widget.entityId)),
+        host: composition.children,
+        contextId: widget.entityId,
+        title: widget.showStreamHeading ? titleStr : null,
+        tabs: tabs,
+      );
+    }
 
     return SynapScrollCanvas(
       maxWidth: 780,
