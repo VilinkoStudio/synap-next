@@ -17,6 +17,31 @@ use crate::manifest::{self, Declarations, Parsed, ViewDef};
 use crate::revision::{self, DefinitionRecord};
 use crate::task::Budget;
 
+mod date;
+mod text;
+
+/// 只接受 Lua 的数字和字符串本身，避免默认参数转换把数字串当整数或反过来。
+fn integer(value: &Value, name: &str) -> mlua::Result<i64> {
+    let n = match value {
+        Value::Integer(i) => Some(crate::lua_value::lua_to_i64(*i)),
+        Value::Number(n) if n.fract() == 0.0 => Some(*n as i64),
+        _ => None,
+    };
+    n.filter(|i| i.unsigned_abs() < crate::lua_value::MAX_SAFE_INT as u64)
+        .ok_or_else(|| mlua::Error::runtime(format!("{name}: expected a safe integer")))
+}
+
+fn string<'a>(value: &'a Value, name: &str) -> mlua::Result<&'a mlua::LuaString> {
+    match value {
+        Value::String(s) => Ok(s),
+        _ => Err(mlua::Error::runtime(format!("{name}: expected a string"))),
+    }
+}
+
+pub(super) fn libraries(lua: &Lua) -> mlua::Result<[(&'static str, Table); 2]> {
+    Ok([("date", date::library(lua)?), ("text", text::library(lua)?)])
+}
+
 /// 本运行时实现的宿主 API 版本。
 pub const HOST_API: u32 = 1;
 

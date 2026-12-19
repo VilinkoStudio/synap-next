@@ -118,6 +118,24 @@ component "demo/Minutes@1" {
 
 `map` 是字符串键的开放映射，可嵌套规范值。映射中的显式空值在 Lua 里是 `synap.null`，缺键是 `nil`。用 `synap.patch(原映射, 改动映射)` 按顶层键覆盖，保留未改动的值以及空列表、字节串和浮点数的类型。整数经过 Lua 时必须落在 ±2^53 以内。
 
+## 日期与文本
+
+在构造、写方法、`extract` 或投影函数中直接调用 `synap.date` 和 `synap.text`。它们只读参数，不访问设备时钟、时区或语言设置。写入时可传 `ctx.now.physical_ms`；投影里用记录已有的时间。
+
+```lua
+local day = synap.date.from_ms(0, 480)       -- "1970-01-01"，UTC+08:00
+local next_day = synap.date.add_days(day, 1) -- "1970-01-02"
+local p = synap.date.parts(next_day)
+local week = {"一", "二", "三", "四", "五", "六", "日"}
+local title = string.format("%d月%d日 · 周%s", p.month, p.day, week[p.weekday])
+local preview = synap.text.excerpt("  下雪了\n 去实验室  ", 5) -- "下雪了 去…"
+```
+
+- `synap.date.iso(2024, 2, 29)` 用整数年月日生成 `"2024-02-29"`。`parts(day)` 和 `add_days(day, n)` 只读严格的 `YYYY-MM-DD`。`parts` 返回 `year`、`month`、`day`、`weekday`（周一为 1，周日为 7）；天数 `n` 可为负。
+- `from_ms(ms, offset_minutes)` 把 Unix 毫秒数换成本地日历日，必须给出相对 UTC 的固定偏移分钟数（−1439 到 1439）。日期按公历计算。日期串格式错误、日期不存在或年份超出 0001–9999 时返回 `nil`。
+- `synap.text.clip_bytes(text, n)` 取不超过 `n` 字节的最长完整 UTF-8 前缀，保留空白，不加省略号。`excerpt(text, n)` 去掉首尾空白，连续空白合成一个空格，按 Unicode 标量值截取；还有正文时另加 `…`。两者的 `n` 为非负整数，0 返回空串。
+- 参数类型不符、无效 UTF-8、偏移或长度不合法会报 Lua 错误。数值参数须为绝对值小于 2^53 的整数，文本数字先用 `tonumber` 转换。
+
 ## 保存记录，基于它添加能力或创建待办
 
 1. 构造 `std/record@1`，传 `{"body":"试用感受","attributes":{"score":8.0}}`。正文和属性可只给一项，创建时至少一项非空。记下返回的 ID 为 A。

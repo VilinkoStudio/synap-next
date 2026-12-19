@@ -20,6 +20,10 @@ use crate::types::{TypeSpec, VersionedName};
 pub const AUTHORING_GUIDE: &str = r#"-- A plugin is one Lua file. Every declaration is `keyword "id" { fields }`; ids are nominal.
 -- Functions are pure: projection inputs are an entity, an upstream row or a joined pair, never a database handle.
 -- The only injected value is `ctx.now`: the write's Hlc, passed to construct and write methods.
+-- synap.date: iso(y,m,d), parts("YYYY-MM-DD") -> {year,month,day,weekday} (Mon=1),
+-- add_days(day,n), from_ms(ms,offset_minutes) (UTC=0). Invalid calendar dates return nil.
+-- synap.text: clip_bytes(text,n) keeps a UTF-8 prefix; excerpt(text,n) collapses whitespace,
+-- keeps up to n Unicode scalars and appends … when truncated. Both limits are nonnegative integers.
 plugin "me.course" { api = 1 }                       -- id; names you declare must not use std/ or sys/
 schema "me.course/grade" {                            -- entity type, default major @1
   compose = { title = "std/Title@1", tags = "std/Tags@1?" },  -- reuse std components; `?` = optional
