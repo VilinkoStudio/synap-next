@@ -27,9 +27,9 @@
 | `node` | `crates/synap-node`：个人节点二进制 |
 | `relay` | `crates/synap-relay`：中继 |
 | `http` | `crates/synap-http`：HTTP/MCP 网关 |
-| `bridge` | `crates/synap-bridge`：Flutter Rust Bridge 边界 |
+| `bridge` | `crates/synap-bridge`、`crates/synap-native`：Flutter Rust Bridge 和 Windows C ABI |
 | `ai` | `crates/synap-ai`、`crates/synap-tools`、`evals`：工具契约、模型接口、评测运行器与检查器 |
-| `app` | `client/`：Flutter 应用 |
+| `app` | `client/`、`client-windows/`：Flutter 和 WinUI 3 客户端 |
 | `design` | `design/`：品牌标识、参数化生成脚本与设计产物 |
 | `repo` | 工作区配置、`justfile`、脚本 |
 | `ci` | `.github/` |
