@@ -135,34 +135,41 @@ class _SynapAppShellState extends State<SynapAppShell> {
   }
 
   void _back() {
-    final workspace = widget.liveSession.workspace;
-    final depth = workspace.entityStack.length;
+    final viewport = widget.liveSession.workspace.viewport;
+    final depth = viewport.entityStack.length;
     if (depth > 1) {
-      workspace.popToDepth(depth - 2);
+      viewport.popToDepth(depth - 2);
     } else {
-      workspace.popToRoot();
+      viewport.popToRoot();
     }
   }
 
   void _setLens(String id) =>
-      widget.liveSession.workspace.setProjectionLens(id);
+      widget.liveSession.workspace.viewport.setProjectionLens(id);
 
   void _openSearch() => setState(() => _searchVisible = !_searchVisible);
   Future<void> _newRecord() async {
     final live = widget.liveSession;
     final backend = live.backend;
     if (backend == null || !mounted) return;
+    final viewport = live.workspace.viewport;
+    final origin = viewport.origin;
     try {
-      final target = await live.workspace.resolveCaptureContext();
-      if (!mounted || !identical(live.backend, backend)) return;
+      final target = await viewport.resolveCaptureContext();
+      if (!mounted || !origin.isCurrent) return;
       final id = await openCreateForm(
         context,
         backend,
         live.catalog,
-        create: (schema, args) => createInScene(backend, schema, args, target),
+        create: (schema, args) {
+          if (!origin.isCurrent) {
+            throw StateError('当前页面已变化，请重新保存');
+          }
+          return createInScene(backend, schema, args, target);
+        },
       );
-      if (id != null && mounted && identical(live.backend, backend)) {
-        live.workspace.openEntity(id);
+      if (id != null && mounted && origin.isCurrent) {
+        viewport.openEntity(id);
       }
     } catch (error) {
       if (!mounted) return;
@@ -176,21 +183,22 @@ class _SynapAppShellState extends State<SynapAppShell> {
     if (!kIsWeb) return;
     final live = widget.liveSession;
     final workspace = live.workspace;
+    final viewport = workspace.viewport;
     if (live.catalog == null || live.connecting) return;
     final uri = _pendingLocation;
     _pendingLocation = null;
     if (uri != null && uri.path == '/workspace') {
       final page = workspace.pageById(uri.queryParameters['view']);
       if (page != null) {
-        workspace.selectPage(page.id);
+        viewport.selectPage(page.id);
         for (final id in uri.queryParametersAll['record'] ?? const <String>[]) {
-          workspace.openEntity(id);
+          viewport.openEntity(id);
         }
       }
     }
-    final page = workspace.currentPage;
+    final page = viewport.currentPage;
     if (page == null) return;
-    final stack = workspace.entityStack;
+    final stack = viewport.entityStack;
     final current = Uri(
       path: '/workspace',
       queryParameters: {'view': page.id, if (stack.isNotEmpty) 'record': stack},
@@ -208,8 +216,8 @@ class _SynapAppShellState extends State<SynapAppShell> {
     _syncHistory();
     if (!_nativeHeader) return;
     final live = widget.liveSession;
-    final workspace = live.workspace;
-    final entity = workspace.currentEntityId;
+    final viewport = live.workspace.viewport;
+    final entity = viewport.currentEntityId;
     final loaded = _entityHeading;
     final entityTitle =
         loaded != null &&
@@ -219,9 +227,9 @@ class _SynapAppShellState extends State<SynapAppShell> {
         : '记录 ${shortId(entity ?? '')}';
     final title = entity != null
         ? entityTitle
-        : (workspace.currentPage?.title ?? 'Synap');
+        : (viewport.currentPage?.title ?? 'Synap');
     final lenses = <String, String>{
-      if (entity == null && workspace.currentPage?.projection != null)
+      if (entity == null && viewport.currentPage?.projection != null)
         for (final lens in HostLens.values) lens.name: lens.label,
     };
     final data = {
@@ -229,7 +237,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
       'back': entity != null,
       'lenses': lenses,
       'lensOrder': lenses.keys.toList(),
-      'lens': workspace.projectionLens,
+      'lens': viewport.projectionLens,
       'inspection': false,
     };
     final fingerprint = jsonEncode(data);
@@ -273,7 +281,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
 
   String? get _pinTitle {
     final session = widget.liveSession;
-    final id = session.workspace.currentEntityId;
+    final id = session.workspace.viewport.currentEntityId;
     final loaded = _entityHeading;
     if (id == null || loaded == null) return null;
     if (!identical(loaded.$1, session.backend) || loaded.$2 != id) return null;
@@ -282,18 +290,19 @@ class _SynapAppShellState extends State<SynapAppShell> {
   }
 
   Widget _liveStage(LiveSessionController session) {
-    final workspace = session.workspace;
-    final id = workspace.currentEntityId;
+    final viewport = session.workspace.viewport;
+    final id = viewport.currentEntityId;
     final backend = session.backend;
     return LiveSceneTerminal(
-      key: ValueKey((backend, id, workspace.currentPage?.id)),
+      key: ValueKey((backend, id, viewport.currentPage?.id)),
       session: session,
+      viewport: viewport,
       ai: widget.aiController,
       stage: LiveHostStage(
         showProjectionHeading: false,
         onEntityTitle: (title) {
           if (mounted &&
-              workspace.currentEntityId == id &&
+              viewport.currentEntityId == id &&
               identical(backend, session.backend)) {
             final heading = (backend, id, title);
             if (_entityHeading != heading) {
@@ -302,6 +311,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
           }
         },
         session: session,
+        viewport: viewport,
         onOpenSettings: () => _openSettings(SettingsTab.connection),
         onSeedDemo: _seedDemo,
       ),
@@ -389,7 +399,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
                   liveSession: widget.liveSession,
                   styleController: widget.styleController,
                   onSelectPage: (id) {
-                    widget.liveSession.workspace.selectPage(id);
+                    widget.liveSession.workspace.viewport.selectPage(id);
                     Navigator.of(context).pop();
                   },
                   onOpenSettings: ([tab = SettingsTab.appearance]) {
@@ -408,7 +418,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
               child: _PageSidebar(
                 liveSession: widget.liveSession,
                 styleController: widget.styleController,
-                onSelectPage: widget.liveSession.workspace.selectPage,
+                onSelectPage: widget.liveSession.workspace.viewport.selectPage,
                 onOpenSettings: _openSettings,
               ),
             ),
@@ -429,7 +439,12 @@ class _SynapAppShellState extends State<SynapAppShell> {
                     onSearch: _openSearch,
                     onBack: _back,
                   )
-                else if (widget.liveSession.workspace.currentEntityId != null)
+                else if (widget
+                        .liveSession
+                        .workspace
+                        .viewport
+                        .currentEntityId !=
+                    null)
                   Align(
                     alignment: Alignment.centerRight,
                     child: SynapIconButton(
@@ -437,7 +452,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
                       tooltip: '将当前资料添加到侧栏',
                       onPressed: () => pinWorkspaceEntity(
                         context,
-                        widget.liveSession.workspace,
+                        widget.liveSession.workspace.viewport,
                         title: _pinTitle,
                       ),
                     ),
@@ -455,7 +470,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
                         ),
                         onClose: _openSearch,
                         onOpen: (id) {
-                          widget.liveSession.workspace.selectPage(id);
+                          widget.liveSession.workspace.viewport.selectPage(id);
                           setState(() => _searchVisible = false);
                         },
                       ),
@@ -494,10 +509,10 @@ class _HeaderChrome extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
-    final workspace = liveSession.workspace;
-    final stack = workspace.entityStack;
-    final rootTitle = workspace.currentPage?.title ?? 'Synap';
-    final showLens = stack.isEmpty && workspace.currentPage?.projection != null;
+    final viewport = liveSession.workspace.viewport;
+    final stack = viewport.entityStack;
+    final rootTitle = viewport.currentPage?.title ?? 'Synap';
+    final showLens = stack.isEmpty && viewport.currentPage?.projection != null;
 
     return Container(
       height: t.toolbarHeight,
@@ -530,7 +545,7 @@ class _HeaderChrome extends StatelessWidget {
                   _BreadcrumbItem(
                     label: rootTitle,
                     isCurrent: stack.isEmpty,
-                    onTap: stack.isEmpty ? null : workspace.popToRoot,
+                    onTap: stack.isEmpty ? null : viewport.popToRoot,
                   ),
                   for (var i = 0; i < stack.length; i++) ...[
                     Padding(
@@ -548,7 +563,7 @@ class _HeaderChrome extends StatelessWidget {
                       isCurrent: i == stack.length - 1,
                       onTap: i == stack.length - 1
                           ? null
-                          : () => workspace.popToDepth(i),
+                          : () => viewport.popToDepth(i),
                     ),
                   ],
                 ],
@@ -556,12 +571,12 @@ class _HeaderChrome extends StatelessWidget {
             ),
           ),
 
-          if (workspace.currentEntityId != null)
+          if (viewport.currentEntityId != null)
             SynapIconButton(
               icon: Icons.push_pin_outlined,
               tooltip: '将当前资料添加到侧栏',
               onPressed: () =>
-                  pinWorkspaceEntity(context, workspace, title: entityHeading),
+                  pinWorkspaceEntity(context, viewport, title: entityHeading),
             ),
           if (!nativeCommands)
             SynapIconButton(
@@ -576,8 +591,8 @@ class _HeaderChrome extends StatelessWidget {
           if (showLens) ...[
             const SizedBox(width: 6),
             HostLensMenu(
-              value: workspace.projectionLens,
-              onChanged: workspace.setProjectionLens,
+              value: viewport.projectionLens,
+              onChanged: viewport.setProjectionLens,
             ),
           ],
         ],
@@ -644,7 +659,7 @@ class _PageSidebar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
-    final workspace = liveSession.workspace;
+    final viewport = liveSession.workspace.viewport;
 
     return Container(
       color: t.sidebarBg,
@@ -663,7 +678,7 @@ class _PageSidebar extends StatelessWidget {
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               children: [
                 WorkspacePageDirectory(
-                  workspace: workspace,
+                  viewport: viewport,
                   onOpen: onSelectPage,
                 ),
               ],

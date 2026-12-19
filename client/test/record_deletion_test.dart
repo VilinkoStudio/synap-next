@@ -219,7 +219,7 @@ Future<({_Backend backend, WorkspaceController workspace})> _open(
       onDirectoryChanged: () {},
       onError: (error) => fail('$error'),
     );
-    if (openNote) workspace.openEntity(entityId);
+    if (openNote) workspace.viewport.openEntity(entityId);
   }
   await tester.pumpWidget(
     MaterialApp(
@@ -229,7 +229,7 @@ Future<({_Backend backend, WorkspaceController workspace})> _open(
           backend: backend,
           catalog: backend.catalogValue,
           entityId: entityId,
-          workspace: bindWorkspace ? workspace : null,
+          viewport: bindWorkspace ? workspace.viewport : null,
           onOpenEntity: (_) {},
         ),
       ),
@@ -324,7 +324,7 @@ void main() {
                 backend: env.backend,
                 catalog: env.backend.catalogValue,
                 entityId: id,
-                workspace: env.workspace,
+                viewport: env.workspace.viewport,
                 onOpenEntity: (_) {},
               ),
             ),

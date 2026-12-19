@@ -9,10 +9,19 @@ import '../store/ui_settings.dart';
 import 'synap_backend.dart';
 import 'workspace_pages.dart';
 
-/// One active Page and its drill-down stack, independent of platform chrome.
+part 'workspace_viewport.dart';
+
+/// Shared directory and vault mutations. A viewport owns its own navigation.
 class WorkspaceController extends ChangeNotifier {
-  WorkspaceController() {
-    _lens.addListener(notifyListeners);
+  late final WorkspaceViewport viewport = WorkspaceViewport(this);
+
+  // Attached consumers, not a layout or a focus order. Directory updates and
+  // deletion affect every browser; navigation never fans out to its peers.
+  final _observers = <WorkspaceViewport>{};
+  void _broadcast(void Function(WorkspaceViewport) update) {
+    for (final observer in _observers.toList(growable: false)) {
+      if (!observer._disposed) update(observer);
+    }
   }
 
   SynapBackend? _backend;
@@ -43,12 +52,7 @@ class WorkspaceController extends ChangeNotifier {
     await backend.deleteEntity(id);
     if (generation != _generation || !isBoundTo(backend)) return;
 
-    // Page watches own the directory and root selection. A detail can also be
-    // open above a completely unrelated page, which will not get a new frame.
-    if (_stack.contains(id)) {
-      _stack.removeWhere((entry) => entry == id);
-      notifyListeners();
-    }
+    _broadcast((view) => view._forget(id));
   }
 
   Future<void> removeFromContext(String contextId, String memberId) =>
@@ -67,49 +71,16 @@ class WorkspaceController extends ChangeNotifier {
         : PageGroup.pinned;
   }
 
-  final _lens = SavedViewChoice();
-  final _stack = <String>[];
   List<WorkspacePage> _pages = const [], _all = const [];
-  WorkspacePage? _current;
-  RangeStore? _store;
   bool _saveLens = false;
-  ValueChanged<String>? _remember;
-  String? _pendingPage;
 
   List<WorkspacePage> get pages => _pages;
   List<WorkspacePage> get allPages => _all;
-  WorkspacePage? get currentPage => _current;
-  RangeStore? get store => _store;
-  String get projectionLens => _lens.value ?? 'row';
-  late final List<String> entityStack = UnmodifiableListView(_stack);
-  String? get currentEntityId => _stack.lastOrNull;
   bool isBoundTo(SynapBackend backend) => identical(_backend, backend);
 
   WorkspacePage? pageById(String? id) =>
       allPages.where((p) => p.id == id).firstOrNull ??
       pages.where((p) => p.id == id).firstOrNull;
-
-  /// The Page scopes the terminal. A projection or a Page ID is never a
-  /// membership target; only a root entity with an actual Context qualifies.
-  Future<String?> resolveCaptureContext() async {
-    final pageId = currentPage?.id;
-    final target = currentPage?.entityId;
-    if (target == null || currentEntityId != null) return null;
-    final backend = _connection;
-    final entity = await backend.getEntity(target);
-    if (!identical(backend, _backend) ||
-        currentPage?.id != pageId ||
-        currentPage?.entityId != target ||
-        currentEntityId != null) {
-      throw StateError('当前页面已变化，请重新保存');
-    }
-    final context = entity['traits']?['std/Context@1'];
-    if (context == null) return null;
-    if (context is! Map || context['members'] is! List) {
-      throw StateError('无法读取情景成员，请刷新后重试');
-    }
-    return target;
-  }
 
   Future<void> bind(
     SynapBackend backend,
@@ -120,10 +91,17 @@ class WorkspaceController extends ChangeNotifier {
     required VoidCallback onDirectoryChanged,
     required ValueChanged<Object> onError,
   }) async {
-    _generation++;
+    if (_backend != null) {
+      final cancelled = unbind();
+      final token = _generation;
+      await cancelled;
+      if (_generation != token) return;
+    }
+    final generation = ++_generation;
+    bool current() => generation == _generation;
     _backend = backend;
     _protectedPages = protectedPages?.toSet();
-    _remember = remember;
+    final primary = viewport;
     _saveLens = projections.contains('synap.settings/view_preferences');
     if (!projections.contains(workspacePages)) {
       notifyListeners();
@@ -146,7 +124,7 @@ class WorkspaceController extends ChangeNotifier {
             )
           : Future.value(const <MapEntry<String, String>>[]),
     ).wait;
-    if (!identical(_backend, backend)) return;
+    if (!current()) return;
     _pages = listedPages;
     _all = directory;
     _contextNames = Map.fromEntries(contexts);
@@ -158,46 +136,43 @@ class WorkspaceController extends ChangeNotifier {
           fromRow: contextNameFromRow,
         ).listen(
           (entries) {
-            if (!identical(_backend, backend)) return;
+            if (!current()) return;
             final updated = Map.fromEntries(entries);
             if (mapEquals(_contextNames, updated)) return;
             _contextNames = updated;
             notifyListeners();
           },
           onError: (Object error) {
-            if (identical(_backend, backend)) onError(error);
+            if (current()) onError(error);
           },
         ),
       );
     }
-    _activate(pageById(initialPage) ?? pages.firstOrNull);
+    final initial = pageById(initialPage) ?? pages.firstOrNull;
+    _broadcast(
+      (view) =>
+          view._start(initial, identical(view, primary) ? remember : null),
+    );
 
     void subscribe(String projection) {
       final listed = projection == workspacePages;
       _subscriptions.add(
         watchWorkspacePages(backend, projection: projection).listen(
           (rows) {
-            if (!identical(_backend, backend) ||
-                listEquals(listed ? _pages : _all, rows)) {
+            if (!current() || listEquals(listed ? _pages : _all, rows)) {
               return;
             }
-            if (listed) _pages = rows;
-            // Each subscription has its own snapshot. Never infer deletion from
-            // disappearing from the pinned list. The full directory owns identity.
-            if (!listed) {
+            if (listed) {
+              _pages = rows;
+            } else {
               _all = rows;
-              final id = _current?.id;
-              final next = rows.where((p) => p.id == id).firstOrNull;
-              _activate(next ?? rows.where((p) => p.listed).firstOrNull);
-            }
-            if (_pendingPage case final id?) {
-              if (_all.any((p) => p.id == id)) selectPage(id);
+              _broadcast((view) => view._reconcile());
             }
             notifyListeners();
             if (!listed) onDirectoryChanged();
           },
           onError: (Object error) {
-            if (identical(_backend, backend)) onError(error);
+            if (current()) onError(error);
           },
         ),
       );
@@ -208,51 +183,6 @@ class WorkspaceController extends ChangeNotifier {
     // The first watch frame can equal the snapshot, even after switching vaults.
     notifyListeners();
   }
-
-  void _activate(WorkspacePage? next) {
-    final old = _current;
-    _current = next;
-    if (old?.id == next?.id && (next == null || old!.sameSource(next))) return;
-    _stack.clear();
-    _store?.dispose();
-    _store = next?.openStore(_connection);
-    _store?.addListener(notifyListeners);
-    _lens.bind(
-      next?.projection != null && _saveLens ? _backend : null,
-      'layout/${next?.id}',
-    );
-  }
-
-  void selectPage(String pageId) {
-    final page = pageById(pageId);
-    if (page == null) return;
-    _pendingPage = null;
-    _stack.clear();
-    _activate(page);
-    _remember?.call(pageId);
-    notifyListeners();
-  }
-
-  void openEntity(String entityId) {
-    if (entityId == currentEntityId) return;
-    _pendingPage = null;
-    _stack.add(entityId);
-    notifyListeners();
-  }
-
-  void popToRoot() {
-    if (_stack.isEmpty) return;
-    _stack.clear();
-    notifyListeners();
-  }
-
-  void popToDepth(int depth) {
-    if (depth < 0 || depth >= _stack.length) return;
-    _stack.removeRange(depth + 1, _stack.length);
-    notifyListeners();
-  }
-
-  void setProjectionLens(String lens) => _lens.select(lens);
 
   SynapBackend get _connection => _backend ?? (throw StateError('请先连接一个库'));
 
@@ -339,43 +269,33 @@ class WorkspaceController extends ChangeNotifier {
 
   int get _nextPosition => (allPages.lastOrNull?.position ?? 0) + 10;
 
-  Future<void> createContext({required String title, String body = ''}) async {
+  Future<String> _createContext(String title, String body) async {
     final backend = _connection;
     if (backend is! DraftWrites) throw StateError('当前连接不支持创建情景');
     final position = _nextPosition;
     final created = await backend.publishTogether(
       (draft) => createContextPage(backend, draft, title, body, position),
     );
-    if (!identical(_backend, backend)) return;
-    // Publication and the directory frame can arrive in either order.
-    _pendingPage = created.page;
-    if (pageById(created.page) != null) selectPage(created.page);
+    return created.page;
   }
 
   Future<void> unbind() async {
+    _generation++;
     _backend = null;
     _protectedPages = null;
-    _remember = null;
-    _pendingPage = null;
-    _current = null;
-    _stack.clear();
-    _store?.dispose();
-    _store = null;
     _pages = _all = const [];
     _contextNames = const {};
     _iconSupport = null;
-    _generation++;
-    _lens.bind(null, '');
     final cancelled = [for (final sub in _subscriptions) sub.cancel()];
     _subscriptions.clear();
+    _broadcast((view) => view._reset());
     await Future.wait(cancelled);
   }
 
   @override
   void dispose() {
-    _lens.removeListener(notifyListeners);
+    viewport.dispose();
     unawaited(unbind());
-    _lens.dispose();
     super.dispose();
   }
 }

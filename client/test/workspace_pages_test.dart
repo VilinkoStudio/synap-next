@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show Listenable;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synap_client/backend/ai_bridge_io.dart';
@@ -27,6 +28,8 @@ void main() {
     addTearDown(main.close);
     final workspace = WorkspaceController();
     addTearDown(workspace.dispose);
+    final viewport = workspace.viewport;
+    final changes = Listenable.merge([workspace, viewport]);
     final catalog = await main.catalog();
     await workspace.bind(
       main,
@@ -44,11 +47,11 @@ void main() {
         if (!result.isCompleted && ready()) result.complete();
       }
 
-      workspace.addListener(check);
+      changes.addListener(check);
       try {
         await result.future.timeout(const Duration(seconds: 5));
       } finally {
-        workspace.removeListener(check);
+        changes.removeListener(check);
       }
     }
 
@@ -61,16 +64,16 @@ void main() {
       '别处的记录',
       contextId: other,
     );
-    await workspace.createContext(title: '雨天');
+    await viewport.createContext(title: '雨天');
     await until(
       () =>
-          workspace.currentPage?.title == '雨天' &&
+          viewport.currentPage?.title == '雨天' &&
           workspace.pages.length > original.length,
     );
-    final page = workspace.currentPage!;
+    final page = viewport.currentPage!;
     expect(workspace.pages.map((p) => p.id), [...original, page.id]);
     expect(workspace.allPages.any((p) => p.entityId == other), isFalse);
-    final context = await workspace.resolveCaptureContext();
+    final context = await viewport.resolveCaptureContext();
     expect(context, page.entityId);
     expect(context, isNot(page.id));
     final member = await QuickRecord.record.save(
@@ -78,18 +81,18 @@ void main() {
       '听雨',
       contextId: context,
     );
-    workspace.openEntity(member);
-    expect(await workspace.resolveCaptureContext(), isNull);
+    viewport.openEntity(member);
+    expect(await viewport.resolveCaptureContext(), isNull);
     await workspace.setPageListed(page.id, false);
     await until(
       () =>
           !workspace.pages.any((p) => p.id == page.id) &&
-          workspace.currentPage?.listed == false,
+          viewport.currentPage?.listed == false,
     );
-    expect(workspace.currentEntityId, member);
+    expect(viewport.currentEntityId, member);
     await workspace.pinEntity(context!, '雨天');
     await until(
-      () => workspace.pages.last.id == page.id && workspace.currentPage!.listed,
+      () => workspace.pages.last.id == page.id && viewport.currentPage!.listed,
     );
     await until(() => workspace.groupOf(page) == PageGroup.contexts);
     await workspace.pinEntity(other, '另一个入口');
@@ -103,17 +106,17 @@ void main() {
     await workspace.moveWithinGroup(page.id, peer.id);
     await until(() => workspace.pages.last.id == page.id);
     await workspace.renamePage(page.id, '入口别名');
-    await until(() => workspace.currentPage?.title == '入口别名');
+    await until(() => viewport.currentPage?.title == '入口别名');
     expect(await workspace.supportsPageIcons(), isTrue);
     await workspace.setPageIcon(page.id, 'star');
-    await until(() => workspace.currentPage?.icon == 'star');
+    await until(() => viewport.currentPage?.icon == 'star');
     final target = await main.getEntity(context);
     expect(target['traits']['std/Titled@1']['title'], '雨天');
     expect(workspace.contextTitle(context), '雨天');
     expect(target['traits']['std/Context@1']['members'], [
       {r'$ref': member},
     ]);
-    expect(workspace.currentEntityId, member);
+    expect(viewport.currentEntityId, member);
     final filtered = await main.createEntity(workspacePageSchema, {
       'title': '雨天的成员',
       'projection': 'synap.workspace/members',
@@ -122,23 +125,23 @@ void main() {
       ],
     });
     await until(() => workspace.pageById(filtered) != null);
-    workspace.selectPage(filtered);
+    viewport.selectPage(filtered);
     expect(workspace.groupOf(workspace.pageById(filtered)!), PageGroup.views);
-    expect(workspace.currentEntityId, isNull);
-    expect(await workspace.resolveCaptureContext(), isNull);
-    await until(() => workspace.store?.loading == false);
-    expect(workspace.store!.rows.single.value['id'], {r'$ref': member});
+    expect(viewport.currentEntityId, isNull);
+    expect(await viewport.resolveCaptureContext(), isNull);
+    await until(() => viewport.store?.loading == false);
+    expect(viewport.store!.rows.single.value['id'], {r'$ref': member});
     await workspace.pinEntity(member, '听雨');
     await until(() => workspace.allPages.any((p) => p.entityId == member));
-    workspace.selectPage(
+    viewport.selectPage(
       workspace.allPages.singleWhere((p) => p.entityId == member).id,
     );
-    expect(await workspace.resolveCaptureContext(), isNull);
-    final pinned = workspace.currentPage!;
+    expect(await viewport.resolveCaptureContext(), isNull);
+    final pinned = viewport.currentPage!;
     await workspace.setPageIcon(pinned.id, 'context');
-    await until(() => workspace.currentPage?.icon == 'context');
-    expect(workspace.groupOf(workspace.currentPage!), PageGroup.pinned);
-    expect(await workspace.resolveCaptureContext(), isNull);
+    await until(() => viewport.currentPage?.icon == 'context');
+    expect(workspace.groupOf(viewport.currentPage!), PageGroup.pinned);
+    expect(await viewport.resolveCaptureContext(), isNull);
     expect(workspace.canDelete(original.first), isFalse);
     await expectLater(workspace.deleteEntity(original.first), throwsStateError);
     await expectLater(main.deleteEntity(original.first), throwsA(anything));
@@ -163,7 +166,7 @@ void main() {
     });
     await workspace.deleteEntity(member);
     await until(() => workspace.pageById(pinned.id) == null);
-    expect(workspace.currentPage?.id, isNot(pinned.id));
+    expect(viewport.currentPage?.id, isNot(pinned.id));
     expect((await main.getEntity(member))['deleted'], isTrue);
     expect(await members(context), isEmpty);
     expect(await members(other), [otherMember]);
@@ -179,6 +182,91 @@ void main() {
     );
   });
 
+  test('同一页的两个视口独立浏览，共享更名、删除和切库', () async {
+    final directory = await Directory.systemTemp.createTemp('synap-viewport-');
+    addTearDown(() => directory.delete(recursive: true));
+    final backend = FfiBackend(dataDir: directory.path);
+    addTearDown(backend.close);
+    final workspace = WorkspaceController();
+    addTearDown(workspace.dispose);
+    final remembered = <String>[];
+    final catalog = await backend.catalog();
+    Future<void> bind() => workspace.bind(
+      backend,
+      [for (final p in catalog['projections']) p['name'] as String],
+      protectedPages: (catalog['protected_pages'] as List).cast<String>(),
+      initialPage: null,
+      remember: remembered.add,
+      onDirectoryChanged: () {},
+      onError: (error) => fail('$error'),
+    );
+    await bind();
+    final left = workspace.viewport;
+    final right = WorkspaceViewport(workspace);
+    addTearDown(right.dispose);
+    final page = left.currentPage!;
+    final originalStore = left.store!;
+    expect(right.currentPage, page);
+    expect(right.store, isNot(same(originalStore)));
+    expect(right.binding, isNot(same(left.binding)));
+    final leftOrigin = left.origin;
+    final rightOrigin = right.origin;
+    right.selectPage(workspace.pages.last.id);
+    right.selectPage(page.id);
+    expect(remembered, isEmpty);
+    expect(leftOrigin.isCurrent, isTrue);
+    expect(rightOrigin.isCurrent, isFalse);
+    expect(left.store, same(originalStore));
+    right.setProjectionLens('card');
+    expect(right.projectionLens, 'card');
+    expect(left.projectionLens, isNot('card'));
+
+    final note = await QuickRecord.record.save(backend, '原文');
+    final other = await QuickRecord.record.save(backend, '注解');
+    left.openEntity(note);
+    right.openEntity(note);
+    final detail = right.origin;
+    left.popToRoot();
+    expect(right.currentEntityId, note);
+    expect(detail.isCurrent, isTrue);
+    left.openEntity(note);
+    right.openEntity(other);
+    final beforeRename = right.origin;
+    final renamed = Completer<void>();
+    void watchTitle() {
+      if (!renamed.isCompleted && right.currentPage?.title == '起点') {
+        renamed.complete();
+      }
+    }
+
+    right.addListener(watchTitle);
+    await workspace.renamePage(page.id, '起点');
+    await renamed.future.timeout(const Duration(seconds: 5));
+    right.removeListener(watchTitle);
+    expect(left.currentPage?.title, '起点');
+    expect(left.store, same(originalStore));
+    expect(beforeRename.isCurrent, isTrue);
+    expect(left.currentEntityId, note);
+    expect(right.currentEntityId, other);
+    await workspace.deleteEntity(note);
+    expect(left.entityStack, isEmpty);
+    expect(right.entityStack, [other]);
+    final binding = right.binding;
+    final old = right.origin;
+    await workspace.unbind();
+    expect(right.store, isNull);
+    expect(left.currentPage, isNull);
+    await bind();
+    expect(right.currentPage?.id, page.id);
+    expect(right.currentEntityId, isNull);
+    expect(old.isCurrent, isFalse);
+    expect(right.binding, isNot(same(binding)));
+    expect(left.store, isNot(same(originalStore)));
+    final temporary = WorkspaceViewport(workspace);
+    final discarded = temporary.origin;
+    temporary.dispose();
+    expect(discarded.isCurrent, isFalse);
+  });
   test('草稿预览、目录订阅和页面 ID 使用同一份库', () async {
     final directory = await Directory.systemTemp.createTemp('synap-pages-');
     addTearDown(() => directory.delete(recursive: true));

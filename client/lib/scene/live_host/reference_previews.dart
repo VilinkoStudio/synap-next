@@ -357,7 +357,7 @@ class _StreamRowChrome extends StatelessWidget {
                     backend: backend,
                     contextId: contextId,
                     entityId: entityId,
-                    workspace: _LiveWorkspaceScope.maybeOf(context),
+                    viewport: _LiveWorkspaceScope.maybeOf(context),
                   );
                 },
               ),
@@ -416,7 +416,7 @@ class _MemberRowChrome extends StatelessWidget {
                 backend: backend,
                 contextId: contextId,
                 entityId: entityId,
-                workspace: _LiveWorkspaceScope.maybeOf(context),
+                viewport: _LiveWorkspaceScope.maybeOf(context),
               );
             },
           ),

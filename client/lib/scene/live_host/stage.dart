@@ -12,6 +12,7 @@ class LiveHostStage extends StatelessWidget {
     this.showProjectionHeading = true,
     this.onEntityTitle,
     required this.session,
+    required this.viewport,
     required this.onOpenSettings,
     required this.onSeedDemo,
   });
@@ -19,11 +20,17 @@ class LiveHostStage extends StatelessWidget {
   final bool showProjectionHeading;
   final ValueChanged<String>? onEntityTitle;
   final LiveSessionController session;
+  final WorkspaceViewport viewport;
   final VoidCallback onOpenSettings;
   final Future<void> Function() onSeedDemo;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: viewport,
+    builder: (context, _) => _buildStage(context),
+  );
+
+  Widget _buildStage(BuildContext context) {
     final t = SynapTokens.of(context);
 
     if (session.connecting) {
@@ -102,24 +109,24 @@ class LiveHostStage extends StatelessWidget {
       );
     }
 
-    final workspace = session.workspace;
-    final page = workspace.currentPage;
+    final workspace = viewport.workspace;
+    final page = viewport.currentPage;
 
     // 1. 当前页是一个实体页，或实体详情栈非空 → 统一实体详情页。
     //    根实体来自页面目标，详情栈只表达从它进入的后续记录。
     final rootEntityId = page?.entityId;
-    final entityId = workspace.currentEntityId ?? rootEntityId;
+    final entityId = viewport.currentEntityId ?? rootEntityId;
     if (entityId != null) {
       return LiveEntityPageView(
-        key: ValueKey(entityId),
+        key: ValueKey((entityId, viewport.binding)),
         backend: session.backend!,
         entityId: entityId,
         onTitle: onEntityTitle,
         showStreamHeading: showProjectionHeading,
         catalog: session.catalog,
-        onOpenEntity: workspace.openEntity,
-        pinnedViewId: workspace.currentEntityId == null ? page?.viewId : null,
-        workspace: workspace,
+        onOpenEntity: viewport.openEntity,
+        pinnedViewId: viewport.currentEntityId == null ? page?.viewId : null,
+        viewport: viewport,
       );
     }
 
@@ -128,6 +135,7 @@ class LiveHostStage extends StatelessWidget {
     if (projection == null) {
       return _LiveEmptyWelcome(
         session: session,
+        workspace: workspace,
         onOpenSettings: onOpenSettings,
         onSeedDemo: onSeedDemo,
       );
@@ -135,15 +143,15 @@ class LiveHostStage extends StatelessWidget {
 
     // 数据窗口已经按页面的 prefix/window 定界。
     return LiveProjectionView(
-      key: ObjectKey(workspace.store),
+      key: ObjectKey(viewport.store),
       catalog: session.catalog,
       page: page,
-      store: workspace.store!,
-      lens: workspace.projectionLens,
+      store: viewport.store!,
+      lens: viewport.projectionLens,
       showHeading: showProjectionHeading,
-      onOpenEntity: workspace.openEntity,
-      onLensChanged: workspace.setProjectionLens,
-      workspace: workspace,
+      onOpenEntity: viewport.openEntity,
+      onLensChanged: viewport.setProjectionLens,
+      viewport: viewport,
     );
   }
 }
@@ -151,11 +159,13 @@ class LiveHostStage extends StatelessWidget {
 class _LiveEmptyWelcome extends StatelessWidget {
   const _LiveEmptyWelcome({
     required this.session,
+    required this.workspace,
     required this.onOpenSettings,
     required this.onSeedDemo,
   });
 
   final LiveSessionController session;
+  final WorkspaceController workspace;
   final VoidCallback onOpenSettings;
   final Future<void> Function() onSeedDemo;
 
@@ -173,12 +183,12 @@ class _LiveEmptyWelcome extends StatelessWidget {
               const SynapLogoMark(size: 56),
               const SizedBox(height: 16),
               Text(
-                session.workspace.allPages.isEmpty ? '还没有页面' : '没有固定的页面',
+                workspace.allPages.isEmpty ? '还没有页面' : '没有固定的页面',
                 style: t.pageTitleStyle,
               ),
               const SizedBox(height: 8),
               Text(
-                session.workspace.allPages.isEmpty
+                workspace.allPages.isEmpty
                     ? '新建一个情景，或从已保存的记录创建页面。'
                     : '从目录打开未列出的页面，或把常用页面重新固定。隐藏页面不会删除记录。',
                 textAlign: TextAlign.center,
@@ -195,7 +205,7 @@ class _LiveEmptyWelcome extends StatelessWidget {
                     icon: Icons.tune_rounded,
                     onPressed: onOpenSettings,
                   ),
-                  if (session.workspace.allPages.isEmpty &&
+                  if (workspace.allPages.isEmpty &&
                       session.projections.contains(workspacePages))
                     SynapButton(
                       label: '载入演示工作区',

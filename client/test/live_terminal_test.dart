@@ -183,6 +183,15 @@ class _Backend extends Fake implements SynapBackend, DraftWrites {
 }
 
 class _Workspace extends WorkspaceController {
+  @override
+  bool isBoundTo(SynapBackend backend) => true;
+}
+
+class _FakeViewport extends WorkspaceViewport {
+  _FakeViewport(this.session, super.workspace);
+
+  final _Session session;
+  final _bindings = Expando<Object>();
   String scene = 'today';
   String title = 'today';
   String? entityId;
@@ -191,6 +200,9 @@ class _Workspace extends WorkspaceController {
   String? viewId;
   Completer<String?>? captureWait;
   bool holdCapture = false;
+
+  @override
+  Object get binding => _bindings[session.backend] ??= Object();
 
   @override
   WorkspacePage get currentPage => entityId == null
@@ -211,13 +223,16 @@ class _Workspace extends WorkspaceController {
   String? get currentEntityId => drill ?? super.currentEntityId;
 
   @override
-  bool isBoundTo(SynapBackend backend) => true;
-
-  @override
   Future<String?> resolveCaptureContext() async {
     if (holdCapture && captureWait != null) return captureWait!.future;
     if (drill != null) return null;
     return capture;
+  }
+
+  @override
+  void openEntity(String entityId) {
+    drill = entityId;
+    super.openEntity(entityId);
   }
 
   void show({
@@ -234,6 +249,10 @@ class _Workspace extends WorkspaceController {
     this.drill = drill;
     this.capture = capture;
     this.viewId = viewId;
+    // Origin snapshots revision; away-and-back must invalidate in-flight work.
+    super.openEntity('_nav');
+    super.popToRoot();
+    if (drill != null) super.openEntity(drill);
     notifyListeners();
   }
 }
@@ -248,6 +267,8 @@ class _Session extends LiveSessionController {
   final main = _Backend();
   _Backend? vault;
   late final _Workspace _workspace = _Workspace()..addListener(notifyListeners);
+  late final _FakeViewport nav = _FakeViewport(this, _workspace)
+    ..addListener(notifyListeners);
 
   @override
   _Workspace get workspace => _workspace;
@@ -352,7 +373,7 @@ Future<void> _mount(
   Widget? stage,
   PlatformStyle style = PlatformStyle.apple,
 }) async {
-  session.workspace.show(id: scene, title: scene);
+  session.nav.show(id: scene, title: scene);
   await tester.pumpWidget(
     MaterialApp(
       theme: buildSynapThemeData(style, Brightness.light),
@@ -364,6 +385,7 @@ Future<void> _mount(
         body: LiveSceneTerminal(
           ai: ai,
           session: session,
+          viewport: session.nav,
           stage: stage ?? const SizedBox.expand(),
           onSettings: () {},
         ),
@@ -381,6 +403,7 @@ void main() {
   });
   tearDown(() {
     ai.dispose();
+    session.nav.dispose();
     session.dispose();
   });
 
@@ -412,7 +435,7 @@ void main() {
     expect(find.textContaining('已记入'), findsOneWidget);
     await tester.tap(find.text('打开'));
     await tester.pump();
-    expect(session.workspace.currentEntityId, 'new-note');
+    expect(session.nav.currentEntityId, 'new-note');
   });
 
   testWidgets('未配置 AI 直接保存；失败保留输入，不会以旧格式重写', (tester) async {
@@ -821,7 +844,7 @@ void main() {
 
   testWidgets('根情景页显示写入提示，切页和下钻各自保留草稿', (tester) async {
     await _mount(tester, ai, session);
-    session.workspace.show(
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
@@ -834,12 +857,12 @@ void main() {
       '在「春季项目」里记下一点什么…',
     );
     await tester.enterText(field, '项目草稿');
-    session.workspace.show(id: 'today', title: 'today');
+    session.nav.show(id: 'today', title: 'today');
     await tester.pump();
     expect(tester.widget<TextField>(field).controller!.text, isEmpty);
     expect(tester.widget<TextField>(field).decoration!.hintText, '记下此刻的想法…');
     await tester.enterText(field, '今日草稿');
-    session.workspace.show(
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
@@ -847,7 +870,7 @@ void main() {
     );
     await tester.pump();
     expect(tester.widget<TextField>(field).controller!.text, '项目草稿');
-    session.workspace.show(
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
@@ -857,7 +880,7 @@ void main() {
     expect(tester.widget<TextField>(field).controller!.text, isEmpty);
     expect(tester.widget<TextField>(field).decoration!.hintText, '记下此刻的想法…');
     await tester.enterText(field, '下钻草稿');
-    session.workspace.show(
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
@@ -893,6 +916,7 @@ void main() {
             key: const ValueKey('remount'),
             ai: ai,
             session: session,
+            viewport: session.nav,
             stage: const SizedBox.expand(),
             onSettings: () {},
           ),
@@ -924,30 +948,53 @@ void main() {
     expect(find.text('先别丢掉'), findsWidgets);
   });
 
+  testWidgets('保存期间卸载终端，回执只清理原稿，回来仍能打开记录', (tester) async {
+    await _mount(tester, ai, session);
+    final receipt = session.main.receipt = Completer<void>();
+    final field = find.byType(TextField);
+    await tester.enterText(field, '第一篇');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(session.main.writes.single, {'body': '第一篇'});
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _mount(tester, ai, session, scene: 'other');
+    await tester.enterText(field, '第二篇');
+    receipt.complete();
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(field).controller!.text, '第二篇');
+    expect(find.text('已记入资料库'), findsNothing);
+    session.nav.show(id: 'today');
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+    expect(find.text('已记入资料库'), findsOneWidget);
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    expect(session.nav.currentEntityId, 'new-note');
+  });
   testWidgets('解析情景期间切页不会把记录写到新页面', (tester) async {
     await _mount(tester, ai, session);
-    session.workspace.show(
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
       capture: 'space',
     );
     await tester.pump();
-    session.workspace.captureWait = Completer<String?>();
-    session.workspace.holdCapture = true;
+    session.nav.captureWait = Completer<String?>();
+    session.nav.holdCapture = true;
     final field = find.byType(TextField);
     await tester.enterText(field, '还在解析');
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pump();
-    session.workspace.show(id: 'today', title: 'today');
+    session.nav.show(id: 'today', title: 'today');
     await tester.pump();
-    session.workspace.captureWait!.complete('space');
+    session.nav.captureWait!.complete('space');
     await tester.pump();
     expect(session.main.writes, isEmpty);
     expect(session.main.captures, isEmpty);
-    session.workspace.holdCapture = false;
-    session.workspace.captureWait = null;
-    session.workspace.show(
+    session.nav.holdCapture = false;
+    session.nav.captureWait = null;
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
@@ -959,7 +1006,7 @@ void main() {
 
   testWidgets('根情景记下写入当前 Context，失败后可重试', (tester) async {
     await _mount(tester, ai, session);
-    session.workspace.show(
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
@@ -986,7 +1033,7 @@ void main() {
 
   testWidgets('临时改归属只作用于这一次，成功后恢复默认', (tester) async {
     await _mount(tester, ai, session);
-    session.workspace.show(
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
@@ -1013,7 +1060,7 @@ void main() {
 
   testWidgets('临时改归属失败保留选择，重试仍写入同一目标', (tester) async {
     await _mount(tester, ai, session);
-    session.workspace.show(
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
@@ -1039,7 +1086,7 @@ void main() {
 
   testWidgets('情景根可改记资料库，投影页默认不指定', (tester) async {
     await _mount(tester, ai, session);
-    session.workspace.show(
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
@@ -1057,7 +1104,7 @@ void main() {
     expect(find.text('已记入资料库'), findsOneWidget);
     expect(find.text('记入 春季项目'), findsOneWidget);
 
-    session.workspace.show(id: 'today', title: 'today');
+    session.nav.show(id: 'today', title: 'today');
     await tester.pump();
     expect(find.text('记入 资料库'), findsOneWidget);
     await tester.enterText(field, '投影页随手记');
@@ -1069,7 +1116,7 @@ void main() {
 
   testWidgets('筛选页签不改变普通记下的情景归属，也不改 AI 页面范围', (tester) async {
     await _mount(tester, ai, session);
-    session.workspace.show(
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
@@ -1097,7 +1144,7 @@ void main() {
 
   testWidgets('切页会丢掉临时归属，下钻默认资料库', (tester) async {
     await _mount(tester, ai, session);
-    session.workspace.show(
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
@@ -1106,12 +1153,12 @@ void main() {
     await tester.pump();
     await _pickDestination(tester, '出差');
     expect(find.text('记入 出差'), findsOneWidget);
-    session.workspace.show(id: 'today', title: 'today');
+    session.nav.show(id: 'today', title: 'today');
     await tester.pump();
     expect(find.text('记入 资料库'), findsOneWidget);
     expect(find.text('记入 出差'), findsNothing);
 
-    session.workspace.show(
+    session.nav.show(
       id: 'space',
       title: '春季项目',
       entityId: 'space',
@@ -1125,5 +1172,65 @@ void main() {
     expect(session.main.captures, isEmpty);
     expect(session.main.writes.single, {'body': '下钻不进情景'});
     expect(find.text('已记入资料库'), findsOneWidget);
+  });
+
+  testWidgets('同一库同一页的不同视口草稿互不干扰，重挂后各自恢复', (tester) async {
+    final other = _FakeViewport(session, session.workspace);
+    addTearDown(other.dispose);
+    session.nav.show(id: 'today', title: 'today');
+    other.show(id: 'today', title: 'today');
+
+    Widget terminals({Key? left, Key? right}) => MaterialApp(
+      theme: buildSynapThemeData(PlatformStyle.apple, Brightness.light),
+      builder: (_, child) => adw.AdwTheme(
+        data: buildSynapAdwTheme(Brightness.light),
+        child: child!,
+      ),
+      home: Scaffold(
+        body: Column(
+          children: [
+            Expanded(
+              child: LiveSceneTerminal(
+                key: left ?? const ValueKey('left'),
+                ai: ai,
+                session: session,
+                viewport: session.nav,
+                stage: const SizedBox.expand(),
+                onSettings: () {},
+              ),
+            ),
+            Expanded(
+              child: LiveSceneTerminal(
+                key: right ?? const ValueKey('right'),
+                ai: ai,
+                session: session,
+                viewport: other,
+                stage: const SizedBox.expand(),
+                onSettings: () {},
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(terminals());
+    final fields = find.byType(TextField);
+    expect(fields, findsNWidgets(2));
+    await tester.enterText(fields.at(0), '左视口草稿');
+    await tester.enterText(fields.at(1), '右视口草稿');
+    await tester.pump();
+    expect(tester.widget<TextField>(fields.at(0)).controller!.text, '左视口草稿');
+    expect(tester.widget<TextField>(fields.at(1)).controller!.text, '右视口草稿');
+
+    await tester.pumpWidget(
+      terminals(
+        left: const ValueKey('left-remount'),
+        right: const ValueKey('right-remount'),
+      ),
+    );
+    final restored = find.byType(TextField);
+    expect(tester.widget<TextField>(restored.at(0)).controller!.text, '左视口草稿');
+    expect(tester.widget<TextField>(restored.at(1)).controller!.text, '右视口草稿');
   });
 }
