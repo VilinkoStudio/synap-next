@@ -1,8 +1,9 @@
 name: ci
 
 on:
+  workflow_dispatch:
   push:
-    branches: [main, dev, "dev/**"]
+    branches: [main, dev, "dev/**", feat/windows-app-ui]
     # 纯文档提交不跑构建
     paths-ignore:
       - "**/*.md"
@@ -49,7 +50,7 @@ jobs:
             esac
           fi
 
-  # PR 按合并结果分流；push 和合并队列的组合提交始终跑全量。
+  # 手动和 Windows 开发分支只构建预览版，PR 按路径分流，其他推送与队列跑全量。
   changes:
     runs-on: ubuntu-latest
     outputs:
@@ -67,6 +68,10 @@ jobs:
       - name: 判断受影响模块
         id: filter
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_REF" == refs/heads/feat/windows-app-ui ]]; then
+            echo "windows=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "client=true" >> "$GITHUB_OUTPUT"
@@ -182,6 +187,47 @@ jobs:
         run: dotnet build client-windows/Synap.sln --configuration Release --no-restore
       - name: 在独立资料库中测试 Windows 客户端
         run: dotnet test client-windows/Synap.Tests --configuration Release --no-build
+
+      - name: 获取并校验 Inno Setup 6.7.4
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $setup
+          if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
+            throw 'Unexpected Inno Setup checksum'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'inno'
+          $install = Start-Process -FilePath $setup -ArgumentList ('/PORTABLE=1 /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="{0}"' -f $dir) -WindowStyle Hidden -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "Inno Setup returned $($install.ExitCode)" }
+
+      - name: 发布自包含的 x64 安装包和便携版
+        id: package
+        shell: pwsh
+        run: ./client-windows/packaging/Build-Preview.ps1 -Compiler "$env:RUNNER_TEMP/inno/ISCC.exe"
+
+      - name: 验证安装、启动、覆盖安装和卸载
+        timeout-minutes: 8
+        shell: pwsh
+        env:
+          INSTALLER: ${{ steps.package.outputs.installer }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./client-windows/packaging/Test-Installer.ps1 -Installer $env:INSTALLER
+
+      - name: 上传 Windows EXE 安装包
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.installer }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 上传 Windows ZIP 便携版
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.portable }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
 
   verify-design:
     needs: changes
