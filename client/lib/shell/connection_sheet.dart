@@ -11,6 +11,7 @@ import 'settings_panes/ai_pane.dart';
 import 'settings_panes/appearance_pane.dart';
 import 'settings_panes/connection_pane.dart';
 import 'settings_panes/sidebar_pane.dart';
+import 'settings_panes/stats_pane.dart';
 import 'settings_panes/sync_pane.dart';
 import 'vault_data_pane.dart';
 import 'vault_security_pane.dart';
@@ -25,6 +26,7 @@ enum SettingsTab {
   security,
   ai,
   catalog,
+  stats,
   about,
 }
 
@@ -34,6 +36,7 @@ enum SettingsTab {
 /// - 同步：本地内核的 synap-relay 对端；远端节点由 `--relay` 启动参数管理；
 /// - AI 终端：场景终端整理助手的 OpenAI-compatible 端点配置（配好即自动整理）；
 /// - 插件与定义：实时目录元数据；
+/// - 库统计：只读数量与客户端往返耗时；
 /// - 关于与调试：Synap 标志、协议检查器入口。
 Future<void> showWorkspaceSettingsDialog(
   BuildContext context, {
@@ -255,6 +258,14 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                                     ),
                                   ),
                                   SynapNavTile(
+                                    icon: Icons.query_stats_outlined,
+                                    label: '库统计',
+                                    selected: _tab == SettingsTab.stats,
+                                    onTap: () => setState(
+                                      () => _tab = SettingsTab.stats,
+                                    ),
+                                  ),
+                                  SynapNavTile(
                                     icon: Icons.info_outline_rounded,
                                     label: '关于与调试',
                                     selected: _tab == SettingsTab.about,
@@ -301,6 +312,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
       SettingsTab.data => '数据与备份',
       SettingsTab.ai => 'AI 终端',
       SettingsTab.catalog => '插件与定义',
+      SettingsTab.stats => '库统计',
       SettingsTab.about => '关于与调试',
     };
     return Padding(
@@ -351,6 +363,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                         (value: SettingsTab.data, label: '数据', icon: null),
                         (value: SettingsTab.ai, label: 'AI', icon: null),
                         (value: SettingsTab.catalog, label: '插件', icon: null),
+                        (value: SettingsTab.stats, label: '统计', icon: null),
                         (value: SettingsTab.about, label: '关于', icon: null),
                       ],
                       onChanged: (v) => setState(() => _tab = v),
@@ -401,6 +414,12 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
         ),
         SettingsTab.catalog => PluginCatalogPane(
           key: ObjectKey(widget.liveSession.backend),
+          session: widget.liveSession,
+        ),
+        SettingsTab.stats => StatsPane(
+          key: ValueKey(
+            '${widget.liveSession.mode}/${widget.liveSession.generation}/${widget.liveSession.localVaultDir}/${widget.liveSession.nodeUrl}',
+          ),
           session: widget.liveSession,
         ),
         SettingsTab.about => AboutPane(
