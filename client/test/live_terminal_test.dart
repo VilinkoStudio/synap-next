@@ -29,6 +29,7 @@ class _Backend extends Fake implements SynapBackend, DraftWrites {
     'projections': [
       {'name': workspacePages},
       {'name': workspaceAllPages},
+      {'name': workspaceContexts},
       {'name': 'coffee/recent'},
     ],
     'schemas': [
@@ -58,6 +59,20 @@ class _Backend extends Fake implements SynapBackend, DraftWrites {
       for (final key in queries.keys)
         key: {
           'rows': [
+            if ((queries[key] as Map?)?['projection'] == workspaceContexts) ...[
+              {
+                'value': {
+                  'id': {r'$ref': 'space'},
+                  'title': '春季项目',
+                },
+              },
+              {
+                'value': {
+                  'id': {r'$ref': 'trip'},
+                  'title': '出差',
+                },
+              },
+            ],
             if (staged && key == 'pages')
               {
                 'value': {
@@ -173,13 +188,24 @@ class _Workspace extends WorkspaceController {
   String? entityId;
   String? drill;
   String? capture;
+  String? viewId;
   Completer<String?>? captureWait;
   bool holdCapture = false;
 
   @override
   WorkspacePage get currentPage => entityId == null
-      ? WorkspacePage(id: scene, title: title, projection: 'sys/timeline')
-      : WorkspacePage(id: scene, title: title, entityId: entityId);
+      ? WorkspacePage(
+          id: scene,
+          title: title,
+          projection: 'sys/timeline',
+          viewId: viewId,
+        )
+      : WorkspacePage(
+          id: scene,
+          title: title,
+          entityId: entityId,
+          viewId: viewId,
+        );
 
   @override
   String? get currentEntityId => drill ?? super.currentEntityId;
@@ -200,12 +226,14 @@ class _Workspace extends WorkspaceController {
     String? entityId,
     String? drill,
     String? capture,
+    String? viewId,
   }) {
     scene = id;
     this.title = title ?? id;
     this.entityId = entityId;
     this.drill = drill;
     this.capture = capture;
+    this.viewId = viewId;
     notifyListeners();
   }
 }
@@ -228,6 +256,11 @@ class _Session extends LiveSessionController {
   SynapBackend get backend => vault ?? main;
   @override
   Map<String, dynamic> get catalog => (vault ?? main).metadata;
+  @override
+  List<String> get projections => [
+    for (final row in catalog['projections'] as List? ?? const [])
+      if (row is Map && row['name'] is String) row['name'] as String,
+  ];
   @override
   Future<void> refreshCatalog() async {
     refreshes++;
@@ -303,6 +336,13 @@ Map<String, dynamic> item(
   'text': text ?? id,
   'steps': steps,
 };
+
+Future<void> _pickDestination(WidgetTester tester, String label) async {
+  await tester.tap(find.byTooltip('记入情景'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.widgetWithText(ListTile, label));
+  await tester.pumpAndSettle();
+}
 
 Future<void> _mount(
   WidgetTester tester,
@@ -879,7 +919,7 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pump();
     expect(session.main.writes.single, {'body': '先别丢掉'});
-    expect(find.text('已记入库'), findsOneWidget);
+    expect(find.text('已记入资料库'), findsOneWidget);
     expect(find.text('打开'), findsOneWidget);
     expect(find.text('先别丢掉'), findsWidgets);
   });
@@ -942,5 +982,148 @@ void main() {
     expect(contextId, 'space');
     expect(find.text('已记入「春季项目」'), findsOneWidget);
     expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+  });
+
+  testWidgets('临时改归属只作用于这一次，成功后恢复默认', (tester) async {
+    await _mount(tester, ai, session);
+    session.workspace.show(
+      id: 'space',
+      title: '春季项目',
+      entityId: 'space',
+      capture: 'space',
+    );
+    await tester.pump();
+    expect(find.text('记入 春季项目'), findsOneWidget);
+    await _pickDestination(tester, '出差');
+    expect(find.text('记入 出差'), findsOneWidget);
+    final field = find.byType(TextField);
+    await tester.enterText(field, '先记到出差');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(session.main.captures.single.$3, 'trip');
+    expect(find.text('已记入「出差」'), findsOneWidget);
+    expect(find.text('记入 春季项目'), findsOneWidget);
+    await tester.enterText(field, '回到默认情景');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(session.main.captures, hasLength(2));
+    expect(session.main.captures.last.$3, 'space');
+    expect(find.text('已记入「春季项目」'), findsOneWidget);
+  });
+
+  testWidgets('临时改归属失败保留选择，重试仍写入同一目标', (tester) async {
+    await _mount(tester, ai, session);
+    session.workspace.show(
+      id: 'space',
+      title: '春季项目',
+      entityId: 'space',
+      capture: 'space',
+    );
+    await tester.pump();
+    await _pickDestination(tester, '出差');
+    session.main.failure = StateError('连接中断');
+    final field = find.byType(TextField);
+    await tester.enterText(field, '失败后重试');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(tester.widget<TextField>(field).controller!.text, '失败后重试');
+    expect(find.text('记入 出差'), findsOneWidget);
+    expect(session.main.captures, isEmpty);
+    session.main.failure = null;
+    await tester.tap(find.text('记下'));
+    await tester.pump();
+    expect(session.main.captures.single.$3, 'trip');
+    expect(find.text('已记入「出差」'), findsOneWidget);
+    expect(find.text('记入 春季项目'), findsOneWidget);
+  });
+
+  testWidgets('情景根可改记资料库，投影页默认不指定', (tester) async {
+    await _mount(tester, ai, session);
+    session.workspace.show(
+      id: 'space',
+      title: '春季项目',
+      entityId: 'space',
+      capture: 'space',
+    );
+    await tester.pump();
+    await _pickDestination(tester, '不指定');
+    expect(find.text('记入 资料库'), findsOneWidget);
+    final field = find.byType(TextField);
+    await tester.enterText(field, '不挂情景');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(session.main.captures, isEmpty);
+    expect(session.main.writes.single, {'body': '不挂情景'});
+    expect(find.text('已记入资料库'), findsOneWidget);
+    expect(find.text('记入 春季项目'), findsOneWidget);
+
+    session.workspace.show(id: 'today', title: 'today');
+    await tester.pump();
+    expect(find.text('记入 资料库'), findsOneWidget);
+    await tester.enterText(field, '投影页随手记');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(session.main.writes.last, {'body': '投影页随手记'});
+    expect(session.main.captures, isEmpty);
+  });
+
+  testWidgets('筛选页签不改变普通记下的情景归属，也不改 AI 页面范围', (tester) async {
+    await _mount(tester, ai, session);
+    session.workspace.show(
+      id: 'space',
+      title: '春季项目',
+      entityId: 'space',
+      capture: 'space',
+      viewId: 'decisions',
+    );
+    await tester.pump();
+    await _pickDestination(tester, '出差');
+    await tester.enterText(find.byType(TextField), '页签里的普通文字');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(session.main.captures.single.$1, 'std/record@1');
+    expect(session.main.captures.single.$3, 'trip');
+    expect(session.main.schemas, ['std/record@1']);
+
+    await _pickDestination(tester, '出差');
+    await tester.enterText(find.byType(TextField), '还是问当前页');
+    await tester.tap(find.text('交给 AI'));
+    await tester.pump();
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pump();
+    expect(ai.recorded, [('space', null, '还是问当前页')]);
+    expect(session.main.captures, hasLength(1));
+  });
+
+  testWidgets('切页会丢掉临时归属，下钻默认资料库', (tester) async {
+    await _mount(tester, ai, session);
+    session.workspace.show(
+      id: 'space',
+      title: '春季项目',
+      entityId: 'space',
+      capture: 'space',
+    );
+    await tester.pump();
+    await _pickDestination(tester, '出差');
+    expect(find.text('记入 出差'), findsOneWidget);
+    session.workspace.show(id: 'today', title: 'today');
+    await tester.pump();
+    expect(find.text('记入 资料库'), findsOneWidget);
+    expect(find.text('记入 出差'), findsNothing);
+
+    session.workspace.show(
+      id: 'space',
+      title: '春季项目',
+      entityId: 'space',
+      drill: 'note-1',
+    );
+    await tester.pump();
+    expect(find.text('记入 资料库'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '下钻不进情景');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(session.main.captures, isEmpty);
+    expect(session.main.writes.single, {'body': '下钻不进情景'});
+    expect(find.text('已记入资料库'), findsOneWidget);
   });
 }

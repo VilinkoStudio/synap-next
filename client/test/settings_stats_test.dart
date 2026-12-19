@@ -17,6 +17,7 @@ class _StatsBackend extends Fake implements SynapBackend {
     'uptime_ms': 125000,
     'root': 'abcdef1234567890',
     'custody': 'embedded',
+    'volume_bytes': 3 * 1024 * 1024,
     'data_dir': '/secret/vault',
   };
   Map<String, dynamic> catalogJson = {
@@ -182,6 +183,9 @@ void main() {
     expect(find.text('stats-vault'), findsOneWidget);
     expect(find.text('5'), findsWidgets);
     expect(find.text('已连接'), findsOneWidget);
+    expect(find.text('数据库大小'), findsOneWidget);
+    expect(find.text('3 MiB'), findsOneWidget);
+    expect(find.textContaining('不含备份'), findsOneWidget);
     expect(find.text('内置密钥'), findsOneWidget);
     expect(find.text('abcdef12'), findsOneWidget);
     expect(find.textContaining('客户端往返（含网络）'), findsOneWidget);
@@ -350,6 +354,56 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(find.text('刷新统计'), findsOneWidget);
+    expect(find.text('数据库大小'), findsOneWidget);
+    expect(find.text('3 MiB'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('旧节点缺大小字段或异常值显示未提供，刷新后显示远端大小', (tester) async {
+    final backend = _StatsBackend()
+      ..statusJson = {
+        'service': 'synap-node',
+        'server_name': 'legacy-vault',
+        'uptime_ms': 1000,
+        'root': 'abcdef1234567890',
+        'custody': 'embedded',
+        'data_dir': '/secret/vault',
+      };
+    final session = _StatsSession(backend);
+    addTearDown(session.dispose);
+    await session.connect();
+
+    await _pumpPane(tester, session, size: const Size(320, 900));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('legacy-vault'), findsOneWidget);
+    expect(find.text('数据库大小'), findsOneWidget);
+    expect(find.text('未提供'), findsOneWidget);
+    expect(find.text('0 KiB'), findsNothing);
+    expect(find.text('0 MiB'), findsNothing);
+    expect(find.text('/secret/vault'), findsNothing);
+
+    backend.statusJson = {...backend.statusJson, 'volume_bytes': '4096'};
+    await tester.tap(find.text('刷新统计'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('未提供'), findsOneWidget);
+    expect(find.text('4 KiB'), findsNothing);
+
+    backend.statusJson = {...backend.statusJson, 'volume_bytes': -8};
+    await tester.tap(find.text('刷新统计'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('未提供'), findsOneWidget);
+
+    backend.statusJson = {...backend.statusJson, 'volume_bytes': 1536 * 1024};
+    await tester.tap(find.text('刷新统计'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('1.5 MiB'), findsOneWidget);
+    expect(find.text('未提供'), findsNothing);
+    expect(find.text('/secret/vault'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

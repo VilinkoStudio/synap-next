@@ -9,9 +9,10 @@ import '../design/synap_kit.dart';
 import '../design/synap_tokens.dart';
 import '../scene/live_host_views.dart';
 import 'live_terminal.dart';
+import 'capture_destination.dart';
 import 'mobile_capture_sheet.dart';
-import 'sync_presence.dart';
 import 'workspace_directory.dart';
+import 'workspace_switcher.dart';
 
 class MobileWorkspace extends StatefulWidget {
   const MobileWorkspace({
@@ -21,13 +22,13 @@ class MobileWorkspace extends StatefulWidget {
     required this.apple,
     required this.onSettings,
     required this.onAiSettings,
-    this.onSyncSettings,
+    this.onWorkspaceSettings,
   });
   final LiveSessionController session;
   final AiController ai;
   final bool apple;
   final VoidCallback onSettings, onAiSettings;
-  final VoidCallback? onSyncSettings;
+  final VoidCallback? onWorkspaceSettings;
   @override
   State<MobileWorkspace> createState() => _MobileWorkspaceState();
 }
@@ -44,7 +45,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
   Object? _draftBackend;
   String? _titledFor;
   String _entityTitle = '';
-  ({String id, Object backend, int generation})? _saved;
+  ({String id, Object backend, int generation, String? into})? _saved;
 
   LiveSessionController get live => widget.session;
   WorkspaceController get workspace => live.workspace;
@@ -215,7 +216,9 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
           session: live,
           workspace: workspace,
           initialContext: initial,
-          initialLabel: page?.entityId == initial ? page?.title : null,
+          initialLabel: initial == null
+              ? null
+              : workspace.contextTitle(initial) ?? page?.title,
         ),
       );
       if (!mounted) return;
@@ -223,11 +226,16 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
         captureDraft.clear();
         return;
       }
-      if (result is String && result.isNotEmpty) {
+      if (result is MobileCaptureSaved && result.id.isNotEmpty) {
         _storeDraft(key);
         captureDraft.clear();
         setState(() {
-          _saved = (id: result, backend: backend!, generation: generation);
+          _saved = (
+            id: result.id,
+            backend: backend!,
+            generation: generation,
+            into: result.into,
+          );
         });
         return;
       }
@@ -239,9 +247,9 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
             .where((item) => item.entityId == chosen)
             .firstOrNull;
         if (match == null) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(const SnackBar(content: Text('这个情景还没有页面，请先在详情里固定它。')));
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('这个情景还没有页面，请先在详情里把它添加到侧栏。')),
+          );
           return;
         }
         if (workspace.currentPage?.id != match.id) {
@@ -286,8 +294,13 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
             children: [
               const Icon(Icons.check_circle_outline, size: 16),
               const SizedBox(width: 8),
-              const Text('已记下'),
-              const Spacer(),
+              Expanded(
+                child: Text(
+                  captureSavedLabel(saved.into),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
               TextButton(onPressed: _openSaved, child: const Text('查看')),
               IconButton(
                 tooltip: '收起保存提示',
@@ -307,8 +320,6 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       _savedBar(),
     ],
   );
-
-  void _openSyncSettings() => (widget.onSyncSettings ?? widget.onSettings)();
 
   Page<void> _route(String name, Widget child) => widget.apple
       ? CupertinoPage(key: ValueKey(name), child: child)
@@ -363,19 +374,18 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     final empty = workspace.pages.isEmpty && workspace.allPages.isEmpty;
     return [
       searchField,
-      SyncPresenceEntry.browse(session: live, onOpenSync: _openSyncSettings),
       Padding(
-        padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
-        child: WorkspaceDirectoryActions(
-          workspace: workspace,
-          entityTitle: _titledFor == workspace.currentEntityId
-              ? _entityTitle
-              : null,
-          labeled: true,
-          onCreated: () => setState(() => _cover = false),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: WorkspaceSwitcher(
+          session: live,
+          onManage: widget.onWorkspaceSettings ?? widget.onSettings,
         ),
       ),
-      WorkspacePageDirectory(workspace: workspace, onOpen: _open),
+      WorkspacePageDirectory(
+        workspace: workspace,
+        onOpen: _open,
+        onCreated: () => setState(() => _cover = false),
+      ),
       if (empty)
         SizedBox(
           height: 480,
@@ -446,7 +456,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       ),
     if (workspace.currentEntityId != null)
       IconButton(
-        tooltip: '固定当前记录',
+        tooltip: '将当前资料添加到侧栏',
         icon: const Icon(Icons.push_pin_outlined),
         onPressed: () => pinWorkspaceEntity(
           context,

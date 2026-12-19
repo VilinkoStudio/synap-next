@@ -62,7 +62,11 @@ void main() {
         (await session.backend!.getEntity(id))['fields']['model'],
         'portable',
       );
-      expect(preferences.recentVaults, [second, first]);
+      expect(
+        session.workspaces.map((item) => item.location),
+        containsAll([first, second]),
+      );
+      expect(session.currentWorkspace.location, second);
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       server.listen((request) {
         request.response.statusCode = 503;
@@ -79,11 +83,33 @@ void main() {
       expect(session.mode, BackendMode.localFfi);
       expect(session.localVaultDir, second);
       expect(session.error, isNull);
-      expect(preferences.connection!.vault, second);
+      expect(session.currentWorkspace.location, second);
+      expect(session.currentWorkspace.mode, BackendMode.localFfi);
+      expect(
+        session.workspaces.any(
+          (item) => item.location.contains('127.0.0.1:${server.port}'),
+        ),
+        isFalse,
+      );
       expect(
         (await session.backend!.getEntity(id))['fields']['model'],
         'portable',
       );
+      final firstEntry = session.workspaces.firstWhere(
+        (item) => item.location == first,
+      );
+      await session.removeWorkspace(firstEntry);
+      await maintainVault(first, 'inspect');
+      await session.switchMode(BackendMode.localFfi, localVaultDir: first);
+      expect(
+        (await session.backend!.getEntity(id))['fields']['model'],
+        'portable',
+      );
+      await session.switchMode(BackendMode.localFfi, localVaultDir: second);
+      await Directory(first).delete(recursive: true);
+      await expectLater(session.switchWorkspace(firstEntry), throwsStateError);
+      expect(Directory(first).existsSync(), isFalse);
+      expect(session.currentWorkspace.location, second);
       final missing = '${temp.path}/missing';
       await expectLater(maintainVault(missing, 'inspect'), throwsA(anything));
       expect(Directory(missing).existsSync(), isFalse);
@@ -169,11 +195,19 @@ void main() {
               ),
             ),
           );
-          await Future<void>.delayed(const Duration(milliseconds: 150));
-          await tester.pump();
+          // Native reads finish on the real clock inside runAsync.
+          final loading = find.byType(LinearProgressIndicator);
+          final elapsed = Stopwatch()..start();
+          while (loading.evaluate().isNotEmpty &&
+              elapsed.elapsed < const Duration(seconds: 5)) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+            await tester.pump();
+          }
+          expect(loading, findsNothing);
           expect(tester.takeException(), isNull);
         }
-        expect(find.textContaining('应用版本 0.1.0'), findsOneWidget);
+        expect(find.textContaining('应用版本'), findsOneWidget);
+        expect(find.textContaining('0.1.0+1'), findsOneWidget);
       } finally {
         await tester.pumpWidget(const SizedBox());
         await session.backend?.close();

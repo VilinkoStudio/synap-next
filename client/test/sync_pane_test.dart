@@ -306,6 +306,7 @@ class _FakeSession extends LiveSessionController {
     BackendMode next, {
     String? nodeUrl,
     String? localVaultDir,
+    String? workspaceName,
   }) async {
     switches.add((mode: next, directory: localVaultDir));
     final failure = switchFailure;

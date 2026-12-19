@@ -45,7 +45,7 @@ class SyncPane extends StatelessWidget {
           return const _SyncNotice(
             icon: Icons.link_off_rounded,
             title: '本地内核未连接',
-            message: '请先在「连接与库」重新连接本地内核，再管理设备直连与持久中继。',
+            message: '请先在「工作区」重新连接本地内核，再管理设备直连与持久中继。',
           );
         }
 
