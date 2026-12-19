@@ -38,9 +38,15 @@ $zip = Join-Path $output.FullName "$name-Portable.zip"
 [IO.Compression.ZipFile]::CreateFromDirectory($publish, $zip)
 $files = @($zip)
 if (!$PortableOnly) {
+    # The portable 6.7.4 compiler does not ship this translation.
+    $chinese = Join-Path $output.FullName 'ChineseSimplified.isl'
+    Invoke-WebRequest 'https://raw.githubusercontent.com/jrsoftware/issrc/6ef32198ef1f7b7b375cd4b6b90896c2a58eb4c2/Files/Languages/ChineseSimplified.isl' -OutFile $chinese
+    if ((Get-FileHash $chinese -Algorithm SHA256).Hash -ne 'E0B0B350E2245F3C5E65586DFE43D574F6E7F06F2261149ABA284954B3FC9A8D') {
+        throw 'Unexpected Inno Setup language file checksum'
+    }
     $setup = Join-Path $output.FullName "$name-Setup.exe"
     & $Compiler /Qp "/DPublishDir=$publish" "/DPackageDir=$($output.FullName)" "/DSetupName=$name-Setup" `
-        "/DAppVersion=$version+$revision" "/DFileVersion=$fileVersion" "$PSScriptRoot/Synap.iss"
+        "/DAppVersion=$version+$revision" "/DFileVersion=$fileVersion" "/DChineseFile=$chinese" "$PSScriptRoot/Synap.iss"
     if (!(Test-Path -LiteralPath $setup -PathType Leaf)) { throw "Missing $setup" }
     $files += $setup
 }

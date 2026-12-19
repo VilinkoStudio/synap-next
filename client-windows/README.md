@@ -25,7 +25,7 @@ Synap.Client 的 MSBuild 目标自动构建 crates/synap-native 并复制 synap_
 
 涉及 Windows 代码和相关 Rust 模块的 PR 会自动构建。工作流进入默认分支后，也可在 `Actions → ci → Run workflow` 选择包含这套配置的分支手动运行。带有该工作流的 `feat/windows-app-ui` 分支推送会触发预览构建。现有 Flutter Windows 正式发布流程保持不变。
 
-本地打包使用 PowerShell 7.3 以上和 Inno Setup 6.7.4（含简体中文语言文件）。在仓库根目录运行以下命令，输出位于 `target/windows-preview/`。
+本地打包使用 PowerShell 7.3 以上和 Inno Setup 6.7.4。脚本会下载并校验简体中文语言文件。在仓库根目录运行以下命令，输出位于 `target/windows-preview/`。
 
 ```powershell
 pwsh -File client-windows/packaging/Build-Preview.ps1
