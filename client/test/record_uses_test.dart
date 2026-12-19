@@ -232,6 +232,8 @@ void main() {
       expect(find.text('复习'), findsNothing);
       expect(find.text('one two three'), findsOneWidget);
       expect(find.text('std/Attributes@1'), findsNothing);
+      expect(find.text('删除笔记'), findsNothing);
+      expect(find.text('移出情景'), findsNothing);
       final body = tester.widget<SelectableText>(find.byType(SelectableText));
       body.onSelectionChanged!(
         const TextSelection(baseOffset: 7, extentOffset: 4),

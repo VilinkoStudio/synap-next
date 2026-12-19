@@ -8,6 +8,7 @@
 //! listener. New semantics land here once, never once per transport.
 
 pub mod config;
+mod deletion;
 mod gc;
 pub mod library;
 pub mod maintenance;

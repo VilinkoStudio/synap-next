@@ -357,6 +357,7 @@ class _StreamRowChrome extends StatelessWidget {
                     backend: backend,
                     contextId: contextId,
                     entityId: entityId,
+                    workspace: _LiveWorkspaceScope.maybeOf(context),
                   );
                 },
               ),
@@ -379,6 +380,45 @@ class _StreamRowChrome extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(top: 4),
             child: Text('还有更多挂载', style: t.textStyle(SynapTextRole.caption)),
+          ),
+      ],
+    );
+  }
+}
+
+class _MemberRowChrome extends StatelessWidget {
+  const _MemberRowChrome({
+    required this.host,
+    required this.row,
+    required this.child,
+  });
+
+  final _ViewHost host;
+  final Map row;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final entityId = refIdOf(row['id']);
+    final contextId = refIdOf(row['context']);
+    final backend = host.backend;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(child: child),
+        if (backend != null && entityId != null && contextId != null)
+          SynapIconButton(
+            icon: Icons.more_horiz_rounded,
+            tooltip: '记录操作',
+            onPressed: () async {
+              await showSceneRowActions(
+                context,
+                backend: backend,
+                contextId: contextId,
+                entityId: entityId,
+                workspace: _LiveWorkspaceScope.maybeOf(context),
+              );
+            },
           ),
       ],
     );

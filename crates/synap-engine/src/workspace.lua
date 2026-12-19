@@ -301,7 +301,8 @@ projection "synap.workspace/entity_pages" {
       position = row.value.position,
     }
   end,
-  index = false,
+  -- 删除目标时按引用反查所有页面，包含隐藏入口。
+  index = true,
 }
 
 -- 按类型化引用连接，只带情景原名；入口可另取别名。

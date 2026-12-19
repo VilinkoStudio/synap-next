@@ -41,14 +41,18 @@ Map<String, dynamic> _page({
 class _Vault extends SynapBackend with DraftWrites {
   _Vault({
     required List<Map<String, dynamic>> pages,
-    this.contexts = const [],
+    List<({String id, String title})> contexts = const [],
     this.legacyContexts = false,
-  }) : pages = [for (final page in pages) Map<String, dynamic>.from(page)];
+    this.protectedPages,
+  }) : pages = [for (final page in pages) Map<String, dynamic>.from(page)],
+       contexts = [...contexts];
 
   final List<Map<String, dynamic>> pages;
   final List<({String id, String title})> contexts;
   final bool legacyContexts;
+  final List<String>? protectedPages;
   final calls = <_Call>[];
+  final deleted = <String>[];
   final reads = <String>[];
   final watched = <String>[];
   final _windows = <MultiStreamController<WatchFrame>, VoidCallback>{};
@@ -176,6 +180,7 @@ class _Vault extends SynapBackend with DraftWrites {
     'projections': [
       for (final name in projections) {'name': name},
     ],
+    'protected_pages': ?protectedPages,
   };
 
   @override
@@ -331,6 +336,21 @@ class _Vault extends SynapBackend with DraftWrites {
   };
 
   @override
+  Future<void> deleteEntity(String id, {String? draft}) async {
+    if (draft != null) fail('directory tests delete on main, not $draft');
+    deleted.add(id);
+    if (_pageById(id) != null) {
+      pages.removeWhere((page) => page['id'] == id);
+    } else {
+      contexts.removeWhere((item) => item.id == id);
+      pages.removeWhere(
+        (page) => page['entity'] is Map && page['entity'][r'$ref'] == id,
+      );
+    }
+    _publish();
+  }
+
+  @override
   Future<void> close() async {
     for (final window in _windows.keys.toList()) {
       window.close();
@@ -386,6 +406,7 @@ Future<({WorkspaceController workspace, _Vault vault})> _open(
   await workspace.bind(
     vault,
     vault.projections,
+    protectedPages: vault.protectedPages,
     initialPage: initialPage ?? vault.pages.first['id'] as String,
     remember: (_) {},
     onDirectoryChanged: () {},
@@ -423,6 +444,7 @@ Future<void> _switchVault(
   await workspace.bind(
     next,
     next.projections,
+    protectedPages: next.protectedPages,
     initialPage: next.pages.first['id'] as String,
     remember: (_) {},
     onDirectoryChanged: () {},
@@ -793,5 +815,174 @@ void main() {
     }
     expect(switched.calls, isEmpty);
     expect(find.text('第三库情景'), findsOneWidget);
+  });
+
+  testWidgets('同源预置视图不可删，自定义视图可删且取消不写入', (tester) async {
+    final opened = await _open(
+      tester,
+      vault: _Vault(
+        pages: [
+          _page(
+            id: 'preset-view',
+            title: '预置项目',
+            projection: 'plugin/board',
+            position: 0,
+          ),
+          _page(
+            id: 'custom-view',
+            title: '自定义项目',
+            projection: 'plugin/board',
+            position: 10,
+          ),
+          _page(
+            id: 'page-pin',
+            title: '固定记录',
+            entity: 'rec-plugin',
+            position: 20,
+          ),
+        ],
+        protectedPages: const ['preset-view'],
+      ),
+      initialPage: 'custom-view',
+    );
+
+    await _openMenu(tester, '预置项目');
+    expect(find.text('从侧栏移除'), findsOneWidget);
+    expect(find.text('删除视图'), findsNothing);
+    await tester.tap(find.byTooltip('整理「预置项目」'));
+    await tester.pumpAndSettle();
+    expect(opened.workspace.currentPage?.id, 'custom-view');
+
+    await _openMenu(tester, '自定义项目');
+    expect(find.text('删除视图'), findsOneWidget);
+    await tester.tap(find.text('删除视图'));
+    await tester.pumpAndSettle();
+    expect(find.text('删除视图？'), findsOneWidget);
+    expect(find.text('自定义项目'), findsWidgets);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(opened.vault.deleted, isEmpty);
+    expect(find.text('自定义项目'), findsOneWidget);
+    expect(opened.workspace.currentPage?.id, 'custom-view');
+
+    await _openMenu(tester, '自定义项目');
+    await tester.tap(find.text('删除视图'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '删除视图'));
+    await tester.pumpAndSettle();
+    expect(opened.vault.deleted, ['custom-view']);
+    expect(opened.vault._pageById('preset-view'), isNotNull);
+    expect(opened.vault._pageById('custom-view'), isNull);
+    expect(find.text('预置项目'), findsOneWidget);
+    expect(find.text('自定义项目'), findsNothing);
+
+    await _openMenu(tester, '固定记录');
+    expect(find.text('删除入口'), findsOneWidget);
+    expect(find.text('删除记录'), findsNothing);
+    await tester.tap(find.text('删除入口'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '删除入口'));
+    await tester.pumpAndSettle();
+    expect(opened.vault.deleted, ['custom-view', 'page-pin']);
+    expect(opened.vault._pageById('page-pin'), isNull);
+    expect(
+      (await opened.vault.getEntity(
+        'rec-plugin',
+      ))['traits']['std/Titled@1']['title'],
+      '插件记录原名',
+    );
+  });
+
+  testWidgets('删除情景确认真实标题并删除实体，别名入口一并消失', (tester) async {
+    final opened = await _open(
+      tester,
+      vault: _Vault(
+        pages: [
+          _page(
+            id: 'page-ctx',
+            title: '入口别名',
+            entity: 'ctx-plugin',
+            position: 0,
+          ),
+          _page(
+            id: 'page-hidden',
+            title: '隐藏别名',
+            entity: 'ctx-plugin',
+            listed: false,
+            position: 10,
+          ),
+          _page(
+            id: 'page-pin',
+            title: '固定记录',
+            entity: 'rec-plugin',
+            position: 20,
+          ),
+        ],
+        contexts: _pluginContexts,
+        protectedPages: const [],
+      ),
+      initialPage: 'page-ctx',
+    );
+
+    await _openMenu(tester, '入口别名');
+    expect(find.text('删除情景'), findsOneWidget);
+    expect(find.text('删除入口'), findsNothing);
+    await tester.tap(find.text('删除情景'));
+    await tester.pumpAndSettle();
+    expect(find.text('删除情景？'), findsOneWidget);
+    expect(find.text('插件情景原名（入口「入口别名」）'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, '删除情景'));
+    await tester.pumpAndSettle();
+
+    expect(opened.vault.deleted, ['ctx-plugin']);
+    expect(opened.vault._pageById('page-ctx'), isNull);
+    expect(opened.vault._pageById('page-hidden'), isNull);
+    expect(opened.vault._pageById('page-pin'), isNotNull);
+    expect(find.text('入口别名'), findsNothing);
+    expect(find.text('固定记录'), findsOneWidget);
+  });
+
+  testWidgets('确认删除时切库不会写入新库，旧节点也不提供删除', (tester) async {
+    final first = _Vault(
+      pages: [
+        _page(id: 'custom-view', title: '旧库视图', projection: 'plugin/board'),
+      ],
+      protectedPages: const [],
+    );
+    final opened = await _open(
+      tester,
+      vault: first,
+      initialPage: 'custom-view',
+    );
+    final next = _Vault(
+      pages: [
+        _page(id: 'custom-view', title: '新库视图', projection: 'plugin/board'),
+      ],
+      protectedPages: const [],
+    );
+
+    await _openMenu(tester, '旧库视图');
+    await tester.tap(find.text('删除视图'));
+    await tester.pumpAndSettle();
+    expect(find.text('删除视图？'), findsOneWidget);
+    await _switchVault(tester, opened.workspace, next);
+    if (find.widgetWithText(FilledButton, '删除视图').evaluate().isNotEmpty) {
+      await tester.tap(find.widgetWithText(FilledButton, '删除视图'));
+      await tester.pumpAndSettle();
+    }
+    expect(first.deleted, isEmpty);
+    expect(next.deleted, isEmpty);
+    expect(find.text('新库视图'), findsOneWidget);
+
+    final legacy = _Vault(
+      pages: [
+        _page(id: 'custom-view', title: '旧节点视图', projection: 'plugin/board'),
+      ],
+    );
+    await _switchVault(tester, opened.workspace, legacy);
+    await _openMenu(tester, '旧节点视图');
+    expect(find.text('从侧栏移除'), findsOneWidget);
+    expect(find.text('删除视图'), findsNothing);
+    expect(legacy.deleted, isEmpty);
   });
 }

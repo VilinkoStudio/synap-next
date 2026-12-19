@@ -13,6 +13,7 @@ class LiveEntityPageView extends StatefulWidget {
     this.onTitle,
     this.showStreamHeading = true,
     this.pinnedViewId,
+    this.workspace,
   });
 
   final ValueChanged<String>? onTitle;
@@ -24,6 +25,7 @@ class LiveEntityPageView extends StatefulWidget {
 
   /// 页面为该根实体固定的初始视图；用户在本页 SavedViewChoice 里改选后优先。
   final String? pinnedViewId;
+  final WorkspaceController? workspace;
 
   @override
   State<LiveEntityPageView> createState() => _LiveEntityPageViewState();
@@ -38,6 +40,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   bool _showHostPanel = false;
   String _selection = '';
   int _loadVersion = 0;
+  String? _verifiedContextId;
 
   late ViewMatcher _matcher = ViewMatcher.fromCatalog(widget.catalog);
   final _choice = SavedViewChoice();
@@ -87,12 +90,14 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     }
     if (oldWidget.entityId != widget.entityId ||
         !identical(oldWidget.backend, widget.backend) ||
-        oldWidget.catalog != widget.catalog) {
+        oldWidget.catalog != widget.catalog ||
+        !identical(oldWidget.workspace, widget.workspace)) {
       _entity = null;
       _error = null;
       _traitDefs.clear();
       _saving = false;
       _showHostPanel = false;
+      _verifiedContextId = null;
       _load();
     }
   }
@@ -140,9 +145,153 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         _schema = schema;
         _error = null;
       });
+      unawaited(_resolveMembership(version));
     } catch (e) {
       if (current()) setState(() => _error = '$e');
     }
+  }
+
+  Future<void> _resolveMembership(int version) async {
+    final workspace = widget.workspace;
+    String? next;
+    final pageEntity = workspace?.currentPage?.entityId;
+    if (workspace != null &&
+        workspace.isBoundTo(widget.backend) &&
+        pageEntity != null &&
+        pageEntity != widget.entityId) {
+      try {
+        if (await isIdentifiedMember(
+          backend: widget.backend,
+          contextId: pageEntity,
+          memberId: widget.entityId,
+        )) {
+          next = pageEntity;
+        }
+      } catch (_) {}
+    }
+    if (!mounted || version != _loadVersion) return;
+    if (_verifiedContextId != next) {
+      setState(() => _verifiedContextId = next);
+    }
+  }
+
+  bool get _boundWorkspace {
+    final workspace = widget.workspace;
+    return workspace != null && workspace.isBoundTo(widget.backend);
+  }
+
+  bool _canOfferDelete(Map<String, dynamic> entity) {
+    final workspace = widget.workspace;
+    return _boundWorkspace &&
+        workspace!.canDelete(widget.entityId) &&
+        _schema != null &&
+        entityAllowsDeletion(entity) &&
+        !_saving;
+  }
+
+  Future<void> _confirmDelete(Map<String, dynamic> entity) async {
+    final workspace = widget.workspace;
+    if (workspace == null || !_canOfferDelete(entity)) return;
+    final generation = workspace.generation;
+    final backend = widget.backend;
+    final entityId = widget.entityId;
+    bool currentTarget() =>
+        mounted &&
+        identical(_entity, entity) &&
+        identical(widget.workspace, workspace) &&
+        workspace.isBoundTo(backend) &&
+        workspace.generation == generation;
+    final target = deletionTargetOf(entity);
+    final confirmed = await confirmDeletion(
+      context,
+      target,
+      title: deletionTitleOf(entity, entityId),
+    );
+    if (!confirmed || !currentTarget()) return;
+    try {
+      final current = await backend.getEntity(entityId);
+      if (!currentTarget()) return;
+      if (current['schema'] != entity['schema'] ||
+          deletionTargetOf(current) != target ||
+          !entityAllowsDeletion(current) ||
+          !workspace.canDelete(entityId)) {
+        throw StateError('当前记录不能删除');
+      }
+      await workspace.deleteEntity(entityId);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(behavior: SnackBarBehavior.floating, content: Text('删除失败：$e')),
+      );
+    }
+  }
+
+  Future<void> _confirmRemove(Map<String, dynamic> entity) async {
+    final workspace = widget.workspace;
+    final contextId = _verifiedContextId;
+    if (workspace == null || contextId == null || !_boundWorkspace) return;
+    final generation = workspace.generation;
+    final backend = widget.backend;
+    final entityId = widget.entityId;
+    bool currentTarget() =>
+        mounted &&
+        identical(_entity, entity) &&
+        identical(widget.workspace, workspace) &&
+        workspace.isBoundTo(backend) &&
+        workspace.generation == generation;
+    final confirmed = await confirmDeletion(
+      context,
+      DeleteTarget.membership,
+      title: deletionTitleOf(entity, entityId),
+    );
+    if (!confirmed || !currentTarget()) return;
+    try {
+      if (!await isIdentifiedMember(
+        backend: backend,
+        contextId: contextId,
+        memberId: entityId,
+      )) {
+        throw StateError('成员关系已变化，请重新打开');
+      }
+      if (!currentTarget() || _verifiedContextId != contextId) return;
+      await workspace.removeFromContext(contextId, entityId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text('已移出情景'),
+        ),
+      );
+      unawaited(_resolveMembership(_loadVersion));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(behavior: SnackBarBehavior.floating, content: Text('移出失败：$e')),
+      );
+    }
+  }
+
+  Widget? _deletionActions(Map<String, dynamic> entity) {
+    final buttons = <Widget>[
+      if (_verifiedContextId != null && _boundWorkspace && !_saving)
+        SynapButton(
+          label: DeleteTarget.membership.label,
+          icon: Icons.playlist_remove,
+          kind: SynapButtonKind.secondary,
+          compact: true,
+          onPressed: () => _confirmRemove(entity),
+        ),
+      if (_canOfferDelete(entity))
+        SynapButton(
+          label: deletionTargetOf(entity).label,
+          icon: Icons.delete_outline,
+          kind: SynapButtonKind.danger,
+          compact: true,
+          onPressed: () => _confirmDelete(entity),
+        ),
+    ];
+    if (buttons.isEmpty) return null;
+    return Wrap(spacing: 6, runSpacing: 4, children: buttons);
   }
 
   Future<void> _call(
@@ -194,7 +343,12 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => _LiveWorkspaceScope(
+    workspace: widget.workspace,
+    child: _buildEntityPage(context),
+  );
+
+  Widget _buildEntityPage(BuildContext context) {
     final t = SynapTokens.of(context);
     if (_error != null) {
       return Center(
@@ -421,6 +575,17 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
             ),
           )
         : null;
+    final deletion = _deletionActions(entity);
+    final trail = deletion == null
+        ? defaultTrail
+        : Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ?defaultTrail,
+              if (defaultTrail != null) const SizedBox(width: 4),
+              deletion,
+            ],
+          );
 
     final composition = _ViewComposition(
       _ViewHost(
@@ -448,7 +613,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
             ),
       title: titleStr,
       done: done == true,
-      trail: defaultTrail,
+      trail: trail,
       meta: meta,
       body: defaultBody,
       content: Column(
@@ -570,6 +735,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
           host: composition.children,
           title: widget.showStreamHeading ? titleStr : null,
           tabs: group.tabs,
+          actions: deletion,
           lens: lensMatches.length > 1 || _pinnedViewId != null
               ? _LensMenu(
                   matches: lensMatches,
