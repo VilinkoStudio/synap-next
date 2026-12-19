@@ -27,9 +27,9 @@
 | `node` | `crates/synap-node`：个人节点二进制 |
 | `relay` | `crates/synap-relay`：中继 |
 | `http` | `crates/synap-http`：HTTP/MCP 网关 |
-| `bridge` | `crates/synap-bridge`：Flutter Rust Bridge 边界 |
+| `bridge` | `crates/synap-bridge`、`crates/synap-native`：Flutter Rust Bridge 和 Windows C ABI |
 | `ai` | `crates/synap-ai`、`crates/synap-tools`、`evals`：工具契约、模型接口、评测运行器与检查器 |
-| `app` | `client/`：Flutter 应用 |
+| `app` | `client/`、`client-windows/`：Flutter 和 WinUI 3 客户端 |
 | `design` | `design/`：品牌标识、参数化生成脚本与设计产物 |
 | `repo` | 工作区配置、`justfile`、脚本 |
 | `ci` | `.github/` |
@@ -78,9 +78,10 @@ git push origin dev/alice
 
 - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo nextest run --workspace --all-targets`（`Cargo.toml` 存在时）；
 - `flutter analyze`（`client/pubspec.yaml` 存在时）；
+- Windows 原生客户端或依赖的内核发生变化时，在 Windows x64 上构建 Release 并运行 `Synap.Tests`。窗口交互测试需要本地桌面，步骤见 [Windows 开发说明](client-windows/README.md#开发)。
 - `design/source/*.py` 语法校验与 `synap_logo_2d.py --all` 产物一致性检查（`design/source/synap_logo_2d.py` 存在时）。
 
-纯文档 push 和 PR 不跑构建。依赖真实 redis 的 relay 集成测试默认跳过，设了 `SYNAP_RELAY_TEST_REDIS` 才跑。
+指向 `pick/*` 的关联 PR 也按路径检查，正式送进 `main` 时再校验标题。仓库根和 `docs/` 下的纯文档改动不触发构建。Windows 内置手册会编入应用，修改后也会触发 Windows 检查。依赖真实 redis 的 relay 集成测试默认跳过，设了 `SYNAP_RELAY_TEST_REDIS` 才跑。
 
 ## 送进 main
 

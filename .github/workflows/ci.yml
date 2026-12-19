@@ -9,7 +9,8 @@ on:
       - "docs/**"
       - "LICENSE"
   pull_request:
-    branches: [main]
+    # 依赖前置 PR 的送审分支也要在合并前得到检查结果。
+    branches: [main, "pick/**"]
     # 标题也是发布内容：改了标题要重新校验
     types: [opened, synchronize, reopened, edited]
   merge_group:
@@ -54,6 +55,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       client: ${{ steps.filter.outputs.client }}
+      windows: ${{ steps.filter.outputs.windows }}
       design: ${{ steps.filter.outputs.design }}
     steps:
       - uses: actions/checkout@v7
@@ -68,6 +70,7 @@ jobs:
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "client=true" >> "$GITHUB_OUTPUT"
+            echo "windows=true" >> "$GITHUB_OUTPUT"
             echo "design=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -78,13 +81,17 @@ jobs:
 
           rust=false
           client=false
+          windows=false
           design=false
 
-          if echo "$changed" | grep -Eq '^(Cargo\.toml|Cargo\.lock|\.cargo/|crates/|evals/|\.github/workflows/ci\.yml$)'; then
+          if echo "$changed" | grep -Eq '^(Cargo\.toml|Cargo\.lock|\.cargo/|crates/|evals/|client-windows/Synap\.Desktop/Guide/|\.github/workflows/ci\.yml$)'; then
             rust=true
           fi
           if echo "$changed" | grep -Eq '^(client/|\.fvmrc$|\.github/workflows/ci\.yml$)'; then
             client=true
+          fi
+          if echo "$changed" | grep -Eq '^(client-windows/|Cargo\.(toml|lock)$|\.cargo/|crates/synap-(native|engine|surface|runtime|core|store)/|\.github/workflows/ci\.yml$)'; then
+            windows=true
           fi
           if echo "$changed" | grep -Eq '^(design/|\.github/workflows/ci\.yml$)'; then
             design=true
@@ -92,6 +99,7 @@ jobs:
 
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "client=$client" >> "$GITHUB_OUTPUT"
+          echo "windows=$windows" >> "$GITHUB_OUTPUT"
           echo "design=$design" >> "$GITHUB_OUTPUT"
 
   verify-rust:
@@ -154,6 +162,27 @@ jobs:
           flutter pub get
           flutter analyze
 
+  verify-windows:
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: nightly-2026-02-28
+          cache-save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: false
+      - name: 还原 Windows 依赖
+        run: dotnet restore client-windows/Synap.sln
+      - name: 构建 WinUI 3 和 Rust DLL
+        run: dotnet build client-windows/Synap.sln --configuration Release --no-restore
+      - name: 在独立资料库中测试 Windows 客户端
+        run: dotnet test client-windows/Synap.Tests --configuration Release --no-build
+
   verify-design:
     needs: changes
     if: needs.changes.outputs.design == 'true'
@@ -175,7 +204,7 @@ jobs:
 
   # 保持必填状态检查名为 verify（与 main 分支保护规则一致）。
   verify:
-    needs: [changes, verify-rust, verify-client, verify-design]
+    needs: [changes, verify-rust, verify-client, verify-windows, verify-design]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -188,6 +217,7 @@ jobs:
           for result in \
             "${{ needs.verify-rust.result }}" \
             "${{ needs.verify-client.result }}" \
+            "${{ needs.verify-windows.result }}" \
             "${{ needs.verify-design.result }}"; do
             case "$result" in
               success|skipped) ;;

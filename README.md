@@ -12,7 +12,7 @@
 [![status](https://img.shields.io/badge/status-prototype-d97706?style=flat-square)](#当前状态)
 [![license](https://img.shields.io/github/license/VilinkoStudio/synap-next?style=flat-square&color=2563eb)](LICENSE)
 [![last commit](https://img.shields.io/github/last-commit/VilinkoStudio/synap-next?style=flat-square&color=475569)](https://github.com/VilinkoStudio/synap-next/commits)
-![stack](https://img.shields.io/badge/stack-Rust%20%2B%20Flutter-0b1626?style=flat-square)
+![stack](https://img.shields.io/badge/stack-Rust%20%2B%20Flutter%20%2B%20WinUI%203-0b1626?style=flat-square)
 
 [为什么做 Synap](#为什么做-synap) · [数据与响应式底座](#抛开表和-sql按对象组织数据) · [草稿与 AI](#先在草稿里做看过再应用) · [日常形态](#日常用起来是什么样子) · [架构](#整体架构) · [先跑起来](#先跑起来) · [设计文档](#设计文档)
 
@@ -243,6 +243,12 @@ flutter run -d linux                                                        # �
 
 ---
 
+### 4. Windows 原生客户端（独立预览）
+
+[Synap Windows](client-windows/README.md) 使用 C#、.NET 10 和 WinUI 3，直接加载 Rust 内核。当前支持本地笔记、待办、搜索和列表视图。请使用独立的测试库，避免多个客户端同时打开同一个库。远程节点和同步尚未接入此客户端。
+
+在 Windows x64 上按[开发说明](client-windows/README.md#开发)准备工具链，从仓库根执行 `dotnet run --project client-windows/Synap.Desktop`。现有 Flutter Windows 构建与 GitHub Release 产物保持不变。
+
 ## 当前状态
 
 Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重新设计。旧版以碎片记录为核心，在扩展到待办、知识库等用途时遇到结构限制，因此从更底层重新开始。
@@ -278,6 +284,8 @@ Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重�
 | `crates/synap-node` · `synap-relay` · `synap-cli` | 个人无头节点 · 盲中继 · MCP stdio 转发器 |
 | `crates/synap-ai` · `synap-tools` · `evals/` | 场景 AI 循环、策略门禁与容器批量评测 |
 | `client/` | Flutter 单包多端（Android / iOS / Linux / macOS / Windows / Web） |
+| `client-windows/` | Windows 原生客户端预览（WinUI 3 / .NET 10） |
+| `crates/synap-native` | Windows 客户端使用的进程内 Rust C ABI |
 | `design/` | 品牌标识：`source/` 为参数化生成脚本，`output/` 为产物（CI 校验一致性） |
 | `docs/` | 编号设计文档，按顺序阅读 |
 

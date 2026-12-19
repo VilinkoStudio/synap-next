@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Cargo tracks Rust inputs outside the .NET project during Visual Studio builds. -->
+    <DisableFastUpToDateCheck>true</DisableFastUpToDateCheck>
+    <RustProfile Condition="'$(Configuration)' == 'Release'">release</RustProfile>
+    <RustProfile Condition="'$(RustProfile)' == ''">debug</RustProfile>
+    <CargoFlags Condition="'$(RustProfile)' == 'release'">--release</CargoFlags>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.0" />
+    <None Include="../../target/$(RustProfile)/synap_native.dll" Link="synap_native.dll"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="BuildRust" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Exec WorkingDirectory="$(MSBuildProjectDirectory)/../.."
+          Command="cargo build --locked -p synap-native --target-dir target $(CargoFlags)" />
+  </Target>
+</Project>

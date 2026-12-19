@@ -90,7 +90,7 @@ pub fn execute(
     match command {
         MaintenanceCommand::Diagnostics => {
             let mut info = inspect(dir)?;
-            info["engine_version"] = json!(env!("CARGO_PKG_VERSION"));
+            info["engine_version"] = json!(crate::VERSION);
             info["storage"] = json!(engine
                 .volume()
                 .space_usage(synap_store::MAIN_HISTORY)

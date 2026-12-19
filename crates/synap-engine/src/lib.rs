@@ -14,6 +14,9 @@ pub mod maintenance;
 pub mod security;
 pub mod vault;
 
+/// Engine version for diagnostics and native clients, independent of an open vault.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub use library::{
     open_session, open_session_with_key, with_engine, EngineLibrary, MainWatcher, Session,
     SessionError,

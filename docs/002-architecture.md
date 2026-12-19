@@ -9,14 +9,16 @@
 | 产出 | 形态 | 用途 |
 | --- | --- | --- |
 | **Synap 客户端（原生）** | Flutter 原生应用（桌面与手机），把内核嵌在本地（FFI） | 普通用户的日常使用 |
+| **Windows 原生客户端（预览）** | `client-windows/` 使用 C# 和 WinUI 3，通过 `synap-native` 加载本地内核 | Windows x64 本地工作区 |
 | **Web 客户端** | 独立于原生客户端的薄客户端：一组静态文件，由 `synap-node` 托管，经 `synap-http` 连接节点；浏览器里不运行内核，不编译 wasm 后端 | 个人节点的界面 |
 | **`synap-node`** | 无头节点：一个二进制或 Docker 镜像，提供 CLI、App HTTP 与 MCP 两套接入、同步，并托管 Web 客户端的静态文件 | 个人服务器、一直在线的同步对端、AI 的接入点，也可以作为自己其他项目的小型数据后端 |
 
-原生客户端与节点是同一套 Rust 代码的两种装配。Web 客户端不含 Rust 代码，与 `app/` 分开演进。节点可以先于客户端独立迭代：存储、同步、类型系统与投影都能在没有任何界面时经 CLI 跑通。
+原生客户端与节点是同一套 Rust 代码的两种装配。Web 客户端不含 Rust 代码，由 `client/` 构建。节点可以先于客户端独立迭代：存储、同步、类型系统与投影都能在没有任何界面时经 CLI 跑通。
 
 ```mermaid
 flowchart TB
   subgraph clients [客户端与外部协作者]
+    WIN[WinUI 3 桌面]
     NAT[Flutter 桌面 / 手机]
     WEB[Flutter Web · 薄客户端]
     EXT[外部工具 / Web 应用]
@@ -24,6 +26,7 @@ flowchart TB
   end
 
   subgraph iface [接入面]
+    ABI[synap-native · C ABI]
     BR[synap-bridge · FFI]
     HTTP[synap-http · App REST / WebSocket]
     MCP[synap-mcp · MCP]
@@ -44,6 +47,8 @@ flowchart TB
 
   NET[synap-net · 同步传输]
 
+  WIN <--> ABI
+  ABI <--> CG
   NAT <--> BR
   WEB <--> HTTP
   EXT <--> HTTP
@@ -60,9 +65,17 @@ flowchart TB
   SY <--> NET
 ```
 
-Rust 侧的核心是三个无头 Crate（`synap-core`、`synap-store`、`synap-runtime`），单向依赖，模块映射见 [004 synap-core](004-synap-core.md)；外围按接入方式各挂一个薄层：`synap-bridge`（FFI）、`synap-http`（App REST）、`synap-mcp`（AI 工具面）、`synap-net`（同步传输）。桌面与手机客户端装配 `synap-bridge` 与 `synap-net`，`synap-node` 装配 `synap-http`、`synap-mcp` 与 `synap-net`，见 [008](008-synap-node.md)。Web 客户端不装配任何 Rust Crate，只经 `synap-http` 连节点。Todo、Wiki、个人记录全部落在数据插件（Schema、组件、Impl）和投影里，内核一行业务代码都不写。
+Rust 侧的核心是三个无头 Crate（`synap-core`、`synap-store`、`synap-runtime`），单向依赖，模块映射见 [004 synap-core](004-synap-core.md)；外围按接入方式各挂一个薄层：`synap-bridge`（FFI）、`synap-http`（App REST）、`synap-mcp`（AI 工具面）、`synap-net`（同步传输）。Flutter 桌面与手机客户端装配 `synap-bridge` 与 `synap-net`，`synap-node` 装配 `synap-http`、`synap-mcp` 与 `synap-net`，见 [008](008-synap-node.md)。Web 客户端不装配任何 Rust Crate，只经 `synap-http` 连节点。Todo、Wiki、个人记录全部落在数据插件（Schema、组件、Impl）和投影里，内核一行业务代码都不写。
 
 ---
+
+## Windows 本地客户端的接入边界
+
+Windows 预览版与 Flutter 桌面版分别构建。Windows 的 [Synap.Client](../client-windows/Synap.Client/) 通过 P/Invoke 调用 [synap_native.h](../crates/synap-native/synap_native.h) 中的 C ABI。`synap-native` 转换 UTF-8 JSON、管理会话和订阅，使用 `synap-surface` 的公共契约与 `synap-engine` 的本地会话。新增业务能力应在公共内核实现，各端绑定负责转换和资源释放。
+
+一次打开对应一个会话。客户端先订阅主根变更，再读页面。主根变化时重新查询当前列表，退出时取消等待、释放订阅和会话。调用方用 `synap_free` 释放返回的字符串。此路径只访问本地库，尚未连接节点或启用同步。
+
+Rust 校验 Lua 视图并提供声明树。Flutter 和 WinUI 3 分别匹配视图和解释数据绑定，Windows 用 C# 创建原生控件。视图安装成功只表示通过内核校验。各端实现的密度、槽位和交互范围可能不同，Windows 遇到不支持的列表视图会退回内置行。插件协议见 [012](012-ui-composition.md)，Windows 的实际支持范围见[客户端说明](../client-windows/README.md)。
 
 ## 一、Rust 无头内核：存算一体，彻底隔离 UI
 

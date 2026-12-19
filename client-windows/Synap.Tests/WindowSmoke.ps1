@@ -1,0 +1,155 @@
+# Run after dotnet build on a Windows desktop with an interactive user session.
+using namespace System.Windows.Automation
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$exe = (Resolve-Path "$PSScriptRoot/../Synap.Desktop/bin/Debug/net10.0-windows10.0.19041.0/win-x64/Synap.exe").Path
+$profileDir = [IO.Directory]::CreateTempSubdirectory('SynapWindow-').FullName
+$oldProfile = $env:SYNAP_WINDOWS_PROFILE
+$oldVault = $env:SYNAP_WINDOWS_VAULT
+
+function Wait-SynapElement([string]$class, [string]$name = '', [string]$id = '') {
+    $timeout = [DateTime]::UtcNow.AddSeconds(10)
+    do {
+        Start-Sleep -Milliseconds 100
+        $app.Refresh()
+        if ($app.HasExited) { throw "Synap exited with code $($app.ExitCode)" }
+        if ($app.MainWindowHandle -eq [IntPtr]::Zero) { continue }
+        $root = [AutomationElement]::FromHandle($app.MainWindowHandle)
+        $controls = $root.FindAll([TreeScope]::Descendants, [Condition]::TrueCondition)
+        foreach ($control in $controls) {
+            $state = $control.Current
+            if ($state.ClassName -eq $class -and (!$name -or $state.Name -eq $name) -and
+                (!$id -or $state.AutomationId -eq $id) -and $state.IsEnabled) { return $control }
+        }
+    } while ([DateTime]::UtcNow -lt $timeout)
+    throw "Missing control $class / $name / $id"
+}
+
+function Invoke-SynapButton([string]$name) {
+    $button = Wait-SynapElement Button $name
+    $button.GetCurrentPattern([InvokePattern]::Pattern).Invoke()
+    # The outgoing page remains in the UI Automation tree during the Frame transition.
+    if ($name -eq '返回') { Start-Sleep -Milliseconds 500 }
+}
+
+function Open-SynapEntry([string]$title) {
+    $row = Wait-SynapElement ListViewItem $title
+    $row.GetCurrentPattern([InvokePattern]::Pattern).Invoke()
+}
+
+function Toggle-SynapTodo([string]$title) {
+    $box = Wait-SynapElement CheckBox $title
+    $box.GetCurrentPattern([TogglePattern]::Pattern).Toggle()
+}
+
+function Select-SynapPage([string]$name) {
+    $item = Wait-SynapElement Microsoft.UI.Xaml.Controls.NavigationViewItem $name
+    $item.GetCurrentPattern([SelectionItemPattern]::Pattern).Select()
+    Start-Sleep -Milliseconds 500
+}
+
+function Expand-SynapSection([string]$id) {
+    $item = Wait-SynapElement Microsoft.UI.Xaml.Controls.Expander '' $id
+    $item.GetCurrentPattern([ExpandCollapsePattern]::Pattern).Expand()
+}
+
+function Read-SynapStatus([string]$expectedState) {
+    Select-SynapPage '设置'
+    $null = Wait-SynapElement TextBlock $expectedState VaultState
+    $null = Wait-SynapElement TextBlock $env:SYNAP_WINDOWS_VAULT Folder
+    Invoke-SynapButton '刷新资料库状态'
+    $null = Wait-SynapElement Button '刷新资料库状态'
+    Expand-SynapSection VaultDetails
+    $null = Wait-SynapElement TextBlock '0' Issues
+    $rootHash = (Wait-SynapElement TextBlock '' RootHash).Current.Name
+    if ($rootHash -notmatch '^[0-9a-f]{64}$') { throw 'Missing Rust main root hash' }
+    Expand-SynapSection CatalogDetails
+    $null = Wait-SynapElement TextBlock 'synap.workspace'
+    $null = Wait-SynapElement TextBlock 'std/record@1'
+    $null = Wait-SynapElement TextBlock 'synap.workspace/todo@1'
+    return $rootHash
+}
+
+function Close-SynapWindow {
+    if ($app -and !$app.HasExited) {
+        $app.Refresh()
+        if (!$app.CloseMainWindow() -or !$app.WaitForExit(5000)) { throw 'Test window did not close' }
+    }
+}
+
+$app = $null
+try {
+    $env:SYNAP_WINDOWS_PROFILE = $profileDir
+    $env:SYNAP_WINDOWS_VAULT = Join-Path $profileDir 'Vault'
+    $app = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
+    $null = Wait-SynapElement ReunionWindowingCaptionControls
+    $summary = (Wait-SynapElement TextBlock '' VaultSummary).Current.Name
+    if ($summary -notmatch 'Rust v\d+\.\d+\.\d+') { throw 'Missing engine version on start page' }
+    $initial = Read-SynapStatus 'Synap · 本次启动新建'
+    Invoke-SynapButton '返回'
+    Invoke-SynapButton '记一条'
+    $editor = Wait-SynapElement TextBox '写下你的想法…'
+    $editor.GetCurrentPattern([ValuePattern]::Pattern).SetValue("Synap 窗口测试`r第二行")
+    Invoke-SynapButton '保存'
+    $null = Wait-SynapElement TextBlock '第二行'
+    Select-SynapPage '待办'
+    $null = Wait-SynapElement TextBlock '暂无待办'
+    $search = Wait-SynapElement TextBox '搜索笔记'
+    $search.GetCurrentPattern([ValuePattern]::Pattern).SetValue('Synap')
+    $null = Wait-SynapElement TextBlock '搜索结果'
+    $null = Wait-SynapElement TextBlock '第二行'
+    $written = Read-SynapStatus 'Synap · 本次启动新建'
+    if ($initial -eq $written) { throw 'Saving did not change the root' }
+    Invoke-SynapButton '返回'
+    $null = Wait-SynapElement TextBlock '暂无待办'
+    Close-SynapWindow
+    $app = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
+    $null = Wait-SynapElement TextBlock 'Synap 窗口测试'
+    $null = Wait-SynapElement TextBlock '第二行'
+    $restored = Read-SynapStatus 'Synap · 已打开已有资料库'
+    if ($restored -ne $written) { throw 'Different root on restart' }
+    Invoke-SynapButton '返回'
+    Open-SynapEntry 'Synap 窗口测试'
+    $body = (Wait-SynapElement TextBox '笔记正文').GetCurrentPattern([ValuePattern]::Pattern)
+    if (!$body.Current.Value.Contains('第二行')) { throw 'Missing text in editor' }
+    $body.SetValue('编辑后保留')
+    Invoke-SynapButton '删除'
+    $null = Wait-SynapElement Button '确认删除'
+    Invoke-SynapButton '取消'
+    $body = (Wait-SynapElement TextBox '笔记正文').GetCurrentPattern([ValuePattern]::Pattern)
+    if ($body.Current.Value -ne '编辑后保留') { throw 'Cancelling deletion discarded an edit' }
+    Invoke-SynapButton '保存'
+    $null = Wait-SynapElement ListViewItem '编辑后保留'
+    Select-SynapPage '待办'
+    Invoke-SynapButton '新建待办'
+    $editor = Wait-SynapElement TextBox '待办名称'
+    $editor.GetCurrentPattern([ValuePattern]::Pattern).SetValue('测试勾选')
+    Invoke-SynapButton '保存'
+    Toggle-SynapTodo '测试勾选'
+    $null = Wait-SynapElement TextBlock '暂无待办'
+    Select-SynapPage '最近'
+    Toggle-SynapTodo '测试勾选'
+    Select-SynapPage '待办'
+    Open-SynapEntry '测试勾选'
+    Invoke-SynapButton '删除'
+    Invoke-SynapButton '确认删除'
+    $null = Wait-SynapElement TextBlock '暂无待办'
+    Select-SynapPage '最近'
+    Open-SynapEntry '编辑后保留'
+    Invoke-SynapButton '删除'
+    Invoke-SynapButton '确认删除'
+    $null = Wait-SynapElement TextBlock '这里还没有记录'
+    Close-SynapWindow
+
+    Write-Output "$summary / $restored"
+    Write-Output 'WinUI window test passed'
+}
+finally {
+    $env:SYNAP_WINDOWS_PROFILE = $oldProfile
+    $env:SYNAP_WINDOWS_VAULT = $oldVault
+    Close-SynapWindow
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    if ((Split-Path $profileDir -Parent) -eq $tempRoot -and (Split-Path $profileDir -Leaf) -like 'SynapWindow-*') {
+        Remove-Item -LiteralPath $profileDir -Recurse -Force
+    }
+}
