@@ -17,6 +17,22 @@ pwsh -File client-windows/Synap.Tests/WindowSmoke.ps1
 
 Synap.Client 的 MSBuild 目标自动构建 crates/synap-native 并复制 synap_native.dll。修改 Rust 或依赖后请重新生成客户端。调试时可以在 Visual Studio 中使用 XAML 热重载，修改原生库后需要重启应用。
 
+## Windows 预览版安装包
+
+打开 GitHub Actions 的 `ci` 运行记录，在 Artifacts 中下载 `Synap-WinUI-…-Setup.exe`。文件名包含客户端版本和实际构建的 Git 提交短哈希。PR 构建使用 GitHub 临时合并提交。产物保留 14 天，运行摘要列出 SHA256。预览版未签名，Windows 可能提示未知发布者，请只使用可信构建。
+
+安装向导支持中文和英文，默认安装到 `%LOCALAPPDATA%\Programs\Synap Preview`，添加开始菜单入口，可选桌面快捷方式。关闭应用后运行新版安装包即可覆盖安装。卸载会保留资料库。也可下载 `…-Portable.zip`，完整解压到新目录后运行 `Synap.exe`。两种方式共用下文的默认资料库，测试前请备份，不要同时打开同一份库。
+
+涉及 Windows 代码和相关 Rust 模块的 PR 会自动构建。工作流进入默认分支后，也可在 `Actions → ci → Run workflow` 选择包含这套配置的分支手动运行。带有该工作流的 `feat/windows-app-ui` 分支推送会触发预览构建。现有 Flutter Windows 正式发布流程保持不变。
+
+本地打包使用 PowerShell 7.3 以上和 Inno Setup 6.7.4（含简体中文语言文件）。在仓库根目录运行以下命令，输出位于 `target/windows-preview/`。
+
+```powershell
+pwsh -File client-windows/packaging/Build-Preview.ps1
+# 仅生成 ZIP 时可省略 Inno Setup
+pwsh -File client-windows/packaging/Build-Preview.ps1 -PortableOnly
+```
+
 ## 本地数据
 
 默认资料库位于 `%LOCALAPPDATA%\Synap\Windows\Vaults\Default`。首次打开时由 synap-engine 创建。窗口和主题偏好位于 `%LOCALAPPDATA%\Synap\Windows\window.json`。当前只支持普通本地库，不提供外部密钥解锁流程。不要同时让其他客户端或 synap-node 占用同一个资料库。
