@@ -248,7 +248,11 @@ impl DefinitionRecord {
                 if let Some(schema) = schema {
                     found.insert(DefKey::Schema(schema.clone()));
                 }
-                if let Some(projection) = projection {
+                // 系统投影由内核提供，没有对应的插件定义。
+                if let Some(projection) = projection
+                    .as_ref()
+                    .filter(|name| !crate::view_validate::system_projection(name))
+                {
                     found.insert(DefKey::Projection(projection.clone()));
                 }
                 for id in traits {
