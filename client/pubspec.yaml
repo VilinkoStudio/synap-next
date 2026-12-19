@@ -24,6 +24,7 @@ dependencies:
   file_selector: ^1.1.0
   package_info_plus: ^10.2.2
   flutter_file_dialog: ^3.3.6
+  markdown: ^7.4.0
 
 dev_dependencies:
   flutter_test:

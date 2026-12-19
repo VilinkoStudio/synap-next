@@ -672,14 +672,13 @@ class _DefaultRowFrame extends StatelessWidget {
         excerpt != null &&
         excerpt != title &&
         (stream || density == Density.card || density == Density.page);
+    final isFullBody = stream || density == Density.page;
     final bodyWidget = showExcerpt
-        ? Text(
-            excerpt,
-            maxLines: stream || density == Density.page ? null : 4,
-            overflow: stream || density == Density.page
-                ? TextOverflow.visible
-                : TextOverflow.ellipsis,
-            style: t.textStyle(SynapTextRole.body),
+        ? SynapMarkdownView(
+            data: excerpt,
+            compact: !isFullBody,
+            maxLines: isFullBody ? null : 4,
+            baseStyle: t.textStyle(SynapTextRole.body),
           )
         : null;
     final trailWidget =
