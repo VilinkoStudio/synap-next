@@ -41,6 +41,13 @@
                 <SolidColorBrush x:Key="NavigationViewBackground" Color="Transparent"/>
                 <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent"/>
             </NavigationView.Resources>
+            <NavigationView.FooterMenuItems>
+                <NavigationViewItem x:Name="DocsMenu" Content="文档" AutomationProperties.Name="文档">
+                    <NavigationViewItem.Icon>
+                        <SymbolIcon Symbol="Library"/>
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+            </NavigationView.FooterMenuItems>
             <Grid CornerRadius="12,0,0,0" BorderThickness="1,1,0,0"
                   BorderBrush="{ThemeResource NavigationViewContentGridBorderBrush}">
                 <Border Background="{ThemeResource LayerFillColorDefaultBrush}" IsHitTestVisible="False"/>
