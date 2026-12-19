@@ -837,6 +837,10 @@ mod tests {
             "{body}"
         );
         assert_eq!(body["custody"], "embedded");
+        let expected = std::fs::metadata(dir.join(vault::VOLUME_FILE))
+            .unwrap()
+            .len();
+        assert_eq!(body["volume_bytes"].as_u64(), Some(expected), "{body}");
         let version_url = url.clone();
         let version =
             tokio::task::spawn_blocking(move || client::get_json(&version_url, "/version"))
