@@ -523,32 +523,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       ),
     );
 
-    // A stream needs the viewport itself for its live, paged list. Keep
-    // explicit lens choices and the ordinary entity frame as the fallback.
-    final stream = traits[streamTrait];
-    final tabs = stream is Map ? stream['tabs'] : null;
-    if (traits['std/Context@1']?['members'] is List &&
-        tabs is List &&
-        tabs.isNotEmpty &&
-        tabs.every(
-          (tab) =>
-              tab is Map &&
-              tab['label'] is String &&
-              tab['projection'] is String,
-        ) &&
-        _pinnedViewId == null &&
-        !unknownPlugin &&
-        heads == 1) {
-      return _SceneStream(
-        key: ValueKey((ObjectKey(widget.backend), widget.entityId)),
-        host: composition.children,
-        contextId: widget.entityId,
-        title: widget.showStreamHeading ? titleStr : null,
-        tabs: tabs,
-      );
-    }
-
-    return SynapScrollCanvas(
+    Widget ordinary(Widget body) => SynapScrollCanvas(
       maxWidth: 780,
       children: [
         if (lensMatches.isNotEmpty)
@@ -561,10 +536,49 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
             ),
           ),
         if (lensMatches.isNotEmpty) const SizedBox(height: 8),
-        composition.root(pageFrame),
+        body,
         const SizedBox(height: 16),
         _buildHostCheckPanel(entity),
       ],
+    );
+
+    // A full-height group replaces the scroll canvas only when the chosen
+    // root explicitly declares it. Never open the fallback windows in parallel.
+    final root = PageTabs.root(lensMatches, _pinnedViewId);
+    if (root == null ||
+        traits['std/Context@1']?['members'] is! List ||
+        unknownPlugin ||
+        heads != 1) {
+      return ordinary(composition.root(pageFrame));
+    }
+    return FutureBuilder<Map<String, dynamic>?>(
+      key: ValueKey((
+        ObjectKey(widget.backend),
+        matcher,
+        root,
+        widget.entityId,
+      )),
+      future: matcher.loadAst(widget.backend, root),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (!snapshot.hasData) return ordinary(pageFrame);
+        final group = PageTabs.bind(snapshot.data, data);
+        if (group == null) return ordinary(composition.root(pageFrame));
+        return _SceneStream(
+          host: composition.children,
+          title: widget.showStreamHeading ? titleStr : null,
+          tabs: group.tabs,
+          lens: lensMatches.length > 1 || _pinnedViewId != null
+              ? _LensMenu(
+                  matches: lensMatches,
+                  pinnedViewId: _pinnedViewId,
+                  onPick: _choice.select,
+                )
+              : null,
+        );
+      },
     );
   }
 }

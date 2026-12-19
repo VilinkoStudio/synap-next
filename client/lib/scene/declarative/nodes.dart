@@ -361,27 +361,6 @@ extension _RendererNodes on _DeclarativeViewRendererState {
     return builder(projection, lens, itemDensity, prefix);
   }
 
-  /// `key_prefix` 的值 → 查询前缀分量；不支持的形状返回 `null`（由调用方提示）。
-  List<Object?>? _keyPrefixOf(Object? raw) {
-    if (raw == null) return null;
-    final items = raw is List ? raw : <Object?>[raw];
-    if (items.isEmpty) return null;
-    final parts = <Object?>[];
-    for (final item in items) {
-      if (!_isPrefixPart(item)) return null;
-      parts.add(item);
-    }
-    return parts;
-  }
-
-  /// 服务端只接受标量或 `{"$ref": "<uuid>"}` 作为键分量。
-  bool _isPrefixPart(Object? value) =>
-      value == null ||
-      value is String ||
-      value is bool ||
-      value is int ||
-      isTypedRef(value);
-
   // ---------------------------------------------------------------------------
   // 小工具
   // ---------------------------------------------------------------------------

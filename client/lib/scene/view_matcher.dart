@@ -268,6 +268,11 @@ class ViewMatcher {
   ) async {
     try {
       final info = await backend.viewInfo(meta.id, draft: draft);
+      if (meta.revision.isNotEmpty &&
+          info['revision'] != null &&
+          info['revision'] != meta.revision) {
+        return null;
+      }
       final render = info['render'];
       if (render is Map) {
         return render.cast<String, dynamic>();

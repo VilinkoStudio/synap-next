@@ -5,8 +5,9 @@
 plugin "project" { api = 1 }
 
 trait "project/Stream@1" {
-  read = { subject = "text", tabs = "[map]", actions = "[map]" },
-  doc = "项目情景：主题、有序页签与预设好类别和主题的新建动作。",
+  -- @1 允许已安装的必填字段转为可选；提取器不再返回界面描述。
+  read = { subject = "text", tabs = "[map]?", actions = "[map]?" },
+  doc = "项目情景：主题。页签与新建入口由 project/book@1 视图声明。",
 }
 
 schema "project/space" {
@@ -64,34 +65,7 @@ impl "project/Stream@1" {
     if type(subject) ~= "string" then
       subject = ""
     end
-    return {
-      subject = subject,
-      tabs = {
-        { label = "记录", projection = "project/feed" },
-        { label = "未解决", projection = "project/open" },
-        { label = "决策", projection = "project/decisions" },
-      },
-      actions = {
-        {
-          label = "决策",
-          schema = "mem/note@1",
-          args = { kind = "decision", subject = subject },
-          primary = "text",
-        },
-        {
-          label = "摩擦",
-          schema = "mem/note@1",
-          args = { kind = "friction", subject = subject },
-          primary = "text",
-        },
-        {
-          label = "待办",
-          schema = "mem/note@1",
-          args = { kind = "todo", subject = subject },
-          primary = "text",
-        },
-      },
-    }
+    return { subject = subject }
   end,
 }
 
@@ -334,20 +308,42 @@ projection "project/decisions" {
   index = true,
 }
 
--- 旧客户端没有通用 Stream 页签时，根视图至少给出记录流。
 view "project/book@1" {
   match = { schema = "project/space@1", traits = { "std/Titled@1", "std/Context@1", "project/Stream@1" } },
   slot = "root",
   density = { "page" },
   label = "项目",
-  render = ui.col({ gap = "md", align = "stretch" }, {
-    ui.text(ui.get("Titled.title"), { role = "title" }),
-    ui.container({
-      projection = "project/feed",
-      key_prefix = ui.get("id"),
-      lens = "list",
-      item_density = "row",
+  render = ui.col({ align = "stretch" }, {
+    ui.section({ title = "记录" }, ui.container({
+      projection = "project/feed", key_prefix = ui.param("entity_ref"),
+      lens = "tab", item_density = "row",
+    })),
+    ui.section({ title = "未解决" }, ui.container({
+      projection = "project/open", key_prefix = ui.param("entity_ref"),
+      lens = "tab", item_density = "row",
+    })),
+    ui.section({ title = "决策" }, ui.container({
+      projection = "project/decisions", key_prefix = ui.param("entity_ref"),
+      lens = "tab", item_density = "row",
+    })),
+    ui.button({
+      label = "决策",
+      on_tap = ui.construct("mem/note@1", {
+        text = ui.param("input"), kind = "decision", subject = ui.get("Stream.subject"),
+      }),
+    }),
+    ui.button({
+      label = "摩擦",
+      on_tap = ui.construct("mem/note@1", {
+        text = ui.param("input"), kind = "friction", subject = ui.get("Stream.subject"),
+      }),
+    }),
+    ui.button({
+      label = "待办",
+      on_tap = ui.construct("mem/note@1", {
+        text = ui.param("input"), kind = "todo", subject = ui.get("Stream.subject"),
+      }),
     }),
   }),
-  doc = "项目页回退：标题下嵌入记录流。页签与新建动作由宿主读取 project/Stream@1。",
+  doc = "项目页：三个页签分别嵌入记录、未解决与决策流，并提供决策、摩擦、待办的预填新建。",
 }

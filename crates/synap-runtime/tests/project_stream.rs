@@ -167,6 +167,28 @@ fn assert_newest_first(rows: &[Value]) {
         }
     }
 }
+fn catalog_view<'a>(catalog: &'a Value, id: &str) -> &'a Value {
+    catalog["views"]
+        .as_array()
+        .expect("catalog views")
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .unwrap_or_else(|| panic!("{id} missing from catalog: {catalog}"))
+}
+fn assert_entity_key_prefix(prefix: &Value) {
+    if prefix["$node"] == "param" {
+        assert_eq!(prefix["name"], "entity_ref", "{prefix}");
+        return;
+    }
+    assert_eq!(prefix["$node"], "coalesce", "{prefix}");
+    let items = prefix["items"].as_array().expect("coalesce items");
+    assert!(
+        items
+            .iter()
+            .any(|item| item["$node"] == "param" && item["name"] == "entity_ref"),
+        "{prefix}"
+    );
+}
 
 #[test]
 fn registry_loads_project_stream_without_workspace() {
@@ -203,44 +225,96 @@ fn registry_loads_project_stream_without_workspace() {
     }
     let stream = e.trait_info("project/Stream@1").unwrap();
     assert_eq!(stream["read"]["subject"], "text");
-    assert_eq!(stream["read"]["tabs"], "[map]");
-    assert_eq!(stream["read"]["actions"], "[map]");
-    for projection in ["project/feed", "project/open", "project/decisions"] {
-        assert_eq!(e.projection_info(projection).unwrap()["plugin"], "project");
-    }
-    assert!(e.view_info("project/book@1").is_ok());
+    assert_eq!(stream["read"]["tabs"], "[map]?");
+    assert_eq!(stream["read"]["actions"], "[map]?");
+
+    let catalog = e.catalog().unwrap();
+    let catalog_book = catalog_view(&catalog, "project/book@1");
+    let book_view = e
+        .view_info("project/book@1")
+        .expect("installed project/book@1");
+    assert_eq!(book_view["revision"], catalog_book["revision"]);
+    assert_eq!(book_view["slot"], "root");
+    assert_eq!(book_view["density"], json!(["page"]));
+    assert_eq!(
+        book_view["match"],
+        json!({
+            "schema": "project/space@1",
+            "projection": null,
+            "traits": ["std/Titled@1", "std/Context@1", "project/Stream@1"],
+        })
+    );
 
     let book = space(&mut e, "项目", "alpha", &[]);
     let extracted = e.get_entity(book).unwrap();
-    let view = &extracted["traits"]["project/Stream@1"];
-    assert_eq!(view["subject"], "alpha");
-    let tabs = view["tabs"].as_array().expect("tabs");
-    assert_eq!(tabs.len(), 3);
-    assert_eq!(tabs[0]["label"], "记录");
-    assert_eq!(tabs[0]["projection"], "project/feed");
-    assert_eq!(tabs[1]["label"], "未解决");
-    assert_eq!(tabs[1]["projection"], "project/open");
-    assert_eq!(tabs[2]["label"], "决策");
-    assert_eq!(tabs[2]["projection"], "project/decisions");
-    let actions = view["actions"].as_array().expect("actions");
-    assert!(!actions.is_empty());
-    let mut kinds = Vec::new();
-    for action in actions {
-        let schema = action["schema"].as_str().expect("schema");
+    let stream_value = &extracted["traits"]["project/Stream@1"];
+    assert_eq!(stream_value["subject"], "alpha");
+    assert!(stream_value["tabs"].is_null() && stream_value["actions"].is_null());
+
+    mem_note(&mut e, "已定", "采用方案", "decision", "alpha");
+    mem_note(&mut e, "待定", "跟进", "todo", "alpha");
+    mem_note(&mut e, "其他项目", "不收录", "decision", "beta");
+    assert_eq!(book_view["render"]["$node"], "col");
+    let children = book_view["render"]["children"]
+        .as_array()
+        .expect("book children");
+    assert_eq!(children.len(), 6, "{children:?}");
+
+    let expected_tabs = [
+        ("记录", "project/feed"),
+        ("未解决", "project/open"),
+        ("决策", "project/decisions"),
+    ];
+    for (index, (title, projection)) in expected_tabs.iter().enumerate() {
+        let section = &children[index];
+        assert_eq!(section["$node"], "section", "{section}");
+        assert_eq!(section["title"], *title, "{section}");
+        let container = &section["child"];
+        assert_eq!(container["$node"], "container", "{container}");
+        assert_eq!(container["projection"], *projection, "{container}");
+        assert_eq!(container["lens"], "tab", "{container}");
+        assert_eq!(container["item_density"], "row", "{container}");
+        assert_entity_key_prefix(&container["key_prefix"]);
+        let resolved = container["projection"].as_str().expect("projection name");
+        assert_eq!(e.projection_info(resolved).unwrap()["plugin"], "project");
+        let rows = values_at(&e, resolved, json!([rid(book)]));
+        assert!(!rows.is_empty(), "missing scoped rows for {resolved}");
         assert!(
-            schema == "mem/note@1" || schema == "std/check@1",
-            "unlisted schema {schema}"
+            rows.iter().all(|row| row["context"] == rid(book)),
+            "{resolved} rows must stay on this space: {rows:?}"
         );
-        let primary = action["primary"].as_str().expect("primary");
-        assert!(primary == "text" || primary == "title", "{action}");
-        let args = action["args"].as_object().expect("preset args");
-        assert!(!args.contains_key("subject") || args["subject"] == "alpha");
-        if let Some(kind) = args.get("kind").and_then(Value::as_str) {
-            kinds.push(kind.to_owned());
-        }
     }
-    for kind in ["decision", "friction", "todo"] {
-        assert!(kinds.iter().any(|got| got == kind), "{kinds:?}");
+
+    let expected_creates = [("决策", "decision"), ("摩擦", "friction"), ("待办", "todo")];
+    let subject = stream_value["subject"].as_str().expect("stream subject");
+    for (offset, (label, kind)) in expected_creates.iter().enumerate() {
+        let button = &children[3 + offset];
+        assert_eq!(button["$node"], "button", "{button}");
+        assert_eq!(button["label"], *label, "{button}");
+        let construct = &button["on_tap"];
+        assert_eq!(construct["$node"], "construct", "{construct}");
+        let schema = construct["schema"].as_str().expect("construct schema");
+        let schema_info = e.schema_info(schema).expect("construct schema installed");
+        let args = construct["args"].as_object().expect("construct args");
+        for name in args.keys() {
+            assert!(
+                schema_info["construct"]["args"].get(name).is_some(),
+                "preset `{name}` missing on {schema}: {schema_info}"
+            );
+        }
+        assert_eq!(args["text"], json!({ "$node": "param", "name": "input" }));
+        assert_eq!(args["kind"], json!(*kind));
+        assert_eq!(
+            args["subject"],
+            json!({ "$node": "get", "path": "Stream.subject" })
+        );
+        let created = mem_note(&mut e, label, "预填正文", kind, subject);
+        assert!(has_id(&feed(&e, book), created), "{kind} must enter feed");
+        match *kind {
+            "decision" => assert!(has_id(&decisions(&e, book), created)),
+            "todo" | "friction" => assert!(has_id(&open_rows(&e, book), created)),
+            other => panic!("unexpected create kind {other}"),
+        }
     }
 }
 

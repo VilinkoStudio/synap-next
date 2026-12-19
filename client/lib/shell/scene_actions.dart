@@ -4,10 +4,12 @@ import 'package:flutter/material.dart';
 import '../backend/record_actions.dart';
 import '../backend/synap_backend.dart';
 import '../backend/workspace_controller.dart';
+import '../scene/declarative_view.dart';
+import '../scene/view_matcher.dart';
+import '../scene/view_types.dart';
+import '../store/ui_settings.dart';
 import '../views/create_form.dart';
 import '../views/generic_trait_view.dart' show refIdOf;
-
-const streamTrait = 'project/Stream@1';
 
 Map<String, dynamic> _traits(Map entity) {
   if (entity['deleted'] == true ||
@@ -61,6 +63,7 @@ Future<String?> showSceneCreateMenu(
 }) async {
   final page = workspace.currentPage?.id;
   final detail = workspace.currentEntityId;
+  final pageView = workspace.currentPage?.viewId;
   final target = destination == null
       ? await workspace.resolveCaptureContext()
       : destination.id;
@@ -68,6 +71,7 @@ Future<String?> showSceneCreateMenu(
     if (!context.mounted ||
         !workspace.isBoundTo(backend) ||
         workspace.currentPage?.id != page ||
+        workspace.currentPage?.viewId != pageView ||
         workspace.currentEntityId != detail ||
         (destination == null &&
             target != null &&
@@ -78,75 +82,93 @@ Future<String?> showSceneCreateMenu(
 
   guard();
   final source = target == null ? null : await backend.getEntity(target);
-  final traits = source == null ? null : _traits(source);
-  if (traits != null && !traits.containsKey('std/Context@1')) {
-    throw StateError('选择的情景已不可用');
+  Future<PageTabs?> resolve(Map entity, Map<String, dynamic> catalog) async {
+    final traits = _traits(entity);
+    if (traits['std/Context@1']?['members'] is! List) {
+      throw StateError('选择的情景已不可用');
+    }
+    final matcher = ViewMatcher.fromCatalog(catalog);
+    if (matcher.views.isEmpty) return null;
+    final saved = await SavedViewChoice.readEntity(backend, catalog, target!);
+    final pinned =
+        saved ??
+        (target == workspace.currentPage?.entityId && detail == null
+            ? pageView
+            : null);
+    final matches = matcher.match(
+      slot: 'root',
+      density: Density.page,
+      schema: entity['schema'] as String?,
+      traits: traits.keys,
+      pinnedViewId: pinned,
+    );
+    final root = PageTabs.root(matches, pinned);
+    if (root == null) return null;
+    final ast = await matcher.loadAst(backend, root);
+    return PageTabs.bind(ast, ViewData(entityId: target, traits: traits));
   }
-  final actions = traits?[streamTrait]?['actions'];
+
   final catalog = await backend.catalog();
+  final group = source == null ? null : await resolve(source, catalog);
   guard();
   final schemas = (catalog['schemas'] as List? ?? const []).whereType<Map>();
   final available = schemas.map((s) => s['id']).toSet();
   final choices = <_Option>[];
-  final declared = actions is List ? actions.whereType<Map>() : const <Map>[];
-  for (final spec in declared) {
-    if (spec case {
-      'label': String label,
-      'schema': String schema,
-      'primary': String primary,
-      'args': Map presets,
-    }) {
-      if (!available.contains(schema) || label.isEmpty) continue;
-      choices.add((
-        icon: Icons.add_circle_outline,
-        label: label,
-        run: () async {
-          final schemaInfo = await backend.schemaInfo(schema);
-          final signature = schemaInfo['construct']?['args'];
-          if (signature is! Map ||
-              !presets.keys.every(signature.containsKey) ||
-              presets.containsKey(primary) ||
-              !signature.containsKey(primary)) {
-            throw StateError('创建入口已变化，请刷新后重试');
-          }
-          final fields = Map<String, dynamic>.from(signature)
-            ..removeWhere((k, _) => presets.containsKey(k));
-          guard();
-          if (!context.mounted) return null;
-          return openEntryForm(
-            context,
-            backend,
-            label: label,
-            schema: schema,
-            parameters: fields,
-            prefill: primary,
-            selection: initialText,
-            create: (values) async {
-              final current = _traits(await backend.getEntity(target!));
-              final active = current[streamTrait]?['actions'];
-              if (active is! List ||
-                  !active.whereType<Map>().any(
-                    (a) =>
-                        a['schema'] == schema &&
-                        a['primary'] == primary &&
-                        a['label'] == label &&
-                        a['args'] is Map &&
-                        mapEquals(a['args'] as Map, presets),
-                  )) {
-                throw StateError('创建入口已变化，请重新打开');
-              }
-              guard();
-              return createInScene(backend, schema, {
-                ...values,
-                ...Map<String, dynamic>.from(presets),
-              }, target);
-            },
-          );
-        },
-      ));
-    }
+  for (final spec in group?.actions ?? const <PageCreate>[]) {
+    final (:label, :schema, :primary, :presets) = spec;
+    if (!available.contains(schema)) continue;
+    choices.add((
+      icon: Icons.add_circle_outline,
+      label: label,
+      run: () async {
+        final schemaInfo = await backend.schemaInfo(schema);
+        final signature = schemaInfo['construct']?['args'];
+        if (signature is! Map ||
+            !presets.keys.every(signature.containsKey) ||
+            presets.containsKey(primary) ||
+            !signature.containsKey(primary)) {
+          throw StateError('创建入口已变化，请刷新后重试');
+        }
+        final fields = Map<String, dynamic>.from(signature)
+          ..removeWhere((k, _) => presets.containsKey(k));
+        guard();
+        if (!context.mounted) return null;
+        return openEntryForm(
+          context,
+          backend,
+          label: label,
+          schema: schema,
+          parameters: fields,
+          prefill: primary,
+          selection: initialText,
+          create: (values) async {
+            guard();
+            final refreshed = await backend.getEntity(target!);
+            // Reuse the catalog, not the AST cache. A changed view revision
+            // rejects the open form without a second full catalog scan.
+            final active = await resolve(refreshed, catalog);
+            if (refreshed['schema'] != source?['schema'] ||
+                active == null ||
+                !active.actions.any(
+                  (a) =>
+                      a.schema == schema &&
+                      a.primary == primary &&
+                      a.label == label &&
+                      mapEquals(a.presets, presets),
+                )) {
+              throw StateError('创建入口已变化，请重新打开');
+            }
+            guard();
+            return createInScene(backend, schema, {
+              ...values,
+              ...presets,
+            }, target);
+          },
+        );
+      },
+    ));
   }
-  if (actions == null && available.contains('synap.workspace/todo@1')) {
+  if (group == null && available.contains('synap.workspace/todo@1')) {
     choices.add((
       icon: Icons.check_box_outlined,
       label: '新建待办',

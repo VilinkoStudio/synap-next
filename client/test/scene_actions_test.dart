@@ -13,8 +13,61 @@ const _spaceA = 'space-a';
 const _spaceB = 'space-b';
 const _row = 'note-1';
 const _todo = 'synap.workspace/todo@1';
+const _book = 'project/book@1';
+const _feed = 'project/feed';
+const _unresolved = 'project/open';
+const _decisions = 'project/decisions';
 
 Map<String, dynamic> _ref(String id) => {r'$ref': id};
+
+Map<String, dynamic> _param(String name) => {r'$node': 'param', 'name': name};
+
+Map<String, dynamic> _get(String path) => {r'$node': 'get', 'path': path};
+
+Map<String, dynamic> _tab(String title, String projection) => {
+  r'$node': 'section',
+  'title': title,
+  'collapsible': false,
+  'child': {
+    r'$node': 'container',
+    'projection': projection,
+    'lens': 'tab',
+    'item_density': 'row',
+    'key_prefix': _param('entity_ref'),
+  },
+};
+
+Map<String, dynamic> _createButton(
+  String label,
+  String kind, {
+  String schema = 'mem/note@1',
+}) => {
+  r'$node': 'button',
+  'label': label,
+  'on_tap': {
+    r'$node': 'construct',
+    'schema': schema,
+    'args': {
+      'text': _param('input'),
+      'kind': kind,
+      'subject': _get('Stream.subject'),
+    },
+  },
+};
+
+Map<String, dynamic> _bookRender({bool includeDecision = true}) => {
+  r'$node': 'col',
+  'align': 'stretch',
+  'children': [
+    _tab('记录', _feed),
+    _tab('未解决', _unresolved),
+    _tab('决策', _decisions),
+    if (includeDecision) _createButton('决策', 'decision'),
+    _createButton('摩擦', 'friction'),
+    _createButton('待办', 'todo'),
+    _createButton('不该出现', 'secret', schema: 'ghost/hidden@1'),
+  ],
+};
 
 Map<String, dynamic> _page(String id, String title, String entity) => {
   'key': id,
@@ -29,6 +82,8 @@ class _Backend extends SynapBackend with DraftWrites {
   var _next = 0;
 
   final pages = [_page(_pageA, '项目甲', _spaceA), _page(_pageB, '项目乙', _spaceB)];
+  var revision = 'r';
+  var includeDecision = true;
 
   Map<String, dynamic> _space(String id, String subject) => {
     'id': id,
@@ -38,38 +93,7 @@ class _Backend extends SynapBackend with DraftWrites {
     'traits': {
       'std/Titled@1': {'title': id},
       'std/Context@1': {'members': <dynamic>[]},
-      streamTrait: {
-        'subject': subject,
-        'tabs': [
-          {'label': '记录', 'projection': 'project/feed'},
-        ],
-        'actions': [
-          {
-            'label': '决策',
-            'schema': 'mem/note@1',
-            'args': {'kind': 'decision', 'subject': subject},
-            'primary': 'text',
-          },
-          {
-            'label': '摩擦',
-            'schema': 'mem/note@1',
-            'args': {'kind': 'friction', 'subject': subject},
-            'primary': 'text',
-          },
-          {
-            'label': '待办',
-            'schema': 'mem/note@1',
-            'args': {'kind': 'todo', 'subject': subject},
-            'primary': 'text',
-          },
-          {
-            'label': '不该出现',
-            'schema': 'ghost/hidden@1',
-            'args': {'kind': 'secret'},
-            'primary': 'text',
-          },
-        ],
-      },
+      'project/Stream@1': {'subject': subject},
     },
   };
 
@@ -91,6 +115,23 @@ class _Backend extends SynapBackend with DraftWrites {
     'projections': [
       {'name': workspacePages},
       {'name': workspaceAllPages},
+      {'name': _feed},
+      {'name': _unresolved},
+      {'name': _decisions},
+    ],
+    'views': [
+      {
+        'id': _book,
+        'plugin': 'project',
+        'revision': revision,
+        'slot': 'root',
+        'density': ['page'],
+        'label': '项目',
+        'match': {
+          'schema': 'project/space@1',
+          'traits': ['std/Titled@1', 'std/Context@1', 'project/Stream@1'],
+        },
+      },
     ],
   };
 
@@ -184,8 +225,10 @@ class _Backend extends SynapBackend with DraftWrites {
   @override
   Future<Map<String, dynamic>> viewInfo(String id, {String? draft}) async => {
     'id': id,
-    'revision': 'r',
-    'render': const <String, dynamic>{},
+    'revision': revision,
+    'render': id == _book
+        ? _bookRender(includeDecision: includeDecision)
+        : const <String, dynamic>{},
   };
 
   @override
@@ -449,6 +492,32 @@ void main() {
       expect(env.backend.writes, isEmpty);
       expect(env.backend.members, isEmpty);
       expect(find.textContaining('记录位置已变化'), findsOneWidget);
+    });
+
+    testWidgets('$label 表单打开后匹配根动作消失则不写入', (tester) async {
+      final env = await _open(tester, size: size);
+      await tester.tap(find.text('打开创建'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('决策'));
+      await tester.pumpAndSettle();
+      env.backend.includeDecision = false;
+      await tester.tap(find.text('创建'));
+      await tester.pumpAndSettle();
+      expect(env.backend.writes, isEmpty);
+      expect(env.backend.members, isEmpty);
+    });
+
+    testWidgets('$label 表单打开后视图换版但同名动作仍在也不写入', (tester) async {
+      final env = await _open(tester, size: size);
+      await tester.tap(find.text('打开创建'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('决策'));
+      await tester.pumpAndSettle();
+      env.backend.revision = 'r2';
+      await tester.tap(find.text('创建'));
+      await tester.pumpAndSettle();
+      expect(env.backend.writes, isEmpty);
+      expect(env.backend.members, isEmpty);
     });
 
     testWidgets('$label 行操作接着写挂 previous，待办独立挂到来源', (tester) async {

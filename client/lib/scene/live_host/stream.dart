@@ -5,27 +5,19 @@ part of '../live_host_views.dart';
 /// and the live window. Tab changes stay on the same page and capture context.
 class _SceneStream extends StatefulWidget {
   const _SceneStream({
-    super.key,
     required this.host,
-    required this.contextId,
+    this.lens,
     required this.tabs,
     required this.title,
   });
 
   final _ViewHost host;
-  final String contextId;
-  final List<dynamic> tabs;
+  final Widget? lens;
+  final List<PageTab> tabs;
   final String? title;
 
   @override
   State<_SceneStream> createState() => _SceneStreamState();
-}
-
-class _SceneTab {
-  const _SceneTab({required this.label, required this.projection});
-
-  final String label;
-  final String projection;
 }
 
 class _SceneStreamState extends State<_SceneStream>
@@ -35,7 +27,6 @@ class _SceneStreamState extends State<_SceneStream>
   final ScrollController _scroll = ScrollController();
   TabController? _tabs;
   RangeStore? _store;
-  List<_SceneTab> _parsed = const [];
   int _index = 0;
   String? _headId;
   bool _awayFromLatest = false;
@@ -43,14 +34,9 @@ class _SceneStreamState extends State<_SceneStream>
   double _savedOffset = 0;
   double _savedMax = 0;
 
-  List<Object?> get _prefix => [
-    {r'$ref': widget.contextId},
-  ];
-
   @override
   void initState() {
     super.initState();
-    _parsed = _parseTabs(widget.tabs);
     _bindTabs();
     _scroll.addListener(_onScroll);
     _openStore();
@@ -59,17 +45,13 @@ class _SceneStreamState extends State<_SceneStream>
   @override
   void didUpdateWidget(_SceneStream oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final nextTabs = _parseTabs(widget.tabs);
-    final tabsChanged = !_sameTabs(_parsed, nextTabs);
-    final contextChanged =
-        oldWidget.contextId != widget.contextId ||
-        oldWidget.host.backend != widget.host.backend;
+    final tabsChanged = !_sameTabs(oldWidget.tabs, widget.tabs);
     if (tabsChanged) {
-      _parsed = nextTabs;
-      if (_index >= _parsed.length) _index = 0;
+      if (_index >= widget.tabs.length) _index = 0;
       _bindTabs();
     }
-    if (tabsChanged || contextChanged) {
+    if (tabsChanged ||
+        !identical(oldWidget.host.backend, widget.host.backend)) {
       _openStore();
     }
   }
@@ -83,25 +65,13 @@ class _SceneStreamState extends State<_SceneStream>
     super.dispose();
   }
 
-  List<_SceneTab> _parseTabs(List<dynamic> tabs) {
-    return [
-      for (final tab in tabs)
-        if (tab is Map &&
-            tab['label'] is String &&
-            (tab['label'] as String).trim().isNotEmpty &&
-            tab['projection'] is String &&
-            (tab['projection'] as String).isNotEmpty)
-          _SceneTab(
-            label: (tab['label'] as String).trim(),
-            projection: tab['projection'] as String,
-          ),
-    ];
-  }
-
-  bool _sameTabs(List<_SceneTab> a, List<_SceneTab> b) {
+  bool _sameTabs(List<PageTab> a, List<PageTab> b) {
     if (a.length != b.length) return false;
     for (var i = 0; i < a.length; i++) {
-      if (a[i].label != b[i].label || a[i].projection != b[i].projection) {
+      if (a[i].label != b[i].label ||
+          a[i].projection != b[i].projection ||
+          a[i].density != b[i].density ||
+          !sameKeyPrefix(a[i].prefix, b[i].prefix)) {
         return false;
       }
     }
@@ -110,14 +80,14 @@ class _SceneStreamState extends State<_SceneStream>
 
   void _bindTabs() {
     _tabs?.dispose();
-    if (_parsed.isEmpty) {
+    if (widget.tabs.isEmpty) {
       _tabs = null;
       return;
     }
     _tabs = TabController(
-      length: _parsed.length,
+      length: widget.tabs.length,
       vsync: this,
-      initialIndex: _index.clamp(0, _parsed.length - 1),
+      initialIndex: _index.clamp(0, widget.tabs.length - 1),
     );
   }
 
@@ -136,20 +106,20 @@ class _SceneStreamState extends State<_SceneStream>
     _preserveOlder = false;
     if (_scroll.hasClients) _scroll.jumpTo(0);
     final backend = widget.host.backend;
-    if (backend == null || _parsed.isEmpty) return;
-    final tab = _parsed[_index.clamp(0, _parsed.length - 1)];
+    if (backend == null || widget.tabs.isEmpty) return;
+    final tab = widget.tabs[_index.clamp(0, widget.tabs.length - 1)];
     _store =
         RangeStore(
             backend: backend,
             projection: tab.projection,
-            prefix: _prefix,
+            prefix: tab.prefix,
           )
           ..addListener(_onStore)
           ..start();
   }
 
   void _selectTab(int index) {
-    if (index == _index || index < 0 || index >= _parsed.length) return;
+    if (index == _index || index < 0 || index >= widget.tabs.length) return;
     setState(() => _index = index);
     _openStore();
   }
@@ -256,22 +226,30 @@ class _SceneStreamState extends State<_SceneStream>
                   style: t.pageTitleStyle,
                 ),
               ),
-            if (_parsed.isNotEmpty)
-              Material(
-                color: Colors.transparent,
-                child: TabBar(
-                  controller: _tabs,
-                  isScrollable: true,
-                  tabAlignment: TabAlignment.start,
-                  padding: EdgeInsets.symmetric(horizontal: hPad - 8),
-                  labelColor: t.accent,
-                  unselectedLabelColor: t.textSecondary,
-                  indicatorColor: t.accent,
-                  dividerColor: t.border,
-                  onTap: _selectTab,
-                  tabs: [for (final tab in _parsed) Tab(text: tab.label)],
+            Row(
+              children: [
+                Expanded(
+                  child: Material(
+                    color: Colors.transparent,
+                    child: TabBar(
+                      controller: _tabs,
+                      isScrollable: true,
+                      tabAlignment: TabAlignment.start,
+                      padding: EdgeInsets.symmetric(horizontal: hPad - 8),
+                      labelColor: t.accent,
+                      unselectedLabelColor: t.textSecondary,
+                      indicatorColor: t.accent,
+                      dividerColor: t.border,
+                      onTap: _selectTab,
+                      tabs: [
+                        for (final tab in widget.tabs) Tab(text: tab.label),
+                      ],
+                    ),
+                  ),
                 ),
-              ),
+                ?widget.lens,
+              ],
+            ),
             Expanded(child: _body(context, hPad)),
           ],
         );
@@ -283,9 +261,6 @@ class _SceneStreamState extends State<_SceneStream>
     final t = SynapTokens.of(context);
     if (widget.host.backend == null) {
       return _message(t, '当前没有可用连接，无法读取这条流。');
-    }
-    if (_parsed.isEmpty) {
-      return _message(t, '这条流还没有可切换的分类。');
     }
     final store = _store;
     if (store == null) {
@@ -356,6 +331,7 @@ class _SceneStreamState extends State<_SceneStream>
                 projection: store.projection,
                 storeKey: ObjectKey(store),
                 lens: HostLens.row,
+                itemDensity: widget.tabs[_index].density,
                 rows: rows,
                 controller: _scroll,
                 onLoadMore: store.hasMore ? store.loadMore : null,
