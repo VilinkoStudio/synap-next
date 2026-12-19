@@ -7,7 +7,7 @@ use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use synap_engine::{MainWatcher, Session};
-use synap_surface::{Library, LibraryError, MetadataQuery, VaultFacts};
+use synap_surface::{DraftCommand, Library, LibraryError, MetadataQuery, VaultFacts};
 use tokio::sync::watch;
 
 #[derive(Deserialize)]
@@ -15,6 +15,17 @@ use tokio::sync::watch;
 enum Request {
     Status,
     Catalog,
+    PluginSource {
+        id: String,
+    },
+    StagePlugin {
+        source: String,
+    },
+    FinishPlugin {
+        draft: String,
+        root: String,
+        apply: bool,
+    },
     View {
         id: String,
     },
@@ -22,6 +33,12 @@ enum Request {
         queries: Value,
     },
     Get {
+        id: String,
+    },
+    GetMany {
+        ids: Vec<String>,
+    },
+    Schema {
         id: String,
     },
     Create {
@@ -46,7 +63,27 @@ fn error(code: &str, message: impl ToString) -> Value {
     json!({"error":{"code":code,"message":message.to_string()}})
 }
 
-fn execute(session: &Session, request: Request) -> Result<Value, Value> {
+/// Only the draft created by this window may be published or discarded.
+pub struct NativeSession {
+    engine: Session,
+    review: std::sync::Mutex<Option<String>>,
+}
+
+impl Drop for NativeSession {
+    fn drop(&mut self) {
+        if let Some(id) = self
+            .review
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = self.engine.library.draft(DraftCommand::Discard { id });
+        }
+    }
+}
+
+fn execute(handle: &NativeSession, request: Request) -> Result<Value, Value> {
+    let session = &handle.engine;
     let lib = &session.library;
     let wire = |e: LibraryError| e.to_json();
     match request {
@@ -58,9 +95,71 @@ fn execute(session: &Session, request: Request) -> Result<Value, Value> {
             "custody": lib.custody().map_err(|e| error("internal", e))?,
         })),
         Request::Catalog => lib.metadata(MetadataQuery::Catalog, None).map_err(wire),
+        Request::PluginSource { id } => lib
+            .metadata(MetadataQuery::PluginSource(id), None)
+            .map_err(wire),
+        Request::StagePlugin { source } => {
+            let mut pending = handle
+                .review
+                .lock()
+                .map_err(|_| error("internal", "Review unavailable"))?;
+            if pending.is_some() {
+                return Err(error("busy", "Finish the pending plugin review first"));
+            }
+            let opened = lib.draft(DraftCommand::Open).map_err(wire)?;
+            let id = opened["id"]
+                .as_str()
+                .ok_or_else(|| error("internal", "Missing draft ID"))?;
+            *pending = Some(id.to_owned());
+            let staged = lib.plugin(&source, true, Some(id)).and_then(|mut report| {
+                // The desktop needs counts, never the contents of migrated notes.
+                report["entities"]["sample"] = json!([]);
+                report["projections"] = Value::Null;
+                report["catalog"] = lib.metadata(MetadataQuery::Catalog, Some(id))?;
+                Ok(report)
+            });
+            match staged {
+                Ok(report) => Ok(report),
+                Err(e) => {
+                    lib.draft(DraftCommand::Discard { id: id.to_owned() })
+                        .map_err(wire)?;
+                    *pending = None;
+                    Err(wire(e))
+                }
+            }
+        }
+        Request::FinishPlugin { draft, root, apply } => {
+            let mut pending = handle
+                .review
+                .lock()
+                .map_err(|_| error("internal", "Review unavailable"))?;
+            if pending.as_deref() != Some(&draft) {
+                return Err(error("invalid_draft", "Plugin review expired"));
+            }
+            let result = if apply {
+                let result = lib
+                    .draft(DraftCommand::ApplyIfCurrent {
+                        id: draft,
+                        root,
+                        rebase: false,
+                    })
+                    .map_err(wire)?;
+                if result["applied"] != true {
+                    return Err(error("conflict", "Plugin changes could not be applied"));
+                }
+                result
+            } else {
+                lib.draft(DraftCommand::Discard { id: draft })
+                    .map_err(wire)?
+            };
+            *pending = None;
+            Ok(result)
+        }
         Request::View { id } => lib.metadata(MetadataQuery::View(id), None).map_err(wire),
         Request::Read { queries } => lib.read_group(&queries).map_err(wire),
         Request::Get { id } => lib.get_entity(&id).map_err(wire),
+        Request::GetMany { ids } => lib.get_many(&ids, &Default::default(), None).map_err(wire),
+        Request::Schema { id } => lib.metadata(MetadataQuery::Schema(id), None).map_err(wire),
         Request::Create { schema, args } => {
             let id = lib.create_entity(&schema, args).map_err(wire)?;
             Ok(json!({"id": id}))
@@ -131,7 +230,10 @@ pub unsafe extern "C" fn synap_preview(source: *const c_char) -> *mut c_char {
 /// `path` must be a live NUL-terminated UTF-8 string and `out` writable for one pointer.
 /// A non-null session must be closed once. Free the response even on failure.
 #[no_mangle]
-pub unsafe extern "C" fn synap_open(path: *const c_char, out: *mut *mut Session) -> *mut c_char {
+pub unsafe extern "C" fn synap_open(
+    path: *const c_char,
+    out: *mut *mut NativeSession,
+) -> *mut c_char {
     response(|| {
         if out.is_null() {
             return Err(error("invalid_path", "Missing output"));
@@ -145,7 +247,12 @@ pub unsafe extern "C" fn synap_open(path: *const c_char, out: *mut *mut Session)
             .map_err(|e| error("invalid_path", e))?;
         let session = synap_engine::open_session(Path::new(path), "Synap")
             .map_err(|e| error("open_failed", e))?;
-        unsafe { *out = Box::into_raw(Box::new(session)) };
+        unsafe {
+            *out = Box::into_raw(Box::new(NativeSession {
+                engine: session,
+                review: Default::default(),
+            }))
+        };
         Ok(Value::Null)
     })
 }
@@ -155,7 +262,7 @@ pub unsafe extern "C" fn synap_open(path: *const c_char, out: *mut *mut Session)
 /// Free each response once with synap_free.
 #[no_mangle]
 pub unsafe extern "C" fn synap_request(
-    session: *const Session,
+    session: *const NativeSession,
     request: *const c_char,
 ) -> *mut c_char {
     response(|| {
@@ -180,7 +287,7 @@ pub struct MainWatch {
 /// # Safety
 /// The session must be live. Release a non-null result once with synap_unwatch.
 #[no_mangle]
-pub unsafe extern "C" fn synap_watch(session: *const Session) -> *mut MainWatch {
+pub unsafe extern "C" fn synap_watch(session: *const NativeSession) -> *mut MainWatch {
     let Some(session) = (unsafe { session.as_ref() }) else {
         return std::ptr::null_mut();
     };
@@ -188,7 +295,7 @@ pub unsafe extern "C" fn synap_watch(session: *const Session) -> *mut MainWatch 
         return std::ptr::null_mut();
     };
     Box::into_raw(Box::new(MainWatch {
-        roots: std::sync::Mutex::new(session.library.subscribe_main()),
+        roots: std::sync::Mutex::new(session.engine.library.subscribe_main()),
         stop: watch::channel(false).0,
         runtime,
     }))
@@ -250,7 +357,7 @@ pub unsafe extern "C" fn synap_free(response: *mut c_char) {
 /// # Safety
 /// Close only the handle from synap_open, once all requests have completed.
 #[no_mangle]
-pub unsafe extern "C" fn synap_close(session: *mut Session) {
+pub unsafe extern "C" fn synap_close(session: *mut NativeSession) {
     if !session.is_null() {
         // EngineLibrary::drop stops the worker and joins its thread.
         let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(session) })));

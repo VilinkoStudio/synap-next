@@ -31,6 +31,7 @@ public sealed partial class SettingsView : Page
     }
 
     private async void Refresh(object sender, RoutedEventArgs args) => await RefreshAsync();
+    private void ManagePlugins(object sender, RoutedEventArgs args) => _window.OpenPlugins();
 
     private async Task RefreshAsync()
     {
@@ -56,6 +57,7 @@ public sealed partial class SettingsView : Page
         Custody.Text = info.Custody == "embedded" ? "内嵌密钥" : info.Custody;
         RootHash.Text = info.Root.Length == 0 ? "暂无提交" : info.Root;
         Issues.Text = info.Issues.ToString();
+        PluginSummary.Text = $"已安装 {info.Plugins.Length} 个插件，可导入、更新或导出源码";
         Catalog.Text = $"{info.Plugins.Length} 个插件 · {info.Schemas.Length} 个数据类型 · {info.Views.Length} 个声明式视图";
         Plugins.ItemsSource = info.Plugins;
         Schemas.ItemsSource = info.Schemas;

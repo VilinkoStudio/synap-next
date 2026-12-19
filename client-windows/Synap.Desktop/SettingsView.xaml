@@ -25,6 +25,19 @@
                     <ComboBoxItem Content="深色"/>
                 </ComboBox>
             </Grid>
+            <TextBlock Text="插件" Margin="0,16,0,4" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+            <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,12" MinHeight="64"
+                    Click="ManagePlugins" AutomationProperties.Name="插件管理">
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="16">
+                    <FontIcon Glyph="&#xEA86;" FontSize="20"/>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Text="插件管理"/>
+                        <TextBlock x:Name="PluginSummary" Style="{ThemeResource CaptionTextBlockStyle}" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    </StackPanel>
+                    <FontIcon Grid.Column="2" Glyph="&#xE76C;" FontSize="12"/>
+                </Grid>
+            </Button>
             <Grid ColumnDefinitions="*,Auto" Margin="0,16,0,4">
                 <TextBlock Text="本地资料库" Style="{ThemeResource BodyStrongTextBlockStyle}" VerticalAlignment="Center"/>
                 <Button x:Name="RefreshButton" Grid.Column="1" Style="{StaticResource ToolButton}" Click="Refresh"

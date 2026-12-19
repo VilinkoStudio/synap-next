@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace Synap.Client;
 
-public sealed record RowView(string Slot, JsonElement Render, JsonElement Row, bool CanToggle);
+public sealed record RowView(string Slot, JsonElement Render, JsonElement Row, JsonElement Traits);
 
 internal sealed class ViewCatalog
 {
@@ -18,7 +18,7 @@ internal sealed class ViewCatalog
         var result = new List<Candidate>();
         foreach (var view in catalog.GetProperty("views").EnumerateArray())
         {
-            if (view.Str("slot") is not ("root" or "title") ||
+            if (view.Str("slot") is not ("root" or "title" or "trail") ||
                 !view.GetProperty("density").EnumerateArray().Any(d => d.GetString() == "row")) continue;
             var id = view.GetProperty("id").GetString()!;
             var revision = view.GetProperty("revision").GetString()!;
@@ -42,14 +42,18 @@ internal sealed class ViewCatalog
             .ThenBy(v => v.Id, StringComparer.Ordinal).ToArray());
     }
 
-    internal RowView? Match(string projection, JsonElement row)
+    internal bool NeedsEntities(string projection) => _views.Any(v =>
+        (v.Projection == null || v.Projection == projection) && (v.Schema != null || v.Traits.Length > 0));
+
+    internal RowView? Match(string projection, JsonElement row, JsonElement entity, bool trail = false)
     {
         if (_views.Length == 0) return null;
         // Only known workspace projections expose the built-in checkable contract.
         var todo = projection == "synap.workspace/todos" ||
             (projection == "sys/timeline" && row.Str("schema") == "synap.workspace/todo");
         var canToggle = todo && row.Done().HasValue && row.Ref("id") != null;
-        var traits = row.Field("traits");
+        var traits = entity.Field("traits");
+        if (traits.ValueKind != JsonValueKind.Object) traits = row.Field("traits");
         bool HasTrait(string id) => id switch
         {
             "std/Checkable@1" when canToggle => true,
@@ -58,10 +62,11 @@ internal sealed class ViewCatalog
         };
         foreach (var candidate in _views)
         {
+            if ((candidate.Slot == "trail") != trail) continue;
             if (candidate.Projection != null && candidate.Projection != projection) continue;
-            if (candidate.Schema != null && candidate.Schema != row.Str("schema")) continue;
+            if (candidate.Schema != null && candidate.Schema != (entity.Str("schema") ?? row.Str("schema"))) continue;
             if (!candidate.Traits.All(HasTrait)) continue;
-            return new RowView(candidate.Slot, candidate.Render, row, canToggle);
+            return new RowView(candidate.Slot, candidate.Render, row, traits);
         }
         return null;
     }

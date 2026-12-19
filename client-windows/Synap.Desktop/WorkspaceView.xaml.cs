@@ -38,7 +38,10 @@ public sealed partial class WorkspaceView : Page
     private void RenderRow(Grid row)
     {
         if (Model == null || row.DataContext is not Entry entry) return;
-        var custom = ViewRenderer.ForRow(entry, Model);
+        var custom = ViewRenderer.ForRow(entry, entry.View, _window);
+        var trail = (ContentPresenter)row.FindName("CustomTrail");
+        trail.Content = ViewRenderer.ForRow(entry, entry.Trail, _window);
+        trail.Visibility = trail.Content == null ? Visibility.Collapsed : Visibility.Visible;
         var root = (ContentPresenter)row.FindName("CustomRoot");
         var title = (ContentPresenter)row.FindName("CustomTitle");
         root.Content = entry.View?.Slot == "root" ? custom : null;

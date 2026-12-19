@@ -14,6 +14,9 @@ public sealed partial class WorkspaceModel(string path) : ObservableObject, IDis
     [ObservableProperty] private VaultInfo? info;
     [ObservableProperty] private string heading = "";
     [ObservableProperty] private string actionTitle = "记一条";
+    [ObservableProperty] private bool canCreate = true;
+    public SchemaInfo[] CreationSchemas { get; private set; } = [];
+    public bool IsPluginPage => Info?.PluginProjections.Any(p => p.Name == Current?.Projection) == true;
     [ObservableProperty] private string emptyTitle = "";
     [ObservableProperty] private string emptyHint = "";
     [ObservableProperty] private Entry[] entries = [];
@@ -57,10 +60,14 @@ public sealed partial class WorkspaceModel(string path) : ObservableObject, IDis
         _search = search;
         bool searching = search.Length > 0;
         Heading = searching ? "搜索结果" : page.Title;
-        ActionTitle = page.IsTodo ? "新建待办" : "记一条";
+        var owner = Info?.PluginProjections.FirstOrDefault(p => p.Name == page.Projection)?.Plugin;
+        CreationSchemas = owner == null ? [] : Info!.Schemas.Where(s => s.Plugin == owner).ToArray();
+        CanCreate = owner == null ? page.Icon != "plugin" : CreationSchemas.Length > 0;
+        ActionTitle = owner != null ? "新建记录" : page.IsTodo ? "新建待办" : "记一条";
         EmptyTitle = searching ? "没有找到相关记录" : page.IsTodo ? "暂无待办" :
             page.Today ? "今天还没有记录" : "这里还没有记录";
-        EmptyHint = searching ? "换个关键词再试试" : page.IsTodo ? "新建一个待办，记下接下来要做的事" :
+        EmptyHint = searching ? "换个关键词再试试" : !CanCreate ? "此页面显示插件查询到的记录" :
+            owner != null ? "新建记录后，符合投影条件的内容会显示在这里" : page.IsTodo ? "新建一个待办，记下接下来要做的事" :
             "按 Ctrl+N，记下此刻的想法";
         Error = null;
         ShowEmpty = ShowLimit = false;
@@ -108,11 +115,42 @@ public sealed partial class WorkspaceModel(string path) : ObservableObject, IDis
         }
     }
 
+    public Task<PluginReview> StagePluginAsync(string source) => _vault!.StagePluginAsync(source);
+    public Task<WorkspacePage[]> PagesAsync(bool includeHidden = false) => _vault!.PagesAsync(includeHidden);
+
+    public async Task SetPluginPageAsync(string projection, string title, bool listed)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(title);
+        if (Info?.PluginProjections.Any(p => p.Name == projection) != true)
+            throw new InvalidOperationException("找不到该插件投影。");
+        var pages = await PagesAsync(true);
+        var page = pages.FirstOrDefault(p => p.ShowsProjection(projection));
+        if (page != null)
+        {
+            if (page.Listed != listed)
+                await CallAsync(page.Id, "synap.workspace/Page@2", "set_listed", new() { ["listed"] = listed });
+            return;
+        }
+        if (!listed) return;
+        if (pages.Any(p => p.Title.Equals(title.Trim(), StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("该页面名称已被使用，请换一个名称。");
+        await ConstructAsync("synap.workspace/page@2", new()
+        {
+            ["title"] = title.Trim(), ["projection"] = projection, ["icon"] = "plugin", ["listed"] = true
+        });
+    }
+    public Task<string> PluginSourceAsync(string id) => _vault!.PluginSourceAsync(id);
     public Task SaveAsync(string text, bool todo) => _vault!.CreateAsync(text, todo);
     public Task UpdateAsync(Entry entry, string text) => _vault!.UpdateAsync(entry, text);
     public Task DeleteAsync(Entry entry) => _vault!.DeleteAsync(entry);
     public Task SetDoneAsync(string id, bool done) => _vault!.SetDoneAsync(id, done);
     public Task<Entry> GetAsync(string id) => _vault!.GetAsync(id);
+    public Task<Entry[]> ChildrenAsync(string projection, System.Text.Json.JsonElement? prefix) =>
+        _vault!.ChildrenAsync(projection, prefix);
+    public Task<System.Text.Json.JsonElement> SchemaAsync(string id) => _vault!.SchemaAsync(id);
+    public Task<string> ConstructAsync(string schema, Dictionary<string, object?> args) => _vault!.ConstructAsync(schema, args);
+    public Task CallAsync(string id, string facet, string method, Dictionary<string, object?> args) =>
+        _vault!.CallAsync(id, facet, method, args);
 
     public void Dispose()
     {
