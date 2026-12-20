@@ -7,7 +7,7 @@ name: macos-dmg
 on:
   workflow_dispatch:
   push:
-    branches: ["dev/**", "ci/macos-dmg", "pick/macos-dmg"]
+    branches: ["dev/**"]
     paths:
       - "client/**"
       - "crates/**"
@@ -15,8 +15,8 @@ on:
       - "Cargo.lock"
       - ".cargo/**"
       - ".fvmrc"
-      - "crates/synap-bridge/rust-toolchain.toml"
       - ".github/workflows/macos-dmg.yml"
+  # 开发线覆盖整个内核；PR 只在客户端、桥接层或打包配置变化时生成预览包。
   pull_request:
     branches: [main]
     paths:
@@ -36,6 +36,9 @@ jobs:
   build-dmg:
     runs-on: macos-15
     timeout-minutes: 60
+    env:
+      # PR 的缓存只能由同一个 PR 复用，避免为每个临时引用保存一份 SDK。
+      SAVE_CACHE: ${{ startsWith(github.ref, 'refs/heads/dev/') }}
     steps:
       - uses: actions/checkout@v7
 
@@ -50,20 +53,18 @@ jobs:
         with:
           toolchain: nightly-2026-02-28
           target: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - name: Rust 编译缓存
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
+          cache-workspaces: |
             .
             crates/synap-bridge
+          cache-save-if: ${{ env.SAVE_CACHE }}
+          cache-on-failure: false
 
       - name: Flutter
         uses: subosito/flutter-action@v2
         with:
           # 与 .fvmrc 和 ci.yml 保持一致
           flutter-version: 3.50.1
-          cache: true
+          cache: ${{ env.SAVE_CACHE }}
 
       - name: 构建 macOS 客户端
         run: |
