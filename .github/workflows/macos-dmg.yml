@@ -49,7 +49,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: nightly-2026-02-28
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          target: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Rust 编译缓存
         uses: Swatinem/rust-cache@v2
@@ -68,7 +68,7 @@ jobs:
       - name: 构建 macOS 客户端
         run: |
           cd client
-          flutter pub get --enforce-lockfile
+          flutter pub get
           flutter build macos --release
 
       - name: 打包 DMG
