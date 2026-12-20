@@ -1,0 +1,110 @@
+name: macos-dmg
+
+# macOS 预览包：在 macOS runner 上构建 Flutter 客户端并打成 DMG，作为 Actions artifact 提供下载。
+# 正式发布仍由 main 上的 annotated tag 触发 release workflow，这里不改它。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["dev/**", "ci/macos-dmg", "pick/macos-dmg"]
+    paths:
+      - "client/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - ".fvmrc"
+      - ".github/workflows/macos-dmg.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-dmg-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-dmg:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 构建信息
+        run: |
+          uname -m
+          sw_vers
+          xcodebuild -version
+
+      - name: Rust 工具链
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: nightly-2026-02-28
+
+      - name: Rust 编译缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/synap-bridge
+
+      - name: Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.50.1
+          cache: true
+
+      - name: 构建 macOS 客户端
+        run: |
+          cd client
+          flutter pub get
+          flutter build macos --release
+
+      - name: 打包 DMG
+        run: |
+          set -euo pipefail
+          app="client/build/macos/Build/Products/Release/Synap.app"
+          test -d "$app"
+          version="$(sed -n 's/^version:[[:space:]]*//p' client/pubspec.yaml | head -1)"
+          version="${version%%+*}"
+          dmg="synap-client-${version}-${GITHUB_SHA::7}-macos-${{ matrix.arch }}.dmg"
+
+          stage="$RUNNER_TEMP/dmg"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          ditto "$app" "$stage/Synap.app"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname Synap -srcfolder "$stage" -ov -format UDZO "$dmg"
+
+          echo "DMG=$dmg" >> "$GITHUB_ENV"
+
+      - name: 校验 DMG
+        run: |
+          set -euo pipefail
+          file "$DMG"
+          hdiutil verify "$DMG"
+          mnt="$RUNNER_TEMP/mnt"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$DMG"
+          ls -la "$mnt"
+          test -d "$mnt/Synap.app"
+          test -L "$mnt/Applications"
+          lipo -info "$mnt/Synap.app/Contents/MacOS/Synap"
+          codesign -dv --verbose=2 "$mnt/Synap.app" 2>&1 || true
+          codesign --verify --deep --strict "$mnt/Synap.app" && echo "codesign verify ok" || echo "codesign verify failed"
+          ls -la "$mnt/Synap.app/Contents/Frameworks" || true
+          hdiutil detach "$mnt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synap-client-macos-${{ matrix.arch }}-dmg
+          path: synap-client-*-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+          retention-days: 14
