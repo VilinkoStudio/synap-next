@@ -4240,6 +4240,7 @@ dependencies = [
  "synap-runtime",
  "synap-store",
  "synap-surface",
+ "synap-sync",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

@@ -24,6 +24,8 @@ use tokio::{runtime::Handle, task::JoinSet, time::timeout};
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
 pub type Name = &'static str;
+/// Faults still waiting for their step, in order.
+type Plan = VecDeque<(Step, Outcome)>;
 
 fn pair(a: Name, b: Name) -> (Name, Name) {
     if a < b {
@@ -39,7 +41,7 @@ pub struct Air {
     names: Mutex<BTreeMap<String, Name>>,
     open: Mutex<BTreeSet<(Name, Name)>>,
     met: Mutex<BTreeSet<(Name, Name)>>,
-    faults: Mutex<BTreeMap<(Name, Name), VecDeque<(Step, Outcome)>>>,
+    faults: Mutex<BTreeMap<(Name, Name), Plan>>,
     fired: Mutex<Vec<(Name, Name, Step)>>,
 }
 

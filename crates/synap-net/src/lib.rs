@@ -14,7 +14,7 @@
 //! 一个 `select!` 统一负责：`stop` 到就丢掉整轮会话（连接、读写、对账），
 //! 不必等超时；`spawn_blocking` 里的库调用按设计不可中断。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ use http::{HeaderValue, Request, Uri};
 use serde::Serialize;
 use synap_core::{NodeHash, SyncId};
 use synap_engine::{EngineLibrary, MainWatcher};
+use synap_sync::Progress;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
@@ -268,53 +269,36 @@ async fn reconcile(
         Some(serde_json::Value::String(text)) => Some(NodeHash::from_bytes(hex_decode32(text)?)),
         _ => return Err("relay sent a root frame without a root field".to_owned()),
     };
-    if remote == local_root {
-        ingest_frames(library, incoming).await?;
-        return Ok(local_root);
-    }
-    let mut resolved = HashMap::new();
-    loop {
-        let need = synap_sync::unresolved(remote, &resolved).map_err(|err| err.to_string())?;
-        if need.is_empty() {
-            break;
-        }
-        let owned = need.clone();
-        let have = blocking(library, move |lib| lib.sync_nodes(&owned)).await?;
-        for (hash, body) in have {
-            resolved.insert(hash, body);
-        }
-        let missing: Vec<NodeHash> = need
-            .into_iter()
-            .filter(|hash| !resolved.contains_key(hash))
+    let mut progress = blocking(library, move |lib| lib.compare(remote)).await?;
+    let difference = loop {
+        let comparison = match progress {
+            Progress::Settled(difference) => break difference,
+            Progress::Asking(comparison) => comparison,
+        };
+        let hashes: Vec<_> = comparison
+            .wants()
+            .iter()
+            .map(|hash| hex_encode(hash.as_bytes()))
             .collect();
-        if missing.is_empty() {
-            continue;
-        }
         send(
             write,
-            serde_json::json!({
-                "t": "nodes_req",
-                "hashes": missing.iter().map(|hash| hex_encode(hash.as_bytes())).collect::<Vec<_>>(),
-            }),
+            serde_json::json!({"t": "nodes_req", "hashes": hashes}),
         )
         .await?;
         let nodes_msg = expect(write, read, &mut incoming, "nodes").await?;
-        for item in nodes_msg["nodes"].as_array().cloned().unwrap_or_default() {
+        let mut nodes = Vec::new();
+        for item in nodes_msg["nodes"].as_array().into_iter().flatten() {
             let hash = hex_decode32(item["hash"].as_str().unwrap_or_default())?;
             let body = base64::Engine::decode(
                 &base64::engine::general_purpose::STANDARD,
                 item["body"].as_str().unwrap_or_default(),
             )
             .map_err(|err| format!("bad node: {err}"))?;
-            resolved.insert(NodeHash::from_bytes(hash), body);
+            nodes.push((NodeHash::from_bytes(hash), body));
         }
-        if missing.iter().any(|hash| !resolved.contains_key(hash)) {
-            return Err("relay omitted a blockset node".to_owned());
-        }
-    }
-    let remote_ids = synap_sync::remote_ids(remote, &resolved).map_err(|err| err.to_string())?;
-    let local_ids = blocking(library, |lib| lib.sync_leaves()).await?;
-    let (push, pull) = diff_sets(&local_ids, &remote_ids);
+        progress = blocking(library, move |lib| lib.supply(comparison, nodes)).await?;
+    };
+    let (push, pull) = (difference.surplus, difference.missing);
 
     // 先拉：远端帧全部取回，连同对账期间收到的实时批次一起过入库自证。
     // 内容密钥不同的 relay 会在这里整批拒绝，后面的推送一步都不会走。
@@ -504,16 +488,6 @@ fn backoff_secs(failures: u32) -> u64 {
         .min(MAX_BACKOFF_SECS)
 }
 
-/// `local − remote` 推出去，`remote − local` 拉回来。
-fn diff_sets(local: &[SyncId], remote: &[SyncId]) -> (Vec<SyncId>, Vec<SyncId>) {
-    let ours: BTreeSet<SyncId> = local.iter().copied().collect();
-    let theirs: BTreeSet<SyncId> = remote.iter().copied().collect();
-    (
-        ours.difference(&theirs).copied().collect(),
-        theirs.difference(&ours).copied().collect(),
-    )
-}
-
 fn batch_json(frames: &[(SyncId, Vec<u8>)]) -> serde_json::Value {
     serde_json::json!({
         "t": "batch",
@@ -616,13 +590,6 @@ mod tests {
         assert!(hex_decode32("zz").is_err());
         assert!(hex_decode32(&"ab".repeat(31)).is_err());
         assert!(hex_decode32(&format!("{}g", "a".repeat(63))).is_err());
-    }
-
-    #[test]
-    fn diff_sets_splits_push_and_pull() {
-        let (push, pull) = diff_sets(&[sync_id(1), sync_id(2)], &[sync_id(2), sync_id(3)]);
-        assert_eq!(push, vec![sync_id(1)]);
-        assert_eq!(pull, vec![sync_id(3)]);
     }
 
     #[test]

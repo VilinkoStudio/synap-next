@@ -14,7 +14,7 @@
 //! `ingest_frames`，由存储层按父块顺序在单个事务里提交，避免破坏祖先依赖。
 //! 所有帧和节点都来自 main 的 `blockset`，草稿不在其中。
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +24,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use synap_core::{NodeHash, SyncId};
 use synap_engine::{EngineLibrary, MainWatcher};
+use synap_sync::{Progress, NODE_BATCH};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -37,8 +38,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// 消息主体里节点/帧列表的上限，预留枚举与长度前缀开销。
 const MAX_FIELD_BYTES: usize = MAX_MESSAGE_BYTES - 64;
-/// 每批请求的节点哈希数与帧身份数。
-const NODE_BATCH: usize = 128;
+/// 每批请求的帧身份数。
 const FRAME_BATCH: usize = 128;
 
 /// 网络上的节点/帧条目：32 字节身份加原始字节。
@@ -365,77 +365,37 @@ async fn sync_from_remote<F: Fn(bool) + Sync>(
     library: &Arc<EngineLibrary>,
     remote_root: Option<NodeHash>,
 ) -> Result<(), String> {
-    let mut resolved: HashMap<NodeHash, Vec<u8>> = HashMap::new();
-    loop {
-        let need = synap_sync::unresolved(remote_root, &resolved)
-            .map_err(|err| format!("pool sync tree walk: {err}"))?;
-        if need.is_empty() {
-            break;
-        }
-        // 本地已有的节点先填进来，只向对端要缺的子树。
-        for chunk in need.chunks(NODE_BATCH) {
-            let hashes = chunk.to_vec();
-            let have = library_call(library, move |library| {
-                library.sync_nodes(&hashes).map_err(|err| err.message)
-            })
-            .await?;
-            for (hash, body) in have {
-                if !chunk.contains(&hash) {
-                    return Err("pool sync library returned an unrequested node".to_owned());
-                }
-                verify_node(hash, &body)?;
-                resolved.insert(hash, body);
-            }
-        }
-        let missing: Vec<NodeHash> = need
-            .iter()
-            .copied()
-            .filter(|hash| !resolved.contains_key(hash))
-            .collect();
-        link.meter.nodes_fetched(missing.len());
-        for chunk in missing.chunks(NODE_BATCH) {
-            write_wire(
-                link.meter,
-                send,
-                &Wire::NodesRequest {
-                    hashes: encode_hashes(chunk),
-                },
-            )
-            .await?;
-            let raw = match read_wire(link.meter, recv).await? {
-                Wire::Nodes { nodes } => nodes,
-                _ => return Err("pool sync expected nodes reply".to_owned()),
-            };
-            let entries = decode_entries(&raw, chunk.len())?;
-            let wanted: HashSet<NodeHash> = chunk.iter().copied().collect();
-            let mut seen = HashSet::with_capacity(entries.len());
-            for (key, body) in entries {
-                let hash = NodeHash::from_bytes(key);
-                if !wanted.contains(&hash) || !seen.insert(hash) {
-                    return Err("peer returned an unexpected blockset node".to_owned());
-                }
-                verify_node(hash, &body)?;
-                resolved.insert(hash, body);
-            }
-        }
-        if need.iter().any(|hash| !resolved.contains_key(hash)) {
-            return Err("peer omitted a blockset node".to_owned());
-        }
-    }
-
-    let remote_ids = synap_sync::remote_ids(remote_root, &resolved)
-        .map_err(|err| format!("pool sync remote ids: {err}"))?;
-    let local_ids = library_call(library, |library| {
-        library.sync_leaves().map_err(|err| err.message)
+    let mut progress = library_call(library, move |library| {
+        library.compare(remote_root).map_err(|err| err.message)
     })
     .await?;
-    link.meter
-        .local_reads(resolved.len() + remote_ids.len() + local_ids.len());
-    let local_set: BTreeSet<SyncId> = local_ids.into_iter().collect();
-    let want: Vec<SyncId> = remote_ids
-        .into_iter()
-        .filter(|id| !local_set.contains(id))
-        .collect();
+    let want = loop {
+        let comparison = match progress {
+            Progress::Settled(difference) => break difference.missing,
+            Progress::Asking(comparison) => comparison,
+        };
+        link.meter.nodes_fetched(comparison.wants().len());
+        write_wire(
+            link.meter,
+            send,
+            &Wire::NodesRequest {
+                hashes: encode_hashes(comparison.wants()),
+            },
+        )
+        .await?;
+        let raw = match read_wire(link.meter, recv).await? {
+            Wire::Nodes { nodes } => nodes,
+            _ => return Err("pool sync expected nodes reply".to_owned()),
+        };
+        let nodes = decode_entries(&raw, comparison.wants().len())?
+            .into_iter()
+            .map(|(hash, body)| (NodeHash::from_bytes(hash), body))
+            .collect();
+        progress = library_call(library, move |library| {
+            library.supply(comparison, nodes).map_err(|err| err.message)
+        })
+        .await?;
+    };
 
     // 网络按批拉取，全部收齐后作为一批交给库线程，让提交层按父块顺序处理。
     let mut incoming: Vec<(SyncId, Vec<u8>)> = Vec::with_capacity(want.len());
@@ -561,13 +521,6 @@ fn wire_root(root: Option<NodeHash>) -> Option<[u8; 32]> {
 
 fn parse_root(raw: Option<[u8; 32]>) -> Option<NodeHash> {
     raw.map(NodeHash::from_bytes)
-}
-
-fn verify_node(hash: NodeHash, body: &[u8]) -> Result<(), String> {
-    if blake3::hash(body).as_bytes() != hash.as_bytes() {
-        return Err("pool sync node hash mismatch".to_owned());
-    }
-    Ok(())
 }
 
 fn encode_hashes(hashes: &[NodeHash]) -> Vec<u8> {

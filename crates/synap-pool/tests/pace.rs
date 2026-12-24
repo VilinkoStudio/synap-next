@@ -130,11 +130,10 @@ async fn measure(records: usize) {
 fn total(before: (synap_pool::Reading, synap_pool::Reading), a: &Device, b: &Device) -> String {
     let (a, b) = (a.meter() - before.0, b.meter() - before.1);
     format!(
-        "rounds {} · {} bytes · {} nodes · {} local reads · {} frames · {} commits",
+        "rounds {} · {} bytes · {} nodes · {} frames · {} commits",
         a.rounds + b.rounds,
         a.bytes_sent + b.bytes_sent,
         a.nodes_fetched + b.nodes_fetched,
-        a.local_reads + b.local_reads,
         a.frames_received + b.frames_received,
         a.commits + b.commits,
     )

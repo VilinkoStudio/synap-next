@@ -15,6 +15,7 @@ use synap_surface::{
     draft_target as shared_draft_target, page_limit, DraftAction, DraftCommand, ErrorCode, Library,
     LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT, MAX_BATCH_ENTITIES,
 };
+use synap_sync::{Comparison, Progress, SyncError};
 
 use crate::vault::{self, VaultError};
 
@@ -57,6 +58,15 @@ impl std::fmt::Debug for DecisionService {
             .field("model", &self.model)
             .finish_non_exhaustive()
     }
+}
+
+/// main 相对某个旧 `blockset` 根的样子，同一次库线程操作读出。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainSince {
+    /// 现在的 `blockset` 根。
+    pub root: Option<NodeHash>,
+    /// 旧根之后多出的身份。旧根的节点已经被回收时是 `None`。
+    pub added: Option<Vec<SyncId>>,
 }
 
 /// 节点哈希配密文帧：同步对账里搬运的最小单位。
@@ -167,6 +177,23 @@ enum Job {
         reply: mpsc::Sender<Result<NodeBlobs, LibraryError>>,
     },
     SyncLeaves(mpsc::Sender<Result<Vec<SyncId>, LibraryError>>),
+    SyncCompare {
+        remote: Option<NodeHash>,
+        reply: mpsc::Sender<Result<Progress, LibraryError>>,
+    },
+    SyncSupply {
+        comparison: Comparison,
+        nodes: NodeBlobs,
+        reply: mpsc::Sender<Result<Progress, LibraryError>>,
+    },
+    SyncSince {
+        base: Option<NodeHash>,
+        reply: mpsc::Sender<Result<MainSince, LibraryError>>,
+    },
+    SyncLacks {
+        ids: Vec<SyncId>,
+        reply: mpsc::Sender<Result<Vec<SyncId>, LibraryError>>,
+    },
     SyncFrames {
         ids: Vec<SyncId>,
         reply: mpsc::Sender<Result<SyncBlobs, LibraryError>>,
@@ -669,6 +696,31 @@ fn engine_thread(
             }
             Job::SyncLeaves(reply) => {
                 let _ = reply.send(engine.volume().blockset_ids().map_err(store_error));
+            }
+            Job::SyncCompare { remote, reply } => {
+                let _ =
+                    reply.send(Comparison::start(engine.volume(), remote).map_err(compare_error));
+            }
+            Job::SyncSupply {
+                comparison,
+                nodes,
+                reply,
+            } => {
+                let result = comparison.supply(engine.volume(), nodes);
+                let _ = reply.send(result.map_err(compare_error));
+            }
+            Job::SyncSince { base, reply } => {
+                let result = (|| {
+                    let volume = engine.volume();
+                    Ok(MainSince {
+                        added: volume.blockset_since(base)?,
+                        root: volume.blockset_root()?,
+                    })
+                })();
+                let _ = reply.send(result.map_err(store_error));
+            }
+            Job::SyncLacks { ids, reply } => {
+                let _ = reply.send(engine.volume().blockset_lacks(&ids).map_err(store_error));
             }
             Job::SyncFrames { ids, reply } => {
                 let _ = reply.send(engine.volume().sync_frames(&ids).map_err(store_error));
@@ -1438,6 +1490,41 @@ impl EngineLibrary {
         self.ask(Job::SyncLeaves(reply), rx)
     }
 
+    /// 开始和对端的 `blockset` 树比较。
+    pub fn compare(&self, remote: Option<NodeHash>) -> Result<Progress, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::SyncCompare { remote, reply }, rx)
+    }
+
+    /// 把对端送来的节点交给进行中的比较。
+    pub fn supply(
+        &self,
+        comparison: Comparison,
+        nodes: NodeBlobs,
+    ) -> Result<Progress, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::SyncSupply {
+                comparison,
+                nodes,
+                reply,
+            },
+            rx,
+        )
+    }
+
+    /// main 现在的 `blockset` 根，以及比 `base` 多出的身份。
+    pub fn sync_since(&self, base: Option<NodeHash>) -> Result<MainSince, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::SyncSince { base, reply }, rx)
+    }
+
+    /// 这些身份里 main 还没有的。
+    pub fn sync_lacks(&self, ids: Vec<SyncId>) -> Result<Vec<SyncId>, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::SyncLacks { ids, reply }, rx)
+    }
+
     /// 本库设备的池存储密钥，由设备种子派生。
     pub fn pool_storage_key(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, LibraryError> {
         let (reply, rx) = mpsc::channel();
@@ -1538,6 +1625,10 @@ impl MainWatcher for EngineLibrary {
     fn subscribe_main(&self) -> tokio::sync::watch::Receiver<Option<String>> {
         self.watch_tx.subscribe()
     }
+}
+
+fn compare_error(err: SyncError) -> LibraryError {
+    LibraryError::internal(err.to_string())
 }
 
 fn store_error(err: StoreError) -> LibraryError {

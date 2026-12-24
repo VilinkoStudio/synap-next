@@ -39,8 +39,6 @@ counters! {
     bytes_received,
     /// Tree nodes requested from the peer.
     nodes_fetched,
-    /// Tree nodes and identities examined in the local library.
-    local_reads,
     /// Block frames sent.
     frames_sent,
     /// Block frames received.
