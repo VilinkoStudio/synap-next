@@ -114,10 +114,13 @@ class _ReferenceWindowsState<T> extends State<_ReferenceWindows<T>> {
   }
 
   void _start() {
-    final refs = widget.refs;
-    for (var at = 0; at < refs.length; at += _groupLimit) {
-      final group = refs.skip(at).take(_groupLimit);
-      _watch({for (final (i, ref) in group.indexed) 'r$i': ref});
+    final refs = widget.refs.iterator;
+    while (refs.moveNext()) {
+      final group = {'r0': refs.current};
+      while (group.length < _groupLimit && refs.moveNext()) {
+        group['r${group.length}'] = refs.current;
+      }
+      _watch(group);
     }
   }
 

@@ -226,16 +226,17 @@ class _ProjectionRows extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final shown = preview && rows.length > 12 ? rows.sublist(0, 12) : rows;
-    final evidence = [
-      for (final row in shown) _Evidence.row(projection, row.value),
-    ];
+    // 同一实体可以出现多次，按窗口行而不是实体 ID 复用这次构建的证据。
+    final evidence = {
+      for (final row in shown) row: _Evidence.row(projection, row.value),
+    };
     final own = _wantsOwnPreview(itemDensity ?? lens.density);
     return _windows(
       _previews,
-      evidence.map((row) => row.missingPreview(own: own)),
+      evidence.values.map((row) => row.missingPreview(own: own)),
       (previews) => _windows(
         _attachments,
-        evidence.map((row) => row.isStream ? row.id : null),
+        evidence.values.map((row) => row.isStream ? row.id : null),
         (attached) => HostContainer(
           key: storeKey,
           lens: lens,
@@ -245,10 +246,9 @@ class _ProjectionRows extends StatelessWidget {
           itemDensity: itemDensity,
           onLoadMore: onLoadMore,
           onLensChanged: onLensChanged,
-          rowAction: (row, field) =>
-              _rowAction(host, _Evidence.row(projection, row.value), field),
+          rowAction: (row, field) => _rowAction(host, evidence[row]!, field),
           buildRow: (row, density) => host.present(
-            _Evidence.row(projection, row.value).withPreviews(previews),
+            evidence[row]!.withPreviews(previews),
             density,
             pinned: pinnedViewId,
             attached: attached,
