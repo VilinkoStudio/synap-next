@@ -20,10 +20,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use synap_core::{NodeHash, SyncId};
 use synap_engine::{EngineLibrary, MainWatcher};
 use tokio::sync::mpsc;
+
+use crate::{
+    meter::Meter,
+    reach::{Outcome, Reach, Step},
+};
 
 /// 单次网络读写的上限。空闲监听（accept 流、等 main 通知）不设超时。
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,19 +77,45 @@ impl<'a, F: Fn(bool) + Sync> Reporter<'a, F> {
     }
 }
 
+/// One session's instruments: what it reports, counts and lets an experiment break.
+struct Link<'a, F: Fn(bool) + Sync> {
+    reporter: Reporter<'a, F>,
+    peer: EndpointId,
+    reach: &'a Reach,
+    meter: &'a Meter,
+}
+
+impl<F: Fn(bool) + Sync> Link<'_, F> {
+    fn at(&self, step: Step) -> Result<bool, String> {
+        match self.reach.at(self.peer, step) {
+            Outcome::Proceed => Ok(true),
+            Outcome::Miss => Ok(step != Step::Woken),
+            Outcome::Cut => Err("pool sync interrupted".to_owned()),
+        }
+    }
+}
+
 pub(crate) async fn run(
     conn: &iroh::endpoint::Connection,
     library: &std::sync::Arc<synap_engine::EngineLibrary>,
+    reach: &Reach,
+    meter: &Meter,
     progress: impl Fn(bool) + Sync,
 ) -> Result<(), String> {
     // 先订阅再对账：订阅之后发生的 main 变化都会在下一轮补上。
     let mut watch = library.subscribe_main();
-    let reporter = Reporter::new(&progress);
-    reporter.set(false);
+    let link = Link {
+        reporter: Reporter::new(&progress),
+        peer: conn.remote_id(),
+        reach,
+        meter,
+    };
+    meter.sessions(1);
+    link.reporter.set(false);
 
     let (wake_tx, mut wake_rx) = mpsc::channel::<()>(1);
-    let serving = serve_loop(conn, library, &wake_tx, &reporter);
-    let driving = drive_loop(conn, library, &mut watch, &mut wake_rx, &reporter);
+    let serving = serve_loop(conn, library, &wake_tx, &link);
+    let driving = drive_loop(conn, library, &mut watch, &mut wake_rx, &link);
     tokio::try_join!(serving, driving)?;
     Ok(())
 }
@@ -93,18 +125,22 @@ async fn drive_loop<F: Fn(bool) + Sync>(
     library: &Arc<EngineLibrary>,
     watch: &mut tokio::sync::watch::Receiver<Option<String>>,
     wake: &mut mpsc::Receiver<()>,
-    reporter: &Reporter<'_, F>,
+    link: &Link<'_, F>,
 ) -> Result<(), String> {
     loop {
         // 即将读取当前根；此前发生的通知都包含在这次快照里，不让它们再触发一遍。
         let _ = watch.borrow_and_update();
         let local_root = read_root(library).await?;
-        pull_once(conn, library, local_root, reporter).await?;
+        link.meter.rounds(1);
+        pull_once(conn, library, local_root, link).await?;
 
         tokio::select! {
             changed = watch.changed() => {
                 if changed.is_err() {
                     return Err("pool sync main watcher closed".to_owned());
+                }
+                while !link.at(Step::Woken)? {
+                    let _ = watch.changed().await;
                 }
             }
             triggered = wake.recv() => {
@@ -120,7 +156,7 @@ async fn pull_once<F: Fn(bool) + Sync>(
     conn: &Connection,
     library: &Arc<EngineLibrary>,
     local_root: Option<NodeHash>,
-    reporter: &Reporter<'_, F>,
+    link: &Link<'_, F>,
 ) -> Result<(), String> {
     let (mut send, mut recv) = tokio::time::timeout(IO_TIMEOUT, conn.open_bi())
         .await
@@ -128,40 +164,42 @@ async fn pull_once<F: Fn(bool) + Sync>(
         .map_err(|err| format!("pool sync open stream: {err}"))?;
 
     write_wire(
+        link.meter,
         &mut send,
         &Wire::Hello {
             root: wire_root(local_root),
         },
     )
     .await?;
-    let remote_root = match read_wire(&mut recv).await? {
+    let remote_root = match read_wire(link.meter, &mut recv).await? {
         Wire::Hello { root } => parse_root(root),
         _ => return Err("pool sync expected root reply".to_owned()),
     };
 
     if remote_root != local_root {
-        reporter.set(false);
-        sync_from_remote(&mut send, &mut recv, library, remote_root).await?;
+        link.reporter.set(false);
+        sync_from_remote(link, &mut send, &mut recv, library, remote_root).await?;
     }
 
     let current = read_root(library).await?;
     write_wire(
+        link.meter,
         &mut send,
         &Wire::Done {
             root: wire_root(current),
         },
     )
     .await?;
-    let remote_after = match read_wire(&mut recv).await? {
+    let remote_after = match read_wire(link.meter, &mut recv).await? {
         Wire::DoneAck { root } => parse_root(root),
         _ => return Err("pool sync expected completion reply".to_owned()),
     };
 
     let local_after = read_root(library).await?;
     if local_after == remote_after {
-        reporter.set(true);
+        link.reporter.set(true);
     } else {
-        reporter.set(false);
+        link.reporter.set(false);
     }
     // 对端已经收到 DoneAck；连接上的关闭错误留给 accept 循环判断。
     let _ = send.finish();
@@ -172,7 +210,7 @@ async fn serve_loop<F: Fn(bool) + Sync>(
     conn: &Connection,
     library: &Arc<EngineLibrary>,
     wake: &mpsc::Sender<()>,
-    reporter: &Reporter<'_, F>,
+    link: &Link<'_, F>,
 ) -> Result<(), String> {
     loop {
         // 空闲等待对端发起同步，不设超时；连接关闭时 QUIC 会结束这个等待。
@@ -180,7 +218,7 @@ async fn serve_loop<F: Fn(bool) + Sync>(
             .accept_bi()
             .await
             .map_err(|err| format!("pool sync accept stream: {err}"))?;
-        serve_stream(&mut send, &mut recv, library, wake, reporter).await?;
+        serve_stream(&mut send, &mut recv, library, wake, link).await?;
     }
 }
 
@@ -189,14 +227,15 @@ async fn serve_stream<F: Fn(bool) + Sync>(
     recv: &mut RecvStream,
     library: &Arc<EngineLibrary>,
     wake: &mpsc::Sender<()>,
-    reporter: &Reporter<'_, F>,
+    link: &Link<'_, F>,
 ) -> Result<(), String> {
-    let peer_root = match read_wire(recv).await? {
+    let peer_root = match read_wire(link.meter, recv).await? {
         Wire::Hello { root } => parse_root(root),
         _ => return Err("pool sync expected peer root".to_owned()),
     };
     let local_root = read_root(library).await?;
     write_wire(
+        link.meter,
         send,
         &Wire::Hello {
             root: wire_root(local_root),
@@ -204,12 +243,12 @@ async fn serve_stream<F: Fn(bool) + Sync>(
     )
     .await?;
     if peer_root != local_root {
-        reporter.set(false);
+        link.reporter.set(false);
         let _ = wake.try_send(());
     }
 
     loop {
-        match read_wire(recv).await? {
+        match read_wire(link.meter, recv).await? {
             Wire::NodesRequest { hashes } => {
                 let hashes = decode_hashes(&hashes, NODE_BATCH)?;
                 let expected = hashes.len();
@@ -226,7 +265,7 @@ async fn serve_stream<F: Fn(bool) + Sync>(
                     .map(|(hash, body)| (*hash.as_bytes(), body))
                     .collect();
                 let encoded = encode_entries(&entries)?;
-                write_wire(send, &Wire::Nodes { nodes: encoded }).await?;
+                write_wire(link.meter, send, &Wire::Nodes { nodes: encoded }).await?;
             }
             Wire::FramesRequest { ids } => {
                 let ids = decode_ids(&ids, FRAME_BATCH)?;
@@ -242,12 +281,13 @@ async fn serve_stream<F: Fn(bool) + Sync>(
                     .into_iter()
                     .map(|(id, body)| (*id.as_bytes(), body))
                     .collect();
-                send_frames(send, entries).await?;
+                send_frames(link.meter, send, entries).await?;
             }
             Wire::Done { root } => {
                 let peer_after = parse_root(root);
                 let local_after = read_root(library).await?;
                 write_wire(
+                    link.meter,
                     send,
                     &Wire::DoneAck {
                         root: wire_root(local_after),
@@ -255,9 +295,9 @@ async fn serve_stream<F: Fn(bool) + Sync>(
                 )
                 .await?;
                 if peer_after == local_after {
-                    reporter.set(true);
+                    link.reporter.set(true);
                 } else {
-                    reporter.set(false);
+                    link.reporter.set(false);
                     let _ = wake.try_send(());
                 }
                 let _ = send.finish();
@@ -268,9 +308,15 @@ async fn serve_stream<F: Fn(bool) + Sync>(
     }
 }
 
-async fn send_frames(send: &mut SendStream, entries: Vec<EncodedPair>) -> Result<(), String> {
+async fn send_frames(
+    meter: &Meter,
+    send: &mut SendStream,
+    entries: Vec<EncodedPair>,
+) -> Result<(), String> {
+    meter.frames_sent(entries.len());
     if entries.is_empty() {
         return write_wire(
+            meter,
             send,
             &Wire::Frames {
                 frames: Vec::new(),
@@ -299,6 +345,7 @@ async fn send_frames(send: &mut SendStream, entries: Vec<EncodedPair>) -> Result
         let encoded = encode_entries(&entries[start..end])?;
         let done = end == entries.len();
         write_wire(
+            meter,
             send,
             &Wire::Frames {
                 frames: encoded,
@@ -311,7 +358,8 @@ async fn send_frames(send: &mut SendStream, entries: Vec<EncodedPair>) -> Result
     Ok(())
 }
 
-async fn sync_from_remote(
+async fn sync_from_remote<F: Fn(bool) + Sync>(
+    link: &Link<'_, F>,
     send: &mut SendStream,
     recv: &mut RecvStream,
     library: &Arc<EngineLibrary>,
@@ -344,15 +392,17 @@ async fn sync_from_remote(
             .copied()
             .filter(|hash| !resolved.contains_key(hash))
             .collect();
+        link.meter.nodes_fetched(missing.len());
         for chunk in missing.chunks(NODE_BATCH) {
             write_wire(
+                link.meter,
                 send,
                 &Wire::NodesRequest {
                     hashes: encode_hashes(chunk),
                 },
             )
             .await?;
-            let raw = match read_wire(recv).await? {
+            let raw = match read_wire(link.meter, recv).await? {
                 Wire::Nodes { nodes } => nodes,
                 _ => return Err("pool sync expected nodes reply".to_owned()),
             };
@@ -379,6 +429,8 @@ async fn sync_from_remote(
         library.sync_leaves().map_err(|err| err.message)
     })
     .await?;
+    link.meter
+        .local_reads(resolved.len() + remote_ids.len() + local_ids.len());
     let local_set: BTreeSet<SyncId> = local_ids.into_iter().collect();
     let want: Vec<SyncId> = remote_ids
         .into_iter()
@@ -389,6 +441,7 @@ async fn sync_from_remote(
     let mut incoming: Vec<(SyncId, Vec<u8>)> = Vec::with_capacity(want.len());
     for chunk in want.chunks(FRAME_BATCH) {
         write_wire(
+            link.meter,
             send,
             &Wire::FramesRequest {
                 ids: encode_ids(chunk),
@@ -397,7 +450,7 @@ async fn sync_from_remote(
         .await?;
         let mut remaining: BTreeSet<SyncId> = chunk.iter().copied().collect();
         loop {
-            let (raw, done) = match read_wire(recv).await? {
+            let (raw, done) = match read_wire(link.meter, recv).await? {
                 Wire::Frames { frames, done } => (frames, done),
                 _ => return Err("pool sync expected frames reply".to_owned()),
             };
@@ -412,6 +465,9 @@ async fn sync_from_remote(
                 }
                 incoming.push((id, body));
             }
+            link.at(Step::Received {
+                frames: incoming.len(),
+            })?;
             if done {
                 break;
             }
@@ -421,6 +477,8 @@ async fn sync_from_remote(
         }
     }
     if !incoming.is_empty() {
+        link.meter.frames_received(incoming.len());
+        link.meter.commits(1);
         library_call(library, move |library| {
             library
                 .ingest_frames(&incoming)
@@ -428,6 +486,7 @@ async fn sync_from_remote(
                 .map_err(|err| err.message)
         })
         .await?;
+        link.at(Step::Stored)?;
     }
     Ok(())
 }
@@ -450,7 +509,7 @@ async fn read_root(library: &Arc<EngineLibrary>) -> Result<Option<NodeHash>, Str
     .await
 }
 
-async fn write_wire(send: &mut SendStream, message: &Wire) -> Result<(), String> {
+async fn write_wire(meter: &Meter, send: &mut SendStream, message: &Wire) -> Result<(), String> {
     let bytes = postcard::to_allocvec(message).map_err(|err| format!("pool sync encode: {err}"))?;
     if bytes.len() > MAX_MESSAGE_BYTES {
         return Err("pool sync message exceeds limit".to_owned());
@@ -467,10 +526,12 @@ async fn write_wire(send: &mut SendStream, message: &Wire) -> Result<(), String>
             .map_err(|err| format!("pool sync write: {err}"))
     })
     .await
-    .map_err(|_| "pool sync write timed out".to_owned())?
+    .map_err(|_| "pool sync write timed out".to_owned())??;
+    meter.bytes_sent(bytes.len() + 4);
+    Ok(())
 }
 
-async fn read_wire(recv: &mut RecvStream) -> Result<Wire, String> {
+async fn read_wire(meter: &Meter, recv: &mut RecvStream) -> Result<Wire, String> {
     let mut prefix = [0u8; 4];
     tokio::time::timeout(IO_TIMEOUT, recv.read_exact(&mut prefix))
         .await
@@ -485,6 +546,7 @@ async fn read_wire(recv: &mut RecvStream) -> Result<Wire, String> {
         .await
         .map_err(|_| "pool sync read timed out".to_owned())?
         .map_err(|err| format!("pool sync read: {err}"))?;
+    meter.bytes_received(len + 4);
     let (message, trailing) =
         postcard::take_from_bytes(&buf).map_err(|err| format!("pool sync decode: {err}"))?;
     if !trailing.is_empty() {

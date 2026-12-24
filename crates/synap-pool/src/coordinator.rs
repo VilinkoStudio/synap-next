@@ -28,7 +28,9 @@ use zeroize::Zeroizing;
 use crate::{
     authenticate,
     identity::{self, Identity, Peer},
+    meter::{Meter, Reading},
     pairing::{self, Pairing},
+    reach::Reach,
     replicate, Membership, Role, ALPN,
 };
 
@@ -79,6 +81,8 @@ pub(crate) struct Shared {
     key: Zeroizing<[u8; 32]>,
     state: Mutex<State>,
     changes: watch::Sender<u64>,
+    pub reach: Reach,
+    pub meter: Meter,
 }
 
 #[derive(Default)]
@@ -177,6 +181,17 @@ impl Coordinator {
         device: DeviceId,
         rt: Handle,
     ) -> Result<Self, String> {
+        Self::open_with(library, dir, device, rt, Reach::default())
+    }
+
+    /// Open with an explicit contact policy.
+    pub fn open_with(
+        library: Arc<EngineLibrary>,
+        dir: &Path,
+        device: DeviceId,
+        rt: Handle,
+        reach: Reach,
+    ) -> Result<Self, String> {
         let key = library.pool_storage_key().map_err(|_| "无法读取设备密钥")?;
         let delivery = *device.as_bytes();
         let local = Identity::load(dir, &key, delivery)?;
@@ -190,6 +205,8 @@ impl Coordinator {
                 ..State::default()
             }),
             changes: watch::channel(0).0,
+            reach,
+            meter: Meter::default(),
         });
         let this = Self { shared, rt };
         this.restart(&mut this.shared.lock());
@@ -198,6 +215,11 @@ impl Coordinator {
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.shared.changes.subscribe()
+    }
+
+    /// Totals of the replication work done since the vault was opened.
+    pub fn meter(&self) -> Reading {
+        self.shared.meter.read()
     }
 
     fn restart(&self, state: &mut State) {
@@ -381,8 +403,20 @@ pub(crate) fn target(id: EndpointId, addresses: &[SocketAddr]) -> EndpointAddr {
     EndpointAddr::from_parts(id, addresses.iter().copied().map(TransportAddr::Ip))
 }
 
+pub(crate) fn listener(reach: &Reach) -> iroh::endpoint::Builder {
+    let builder = Endpoint::builder(presets::Minimal);
+    if reach.loopback_only {
+        builder
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("loopback address")
+    } else {
+        builder
+    }
+}
+
 async fn network(shared: Arc<Shared>, generation: u64, secret: SecretKey) {
-    let endpoint = Endpoint::builder(presets::Minimal)
+    let endpoint = listener(&shared.reach)
         .secret_key(secret)
         .alpns(vec![ALPN.to_vec(), pairing::ALPN.to_vec()])
         .bind()
@@ -398,13 +432,15 @@ async fn network(shared: Arc<Shared>, generation: u64, secret: SecretKey) {
             return;
         }
     };
-    if let (Ok(lookup), Ok(mdns)) = (
-        ep.address_lookup(),
-        MdnsAddressLookup::builder()
-            .service_name("synap-pool-v1")
-            .build(ep.id()),
-    ) {
-        lookup.add(mdns);
+    if shared.reach.lan_discovery {
+        if let (Ok(lookup), Ok(mdns)) = (
+            ep.address_lookup(),
+            MdnsAddressLookup::builder()
+                .service_name("synap-pool-v1")
+                .build(ep.id()),
+        ) {
+            lookup.add(mdns);
+        }
     }
     {
         let mut s = shared.lock();
@@ -430,7 +466,7 @@ async fn network(shared: Arc<Shared>, generation: u64, secret: SecretKey) {
                 tasks.spawn(async move {
                     if let Ok(Ok(conn)) = timeout(CONNECT,async { incoming.await }).await {
                         if conn.alpn()==pairing::ALPN { pairing::accept(&shared,generation,conn).await; }
-                        else { session(&shared,generation,conn,false).await; }
+                        else if shared.reach.permits(conn.remote_id()) { session(&shared,generation,conn,false).await; }
                     }
                     None
                 });
@@ -442,7 +478,7 @@ async fn network(shared: Arc<Shared>, generation: u64, secret: SecretKey) {
                 let Some(local) = local else { return };
                 for (&id,peer) in &local.peers {
                     let link = links.entry(id).or_default();
-                    if link.connection.is_some() || link.retry > Instant::now() || !dialing.insert(id) { continue }
+                    if link.connection.is_some() || link.retry > Instant::now() || !shared.reach.permits(id) || !dialing.insert(id) { continue }
                     if link.failures == 0 { link.state = "connecting"; shared.notify(); }
                     let addr = target(id,&peer.addresses);
                     let shared = shared.clone();
@@ -627,9 +663,13 @@ async fn session(shared: &Shared, generation: u64, conn: Connection, outgoing: b
             shared.notify();
         }
     };
-    let result = replicate::run(&conn, &shared.library, |ready| {
-        update(if ready { "live" } else { "syncing" })
-    })
+    let result = replicate::run(
+        &conn,
+        &shared.library,
+        &shared.reach,
+        &shared.meter,
+        |ready| update(if ready { "live" } else { "syncing" }),
+    )
     .await;
     update(if result.is_err() && conn.close_reason().is_none() {
         "error"

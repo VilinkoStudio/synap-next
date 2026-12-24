@@ -12,8 +12,8 @@ use std::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use iroh::{
-    endpoint::{presets, Connection, RecvStream, SendStream},
-    Endpoint, EndpointId, SecretKey,
+    endpoint::{Connection, RecvStream, SendStream},
+    EndpointId, SecretKey,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
@@ -24,7 +24,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     bootstrap,
-    coordinator::{addresses, contacts, now, target, verify_directory, Contact, Shared, State},
+    coordinator::{
+        addresses, contacts, listener, now, target, verify_directory, Contact, Shared, State,
+    },
     identity::{self, Identity, Peer},
     Device, Pool, Role,
 };
@@ -481,7 +483,7 @@ async fn receive(
     let remote = EndpointId::from_bytes(&ticket.endpoint).map_err(|_| INVALID)?;
     let key = SecretKey::generate();
     let signer = identity::signing_key();
-    let ep = Endpoint::builder(presets::Minimal)
+    let ep = listener(&shared.reach)
         .secret_key(key.clone())
         .bind()
         .await
