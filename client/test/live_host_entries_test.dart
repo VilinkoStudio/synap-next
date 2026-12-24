@@ -378,6 +378,38 @@ void main() {
     expect(backend.reads, ['A']);
   });
 
+  testWidgets('流式行下方的挂载指回这一行时只留链接', (tester) async {
+    final backend = HostBackend(
+      catalogValue: catalogOf(
+        views: [viewMeta('lab/back', slot: 'title', projection: attachments)],
+      ),
+      entities: {
+        'A': entity('A', {
+          'std/Titled@1': {'title': 'A 又展开了一次'},
+        }),
+      },
+      tables: {
+        'lab/feed': {
+          '1': {
+            'id': ref('A'),
+            'context': ref('space'),
+            'at_ms': 1,
+            'title': 'A',
+            'traits': <String, dynamic>{},
+          },
+        },
+        attachments: {
+          'A/B': {'id': ref('B'), 'subject': ref('A'), 'title': 'B'},
+        },
+      },
+      views: {'lab/back': embed(get('row.subject'), density: 'row')},
+    );
+    await show(tester, projectionPage(backend, openStore(backend, 'lab/feed')));
+    expect(find.text('打开已展开的记录'), findsOneWidget);
+    expect(find.text('A 又展开了一次'), findsNothing);
+    expect(backend.reads, isEmpty);
+  });
+
   for (final (label, _, nest, open) in _entries) {
     testWidgets('$label：抽取失败的 Trait 不参与匹配，也读不出值', (tester) async {
       final backend = _library(

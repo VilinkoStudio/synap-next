@@ -46,10 +46,13 @@ class _StreamRowChrome extends StatelessWidget {
             embedded: true,
             lens: HostLens.row,
             rows: attachments,
-            buildRow: (use, _) => host.present(
-              _Evidence.row(_attachmentsProjection, use.value),
-              Density.row,
-            ),
+            // 挂载画在这一行里面，指回来时只留链接。
+            buildRow: (use, _) => host
+                .childrenOf(row.id)
+                .present(
+                  _Evidence.row(_attachmentsProjection, use.value),
+                  Density.row,
+                ),
           ),
         ],
         if (attachments.length >= _attachments.limit)
