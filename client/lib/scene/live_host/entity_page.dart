@@ -31,12 +31,17 @@ class LiveEntityPageView extends StatefulWidget {
   State<LiveEntityPageView> createState() => _LiveEntityPageViewState();
 }
 
+const _recordChanged = '页面已换成另一条记录，这里的内容没有保存';
+
 class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   Map<String, dynamic>? _entity;
   Map<String, dynamic>? _schema;
   final Map<String, Map<String, dynamic>> _traitDefs = {};
   String? _error;
-  bool _saving = false;
+
+  /// 正在进行的保存。换目标会清掉它，迟到的旧保存就解不了新目标的锁。
+  Object? _save;
+  bool get _saving => _save != null;
   bool _showHostPanel = false;
   bool _editingBody = false;
   String? _bodyEditError;
@@ -101,7 +106,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       _entity = null;
       _error = null;
       _traitDefs.clear();
-      _saving = false;
+      _save = null;
       _showHostPanel = false;
       _editingBody = false;
       _bodyEditError = null;
@@ -332,7 +337,8 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     String okMsg,
   ) async {
     final source = _entity;
-    setState(() => _saving = true);
+    final save = Object();
+    setState(() => _save = save);
     try {
       await widget.backend.callEntity(widget.entityId, trait, method, args);
       if (!mounted || source != _entity) return;
@@ -346,8 +352,23 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         SnackBar(behavior: SnackBarBehavior.floating, content: Text('写入失败：$e')),
       );
     } finally {
-      if (mounted) setState(() => _saving = false);
+      _finish(save);
     }
+  }
+
+  void _finish(Object save) {
+    if (mounted && identical(_save, save)) setState(() => _save = null);
+  }
+
+  /// 对话框和全屏编辑打开时的那条记录是否还在这一页上。同 ID 换库不算；
+  /// 刷新目录或重读同一条记录不影响。
+  bool Function() _openedRecord() {
+    final backend = widget.backend;
+    final entityId = widget.entityId;
+    return () =>
+        mounted &&
+        identical(widget.backend, backend) &&
+        widget.entityId == entityId;
   }
 
   bool get _writable {
@@ -380,8 +401,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     if (!_writable || _saving) return;
     final source = _entity;
     final nextBody = _bodyEditCtrl.text;
+    final save = Object();
     setState(() {
-      _saving = true;
+      _save = save;
       _bodyEditError = null;
     });
     try {
@@ -407,16 +429,26 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       if (!mounted || source != _entity) return;
       setState(() => _bodyEditError = '写入失败：$e');
     } finally {
-      if (mounted) setState(() => _saving = false);
+      _finish(save);
     }
   }
 
   Future<void> _openBodyFocusEditor(String titleStr) async {
+    final isCurrent = _openedRecord();
     final result = await Navigator.of(context).push<bool>(
       MaterialPageRoute<bool>(
         fullscreenDialog: true,
         builder: (ctx) {
           final t = SynapTokens.of(ctx);
+          // 记录换掉后不关编辑器，写下的内容还能复制走。
+          void save() => isCurrent()
+              ? Navigator.pop(ctx, true)
+              : ScaffoldMessenger.of(ctx).showSnackBar(
+                  const SnackBar(
+                    behavior: SnackBarBehavior.floating,
+                    content: Text(_recordChanged),
+                  ),
+                );
           return Scaffold(
             backgroundColor: t.canvasBg,
             appBar: AppBar(
@@ -438,7 +470,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
                     label: '保存',
                     kind: SynapButtonKind.primary,
                     compact: true,
-                    onPressed: () => Navigator.pop(ctx, true),
+                    onPressed: save,
                   ),
                 ),
               ],
@@ -453,7 +485,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
                     expand: true,
                     autofocus: true,
                     hintText: '写下正文，支持 Markdown…',
-                    onSubmit: () => Navigator.pop(ctx, true),
+                    onSubmit: save,
                     onCancel: () => Navigator.pop(ctx, false),
                   ),
                 ),
@@ -463,7 +495,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         },
       ),
     );
-    if (result == true && mounted) {
+    if (result == true && isCurrent()) {
       await _saveBodyEdit();
     }
   }
@@ -474,13 +506,17 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     int maxLines = 8,
     required Future<void> Function(String) onSave,
   }) async {
+    final isCurrent = _openedRecord();
     await showDialog<void>(
       context: context,
       builder: (_) => _LiveTextEditDialog(
         title: title,
         initial: initial,
         maxLines: maxLines,
-        onSave: onSave,
+        onSave: (text) async {
+          if (!isCurrent()) throw StateError(_recordChanged);
+          await onSave(text);
+        },
       ),
     );
   }

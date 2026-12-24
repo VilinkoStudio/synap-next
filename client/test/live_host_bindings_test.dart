@@ -538,6 +538,48 @@ void main() {
   });
 
   group('实体详情', () {
+    testWidgets('旧库的写入晚到，不解锁也不刷新新库的同名记录', (tester) async {
+      final first = _recordLibrary('旧库');
+      final second = _recordLibrary('新库');
+      await show(tester, entityPage(first, 'A'));
+      final old = first.heldWrites['A'] = Completer<void>();
+      await tester.tap(find.byType(SynapCheckbox).first);
+      await tester.pump();
+      expect(first.writes, [_done('A')]);
+
+      await show(tester, entityPage(second, 'A'));
+      final next = second.heldWrites['A'] = Completer<void>();
+      await tester.tap(find.byType(SynapCheckbox).first);
+      await tester.pump();
+      old.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('已标记完成'), findsNothing);
+      expect(second.reads, ['A']);
+      await tester.tap(find.byType(SynapCheckbox).first);
+      await tester.pump();
+      expect(second.writes, [_done('A')], reason: '新库的写入仍在进行');
+
+      next.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('已标记完成'), findsOneWidget);
+      expect(second.reads, ['A', 'A'], reason: '自己的写入完成后重读一次');
+    });
+
+    testWidgets('标题对话框打开期间切库，保存不写新库的同名记录', (tester) async {
+      final first = _recordLibrary('旧库');
+      final second = _recordLibrary('新库');
+      await show(tester, entityPage(first, 'A'));
+      await tester.tap(find.byTooltip('编辑标题'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '旧对话框');
+      await show(tester, entityPage(second, 'A'));
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(first.writes, isEmpty);
+      expect(second.writes, isEmpty);
+      expect(find.text('旧对话框'), findsOneWidget, reason: '输入留着，用户还能取走');
+    });
+
     testWidgets('标题对话框里的合法保存仍写原记录', (tester) async {
       final backend = _recordLibrary('A');
       await show(tester, entityPage(backend, 'A'));
@@ -556,6 +598,49 @@ void main() {
         ],
       ]);
       expect(find.byType(TextField), findsNothing);
+    });
+
+    testWidgets('全屏正文编辑期间切库，保存不写新库的同名记录', (tester) async {
+      final first = _recordLibrary('旧库');
+      final second = _recordLibrary('新库');
+      await show(tester, entityPage(first, 'A'));
+      await tester.tap(find.text('编辑正文'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('专注全屏'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '旧编辑器');
+      await show(tester, entityPage(second, 'A'));
+      await tester.tap(find.text('保存').last);
+      await tester.pumpAndSettle();
+      expect(first.writes, isEmpty);
+      expect(second.writes, isEmpty);
+      expect(find.text('旧编辑器'), findsOneWidget, reason: '输入留着，用户还能取走');
+      await tester.tap(find.byTooltip('退出全屏'));
+      await tester.pumpAndSettle();
+      expect(find.text('旧编辑器'), findsNothing);
+      expect(find.text('新库 的正文'), findsOneWidget);
+      expect(second.writes, isEmpty);
+    });
+
+    testWidgets('对话框打开期间刷新目录或重读同一条记录，保存仍有效', (tester) async {
+      final backend = _recordLibrary('A');
+      await show(tester, entityPage(backend, 'A'));
+      await tester.tap(find.byTooltip('编辑标题'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '新标题');
+      backend.catalogValue = catalogOf(views: [viewMeta('lab/new')]);
+      await show(tester, entityPage(backend, 'A'));
+      expect(backend.reads, ['A', 'A']);
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(backend.writes, [
+        [
+          'A',
+          'std/Titled@1',
+          'set_title',
+          {'title': '新标题'},
+        ],
+      ]);
     });
 
     testWidgets('旧详情回读晚于新目标，仍显示新目标', (tester) async {
