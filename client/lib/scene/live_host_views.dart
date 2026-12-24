@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 
 import '../backend/live_session.dart';
@@ -35,7 +36,10 @@ part 'live_host/text_edit_dialog.dart';
 part 'live_host/lens_menu.dart';
 part 'live_host/embed_slots.dart';
 part 'live_host/view_composition.dart';
-part 'live_host/reference_previews.dart';
+part 'live_host/row_evidence.dart';
+part 'live_host/row_actions.dart';
+part 'live_host/row_chrome.dart';
+part 'live_host/reference_windows.dart';
 part 'live_host/stream.dart';
 
 /// Lens 菜单里「默认八槽卡框」的显式选择：与 `null`（自动匹配）区分开。
