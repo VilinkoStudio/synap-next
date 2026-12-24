@@ -68,12 +68,10 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   }
 
   void _bindChoice() {
-    final projections = widget.catalog?['projections'] as List? ?? [];
-    final supported = projections.any(
-      (p) => p is Map && p['name'] == 'synap.settings/view_preferences',
-    );
     _choice.bind(
-      supported ? widget.backend : null,
+      _publishes(widget.catalog, 'synap.settings/view_preferences')
+          ? widget.backend
+          : null,
       'entity/${widget.entityId}',
     );
   }
@@ -569,11 +567,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     final heads = entity['heads'] as int? ?? 1;
     final unknownPlugin = entity['schema'] is String && _schema == null;
 
-    final projections = widget.catalog?['projections'];
     final showMembers =
         traits['std/Context@1']?['members'] is List &&
-        projections is List &&
-        projections.any((p) => p is Map && p['name'] == _membersProjection);
+        _publishes(widget.catalog, _membersProjection);
     final remainingTraits = Map<String, dynamic>.of(traits)
       ..remove('std/Titled@1')
       ..remove('std/HasText@1')
@@ -632,29 +628,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         ),
     ];
 
-    final schemaId = entity['schema'] is String
-        ? entity['schema'] as String
-        : null;
-    final target = ViewTarget(
-      id: widget.entityId,
-      schema: schemaId,
-      traits: _traitValues(traits).keys.toList(),
-    );
-    final data = ViewData(
-      entityId: widget.entityId,
-      traits: _traitValues(traits),
-      beforeCall: (trait, _) async {
-        if (!_writable ||
-            _saving ||
-            !identical(_entity, entity) ||
-            !target.traits.contains(trait)) {
-          throw StateError('该记录不可写或已变化');
-        }
-      },
-      afterCall: () async {
-        if (mounted && identical(_entity, entity)) await _load();
-      },
-    );
+    final target = _Evidence.entity(widget.entityId, entity);
     final matcher = _matcher;
 
     final canEditBody = bodyStr != null && _writable && !_saving;
@@ -799,8 +773,18 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       ),
       Density.page,
       target,
-      data,
       pinned: _pinnedViewId,
+      beforeCall: (trait, _) async {
+        if (!_writable ||
+            _saving ||
+            !identical(_entity, entity) ||
+            !target.capabilities.contains(trait)) {
+          throw StateError('该记录不可写或已变化');
+        }
+      },
+      afterCall: () async {
+        if (mounted && identical(_entity, entity)) await _load();
+      },
     );
     final lensMatches = composition.matches;
     final pageFrame = composition.frame(
@@ -932,7 +916,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
           return const Center(child: CircularProgressIndicator());
         }
         if (!snapshot.hasData) return ordinary(pageFrame);
-        final group = PageTabs.bind(snapshot.data, data);
+        final group = PageTabs.bind(snapshot.data, composition.data);
         if (group == null) return ordinary(composition.root(pageFrame));
         return _SceneStream(
           host: composition.children,

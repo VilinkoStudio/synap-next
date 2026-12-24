@@ -1,12 +1,5 @@
 part of '../live_host_views.dart';
 
-bool _canWriteRecord(Map entity) =>
-    entity['deleted'] != true &&
-    entity['error'] == null &&
-    entity['heads'] == 1 &&
-    entity['writable'] != false &&
-    entity['stale'] != true;
-
 /// Scoped to one loaded source. Changing vault, draft, catalog or source
 /// disposes both the window and the authority of outstanding dialog callbacks.
 class _RecordUses extends StatefulWidget {
@@ -45,12 +38,10 @@ class _RecordUsesState extends State<_RecordUses> {
   @override
   void initState() {
     super.initState();
-    final projections = widget.catalog?['projections'];
-    if (projections is List &&
-        projections.any((p) => p is Map && p['name'] == 'std/attachments')) {
+    if (widget.host.publishes(_attachmentsProjection)) {
       _uses = RangeStore(
         backend: widget.backend,
-        projection: 'std/attachments',
+        projection: _attachmentsProjection,
         prefix: [
           {r'$ref': widget.sourceId},
         ],
@@ -181,28 +172,25 @@ class _RecordUsesState extends State<_RecordUses> {
     final target = await backend.getEntity(id);
     if (!mounted) throw StateError('来源已切换');
     final store = _uses!;
-    final traits = target['traits'];
-    final attached = traits is Map ? traits['std/AttachedTo@1'] : null;
-    final check = traits is Map ? traits['std/Checkable@1'] : null;
+    final use = _Evidence.row(store.projection, row.value);
+    // 行上的 subject 就是来源 A（见 _window 的筛选），这里连同 B 的能力、
+    // 原值和状态一起核对；其余是只有用途列表才要求的窗口归属和类型。
     if (!widget.writable ||
         store.disconnected ||
         store.error != null ||
         !store.rows.contains(row) ||
         !_canWriteRecord(target) ||
         target['id'] != id ||
-        target['schema'] != row.value['schema'] ||
-        attached is! Map ||
-        refIdOf(attached['subject']) != widget.sourceId ||
-        !_traitValues(traits).containsKey(trait) ||
-        (trait == 'std/Checkable@1' &&
-            (check is! Map || check['done'] != row.value['done']))) {
+        target['schema'] != use.schema ||
+        (trait == _checkable && use.fields?['done'] is! bool) ||
+        _changedSince(use, target, trait) != null) {
       throw StateError('用途已变化或只读，请刷新后重试');
     }
   }
 
   Future<void> _change(WindowRow row, String id, {bool? done}) =>
       _run(() async {
-        final trait = done == null ? 'std/AttachedTo@1' : 'std/Checkable@1';
+        final trait = done == null ? _attachedTo : _checkable;
         final method = done == null ? 'detach' : 'set_done';
         await _validate(row, id, trait, method);
         if (mounted) {
@@ -266,16 +254,9 @@ class _RecordUsesState extends State<_RecordUses> {
     final t = SynapTokens.of(context);
     final error = store.error ?? (store.disconnected ? '连接已断开' : null);
     final enabled = error == null && widget.writable && !_busy;
-    final renderer = _ProjectionRowRenderer(
-      host: widget.host,
-      projection: store.projection,
-    );
-    final rows = store.rows.where((row) {
-      final value = row.value;
-      return value is Map &&
-          refIdOf(value['subject']) == widget.sourceId &&
-          refIdOf(value['id']) != null;
-    }).toList();
+    final rows = store.rows
+        .where((row) => _isUseOf(widget.sourceId, row.value))
+        .toList();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -313,7 +294,7 @@ class _RecordUsesState extends State<_RecordUses> {
             embedded: true,
             lens: HostLens.row,
             rows: rows,
-            buildRow: (row, density) => _row(renderer, row, density, enabled),
+            buildRow: (row, density) => _row(row, density, enabled),
           ),
         ],
         if (store.hasMore && error == null)
@@ -326,24 +307,14 @@ class _RecordUsesState extends State<_RecordUses> {
     );
   }
 
-  Widget _row(
-    _ProjectionRowRenderer renderer,
-    WindowRow row,
-    Density density,
-    bool enabled,
-  ) {
-    final value = row.value as Map;
-    final id = refIdOf(value['id'])!;
+  Widget _row(WindowRow row, Density density, bool enabled) {
+    final use = _Evidence.row(_attachmentsProjection, row.value);
+    final value = use.fields!;
+    final id = use.id!;
     final done = value['done'];
-    final writable =
-        enabled &&
-        value['deleted'] != true &&
-        value['writable'] != false &&
-        value['stale'] != true &&
-        value['error'] == null &&
-        (value['heads'] ?? 1) == 1;
-    return renderer.build(
-      row,
+    final writable = enabled && !_writeBlocked(value);
+    return widget.host.present(
+      use,
       density,
       beforeCall: (trait, method) async {
         if (!writable || _busy) throw StateError('用途只读');
@@ -355,8 +326,7 @@ class _RecordUsesState extends State<_RecordUses> {
               checked: done,
               child: SynapCheckbox(
                 value: done,
-                onChanged:
-                    writable && _allows(value, 'std/Checkable@1', 'set_done')
+                onChanged: writable && _allows(value, _checkable, 'set_done')
                     ? (next) => _change(row, id, done: next)
                     : null,
               ),
@@ -365,7 +335,7 @@ class _RecordUsesState extends State<_RecordUses> {
       trail: SynapIconButton(
         icon: Icons.link_off_rounded,
         tooltip: '解除挂载',
-        onPressed: writable && _allows(value, 'std/AttachedTo@1', 'detach')
+        onPressed: writable && _allows(value, _attachedTo, 'detach')
             ? () => _change(row, id)
             : null,
       ),
