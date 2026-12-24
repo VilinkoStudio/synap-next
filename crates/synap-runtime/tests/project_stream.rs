@@ -1,11 +1,11 @@
 //! 项目情景流：只装 std、mem、project，不依赖 workspace。
 //! 用真实 Registry / Engine 核对自动主题、成员、去重、排序、完成与重建。
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use synap_core::{EntityId, KeyScalar, TraitId};
-use synap_runtime::{Engine, Registry, STDLIB, VersionedName, from_json, read_group_at};
-use synap_store::{MAIN_ROOT, MasterCustody, Volume};
+use synap_runtime::{from_json, read_group_at, Engine, Registry, VersionedName, STDLIB};
+use synap_store::{MasterCustody, Volume, MAIN_ROOT};
 
 const MEM: &[u8] = include_bytes!("../../../evals/plugins/mem.lua");
 const PROJECT: &[u8] = include_bytes!("../../../evals/plugins/project.lua");
@@ -156,16 +156,6 @@ fn assert_stream_row(row: &Value, space: EntityId) {
     assert!(row["at_ms"].as_i64().is_some(), "{row}");
     assert!(row["schema"].as_str().is_some(), "{row}");
     assert!(row["traits"].is_object(), "{row}");
-}
-fn assert_newest_first(rows: &[Value]) {
-    for pair in rows.windows(2) {
-        let left = pair[0]["at_ms"].as_i64().expect("at_ms");
-        let right = pair[1]["at_ms"].as_i64().expect("at_ms");
-        assert!(left >= right, "feed must be newest first: {rows:?}");
-        if left == right {
-            assert_ne!(id_of(&pair[0]["id"]), id_of(&pair[1]["id"]));
-        }
-    }
 }
 fn catalog_view<'a>(catalog: &'a Value, id: &str) -> &'a Value {
     catalog["views"]
@@ -542,7 +532,7 @@ fn previous_ref_excerpt_rebuild_and_reopen_stay_closed() {
         assert_eq!(ordered_ids(&decided), vec![decision.to_string()]);
         (book, first, next, long, feed_rows, open, decided)
     };
-    let mut e = vault.reopen();
+    let e = vault.reopen();
     assert_eq!(feed(&e, book), before_feed, "reopen keeps feed");
     assert_eq!(open_rows(&e, book), before_open, "reopen keeps open");
     assert_eq!(
