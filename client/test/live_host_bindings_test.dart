@@ -685,6 +685,39 @@ void main() {
       expect(backend.viewLoads, ['lab/nest'], reason: '同一修订不重取');
     });
 
+    testWidgets('根视图取不到时，重试期间页面和正在编辑的正文都留着', (tester) async {
+      final backend = HostBackend(
+        catalogValue: catalogOf(
+          views: [
+            viewMeta(
+              'lab/board',
+              slot: 'root',
+              density: ['page'],
+              traits: ['std/Context@1'],
+            ),
+          ],
+        ),
+        entities: {
+          'K': entity('K', {
+            'std/Titled@1': {'title': '情景'},
+            'std/HasText@1': {'body': '情景正文'},
+            'std/Context@1': {'members': <dynamic>[]},
+          }),
+        },
+        tables: {attachments: {}},
+      );
+      await show(tester, entityPage(backend, 'K'));
+      expect(find.text('情景正文'), findsOneWidget);
+      final retry = backend.heldViews['lab/board'] = Completer<void>();
+      await tester.tap(find.text('编辑正文'));
+      await tester.pump();
+      expect(find.byType(TextField), findsOneWidget);
+      expect(backend.of(attachments), hasLength(1), reason: '用途窗口不重开');
+      retry.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsOneWidget);
+    });
+
     testWidgets('离开再进入只留一条订阅；页面借来的窗口不被子树关掉', (tester) async {
       final backend = library()
         ..catalogValue = catalogOf(

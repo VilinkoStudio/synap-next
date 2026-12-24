@@ -45,6 +45,10 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   int _loadVersion = 0;
   String? _verifiedContextId;
 
+  /// 取不到的根视图每次重建都会重试。已经退回普通页面的就留在普通页面，
+  /// 不用加载圈替掉正在读写的内容。
+  Object? _failedRoot;
+
   late ViewMatcher _matcher = ViewMatcher.fromCatalog(widget.catalog);
   final _choice = SavedViewChoice();
   String? get _pinnedViewId {
@@ -903,19 +907,19 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         heads != 1) {
       return ordinary(composition.root(pageFrame));
     }
+    final slot = (ObjectKey(widget.backend), matcher, root, widget.entityId);
     return FutureBuilder<Map<String, dynamic>?>(
-      key: ValueKey((
-        ObjectKey(widget.backend),
-        matcher,
-        root,
-        widget.entityId,
-      )),
+      key: ValueKey(slot),
       future: matcher.loadAst(widget.backend, root),
       builder: (context, snapshot) {
-        if (snapshot.connectionState != ConnectionState.done) {
+        if (snapshot.connectionState != ConnectionState.done &&
+            _failedRoot != slot) {
           return const Center(child: CircularProgressIndicator());
         }
-        if (!snapshot.hasData) return ordinary(pageFrame);
+        if (!snapshot.hasData) {
+          _failedRoot = slot;
+          return ordinary(pageFrame);
+        }
         final group = PageTabs.bind(snapshot.data, composition.data);
         if (group == null) return ordinary(composition.root(pageFrame));
         return _SceneStream(
