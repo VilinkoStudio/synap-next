@@ -10,9 +10,10 @@ bool Function() _bindingOf(
   bool Function() shown,
 ) {
   final workspace = viewport?.workspace;
-  return workspace != null && workspace.isBoundTo(backend)
-      ? () => workspace.isBoundTo(backend)
-      : shown;
+  if (workspace == null) return shown;
+  final generation = workspace.generation;
+  return () =>
+      workspace.generation == generation && workspace.isBoundTo(backend);
 }
 
 /// 实体的状态不允许写入。能不能做某个具体动作，由各入口另外核对。
@@ -49,22 +50,26 @@ HostRowAction? _rowAction(_ViewHost host, _Evidence row, String field) {
     entityId: id,
     quickLabel: value is bool ? (value ? '重新打开' : '标记完成') : null,
     moveTo: (next) async {
-      if (direct && next is! bool) return;
-      if (!direct) {
-        final entity = await backend.getEntity(id);
-        if (entity['deleted'] == true || (entity['heads'] ?? 1) != 1) {
-          throw StateError('记录已删除或有冲突');
+      if (!host.isCurrent() || (direct && next is! bool)) return;
+      try {
+        if (!direct) {
+          final entity = await backend.getEntity(id);
+          if (!host.isCurrent()) return;
+          if (entity['deleted'] == true || (entity['heads'] ?? 1) != 1) {
+            throw StateError('记录已删除或有冲突');
+          }
+          final traits = entity['traits'];
+          final current = traits is Map ? traits[trait] : null;
+          if (current is! Map || !current.containsKey(field)) {
+            throw StateError('记录不支持修改该字段');
+          }
+          if (current[field] == next) return;
+          if (current[field] != value) throw StateError('字段已更新，请刷新窗口后重试');
         }
-        final traits = entity['traits'];
-        final current = traits is Map ? traits[trait] : null;
-        if (current is! Map || !current.containsKey(field)) {
-          throw StateError('记录不支持修改该字段');
-        }
-        if (current[field] == next) return;
-        if (current[field] != value) throw StateError('字段已更新，请刷新窗口后重试');
-        if (!host.isCurrent()) return;
+        await backend.callEntity(id, trait, 'set_$field', {field: next});
+      } catch (_) {
+        if (host.isCurrent()) rethrow;
       }
-      await backend.callEntity(id, trait, 'set_$field', {field: next});
     },
   );
 }

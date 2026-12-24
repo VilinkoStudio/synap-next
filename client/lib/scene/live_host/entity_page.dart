@@ -247,7 +247,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       }
       await workspace.deleteEntity(entityId);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || !currentTarget()) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(behavior: SnackBarBehavior.floating, content: Text('删除失败：$e')),
       );
@@ -291,7 +291,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       }
       if (!currentTarget() || _verifiedContextId != contextId) return;
       await workspace.removeFromContext(contextId, entityId);
-      if (!mounted) return;
+      if (!mounted || !currentTarget()) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           behavior: SnackBarBehavior.floating,
@@ -300,7 +300,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       );
       unawaited(_resolveMembership(_loadVersion));
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || !currentTarget()) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(behavior: SnackBarBehavior.floating, content: Text('移出失败：$e')),
       );
@@ -336,18 +336,20 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     Map<String, dynamic> args,
     String okMsg,
   ) async {
+    if (!_writable || _saving) return;
+    final current = _openedRecord();
     final source = _entity;
     final save = Object();
     setState(() => _save = save);
     try {
       await widget.backend.callEntity(widget.entityId, trait, method, args);
-      if (!mounted || source != _entity) return;
+      if (!mounted || !current() || source != _entity) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(behavior: SnackBarBehavior.floating, content: Text(okMsg)),
       );
       await _load();
     } catch (e) {
-      if (!mounted || source != _entity) return;
+      if (!mounted || !current() || source != _entity) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(behavior: SnackBarBehavior.floating, content: Text('写入失败：$e')),
       );
@@ -365,15 +367,19 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   bool Function() _openedRecord() {
     final backend = widget.backend;
     final entityId = widget.entityId;
+    final bound = _bindingOf(widget.viewport, backend, () => mounted);
     return () =>
         mounted &&
+        bound() &&
         identical(widget.backend, backend) &&
         widget.entityId == entityId;
   }
 
   bool get _writable {
     final e = _entity;
-    if (e == null) return false;
+    if (e == null || (widget.viewport != null && !_boundWorkspace)) {
+      return false;
+    }
     return _canWriteRecord(e) && _schema != null;
   }
 
@@ -399,6 +405,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
 
   Future<void> _saveBodyEdit() async {
     if (!_writable || _saving) return;
+    final current = _openedRecord();
     final source = _entity;
     final nextBody = _bodyEditCtrl.text;
     final save = Object();
@@ -413,7 +420,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         'set_body',
         {'body': nextBody},
       );
-      if (!mounted || source != _entity) return;
+      if (!mounted || !current() || source != _entity) return;
       setState(() {
         _editingBody = false;
         _bodyEditError = null;
@@ -426,7 +433,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       );
       await _load();
     } catch (e) {
-      if (!mounted || source != _entity) return;
+      if (!mounted || !current() || source != _entity) return;
       setState(() => _bodyEditError = '写入失败：$e');
     } finally {
       _finish(save);
@@ -435,69 +442,71 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
 
   Future<void> _openBodyFocusEditor(String titleStr) async {
     final isCurrent = _openedRecord();
-    final result = await Navigator.of(context).push<bool>(
-      MaterialPageRoute<bool>(
-        fullscreenDialog: true,
-        builder: (ctx) {
-          final t = SynapTokens.of(ctx);
-          // 记录换掉后不关编辑器，写下的内容还能复制走。
-          void save() => isCurrent()
-              ? Navigator.pop(ctx, true)
-              : ScaffoldMessenger.of(ctx).showSnackBar(
-                  const SnackBar(
-                    behavior: SnackBarBehavior.floating,
-                    content: Text(_recordChanged),
-                  ),
-                );
-          return Scaffold(
-            backgroundColor: t.canvasBg,
-            appBar: AppBar(
-              title: Text(
-                titleStr.isEmpty ? '专注编辑正文' : titleStr,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: t.textStyle(SynapTextRole.title),
-              ),
-              leading: IconButton(
-                tooltip: '退出全屏',
-                icon: const Icon(Icons.close_fullscreen_rounded),
-                onPressed: () => Navigator.pop(ctx, false),
-              ),
-              actions: [
-                Padding(
-                  padding: const EdgeInsets.only(right: 12),
-                  child: SynapButton(
-                    label: '保存',
-                    kind: SynapButtonKind.primary,
-                    compact: true,
-                    onPressed: save,
-                  ),
+    // 详情页可能在全屏路由之前销毁。路由独占控制器，退场动画结束后再释放。
+    final editor = TextEditingController.fromValue(_bodyEditCtrl.value);
+    final route = MaterialPageRoute<bool>(
+      fullscreenDialog: true,
+      builder: (ctx) {
+        final t = SynapTokens.of(ctx);
+        // 记录换掉后不关编辑器，写下的内容还能复制走。
+        void save() => isCurrent() && _writable && !_saving
+            ? Navigator.pop(ctx, true)
+            : ScaffoldMessenger.of(ctx).showSnackBar(
+                const SnackBar(
+                  behavior: SnackBarBehavior.floating,
+                  content: Text(_recordChanged),
                 ),
-              ],
+              );
+        return Scaffold(
+          backgroundColor: t.canvasBg,
+          appBar: AppBar(
+            title: Text(
+              titleStr.isEmpty ? '专注编辑正文' : titleStr,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: t.textStyle(SynapTextRole.title),
             ),
-            body: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 860),
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: SynapMarkdownEditor(
-                    controller: _bodyEditCtrl,
-                    expand: true,
-                    autofocus: true,
-                    hintText: '写下正文，支持 Markdown…',
-                    onSubmit: save,
-                    onCancel: () => Navigator.pop(ctx, false),
-                  ),
+            leading: IconButton(
+              tooltip: '退出全屏',
+              icon: const Icon(Icons.close_fullscreen_rounded),
+              onPressed: () => Navigator.pop(ctx, false),
+            ),
+            actions: [
+              Padding(
+                padding: const EdgeInsets.only(right: 12),
+                child: SynapButton(
+                  label: '保存',
+                  kind: SynapButtonKind.primary,
+                  compact: true,
+                  onPressed: save,
                 ),
               ),
+            ],
+          ),
+          body: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 860),
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: SynapMarkdownEditor(
+                  controller: editor,
+                  expand: true,
+                  autofocus: true,
+                  hintText: '写下正文，支持 Markdown…',
+                  onSubmit: save,
+                  onCancel: () => Navigator.pop(ctx, false),
+                ),
+              ),
             ),
-          );
-        },
-      ),
+          ),
+        );
+      },
     );
-    if (result == true && isCurrent()) {
-      await _saveBodyEdit();
-    }
+    unawaited(route.completed.then((_) => editor.dispose()));
+    final result = await Navigator.of(context).push(route);
+    if (!isCurrent()) return;
+    _bodyEditCtrl.value = editor.value;
+    if (result == true) await _saveBodyEdit();
   }
 
   Future<void> _editDialog(
@@ -514,7 +523,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         initial: initial,
         maxLines: maxLines,
         onSave: (text) async {
-          if (!isCurrent()) throw StateError(_recordChanged);
+          if (!isCurrent() || !_writable || _saving) {
+            throw StateError(_recordChanged);
+          }
           await onSave(text);
         },
       ),

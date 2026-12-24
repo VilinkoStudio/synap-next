@@ -462,6 +462,77 @@ void main() {
       expect(second.writes, [_done('B')]);
     });
 
+    for (final phase in ['等参数', '等回执', '正常']) {
+      testWidgets('无需表单的新建：$phase，按发起时的工作区决定写入和导航', (tester) async {
+        final first = _actionLibrary({
+          r'$node': 'button',
+          'label': '直接新建',
+          'on_tap': {
+            r'$node': 'construct',
+            'schema': 'lab/item@1',
+            'args': {'from': get('id')},
+          },
+        });
+        final workspace = await _workspace(first);
+        final opened = <String>[];
+        await show(
+          tester,
+          projectionPage(
+            first,
+            openStore(first, _items),
+            viewport: workspace.viewport,
+            onOpen: opened.add,
+          ),
+        );
+        final pause = Completer<void>();
+        if (phase == '等参数') {
+          first.heldSchema = pause;
+        } else {
+          first.heldCreate = pause;
+        }
+        await tester.tap(find.text('直接新建'));
+        await tester.pump();
+        final other = _todoLibrary();
+        if (phase != '正常') await _bind(workspace, other);
+        pause.complete();
+        await tester.pumpAndSettle();
+        expect(first.created, [
+          if (phase != '等参数')
+            [
+              'lab/item@1',
+              {'from': 'B'},
+            ],
+        ]);
+        expect(other.created, isEmpty);
+        expect(opened, [if (phase == '正常') 'created']);
+        expect(
+          find.text('已新建记录'),
+          phase == '正常' ? findsOneWidget : findsNothing,
+        );
+      });
+    }
+
+    testWidgets('切库后，旧调用失败不在尚未重建的页面报错', (tester) async {
+      final backend = _actionLibrary(_tick);
+      final workspace = await _workspace(backend);
+      await show(
+        tester,
+        projectionPage(
+          backend,
+          openStore(backend, _items),
+          viewport: workspace.viewport,
+        ),
+      );
+      final write = backend.heldWrites['B'] = Completer<void>();
+      await tester.tap(find.text('完成'));
+      await tester.pump();
+      expect(backend.writes, [_done('B')]);
+      await _bind(workspace, _todoLibrary());
+      write.completeError(StateError('旧库已关闭'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('旧库已关闭'), findsNothing);
+    });
+
     testWidgets('新建表单打开期间切库，提交不写任何一份库', (tester) async {
       final construct = {
         r'$node': 'button',
@@ -565,6 +636,18 @@ void main() {
       expect(second.reads, ['A', 'A'], reason: '自己的写入完成后重读一次');
     });
 
+    testWidgets('已切库但详情未重建时，旧勾选不能再写', (tester) async {
+      final first = _recordLibrary('旧库');
+      final second = _recordLibrary('新库');
+      final workspace = await _workspace(first);
+      await show(tester, entityPage(first, 'A', viewport: workspace.viewport));
+      await _bind(workspace, second);
+      await tester.tap(find.byType(SynapCheckbox).first);
+      await tester.pumpAndSettle();
+      expect(first.writes, isEmpty);
+      expect(second.writes, isEmpty);
+    });
+
     testWidgets('标题对话框打开期间切库，保存不写新库的同名记录', (tester) async {
       final first = _recordLibrary('旧库');
       final second = _recordLibrary('新库');
@@ -620,6 +703,58 @@ void main() {
       expect(find.text('旧编辑器'), findsNothing);
       expect(find.text('新库 的正文'), findsOneWidget);
       expect(second.writes, isEmpty);
+    });
+
+    testWidgets('详情页销毁后全屏仍能继续写，不能提交到已切换的库', (tester) async {
+      final first = _recordLibrary('旧库');
+      final second = _recordLibrary('新库');
+      final workspace = await _workspace(first);
+      await show(tester, entityPage(first, 'A', viewport: workspace.viewport));
+      await tester.tap(find.text('编辑正文'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('专注全屏'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '正在写');
+      await _bind(workspace, second);
+      await show(tester, entityPage(second, 'A', viewport: workspace.viewport));
+      expect(find.text('正在写'), findsOneWidget);
+      await tester.enterText(find.byType(TextField).last, '正在写的后半句');
+      await tester.tap(find.text('保存').last);
+      await tester.pumpAndSettle();
+      expect(find.text('正在写的后半句'), findsOneWidget);
+      expect(find.textContaining('没有保存'), findsOneWidget);
+      await tester.tap(find.byTooltip('退出全屏'));
+      await tester.pumpAndSettle();
+      expect(find.text('新库 的正文'), findsOneWidget);
+      expect(first.writes, isEmpty);
+      expect(second.writes, isEmpty);
+    });
+
+    testWidgets('退出全屏保留正文，再次全屏保存只提交最后的文字', (tester) async {
+      final backend = _recordLibrary('原文');
+      await show(tester, entityPage(backend, 'A'));
+      await tester.tap(find.text('编辑正文'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('专注全屏'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '第一句');
+      await tester.tap(find.byTooltip('退出全屏'));
+      await tester.pumpAndSettle();
+      expect(find.text('第一句'), findsOneWidget);
+      expect(backend.writes, isEmpty);
+      await tester.tap(find.text('专注全屏'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '最终正文');
+      await tester.tap(find.text('保存').last);
+      await tester.pumpAndSettle();
+      expect(backend.writes, [
+        [
+          'A',
+          'std/HasText@1',
+          'set_body',
+          {'body': '最终正文'},
+        ],
+      ]);
     });
 
     testWidgets('对话框打开期间刷新目录或重读同一条记录，保存仍有效', (tester) async {
@@ -690,6 +825,35 @@ void main() {
       },
     );
 
+    testWidgets('用途创建复核来源时工作区解绑，旧页面未重建也不能写', (tester) async {
+      final backend = library();
+      backend.catalogValue['schemas'] = [
+        {
+          'id': 'lab/item@1',
+          'entry': {'label': '增加用途', 'subject': 'subject'},
+        },
+      ];
+      backend.schemaValue = {
+        'construct': {
+          'args': {'subject': 'ref'},
+        },
+      };
+      final workspace = await _workspace(backend);
+      await show(
+        tester,
+        entityPage(backend, 'A', viewport: workspace.viewport),
+      );
+      final read = backend.heldReads['A'] = Completer<void>();
+      await tester.tap(find.text('增加用途'));
+      await tester.pump();
+      expect(backend.reads, ['A', 'A']);
+      await _bind(workspace, library());
+      read.complete();
+      await tester.pumpAndSettle();
+      expect(backend.created, isEmpty);
+      expect(find.textContaining('操作失败'), findsNothing);
+    });
+
     for (final (label, tap, write) in <(String, Finder, List<Object?>)>[
       ('勾选', find.byType(SynapCheckbox), _done('B')),
       (
@@ -744,6 +908,24 @@ void main() {
           expect(find.textContaining('操作失败'), findsOneWidget);
         });
       }
+
+      testWidgets('$label：用途预检期间解绑，页面重建前也不写', (tester) async {
+        final backend = library();
+        final workspace = await _workspace(backend);
+        await show(
+          tester,
+          entityPage(backend, 'A', viewport: workspace.viewport),
+        );
+        final read = backend.heldReads['B'] = Completer<void>();
+        await tester.tap(tap);
+        await tester.pump();
+        expect(backend.reads.last, 'B');
+        await _bind(workspace, library());
+        read.complete();
+        await tester.pumpAndSettle();
+        expect(backend.writes, isEmpty);
+        expect(find.textContaining('操作失败'), findsNothing);
+      });
 
       testWidgets('$label：来源换版或切库后不写', (tester) async {
         final backend = library();

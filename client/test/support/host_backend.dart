@@ -120,6 +120,8 @@ class HostBackend extends Fake implements SynapBackend {
   final heldReads = <String, Completer<void>>{};
   final heldWrites = <String, Completer<void>>{};
   final heldViews = <String, Completer<void>>{};
+  Completer<void>? heldSchema;
+  Completer<void>? heldCreate;
 
   Iterable<HostWatch> of(String projection) =>
       watches.where((watch) => watch.projection == projection);
@@ -178,6 +180,7 @@ class HostBackend extends Fake implements SynapBackend {
   @override
   Future<String> createEntity(String schema, Map<String, dynamic> args) async {
     created.add([schema, args]);
+    await heldCreate?.future;
     return 'created';
   }
 
@@ -193,10 +196,10 @@ class HostBackend extends Fake implements SynapBackend {
   Map<String, dynamic> schemaValue = const {};
 
   @override
-  Future<Map<String, dynamic>> schemaInfo(String id) async => {
-    'id': id,
-    ...schemaValue,
-  };
+  Future<Map<String, dynamic>> schemaInfo(String id) async {
+    await heldSchema?.future;
+    return {'id': id, ...schemaValue};
+  }
 
   @override
   Future<Map<String, dynamic>> traitInfo(String id) async => {'id': id};
@@ -311,8 +314,11 @@ Widget entityPage(
   HostBackend backend,
   String id, {
   String? viewId,
+  WorkspaceViewport? viewport,
   ValueChanged<String>? onOpen,
 }) => LiveEntityPageView(
+  key: viewport == null ? null : ValueKey((id, viewport.binding)),
+  viewport: viewport,
   backend: backend,
   entityId: id,
   catalog: backend.catalogValue,

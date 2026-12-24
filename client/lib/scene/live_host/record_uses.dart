@@ -60,26 +60,28 @@ class _RecordUsesState extends State<_RecordUses> {
     Map.of(traits)..removeWhere((_, v) => v is Map && v.containsKey('error')),
   );
 
+  bool get _current => mounted && widget.host.isCurrent();
+
   Future<void> _run(Future<void> Function() action) async {
-    if (_busy || !widget.writable) return;
+    if (!_current || _busy || !widget.writable) return;
     setState(() => _busy = true);
     try {
       await action();
     } catch (e) {
-      if (mounted) {
+      if (mounted && widget.host.isCurrent()) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text('操作失败：$e')));
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (_current) setState(() => _busy = false);
     }
   }
 
   Future<void> _checkSource({RecordEntry? entry}) async {
-    if (!mounted || !widget.writable) throw StateError('来源已切换或只读');
+    if (!_current || !widget.writable) throw StateError('来源已切换或只读');
     final current = await widget.backend.getEntity(widget.sourceId);
-    if (!mounted ||
+    if (!_current ||
         !widget.writable ||
         !_canWriteRecord(current) ||
         current['schema'] != widget.source['schema'] ||
@@ -111,10 +113,11 @@ class _RecordUsesState extends State<_RecordUses> {
     final backend = widget.backend;
     final selection = widget.selection();
     final types = await entry.parameters(backend);
-    if (!mounted || !widget.writable) return;
+    if (!mounted || !_current || !widget.writable) return;
 
     Future<String> submit(Map<String, dynamic> values) async {
       await _checkSource(entry: entry);
+      if (!_current) throw StateError('来源已切换');
       return entry.create(backend, widget.sourceId, values);
     }
 
@@ -130,7 +133,7 @@ class _RecordUsesState extends State<_RecordUses> {
             selection: selection,
             create: submit,
           );
-    if (id == null || !mounted) return;
+    if (id == null || !_current) return;
     // A healthy window shows the new row. Keep the result reachable even
     // when this entry doesn't provide an attachment or the window is offline.
     final store = _uses;
@@ -167,10 +170,10 @@ class _RecordUsesState extends State<_RecordUses> {
       throw StateError('用途只读');
     }
     await _checkSource();
-    if (!mounted) throw StateError('来源已切换');
+    if (!_current) throw StateError('来源已切换');
     final backend = widget.backend;
     final target = await backend.getEntity(id);
-    if (!mounted) throw StateError('来源已切换');
+    if (!_current) throw StateError('来源已切换');
     final store = _uses!;
     final use = _Evidence.row(store.projection, row.value);
     // 行上的 subject 就是来源 A（见 _window 的筛选），这里连同 B 的能力、
@@ -193,10 +196,8 @@ class _RecordUsesState extends State<_RecordUses> {
         final trait = done == null ? _attachedTo : _checkable;
         final method = done == null ? 'detach' : 'set_done';
         await _validate(row, id, trait, method);
-        if (mounted) {
-          await widget.backend.callEntity(id, trait, method, {
-            'done': ?done,
-          });
+        if (_current) {
+          await widget.backend.callEntity(id, trait, method, {'done': ?done});
         }
       });
 
