@@ -724,5 +724,37 @@ void main() {
       await tester.pump();
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('新行让窗口开始需要预览时，正在读的位置不变', (tester) async {
+      final backend = HostBackend(
+        catalogValue: catalogOf(),
+        tables: {
+          todos: {
+            for (var i = 10; i < 50; i++)
+              'k$i': {'id': ref('T$i'), 'title': '待办 $i', 'done': false},
+          },
+        },
+      );
+      final store = openStore(backend, todos);
+      await show(
+        tester,
+        projectionPage(backend, store),
+        size: const Size(900, 700),
+      );
+      await tester.drag(find.text('待办 14'), const Offset(0, -400));
+      await tester.pumpAndSettle();
+      ScrollPosition position() =>
+          tester.state<ScrollableState>(find.byType(Scrollable).first).position;
+      final before = position().pixels;
+      expect(before, greaterThan(100));
+      backend.tables[todos]!['k60'] = {
+        'id': ref('T60'),
+        'subject': ref('A'),
+        'done': false,
+      };
+      backend.push(todos);
+      await tester.pumpAndSettle();
+      expect(position().pixels, before);
+    });
   });
 }

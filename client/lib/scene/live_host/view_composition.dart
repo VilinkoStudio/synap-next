@@ -196,23 +196,23 @@ class _ProjectionRows extends StatelessWidget {
                 (v.traits.isNotEmpty || v.schema != null),
           ));
 
-  /// 祖先只画回链，不需要读它；没有可订阅的引用就不包订阅层。
+  /// 祖先只画回链，不需要读它。
+  ///
+  /// 没有可订阅的引用时也留着这一层：中途开始或不再需要预览，
+  /// 不能让下面的列表重新挂载、丢掉滚动位置。
   Widget _windows<T>(
     _ReferenceSource<T> source,
     Iterable<String?> refs,
     Widget Function(Map<String, T>) builder,
   ) {
     final backend = host.backend;
-    final wanted = refs.nonNulls.toSet()..removeAll(host.ancestors);
-    if (backend == null ||
-        wanted.isEmpty ||
-        !host.publishes(source.projection)) {
-      return builder(<String, T>{});
-    }
+    if (backend == null) return builder(<String, T>{});
     return _ReferenceWindows(
       backend: backend,
       source: source,
-      refs: wanted,
+      refs: host.publishes(source.projection)
+          ? (refs.nonNulls.toSet()..removeAll(host.ancestors))
+          : const {},
       builder: builder,
     );
   }
