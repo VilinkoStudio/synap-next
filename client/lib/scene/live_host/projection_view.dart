@@ -96,11 +96,17 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
       _matcher = ViewMatcher.fromCatalog(catalog);
     }
     final matcher = _matcher!;
+    final backend = store.backend;
     final host = _ViewHost(
-      backend: store.backend,
+      backend: backend,
       matcher: matcher,
       catalog: catalog,
       open: widget.onOpenEntity,
+      isCurrent: _bindingOf(
+        widget.viewport,
+        backend,
+        () => mounted && identical(widget.store.backend, backend),
+      ),
     );
     final lensDensity = lens.density;
     final lensMatches = matcher.match(

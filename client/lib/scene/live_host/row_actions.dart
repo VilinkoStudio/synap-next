@@ -1,5 +1,20 @@
 part of '../live_host_views.dart';
 
+/// 一页上的操作属于打开时的那份库或草稿；换掉以后，等待中的不再发出。
+///
+/// 重建、行滚出窗口、同库换页都不作废。工作区里的页面看工作区还连不连这份库；
+/// 草稿和独立页面没有工作区，看页面还在不在、显示的还是不是它（[shown]）。
+bool Function() _bindingOf(
+  WorkspaceViewport? viewport,
+  SynapBackend backend,
+  bool Function() shown,
+) {
+  final workspace = viewport?.workspace;
+  return workspace != null && workspace.isBoundTo(backend)
+      ? () => workspace.isBoundTo(backend)
+      : shown;
+}
+
 /// 实体的状态不允许写入。能不能做某个具体动作，由各入口另外核对。
 bool _writeBlocked(Map entity) =>
     entity['deleted'] == true ||
@@ -47,6 +62,7 @@ HostRowAction? _rowAction(_ViewHost host, _Evidence row, String field) {
         }
         if (current[field] == next) return;
         if (current[field] != value) throw StateError('字段已更新，请刷新窗口后重试');
+        if (!host.isCurrent()) return;
       }
       await backend.callEntity(id, trait, 'set_$field', {field: next});
     },

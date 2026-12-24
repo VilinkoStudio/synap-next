@@ -33,6 +33,23 @@ HostBackend _todoLibrary({String title = 'B'}) => HostBackend(
   },
 );
 
+Future<void> _bind(WorkspaceController workspace, HostBackend backend) =>
+    workspace.bind(
+      backend,
+      const [],
+      initialPage: null,
+      remember: (_) {},
+      onDirectoryChanged: () {},
+      onError: (_) {},
+    );
+
+Future<WorkspaceController> _workspace(HostBackend backend) async {
+  final workspace = WorkspaceController();
+  addTearDown(workspace.dispose);
+  await _bind(workspace, backend);
+  return workspace;
+}
+
 HostBackend _recordLibrary(String title) => HostBackend(
   catalogValue: catalogOf(),
   entities: {
@@ -216,18 +233,42 @@ void main() {
       expect(backend.writes, [_done('B')]);
     });
 
+    for (final lens in ['row', 'kanban']) {
+      testWidgets('$lens 预检期间切库：新旧两份库都不写', (tester) async {
+        final first = _todoLibrary(title: '旧库的 B');
+        final second = _todoLibrary(title: '新库的 B');
+        for (final library in [first, second]) {
+          library.tables[todos]!['c'] = {
+            'id': ref('C'),
+            'title': 'C',
+            'done': true,
+          };
+        }
+        final before = openStore(first, todos);
+        final after = openStore(second, todos);
+        await show(tester, projectionPage(first, before, lens: lens));
+        final read = first.heldReads['B'] = Completer<void>();
+        await tester.tap(
+          lens == 'row' ? find.byTooltip('标记完成') : find.text('标记完成'),
+        );
+        await tester.pump();
+        await show(tester, projectionPage(second, after, lens: lens));
+        read.complete();
+        await tester.pumpAndSettle();
+        expect(first.writes, isEmpty);
+        expect(second.writes, isEmpty);
+        expect(find.textContaining('写入失败'), findsNothing);
+        await tester.tap(
+          lens == 'row' ? find.byTooltip('标记完成') : find.text('标记完成'),
+        );
+        await tester.pumpAndSettle();
+        expect(second.writes, [_done('B')]);
+      });
+    }
+
     testWidgets('离开页面但仍在同一份库，已经点下的勾选不丢', (tester) async {
       final backend = _todoLibrary();
-      final workspace = WorkspaceController();
-      addTearDown(workspace.dispose);
-      await workspace.bind(
-        backend,
-        const [],
-        initialPage: null,
-        remember: (_) {},
-        onDirectoryChanged: () {},
-        onError: (_) {},
-      );
+      final workspace = await _workspace(backend);
       await show(
         tester,
         projectionPage(
@@ -246,6 +287,31 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  for (final (label, library, projection, tap) in [
+    ('快捷操作', _todoLibrary(), todos, find.byTooltip('标记完成')),
+    ('声明式动作', _actionLibrary(_tick), _items, find.text('完成')),
+  ]) {
+    testWidgets('$label：工作区已换库而页面还没重建时，等待中的写入不发出', (tester) async {
+      final workspace = await _workspace(library);
+      await show(
+        tester,
+        projectionPage(
+          library,
+          openStore(library, projection),
+          viewport: workspace.viewport,
+        ),
+      );
+      final read = library.heldReads['B'] = Completer<void>();
+      await tester.tap(tap);
+      await tester.pump();
+      await _bind(workspace, _todoLibrary());
+      read.complete();
+      await tester.pumpAndSettle();
+      expect(library.writes, isEmpty);
+      expect(find.textContaining('写入失败'), findsNothing);
+    });
+  }
 
   group('流式行勾选', () {
     HostBackend library(String title) => HostBackend(
@@ -394,6 +460,39 @@ void main() {
       await tester.tap(find.text('完成'));
       await tester.pumpAndSettle();
       expect(second.writes, [_done('B')]);
+    });
+
+    testWidgets('新建表单打开期间切库，提交不写任何一份库', (tester) async {
+      final construct = {
+        r'$node': 'button',
+        'label': '再来一份',
+        'on_tap': {
+          r'$node': 'construct',
+          'schema': 'lab/item@1',
+          'args': {'from': get('id')},
+        },
+      };
+      final first = _actionLibrary(construct);
+      final second = _actionLibrary(construct);
+      for (final library in [first, second]) {
+        library.schemaValue = {
+          'construct': {
+            'args': {'from': 'text', 'name': 'text'},
+          },
+        };
+      }
+      final before = openStore(first, _items);
+      final after = openStore(second, _items);
+      await show(tester, projectionPage(first, before));
+      await tester.tap(find.text('再来一份'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '旧表单');
+      await show(tester, projectionPage(second, after));
+      await tester.tap(find.text('创建'));
+      await tester.pumpAndSettle();
+      expect(first.created, isEmpty);
+      expect(second.created, isEmpty);
+      expect(find.text('旧表单'), findsOneWidget, reason: '输入留着，用户还能取走');
     });
 
     testWidgets('新建表单打开期间行更新不算失效，提交成功并打开新记录', (tester) async {

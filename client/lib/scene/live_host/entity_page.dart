@@ -768,12 +768,18 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
             ],
           );
 
+    final backend = widget.backend;
     final composition = _ViewComposition(
       _ViewHost(
-        backend: widget.backend,
+        backend: backend,
         matcher: matcher,
         catalog: widget.catalog,
         open: widget.onOpenEntity,
+        isCurrent: _bindingOf(
+          widget.viewport,
+          backend,
+          () => mounted && identical(widget.backend, backend),
+        ),
       ),
       Density.page,
       target,

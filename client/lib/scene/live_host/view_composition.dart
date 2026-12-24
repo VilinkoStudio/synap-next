@@ -7,6 +7,7 @@ class _ViewHost {
     required this.matcher,
     required this.catalog,
     required this.open,
+    required this.isCurrent,
     this.depth = 0,
     this.ancestors = const {},
   });
@@ -15,6 +16,9 @@ class _ViewHost {
   final ViewMatcher matcher;
   final Map<String, dynamic>? catalog;
   final ValueChanged<String> open;
+
+  /// 从这里发出的操作还算不算数，见 [_bindingOf]。
+  final bool Function() isCurrent;
   final int depth;
   final Set<String> ancestors;
 
@@ -25,6 +29,7 @@ class _ViewHost {
     matcher: matcher,
     catalog: catalog,
     open: open,
+    isCurrent: isCurrent,
     depth: depth + 1,
     ancestors: id == null ? ancestors : {...ancestors, id},
   );
@@ -63,6 +68,7 @@ class _ViewComposition {
          entityId: target.id,
          row: target.projection == null ? null : target.fields,
          traits: target.traits,
+         isCurrent: host.isCurrent,
          beforeCall: beforeCall,
          afterCall: afterCall,
        ),

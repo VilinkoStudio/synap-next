@@ -72,6 +72,7 @@ extension _RendererActions on _DeclarativeViewRendererState {
       if (guard != null) {
         await guard(trait, method);
         if (!mounted ||
+            !(data.isCurrent?.call() ?? true) ||
             !identical(backend, widget.backend) ||
             widget.data.entityId != entityId) {
           return;
@@ -101,6 +102,9 @@ extension _RendererActions on _DeclarativeViewRendererState {
     _update(() => _busy = true);
     try {
       final backend = widget.backend;
+      final isCurrent =
+          widget.data.isCurrent ??
+          () => mounted && identical(backend, widget.backend);
       final info = await backend.schemaInfo(schema);
       if (!mounted || !identical(backend, widget.backend)) return;
 
@@ -115,8 +119,10 @@ extension _RendererActions on _DeclarativeViewRendererState {
               parameters: missing,
               prefill: null,
               selection: '',
-              create: (values) =>
-                  backend.createEntity(schema, {...prefill, ...values}),
+              create: (values) {
+                if (!isCurrent()) throw StateError('资料库已切换，请重新打开表单');
+                return backend.createEntity(schema, {...prefill, ...values});
+              },
             );
       if (!mounted || id == null) return;
       _snack('已新建记录');
