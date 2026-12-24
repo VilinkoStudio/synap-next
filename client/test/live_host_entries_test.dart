@@ -377,4 +377,35 @@ void main() {
     expect(find.text('打开已展开的记录'), findsOneWidget);
     expect(backend.reads, ['A']);
   });
+
+  for (final (label, _, nest, open) in _entries) {
+    testWidgets('$label：抽取失败的 Trait 不参与匹配，也读不出值', (tester) async {
+      final backend = _library(
+        nest: nest,
+        extraViews: [
+          viewMeta('lab/broken', slot: 'title', traits: ['lab/Broken@1']),
+          viewMeta('lab/meta', slot: 'meta', traits: [_rated]),
+        ],
+        extraAsts: {
+          'lab/broken': text('不该匹配'),
+          'lab/meta': {
+            r'$node': 'when',
+            'cond': get('Broken'),
+            'then': text('读到了失败值'),
+            'else': text('没有这个能力'),
+          },
+        },
+      );
+      final traits = {
+        ..._b(),
+        'lab/Broken@1': {'error': '坏了'},
+      };
+      backend.entities['B']!['traits'] = traits;
+      backend.tables[_items]!['P/1']['traits'] = traits;
+      await show(tester, open(backend));
+      expect(find.text('没有这个能力'), findsOneWidget);
+      expect(find.text('读到了失败值'), findsNothing);
+      expect(find.text('不该匹配'), findsNothing);
+    });
+  }
 }

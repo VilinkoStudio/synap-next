@@ -642,7 +642,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     );
     final data = ViewData(
       entityId: widget.entityId,
-      traits: traits,
+      traits: _traitValues(traits),
       beforeCall: (trait, _) async {
         if (!_writable ||
             _saving ||
