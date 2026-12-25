@@ -126,25 +126,29 @@ Future<String?> _choose(BuildContext context, List<_Option> options) async {
 Future<String?> showSceneCreateMenu(
   BuildContext context, {
   required SynapBackend backend,
-  required WorkspaceController workspace,
+  required WorkspaceViewport viewport,
   required String initialText,
   ({String? id})? destination,
 }) async {
-  final page = workspace.currentPage?.id;
-  final detail = workspace.currentEntityId;
-  final pageView = workspace.currentPage?.viewId;
+  final workspace = viewport.workspace;
+  final origin = viewport.origin;
+  final page = viewport.currentPage?.id;
+  final detail = viewport.currentEntityId;
+  final pageView = viewport.currentPage?.viewId;
+  final pageEntity = viewport.currentPage?.entityId;
   final target = destination == null
-      ? await workspace.resolveCaptureContext()
+      ? await viewport.resolveCaptureContext()
       : destination.id;
   void guard() {
     if (!context.mounted ||
         !workspace.isBoundTo(backend) ||
-        workspace.currentPage?.id != page ||
-        workspace.currentPage?.viewId != pageView ||
-        workspace.currentEntityId != detail ||
+        !origin.isCurrent ||
+        viewport.currentPage?.id != page ||
+        viewport.currentPage?.viewId != pageView ||
+        viewport.currentEntityId != detail ||
         (destination == null &&
             target != null &&
-            workspace.currentPage?.entityId != target)) {
+            viewport.currentPage?.entityId != target)) {
       throw StateError('记录位置已变化，请重新打开');
     }
   }
@@ -160,10 +164,7 @@ Future<String?> showSceneCreateMenu(
     if (matcher.views.isEmpty) return null;
     final saved = await SavedViewChoice.readEntity(backend, catalog, target!);
     final pinned =
-        saved ??
-        (target == workspace.currentPage?.entityId && detail == null
-            ? pageView
-            : null);
+        saved ?? (target == pageEntity && detail == null ? pageView : null);
     final matches = matcher.match(
       slot: 'root',
       density: Density.page,
@@ -303,9 +304,11 @@ Future<void> showSceneRowActions(
   required SynapBackend backend,
   required String contextId,
   required String entityId,
-  WorkspaceController? workspace,
+  WorkspaceViewport? viewport,
 }) async {
   try {
+    final workspace = viewport?.workspace;
+    final origin = viewport?.origin;
     final generation = workspace?.generation;
     final source = await backend.getEntity(entityId);
     final traits = _traits(source);
@@ -316,8 +319,10 @@ Future<void> showSceneRowActions(
       memberId: entityId,
     );
     bool bound() =>
-        workspace == null ||
-        (workspace.isBoundTo(backend) && workspace.generation == generation);
+        viewport == null ||
+        (origin!.isCurrent &&
+            workspace!.isBoundTo(backend) &&
+            workspace.generation == generation);
 
     Future<Map<String, dynamic>> check([RecordEntry? entry]) async {
       final current = await backend.getEntity(entityId);

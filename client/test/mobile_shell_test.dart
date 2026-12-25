@@ -326,7 +326,7 @@ void main() {
     expect(find.text('重命名'), findsOneWidget);
     expect(find.text('更换图标'), findsNothing);
     expect(find.text('从侧栏移除'), findsOneWidget);
-    expect(session.workspace.currentPage?.id, 'recent');
+    expect(session.workspace.viewport.currentPage?.id, 'recent');
   });
 
   testWidgets('手机目录切换远端工作区后选中项和连接一致', (tester) async {
@@ -354,7 +354,7 @@ void main() {
 
     await tester.tap(find.text('待办').hitTestable());
     await tester.pumpAndSettle();
-    expect(session.workspace.currentPage?.id, 'todos');
+    expect(session.workspace.viewport.currentPage?.id, 'todos');
     expect(find.byTooltip('返回'), findsOneWidget);
 
     await tester.tap(find.byTooltip('返回'));
@@ -375,8 +375,8 @@ void main() {
     );
     await tester.tap(find.descendant(of: dialog, matching: find.text('创建')));
     await tester.pumpAndSettle();
-    expect(session.workspace.currentPage?.title, '出差');
-    expect(session.workspace.currentPage?.entityId, 'ctx-2');
+    expect(session.workspace.viewport.currentPage?.title, '出差');
+    expect(session.workspace.viewport.currentPage?.entityId, 'ctx-2');
     expect(session.fake.reads, isNot(contains(workspaceContexts)));
     await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
@@ -400,7 +400,7 @@ void main() {
 
     expect(find.text('最近'), findsWidgets);
     expect(find.text('隐藏的页面'), findsOneWidget);
-    expect(session.workspace.currentPage?.id, 'recent');
+    expect(session.workspace.viewport.currentPage?.id, 'recent');
     expect(find.byTooltip('返回'), findsNothing);
   });
 
@@ -473,12 +473,12 @@ void main() {
     expect(find.text('情景草稿'), findsOneWidget);
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
-    expect(session.workspace.currentEntityId, isNull);
+    expect(session.workspace.viewport.currentEntityId, isNull);
     expect(find.text('已记入「客户项目」'), findsOneWidget);
     expect(session.fake.members[_contextEntity], ['rec-1']);
     await tester.tap(find.text('查看'));
     await tester.pumpAndSettle();
-    expect(session.workspace.currentEntityId, 'rec-1');
+    expect(session.workspace.viewport.currentEntityId, 'rec-1');
 
     await tester.tap(find.byTooltip('记一条').hitTestable());
     await tester.pumpAndSettle();
@@ -506,7 +506,7 @@ void main() {
     expect(find.text('下钻草稿'), findsNothing);
     await tester.tap(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
-    session.workspace.openEntity('rec-1');
+    session.workspace.viewport.openEntity('rec-1');
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('记一条').hitTestable());
     await tester.pumpAndSettle();
@@ -537,13 +537,13 @@ void main() {
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(find.byType(MobileCaptureSheet), findsNothing);
-    expect(session.workspace.currentPage?.id, 'todos');
-    expect(session.workspace.currentEntityId, isNull);
+    expect(session.workspace.viewport.currentPage?.id, 'todos');
+    expect(session.workspace.viewport.currentEntityId, isNull);
     expect(session.fake.writes.single['schema'], 'std/record@1');
     expect(find.text('已记入资料库'), findsOneWidget);
     await tester.tap(find.text('查看'));
     await tester.pumpAndSettle();
-    expect(session.workspace.currentEntityId, 'rec-1');
+    expect(session.workspace.viewport.currentEntityId, 'rec-1');
 
     await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
@@ -571,7 +571,7 @@ void main() {
     session.fake.holdEntity = Completer<void>();
     await tester.tap(find.byTooltip('记一条').hitTestable());
     await tester.pump();
-    session.workspace.selectPage('todos');
+    session.workspace.viewport.selectPage('todos');
     await tester.pump();
     session.fake.holdEntity!.complete();
     session.fake.holdEntity = null;
@@ -620,6 +620,30 @@ void main() {
     expect(find.text('旧库草稿'), findsNothing);
   });
 
+  testWidgets('切走再回到同一情景，旧录入面板保留文字但不能提交', (tester) async {
+    final session = await _open(tester, size: const Size(390, 844));
+    await tester.tap(find.text('客户项目').hitTestable());
+    await tester.pumpAndSettle();
+    final viewport = session.workspace.viewport;
+    final original = viewport.currentPage!.id;
+    await tester.tap(find.byTooltip('记一条').hitTestable());
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(MobileCaptureSheet),
+        matching: find.byType(TextField),
+      ),
+      '未提交的记录',
+    );
+    viewport.selectPage('todos');
+    viewport.selectPage(original);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('当前页面已变化'), findsOneWidget);
+    expect(find.text('未提交的记录'), findsOneWidget);
+    expect(session.fake.writes, isEmpty);
+  });
   testWidgets('录入面板打开后切库，旧面板不能把新输入写到另一个库', (tester) async {
     final session = await _open(tester, size: const Size(390, 844));
     await tester.tap(find.text('客户项目').hitTestable());

@@ -81,7 +81,7 @@ class _Backend extends SynapBackend with DraftWrites {
   final deleted = <String>[];
   var noteIsMember = false;
   Future<void> Function(String id)? beforeRead;
-  final _changes = StreamController<void>.broadcast();
+  final _windows = <MultiStreamController<WatchFrame>>{};
   var _next = 0;
 
   final pages = [_page(_pageA, '项目甲', _spaceA), _page(_pageB, '项目乙', _spaceB)];
@@ -169,12 +169,14 @@ class _Backend extends SynapBackend with DraftWrites {
       _results(queries);
 
   @override
-  Stream<WatchFrame> watch(Map<String, dynamic> queries) async* {
-    yield _results(queries);
-    await for (final _ in _changes.stream) {
-      yield _results(queries);
-    }
-  }
+  Stream<WatchFrame> watch(Map<String, dynamic> queries) =>
+      Stream.multi((sink) {
+        _windows.add(sink);
+        sink.onCancel = () async {
+          _windows.remove(sink);
+        };
+        sink.add(_results(queries));
+      });
 
   @override
   Future<Map<String, dynamic>> getEntity(String id) async {
@@ -288,18 +290,22 @@ class _Backend extends SynapBackend with DraftWrites {
   }
 
   @override
-  Future<void> close() => _changes.close();
+  Future<void> close() async {
+    for (final window in _windows.toList()) {
+      window.close();
+    }
+  }
 }
 
 class _Host extends StatefulWidget {
   const _Host({
     required this.backend,
-    required this.workspace,
+    required this.viewport,
     required this.initialText,
   });
 
   final _Backend backend;
-  final WorkspaceController workspace;
+  final WorkspaceViewport viewport;
   final String initialText;
 
   @override
@@ -333,7 +339,7 @@ class _HostState extends State<_Host> {
             () => showSceneCreateMenu(
               context,
               backend: widget.backend,
-              workspace: widget.workspace,
+              viewport: widget.viewport,
               initialText: widget.initialText,
             ),
           ),
@@ -344,9 +350,9 @@ class _HostState extends State<_Host> {
             await showSceneRowActions(
               context,
               backend: widget.backend,
-              contextId: widget.workspace.currentPage!.entityId!,
+              contextId: widget.viewport.currentPage!.entityId!,
               entityId: _row,
-              workspace: widget.workspace,
+              viewport: widget.viewport,
             );
             return null;
           }),
@@ -388,7 +394,7 @@ Future<({_Backend backend, WorkspaceController workspace})> _open(
     MaterialApp(
       home: _Host(
         backend: backend,
-        workspace: workspace,
+        viewport: workspace.viewport,
         initialText: initialText,
       ),
     ),
@@ -500,7 +506,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('决策'));
       await tester.pumpAndSettle();
-      env.workspace.selectPage(_pageB);
+      env.workspace.viewport.selectPage(_pageB);
       await tester.pump();
       await tester.tap(find.text('创建'));
       await tester.pumpAndSettle();
@@ -665,7 +671,9 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+        expect(env.backend._windows, isEmpty);
         expect(env.workspace.isBoundTo(next), isTrue);
+        expect(next._windows, isNotEmpty);
         for (final backend in [env.backend, next]) {
           expect(backend.deleted, isEmpty);
           expect(backend.members, isEmpty);

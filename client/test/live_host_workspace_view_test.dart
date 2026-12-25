@@ -176,25 +176,15 @@ class _ViewBackend extends SynapBackend {
   }
 }
 
-class _TestWorkspace extends WorkspaceController {
-  _TestWorkspace({required this.page, this._store});
+class _TestViewport extends WorkspaceViewport {
+  _TestViewport(super.workspace, {required this.page, this._store});
 
   final WorkspacePage page;
   final RangeStore? _store;
-  String? _detail;
   String _lens = 'row';
 
   @override
-  List<WorkspacePage> get pages => [page];
-
-  @override
-  List<WorkspacePage> get allPages => [page];
-
-  @override
   WorkspacePage? get currentPage => page;
-
-  @override
-  WorkspacePage? pageById(String? id) => id == page.id ? page : null;
 
   @override
   RangeStore? get store => _store;
@@ -203,27 +193,26 @@ class _TestWorkspace extends WorkspaceController {
   String get projectionLens => _lens;
 
   @override
-  String? get currentEntityId => _detail;
-
-  @override
-  void openEntity(String entityId) {
-    if (_detail == entityId) return;
-    _detail = entityId;
-    notifyListeners();
-  }
-
-  @override
-  void popToRoot() {
-    if (_detail == null) return;
-    _detail = null;
-    notifyListeners();
-  }
-
-  @override
   void setProjectionLens(String lens) {
     _lens = lens;
     notifyListeners();
   }
+}
+
+class _TestWorkspace extends WorkspaceController {
+  _TestWorkspace({required this.page, this._store});
+
+  final WorkspacePage page;
+  final RangeStore? _store;
+
+  late final WorkspaceViewport _viewport = _TestViewport(
+    this,
+    page: page,
+    store: _store,
+  )..addListener(notifyListeners);
+
+  @override
+  WorkspaceViewport get viewport => _viewport;
 }
 
 class _TestSession extends LiveSessionController {
@@ -263,6 +252,7 @@ Widget _host(_TestSession session) => ListenableBuilder(
   listenable: session,
   builder: (_, _) => LiveHostStage(
     session: session,
+    viewport: session.workspace.viewport,
     onOpenSettings: () {},
     onSeedDemo: () async {},
   ),
@@ -362,7 +352,7 @@ void main() {
     expect(find.text('PINNED VIEW'), findsOneWidget);
     expect(find.text('OTHER VIEW'), findsNothing);
 
-    session.workspace.openEntity('detail-id');
+    session.workspace.viewport.openEntity('detail-id');
     await tester.pumpAndSettle();
     expect(find.text('详情记录'), findsOneWidget);
     expect(find.text('OTHER VIEW'), findsOneWidget);
@@ -424,6 +414,7 @@ void main() {
         listenable: Listenable.merge([session, store]),
         builder: (_, _) => LiveHostStage(
           session: session,
+          viewport: session.workspace.viewport,
           onOpenSettings: () {},
           onSeedDemo: () async {},
         ),
@@ -483,6 +474,7 @@ void main() {
         listenable: Listenable.merge([session, store]),
         builder: (_, _) => LiveHostStage(
           session: session,
+          viewport: session.workspace.viewport,
           onOpenSettings: () {},
           onSeedDemo: () async {},
         ),

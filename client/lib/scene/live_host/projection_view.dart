@@ -14,7 +14,7 @@ class LiveProjectionView extends StatefulWidget {
     this.showHeading = true,
     this.onLensChanged,
     this.preview = false,
-    this.workspace,
+    this.viewport,
   });
 
   final RangeStore store;
@@ -24,7 +24,7 @@ class LiveProjectionView extends StatefulWidget {
   final bool showHeading, preview;
   final ValueChanged<String>? onLensChanged;
   final String lens;
-  final WorkspaceController? workspace;
+  final WorkspaceViewport? viewport;
 
   @override
   State<LiveProjectionView> createState() => _LiveProjectionViewState();
@@ -111,7 +111,7 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
     );
 
     return _LiveWorkspaceScope(
-      workspace: widget.preview ? null : widget.workspace,
+      viewport: widget.preview ? null : widget.viewport,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final hPad = constraints.maxWidth < SynapBreakpoints.padding

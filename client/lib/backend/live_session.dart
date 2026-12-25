@@ -11,9 +11,10 @@ import 'vault_maintenance.dart';
 import 'workspace_controller.dart';
 
 export '../store/device_workspaces.dart' show BackendMode, DeviceWorkspace;
-export 'workspace_controller.dart' show WorkspaceController;
+export 'workspace_controller.dart'
+    show WorkspaceController, WorkspaceViewport, WorkspaceOrigin;
 
-/// Owns the connection and metadata; navigation belongs to [workspace].
+/// Owns the connection, shared directory and primary browsing session.
 class LiveSessionController extends ChangeNotifier {
   LiveSessionController({
     required this.initialNodeUrl,
@@ -58,7 +59,8 @@ class LiveSessionController extends ChangeNotifier {
 
   SynapBackend? _backend;
   late final WorkspaceController workspace = WorkspaceController()
-    ..addListener(notifyListeners);
+    ..addListener(notifyListeners)
+    ..viewport.addListener(notifyListeners);
 
   bool _connecting = false;
   bool _disconnected = false;

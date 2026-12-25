@@ -13,7 +13,7 @@ class LiveEntityPageView extends StatefulWidget {
     this.onTitle,
     this.showStreamHeading = true,
     this.pinnedViewId,
-    this.workspace,
+    this.viewport,
   });
 
   final ValueChanged<String>? onTitle;
@@ -25,7 +25,7 @@ class LiveEntityPageView extends StatefulWidget {
 
   /// 页面为该根实体固定的初始视图；用户在本页 SavedViewChoice 里改选后优先。
   final String? pinnedViewId;
-  final WorkspaceController? workspace;
+  final WorkspaceViewport? viewport;
 
   @override
   State<LiveEntityPageView> createState() => _LiveEntityPageViewState();
@@ -91,7 +91,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     if (oldWidget.entityId != widget.entityId ||
         !identical(oldWidget.backend, widget.backend) ||
         oldWidget.catalog != widget.catalog ||
-        !identical(oldWidget.workspace, widget.workspace)) {
+        !identical(oldWidget.viewport, widget.viewport)) {
       _entity = null;
       _error = null;
       _traitDefs.clear();
@@ -152,11 +152,16 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   }
 
   Future<void> _resolveMembership(int version) async {
-    final workspace = widget.workspace;
+    final viewport = widget.viewport;
+    final workspace = viewport?.workspace;
+    final origin = viewport?.origin;
     String? next;
-    final pageEntity = workspace?.currentPage?.entityId;
-    if (workspace != null &&
+    final pageEntity = viewport?.currentPage?.entityId;
+    if (viewport != null &&
+        workspace != null &&
+        origin != null &&
         workspace.isBoundTo(widget.backend) &&
+        origin.isCurrent &&
         pageEntity != null &&
         pageEntity != widget.entityId) {
       try {
@@ -169,36 +174,46 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         }
       } catch (_) {}
     }
-    if (!mounted || version != _loadVersion) return;
+    if (!mounted ||
+        version != _loadVersion ||
+        !identical(widget.viewport, viewport) ||
+        (origin != null && !origin.isCurrent)) {
+      return;
+    }
     if (_verifiedContextId != next) {
       setState(() => _verifiedContextId = next);
     }
   }
 
   bool get _boundWorkspace {
-    final workspace = widget.workspace;
-    return workspace != null && workspace.isBoundTo(widget.backend);
+    final viewport = widget.viewport;
+    return viewport != null && viewport.workspace.isBoundTo(widget.backend);
   }
 
   bool _canOfferDelete(Map<String, dynamic> entity) {
-    final workspace = widget.workspace;
+    final viewport = widget.viewport;
     return _boundWorkspace &&
-        workspace!.canDelete(widget.entityId) &&
+        viewport!.workspace.canDelete(widget.entityId) &&
         _schema != null &&
         entityAllowsDeletion(entity) &&
         !_saving;
   }
 
   Future<void> _confirmDelete(Map<String, dynamic> entity) async {
-    final workspace = widget.workspace;
-    if (workspace == null || !_canOfferDelete(entity)) return;
+    final viewport = widget.viewport;
+    final workspace = viewport?.workspace;
+    if (viewport == null || workspace == null || !_canOfferDelete(entity)) {
+      return;
+    }
+    final origin = viewport.origin;
     final generation = workspace.generation;
     final backend = widget.backend;
     final entityId = widget.entityId;
     bool currentTarget() =>
         mounted &&
         identical(_entity, entity) &&
-        identical(widget.workspace, workspace) &&
+        identical(widget.viewport, viewport) &&
+        origin.isCurrent &&
         workspace.isBoundTo(backend) &&
         workspace.generation == generation;
     final target = deletionTargetOf(entity);
@@ -227,16 +242,24 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   }
 
   Future<void> _confirmRemove(Map<String, dynamic> entity) async {
-    final workspace = widget.workspace;
+    final viewport = widget.viewport;
+    final workspace = viewport?.workspace;
     final contextId = _verifiedContextId;
-    if (workspace == null || contextId == null || !_boundWorkspace) return;
+    if (viewport == null ||
+        workspace == null ||
+        contextId == null ||
+        !_boundWorkspace) {
+      return;
+    }
+    final origin = viewport.origin;
     final generation = workspace.generation;
     final backend = widget.backend;
     final entityId = widget.entityId;
     bool currentTarget() =>
         mounted &&
         identical(_entity, entity) &&
-        identical(widget.workspace, workspace) &&
+        identical(widget.viewport, viewport) &&
+        origin.isCurrent &&
         workspace.isBoundTo(backend) &&
         workspace.generation == generation;
     final confirmed = await confirmDeletion(
@@ -344,7 +367,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
 
   @override
   Widget build(BuildContext context) => _LiveWorkspaceScope(
-    workspace: widget.workspace,
+    viewport: widget.viewport,
     child: _buildEntityPage(context),
   );
 

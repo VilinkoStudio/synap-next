@@ -49,6 +49,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
 
   LiveSessionController get live => widget.session;
   WorkspaceController get workspace => live.workspace;
+  WorkspaceViewport get viewport => workspace.viewport;
 
   @override
   void initState() {
@@ -95,8 +96,8 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
 
   String _draftKey({required bool narrow}) {
     if (_cover && narrow) return 'directory';
-    final page = workspace.currentPage?.id ?? '';
-    final entity = workspace.currentEntityId;
+    final page = viewport.currentPage?.id ?? '';
+    final entity = viewport.currentEntityId;
     return entity == null ? 'page:$page' : 'page:$page/entity:$entity';
   }
 
@@ -113,7 +114,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       MediaQuery.sizeOf(context).width < SynapBreakpoints.twoPane;
 
   void _onTitle(String title) {
-    final id = workspace.currentEntityId ?? workspace.currentPage?.entityId;
+    final id = viewport.currentEntityId ?? viewport.currentPage?.entityId;
     if (!mounted || id == null || (_titledFor == id && _entityTitle == title)) {
       return;
     }
@@ -124,8 +125,8 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
   }
 
   String _stageTitle() {
-    final page = workspace.currentPage;
-    final entity = workspace.currentEntityId;
+    final page = viewport.currentPage;
+    final entity = viewport.currentEntityId;
     if (entity != null) {
       return _titledFor == entity && _entityTitle.isNotEmpty
           ? _entityTitle
@@ -140,16 +141,16 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
   }
 
   void _popEntity() {
-    final depth = workspace.entityStack.length;
+    final depth = viewport.entityStack.length;
     if (depth > 1) {
-      workspace.popToDepth(depth - 2);
+      viewport.popToDepth(depth - 2);
     } else {
-      workspace.popToRoot();
+      viewport.popToRoot();
     }
   }
 
   void _back(bool narrow) {
-    if (workspace.entityStack.isNotEmpty) {
+    if (viewport.entityStack.isNotEmpty) {
       _popEntity();
       return;
     }
@@ -157,7 +158,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
   }
 
   void _open(String id) {
-    workspace.selectPage(id);
+    viewport.selectPage(id);
     searchFocus.unfocus();
     setState(() => _cover = false);
   }
@@ -176,14 +177,13 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       final backend = live.backend;
       final generation = live.generation;
       final narrow = _narrow(context);
-      final pageId = workspace.currentPage?.id;
-      final entityId = workspace.currentEntityId;
+      final origin = viewport.origin;
       final cover = _cover;
       final key = _draftKey(narrow: narrow);
       String? initial;
       try {
         if (!cover || !narrow) {
-          initial = await workspace.resolveCaptureContext();
+          initial = await viewport.resolveCaptureContext();
         }
       } catch (e) {
         if (mounted) {
@@ -193,12 +193,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
         }
         return;
       }
-      if (!mounted ||
-          live.generation != generation ||
-          !identical(live.backend, backend) ||
-          workspace.currentPage?.id != pageId ||
-          workspace.currentEntityId != entityId ||
-          _cover != cover) {
+      if (!mounted || !origin.isCurrent || _cover != cover) {
         return;
       }
       final restored = _drafts[key] ?? '';
@@ -206,7 +201,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
         text: restored,
         selection: TextSelection.collapsed(offset: restored.length),
       );
-      final page = workspace.currentPage;
+      final page = viewport.currentPage;
       final result = await showModalBottomSheet<Object?>(
         context: context,
         isScrollControlled: true,
@@ -214,7 +209,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
         builder: (ctx) => MobileCaptureSheet(
           controller: captureDraft,
           session: live,
-          workspace: workspace,
+          viewport: viewport,
           initialContext: initial,
           initialLabel: initial == null
               ? null
@@ -241,6 +236,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       }
       _storeDraft(key);
       if (result is! MobileTerminalRequest) return;
+      if (!origin.isCurrent) return;
       final chosen = result.contextId;
       if (chosen != null && chosen.isNotEmpty) {
         final match = workspace.allPages
@@ -252,8 +248,8 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
           );
           return;
         }
-        if (workspace.currentPage?.id != match.id) {
-          workspace.selectPage(match.id);
+        if (viewport.currentPage?.id != match.id) {
+          viewport.selectPage(match.id);
         }
       }
       setState(() => _cover = false);
@@ -270,7 +266,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       setState(() => _saved = null);
       return;
     }
-    workspace.openEntity(saved.id);
+    viewport.openEntity(saved.id);
     setState(() {
       _saved = null;
       _cover = false;
@@ -365,7 +361,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
           SynapNavTile(
             icon: item.icon,
             label: item.title,
-            selected: workspace.currentPage?.id == item.id,
+            selected: viewport.currentPage?.id == item.id,
             onTap: () => _open(item.id),
           ),
         if (found.isEmpty) const ListTile(title: Text('没有匹配的页面')),
@@ -382,7 +378,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
         ),
       ),
       WorkspacePageDirectory(
-        workspace: workspace,
+        viewport: viewport,
         onOpen: _open,
         onCreated: () => setState(() => _cover = false),
       ),
@@ -391,6 +387,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
           height: 480,
           child: LiveHostStage(
             session: live,
+            viewport: viewport,
             onOpenSettings: widget.onSettings,
             onSeedDemo: _seedDemo,
           ),
@@ -402,6 +399,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     if (live.connecting || live.error != null || live.backend == null) {
       return LiveHostStage(
         session: live,
+        viewport: viewport,
         onOpenSettings: widget.onSettings,
         onSeedDemo: _seedDemo,
       );
@@ -432,6 +430,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       showProjectionHeading: false,
       onEntityTitle: _onTitle,
       session: live,
+      viewport: viewport,
       onOpenSettings: widget.onSettings,
       onSeedDemo: _seedDemo,
     );
@@ -439,6 +438,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     return LiveSceneTerminal(
       key: ValueKey(live.backend),
       session: live,
+      viewport: viewport,
       ai: widget.ai,
       stage: stage,
       onSettings: widget.onAiSettings,
@@ -454,14 +454,14 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
         ),
         onPressed: live.backend == null ? null : _capture,
       ),
-    if (workspace.currentEntityId != null)
+    if (viewport.currentEntityId != null)
       IconButton(
         tooltip: '将当前资料添加到侧栏',
         icon: const Icon(Icons.push_pin_outlined),
         onPressed: () => pinWorkspaceEntity(
           context,
-          workspace,
-          title: _titledFor == workspace.currentEntityId ? _entityTitle : null,
+          viewport,
+          title: _titledFor == viewport.currentEntityId ? _entityTitle : null,
         ),
       ),
     IconButton(
@@ -513,9 +513,9 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
   }
 
   Widget _stageScaffold(bool narrow) {
-    final showBack = workspace.entityStack.isNotEmpty || narrow;
+    final showBack = viewport.entityStack.isNotEmpty || narrow;
     return PopScope(
-      canPop: workspace.entityStack.isEmpty,
+      canPop: viewport.entityStack.isEmpty,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _popEntity();
       },

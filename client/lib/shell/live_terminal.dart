@@ -26,12 +26,14 @@ class LiveSceneTerminal extends StatefulWidget {
   const LiveSceneTerminal({
     super.key,
     required this.session,
+    required this.viewport,
     required this.ai,
     this.stage,
     required this.onSettings,
   });
 
   final LiveSessionController session;
+  final WorkspaceViewport viewport;
   final AiController ai;
   final Widget? stage;
   final VoidCallback onSettings;
@@ -42,20 +44,19 @@ class LiveSceneTerminal extends StatefulWidget {
 
 enum _Panel { history, tasks, entry }
 
-/// Drafts survive desktop remounts keyed by vault, page and drill-down target.
+/// Drafts survive remounts keyed by viewport binding, page and drill-down.
 final _composerDrafts = Expando<Map<String, String>>();
 final _composerSaved =
     Expando<Map<String, ({String id, String text, String? into})>>();
 
-String _composerSlot(WorkspaceController workspace) =>
-    '${workspace.currentPage?.id ?? ''}\u0000${workspace.currentEntityId ?? ''}';
+String _composerSlot(WorkspaceViewport viewport) =>
+    '${viewport.currentPage?.id ?? ''}\u0000${viewport.currentEntityId ?? ''}';
 
-Map<String, String> _draftsOf(SynapBackend backend) =>
-    _composerDrafts[backend] ??= <String, String>{};
+Map<String, String> _draftsOf(Object binding) =>
+    _composerDrafts[binding] ??= <String, String>{};
 
-Map<String, ({String id, String text, String? into})> _savedOf(
-  SynapBackend backend,
-) => _composerSaved[backend] ??=
+Map<String, ({String id, String text, String? into})> _savedOf(Object binding) =>
+    _composerSaved[binding] ??=
     <String, ({String id, String text, String? into})>{};
 
 class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
@@ -66,7 +67,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
   bool collapsed = false;
   Timer? completionTimer;
   late Map<String, String> statuses;
-  SynapBackend? _owner;
+  Object? _binding;
   String _slot = '';
   String draft = '';
   int _scope = 0;
@@ -74,7 +75,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
   // null follows the page. A selected null ID explicitly saves to the library.
   ({String? id, String? label})? _destination;
 
-  String get scene => widget.session.workspace.currentPage?.id ?? 'workspace';
+  String get scene => widget.viewport.currentPage?.id ?? 'workspace';
   LiveAiEntry? entry(String? id) =>
       widget.ai.entries.where((e) => e.id == id).firstOrNull;
 
@@ -82,9 +83,9 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
       _destination == null ? _rootContextId : _destination!.id;
 
   String _contextLabel(String id) {
-    final workspace = widget.session.workspace;
-    final page = workspace.currentPage;
-    return workspace.contextTitle(id) ??
+    final viewport = widget.viewport;
+    final page = viewport.currentPage;
+    return viewport.workspace.contextTitle(id) ??
         (_destination?.id == id ? _destination?.label : null) ??
         (page?.entityId == id ? page?.title : null) ??
         id;
@@ -109,6 +110,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     statuses = {for (final e in widget.ai.entries) e.id: e.status};
     widget.ai.addListener(updated);
     widget.session.addListener(sessionChanged);
+    widget.viewport.addListener(viewportChanged);
     _adoptScope(notify: false);
   }
 
@@ -123,28 +125,34 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     if (old.session != widget.session) {
       old.session.removeListener(sessionChanged);
       widget.session.addListener(sessionChanged);
+    }
+    if (old.viewport != widget.viewport) {
+      old.viewport.removeListener(viewportChanged);
+      widget.viewport.addListener(viewportChanged);
+    }
+    if (old.session != widget.session || old.viewport != widget.viewport) {
       _adoptScope();
     }
   }
 
   void sessionChanged() => _adoptScope();
 
+  void viewportChanged() => _adoptScope();
+
   void _adoptScope({bool notify = true}) {
     final backend = widget.session.backend;
-    final slot = _composerSlot(widget.session.workspace);
-    final vaultChanged = !identical(_owner, backend);
+    final binding = widget.viewport.binding;
+    final slot = _composerSlot(widget.viewport);
+    final bindingChanged = !identical(_binding, binding);
     final slotChanged = slot != _slot;
-    if (!vaultChanged && !slotChanged) {
+    if (!bindingChanged && !slotChanged) {
       if (notify && mounted) setState(() {});
       return;
     }
-    if (_owner != null && _slot.isNotEmpty) {
-      _draftsOf(_owner!)[_slot] = draft;
-    }
-    _owner = backend;
+    _binding = binding;
     _slot = slot;
-    draft = backend == null ? '' : (_draftsOf(backend)[slot] ?? '');
-    saved = backend == null ? null : _savedOf(backend)[slot];
+    draft = backend == null ? '' : (_draftsOf(binding)[slot] ?? '');
+    saved = backend == null ? null : _savedOf(binding)[slot];
     _scope++;
     _rootContextId = null;
     _destination = null;
@@ -154,53 +162,69 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
 
   void rememberDraft(String text) {
     draft = text;
-    final backend = _owner;
-    if (backend == null) return;
-    _draftsOf(backend)[_slot] = text;
+    final binding = _binding;
+    if (binding == null || widget.session.backend == null) return;
+    _draftsOf(binding)[_slot] = text;
   }
 
   void _clearSubmittedDraft(
-    SynapBackend backend,
+    Object binding,
     String slot,
-    String submitted,
-  ) {
-    final drafts = _draftsOf(backend);
+    String submitted, {
+    required bool live,
+  }) {
+    final drafts = _draftsOf(binding);
     if (drafts[slot] == submitted) drafts.remove(slot);
-    if (identical(_owner, backend) && _slot == slot && draft == submitted) {
+    if (live &&
+        identical(_binding, binding) &&
+        _slot == slot &&
+        draft == submitted) {
       draft = '';
     }
   }
 
   void _storeSaved(
-    SynapBackend backend,
+    Object binding,
     String slot,
-    ({String id, String text, String? into}) record,
-  ) {
-    _savedOf(backend)[slot] = record;
-    if (identical(_owner, backend) && _slot == slot) saved = record;
+    ({String id, String text, String? into}) record, {
+    required bool live,
+  }) {
+    _savedOf(binding)[slot] = record;
+    if (live && identical(_binding, binding) && _slot == slot) saved = record;
   }
+
+  bool _stillHere(WorkspaceOrigin origin, SynapBackend backend) =>
+      mounted &&
+      origin.isCurrentFor(widget.viewport) &&
+      identical(backend, widget.session.backend);
 
   Future<void> _refreshContext() async {
     final scope = _scope;
-    final workspace = widget.session.workspace;
-    final page = workspace.currentPage;
-    if (workspace.currentEntityId != null ||
+    final viewport = widget.viewport;
+    final origin = viewport.origin;
+    final page = viewport.currentPage;
+    if (viewport.currentEntityId != null ||
         page == null ||
         page.entityId == null) {
       return;
     }
-    if (workspace.groupOf(page) == PageGroup.contexts) {
+    if (viewport.workspace.groupOf(page) == PageGroup.contexts) {
       _rootContextId = page.entityId;
       return;
     }
     // A page can arrive before the capability projection's first frame.
     try {
-      final id = await workspace.resolveCaptureContext();
-      if (!mounted || scope != _scope || id == _rootContextId) return;
+      final id = await viewport.resolveCaptureContext();
+      if (!mounted ||
+          scope != _scope ||
+          !origin.isCurrent ||
+          id == _rootContextId) {
+        return;
+      }
       setState(() => _rootContextId = id);
     } catch (error) {
       // Saving always resolves the target again; never retry as unscoped.
-      if (mounted && scope == _scope) {
+      if (mounted && scope == _scope && origin.isCurrent) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text('读取记录归属失败：$error')));
@@ -210,18 +234,19 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
 
   Future<void> _pickCaptureDestination() async {
     final scope = _scope;
+    final origin = widget.viewport.origin;
     final Map<String, String> choices;
     try {
       choices = await loadCaptureContexts(widget.session);
     } catch (error) {
-      if (mounted && scope == _scope) {
+      if (mounted && scope == _scope && origin.isCurrent) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text('读取情景失败：$error')));
       }
       return;
     }
-    if (!mounted || scope != _scope) return;
+    if (!mounted || scope != _scope || !origin.isCurrent) return;
     final root = _rootContextId;
     if (root != null) choices.putIfAbsent(root, () => _contextLabel(root));
     final chosen = await showCaptureDestinationSheet(
@@ -229,31 +254,28 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
       selected: _effectiveContextId,
       contexts: choices,
     );
-    if (!mounted || scope != _scope || chosen == null) return;
+    if (!mounted || scope != _scope || !origin.isCurrent || chosen == null) {
+      return;
+    }
     setState(() {
       final id = chosen.isEmpty ? null : chosen;
       _destination = (id: id, label: choices[chosen]);
     });
   }
 
-  Future<String?> _resolveWriteTarget(WorkspaceController workspace) {
+  Future<String?> _resolveWriteTarget(WorkspaceViewport viewport) {
     final destination = _destination;
     return destination == null
-        ? workspace.resolveCaptureContext()
+        ? viewport.resolveCaptureContext()
         : Future.value(destination.id);
   }
 
   String? _savedInto(String? target) =>
       target == null ? null : _contextLabel(target);
 
-  void _restoreDestination(SynapBackend backend, String slot) {
-    if (identical(_owner, backend) && _slot == slot) _destination = null;
+  void _restoreDestination(Object binding, String slot) {
+    if (identical(_binding, binding) && _slot == slot) _destination = null;
   }
-
-  bool _sameTarget(SynapBackend backend, String? pageId, String? entityId) =>
-      identical(backend, widget.session.backend) &&
-      widget.session.workspace.currentPage?.id == pageId &&
-      widget.session.workspace.currentEntityId == entityId;
 
   void updated() {
     final entries = widget.ai.entries;
@@ -293,9 +315,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
 
   @override
   void dispose() {
-    if (_owner != null && _slot.isNotEmpty) {
-      _draftsOf(_owner!)[_slot] = draft;
-    }
+    widget.viewport.removeListener(viewportChanged);
     widget.session.removeListener(sessionChanged);
     widget.ai.removeListener(updated);
     completionTimer?.cancel();
@@ -305,38 +325,41 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
 
   void openEntity(String id) {
     setState(() => panel = null);
-    widget.session.workspace.openEntity(id);
+    widget.viewport.openEntity(id);
   }
 
   Future<String?> moreCreate(String text) async {
     final backend = widget.session.backend;
     if (backend == null) throw StateError('请先连接一个库');
-    final workspace = widget.session.workspace;
-    final pageId = workspace.currentPage?.id;
-    final entityId = workspace.currentEntityId;
-    final slot = _composerSlot(workspace);
+    final viewport = widget.viewport;
+    final origin = viewport.origin;
+    final binding = viewport.binding;
+    final slot = _composerSlot(viewport);
     final submittedDraft = draft;
-    final target = await _resolveWriteTarget(workspace);
-    if (!_sameTarget(backend, pageId, entityId)) {
+    final target = await _resolveWriteTarget(viewport);
+    if (!mounted) return null;
+    if (!_stillHere(origin, backend)) {
       throw StateError('当前页面已变化，请重新保存');
     }
-    if (!mounted) return null;
     final into = _savedInto(target);
     final id = await showSceneCreateMenu(
       context,
       backend: backend,
-      workspace: workspace,
+      viewport: viewport,
       initialText: text,
       destination: (id: target),
     );
     if (id == null) return null;
-    if (!identical(backend, widget.session.backend)) return id;
-    _clearSubmittedDraft(backend, slot, submittedDraft);
-    _restoreDestination(backend, slot);
-    _storeSaved(backend, slot, (id: id, text: text.trim(), into: into));
-    if (mounted && _sameTarget(backend, pageId, entityId)) {
-      setState(() {});
-    }
+    final live = _stillHere(origin, backend);
+    _clearSubmittedDraft(binding, slot, submittedDraft, live: live);
+    if (live) _restoreDestination(binding, slot);
+    _storeSaved(
+      binding,
+      slot,
+      (id: id, text: text.trim(), into: into),
+      live: live,
+    );
+    if (live) setState(() {});
     return id;
   }
 
@@ -344,32 +367,33 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     if (command == _Command.createRecord) {
       final backend = widget.session.backend;
       if (backend == null) throw StateError('请先连接一个库');
-      final workspace = widget.session.workspace;
-      final pageId = workspace.currentPage?.id;
-      final entityId = workspace.currentEntityId;
-      final slot = _composerSlot(workspace);
+      final viewport = widget.viewport;
+      final origin = viewport.origin;
+      final binding = viewport.binding;
+      final slot = _composerSlot(viewport);
       final submittedDraft = draft;
-      final target = await _resolveWriteTarget(workspace);
-      if (!_sameTarget(backend, pageId, entityId)) {
+      final target = await _resolveWriteTarget(viewport);
+      if (!mounted) return false;
+      if (!_stillHere(origin, backend)) {
         throw StateError('当前页面已变化，请重新保存');
       }
-      if (!mounted) return false;
       final id = await openCreateForm(
         context,
         backend,
         widget.session.catalog,
         initialText: text,
         create: (schema, args) {
-          if (!mounted || !_sameTarget(backend, pageId, entityId)) {
+          if (!_stillHere(origin, backend)) {
             throw StateError('当前页面已变化，请重新保存');
           }
           return createInScene(backend, schema, args, target);
         },
       );
-      if (id != null && identical(backend, widget.session.backend)) {
-        _clearSubmittedDraft(backend, slot, submittedDraft);
-        _restoreDestination(backend, slot);
-        if (mounted && _sameTarget(backend, pageId, entityId)) {
+      if (id != null) {
+        final live = _stillHere(origin, backend);
+        _clearSubmittedDraft(binding, slot, submittedDraft, live: live);
+        if (live) {
+          _restoreDestination(binding, slot);
           openEntity(id);
         }
       }
@@ -381,31 +405,37 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
       if (backend == null) throw StateError('请先连接一个库');
       final writer = QuickRecord.fromCatalog(widget.session.catalog);
       if (writer == null) throw StateError('当前库不支持随手记，请用「更多创建」');
-      final workspace = widget.session.workspace;
-      final pageId = workspace.currentPage?.id;
-      final entityId = workspace.currentEntityId;
-      final slot = _composerSlot(workspace);
+      final viewport = widget.viewport;
+      final origin = viewport.origin;
+      final binding = viewport.binding;
+      final slot = _composerSlot(viewport);
       final submittedDraft = draft;
-      final target = await _resolveWriteTarget(workspace);
-      if (!_sameTarget(backend, pageId, entityId)) {
+      final target = await _resolveWriteTarget(viewport);
+      if (!_stillHere(origin, backend)) {
         throw StateError('当前页面已变化，请重新保存');
       }
       final into = _savedInto(target);
       final id = await writer.save(backend, text, contextId: target);
-      if (!identical(backend, widget.session.backend)) return true;
-      _clearSubmittedDraft(backend, slot, submittedDraft);
-      _restoreDestination(backend, slot);
-      _storeSaved(backend, slot, (id: id, text: text.trim(), into: into));
-      if (mounted) setState(() {});
+      final live = _stillHere(origin, backend);
+      _clearSubmittedDraft(binding, slot, submittedDraft, live: live);
+      if (live) _restoreDestination(binding, slot);
+      _storeSaved(
+        binding,
+        slot,
+        (id: id, text: text.trim(), into: into),
+        live: live,
+      );
+      if (live) setState(() {});
       return true;
     }
     if (!widget.ai.isConfigured) {
       throw StateError(widget.ai.supported ? '请先设置 AI' : '当前连接不支持 AI');
     }
     final backend = widget.session.backend;
-    final pageId = widget.session.workspace.currentPage?.id;
-    final entityId = widget.session.workspace.currentEntityId;
-    final slot = _composerSlot(widget.session.workspace);
+    final viewport = widget.viewport;
+    final origin = viewport.origin;
+    final binding = viewport.binding;
+    final slot = _composerSlot(viewport);
     final submittedDraft = draft;
     if (parent != null && command == null) {
       await widget.ai.draftAction(
@@ -416,18 +446,18 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     } else {
       await widget.ai.enqueue(
         sceneId: scene,
-        sceneTitle: widget.session.workspace.currentPage?.title ?? '工作区',
+        sceneTitle: viewport.currentPage?.title ?? '工作区',
         text: text,
         intentHint: command?.hint,
       );
     }
+    final live = backend == null
+        ? mounted && origin.isCurrentFor(widget.viewport)
+        : _stillHere(origin, backend);
     if (backend != null) {
-      _clearSubmittedDraft(backend, slot, submittedDraft);
+      _clearSubmittedDraft(binding, slot, submittedDraft, live: live);
     }
-    if (mounted &&
-        (backend == null || _sameTarget(backend, pageId, entityId)) &&
-        replyTo == parent &&
-        parent != null) {
+    if (live && replyTo == parent && parent != null) {
       setState(() => replyTo = null);
     }
     return true;
@@ -457,8 +487,8 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     } else if (panel != null) {
       setState(() => panel = null);
     } else if (saved != null) {
-      final backend = _owner;
-      if (backend != null) _savedOf(backend).remove(_slot);
+      final binding = _binding;
+      if (binding != null) _savedOf(binding).remove(_slot);
       setState(() => saved = null);
     } else {
       return false;
@@ -570,14 +600,14 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
                   _SavedNotice(
                     record: record,
                     onOpen: () {
-                      final backend = _owner;
-                      if (backend != null) _savedOf(backend).remove(_slot);
+                      final binding = _binding;
+                      if (binding != null) _savedOf(binding).remove(_slot);
                       setState(() => saved = null);
                       openEntity(record.id);
                     },
                     onDismiss: () {
-                      final backend = _owner;
-                      if (backend != null) _savedOf(backend).remove(_slot);
+                      final binding = _binding;
+                      if (binding != null) _savedOf(binding).remove(_slot);
                       setState(() => saved = null);
                     },
                   ),
