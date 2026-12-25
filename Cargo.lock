@@ -4229,6 +4229,7 @@ dependencies = [
  "synap-runtime",
  "synap-store",
  "synap-surface",
+ "synap-sync",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4343,11 +4344,13 @@ dependencies = [
 name = "synap-pool"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "blake3",
  "chacha20poly1305",
  "coset",
  "ed25519-dalek 3.0.0",
+ "futures-util",
  "iroh",
  "iroh-mdns-address-lookup",
  "postcard",
@@ -4357,6 +4360,8 @@ dependencies = [
  "serde_json",
  "synap-core",
  "synap-engine",
+ "synap-net",
+ "synap-relay",
  "synap-runtime",
  "synap-store",
  "synap-surface",

@@ -1,28 +1,16 @@
+//! What makes this device a member, and the members it knows.
 use std::collections::BTreeMap;
-use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use iroh::{EndpointId, SecretKey};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{Device, Membership, Pool, Role};
-
-const IDENTITY_FILE: &str = "identity.bin";
-const ENVELOPE_VERSION: u8 = 1;
-const NONCE_LEN: usize = 24;
-const TAG_LEN: usize = 16;
-const HEADER_LEN: usize = 1 + NONCE_LEN;
-const MIN_ENVELOPE_LEN: usize = HEADER_LEN + TAG_LEN;
-const MAX_IDENTITY_BYTES: u64 = 4 * 1024 * 1024;
-const IDENTITY_PURPOSE: &[u8] = b"synap.pool.identity.v1";
-const AAD_LEN: usize = IDENTITY_PURPOSE.len() + 32;
+use super::{sealed::Sealed, Device, Membership, Pool, Role, Trouble};
 
 /// One local device's membership in a trust pool, plus its known peers.
 #[derive(Clone)]
@@ -37,7 +25,7 @@ pub(crate) struct Identity {
 }
 
 /// A known peer, as learned from membership exchange.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Peer {
     pub name: String,
     pub membership: Membership,
@@ -76,29 +64,28 @@ pub(crate) fn signing_key() -> SigningKey {
     SigningKey::from_bytes(&seed)
 }
 
-pub(crate) fn name(input: &str) -> Result<String, String> {
+pub(crate) fn name(input: &str) -> Result<String, Trouble> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err("设备名称不能为空".to_owned());
+        return Err(Trouble::Name);
     }
     if trimmed.chars().count() > 48 {
-        return Err("设备名称不能超过 48 个字符".to_owned());
+        return Err(Trouble::Name);
     }
     if trimmed.chars().any(char::is_control) {
-        return Err("设备名称不能包含控制字符".to_owned());
+        return Err(Trouble::Name);
     }
     Ok(trimmed.to_owned())
 }
 
 impl Identity {
-    pub(crate) fn new(name: String, delivery: [u8; 32]) -> Result<Self, String> {
-        let name = self::name(&name)?;
+    pub(crate) fn new(name: &str, delivery: [u8; 32]) -> Result<Self, Trouble> {
+        let name = self::name(name)?;
         let owner = signing_key();
         let signer = signing_key();
         let endpoint = SecretKey::generate();
         let epoch = NonZeroU64::new(1).expect("one is nonzero");
-        let pool =
-            Pool::new(owner.verifying_key(), epoch).map_err(|_| "无法创建信任池".to_owned())?;
+        let pool = Pool::new(owner.verifying_key(), epoch).map_err(|_| Trouble::Identity)?;
         let device = Device {
             signing: signer.verifying_key(),
             endpoint: endpoint.public(),
@@ -106,7 +93,7 @@ impl Identity {
         };
         let membership = pool
             .issue(&owner, device, Role::Introducer)
-            .map_err(|_| "无法创建本机成员凭据".to_owned())?;
+            .map_err(|_| Trouble::Identity)?;
         Ok(Self {
             name,
             paused: false,
@@ -122,54 +109,25 @@ impl Identity {
         dir: &Path,
         key: &[u8; 32],
         delivery: [u8; 32],
-    ) -> Result<Option<Self>, String> {
-        let path = dir.join(IDENTITY_FILE);
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err("无法读取设备身份".to_owned()),
+    ) -> Result<Option<Self>, Trouble> {
+        let Some(plaintext) = sealed(dir, key, delivery).read()? else {
+            return Ok(None);
         };
-        let mut bytes = Vec::new();
-        file.take(MAX_IDENTITY_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "无法读取设备身份".to_owned())?;
-        if bytes.len() as u64 > MAX_IDENTITY_BYTES {
-            return Err("设备身份文件过大".to_owned());
-        }
-        if bytes.len() < MIN_ENVELOPE_LEN || bytes[0] != ENVELOPE_VERSION {
-            return Err("设备身份文件格式无效".to_owned());
-        }
-
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
-        let aad = identity_aad(&delivery);
-        let plaintext = Zeroizing::new(
-            cipher
-                .decrypt(
-                    XNonce::from_slice(&bytes[1..HEADER_LEN]),
-                    Payload {
-                        msg: &bytes[HEADER_LEN..],
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| "无法解密设备身份".to_owned())?,
-        );
         let (stored, remainder) = postcard::take_from_bytes::<StoredIdentity>(plaintext.as_slice())
-            .map_err(|_| "设备身份内容损坏".to_owned())?;
+            .map_err(|_| Trouble::Identity)?;
         if !remainder.is_empty() {
-            return Err("设备身份内容损坏".to_owned());
+            return Err(Trouble::Identity);
         }
         let stored = Zeroizing::new(stored);
 
-        let root = VerifyingKey::from_bytes(&stored.root)
-            .map_err(|_| "设备身份中的根公钥无效".to_owned())?;
-        let epoch =
-            NonZeroU64::new(stored.epoch).ok_or_else(|| "设备身份中的池代际无效".to_owned())?;
-        let pool = Pool::new(root, epoch).map_err(|_| "设备身份中的池无效".to_owned())?;
+        let root = VerifyingKey::from_bytes(&stored.root).map_err(|_| Trouble::Identity)?;
+        let epoch = NonZeroU64::new(stored.epoch).ok_or(Trouble::Identity)?;
+        let pool = Pool::new(root, epoch).map_err(|_| Trouble::Identity)?;
         let membership = pool
             .verify(&stored.membership)
-            .map_err(|_| "设备身份中的成员凭据无效".to_owned())?;
+            .map_err(|_| Trouble::Identity)?;
         if membership.pool() != pool {
-            return Err("设备身份中的成员凭据不属于当前池".to_owned());
+            return Err(Trouble::Identity);
         }
 
         let signer = SigningKey::from_bytes(&stored.signer);
@@ -179,14 +137,14 @@ impl Identity {
             || local.endpoint != endpoint.public()
             || local.delivery != delivery
         {
-            return Err("设备身份中的本机密钥不匹配".to_owned());
+            return Err(Trouble::Identity);
         }
 
         let owner = match stored.owner {
             Some(bytes) => {
                 let owner = SigningKey::from_bytes(&bytes);
                 if owner.verifying_key() != pool.root() {
-                    return Err("设备身份中的主人密钥不匹配".to_owned());
+                    return Err(Trouble::Identity);
                 }
                 Some(owner)
             }
@@ -195,16 +153,16 @@ impl Identity {
 
         let local_name = name(&stored.name)?;
         if local_name != stored.name {
-            return Err("设备身份中的设备名称无效".to_owned());
+            return Err(Trouble::Identity);
         }
 
         let mut peers = BTreeMap::new();
         for peer in &stored.peers {
             let peer_membership = pool
                 .verify(&peer.membership)
-                .map_err(|_| "设备身份中的对端凭据无效".to_owned())?;
+                .map_err(|_| Trouble::Identity)?;
             if peer_membership.pool() != pool {
-                return Err("设备身份中的对端凭据不属于当前池".to_owned());
+                return Err(Trouble::Identity);
             }
             let peer_id = peer_membership.device().endpoint;
             let entry = Peer {
@@ -213,7 +171,7 @@ impl Identity {
                 addresses: peer.addresses.clone(),
             };
             if peers.insert(peer_id, entry).is_some() {
-                return Err("设备身份中的对端凭据重复".to_owned());
+                return Err(Trouble::Identity);
             }
         }
 
@@ -228,7 +186,7 @@ impl Identity {
         }))
     }
 
-    pub(crate) fn save(&self, dir: &Path, key: &[u8; 32]) -> Result<(), String> {
+    pub(crate) fn save(&self, dir: &Path, key: &[u8; 32]) -> Result<(), Trouble> {
         let pool = self.membership.pool();
         let delivery = self.membership.device().delivery;
         let signer = Zeroizing::new(self.signer.to_bytes());
@@ -257,52 +215,19 @@ impl Identity {
             peers,
             owner: owner.as_ref().map(|bytes| **bytes),
         });
-        let plaintext = Zeroizing::new(
-            postcard::to_allocvec(&*stored).map_err(|_| "无法编码设备身份".to_owned())?,
-        );
+        let plaintext =
+            Zeroizing::new(postcard::to_allocvec(&*stored).map_err(|_| Trouble::Identity)?);
 
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
-        let mut nonce = [0u8; NONCE_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let aad = identity_aad(&delivery);
-        let ciphertext = cipher
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: plaintext.as_slice(),
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| "无法加密设备身份".to_owned())?;
-        let mut envelope = Vec::with_capacity(HEADER_LEN + ciphertext.len());
-        envelope.push(ENVELOPE_VERSION);
-        envelope.extend_from_slice(&nonce);
-        envelope.extend_from_slice(&ciphertext);
-        if envelope.len() as u64 > MAX_IDENTITY_BYTES {
-            return Err("设备身份过大".to_owned());
-        }
-
-        let mut file = tempfile::NamedTempFile::new_in(dir)
-            .map_err(|_| "无法创建设备身份临时文件".to_owned())?;
-        file.write_all(&envelope)
-            .map_err(|_| "无法写入设备身份".to_owned())?;
-        file.flush().map_err(|_| "无法写入设备身份".to_owned())?;
-        file.as_file()
-            .sync_all()
-            .map_err(|_| "无法写入设备身份".to_owned())?;
-        file.persist(dir.join(IDENTITY_FILE))
-            .map_err(|_| "无法持久化设备身份".to_owned())?;
-        #[cfg(unix)]
-        if let Ok(parent) = std::fs::File::open(dir) {
-            let _ = parent.sync_all();
-        }
-        Ok(())
+        sealed(dir, key, delivery).write(&plaintext)
     }
 }
 
-fn identity_aad(delivery: &[u8; 32]) -> [u8; AAD_LEN] {
-    let mut aad = [0u8; AAD_LEN];
-    aad[..IDENTITY_PURPOSE.len()].copy_from_slice(IDENTITY_PURPOSE);
-    aad[IDENTITY_PURPOSE.len()..].copy_from_slice(delivery);
-    aad
+fn sealed<'a>(dir: &'a Path, key: &'a [u8; 32], delivery: [u8; 32]) -> Sealed<'a> {
+    Sealed {
+        dir,
+        file: "identity.bin",
+        purpose: b"synap.pool.identity.v1",
+        key,
+        delivery,
+    }
 }

@@ -3,8 +3,12 @@
 //!
 //! 对账比较这棵树的节点。节点不加密，对端按哈希来取；缺的块再按 `SyncId` 取帧。
 
+use std::collections::HashMap;
+
 use redb::ReadableTable;
-use synap_core::{tree, Block, BlockHash, NodeHash, NodeSource, SyncId};
+use synap_core::{
+    open_node, tree, Block, BlockHash, NodeHash, NodeSource, OpenedNode, SyncId, TreeError,
+};
 
 use crate::commit::CommitBatch;
 use crate::error::StoreError;
@@ -13,6 +17,32 @@ use crate::roots::MAIN_ROOT;
 use crate::tables::{BLOCKS, SYNC_IDS};
 use crate::view::everything;
 use crate::volume::Volume;
+
+/// 对端和本地 main 各多出哪些身份，按字节序。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Difference {
+    /// 比较时 main 的根。
+    pub main: Option<NodeHash>,
+    /// 对端有，本地没有。
+    pub missing: Vec<SyncId>,
+    /// 本地有，对端没有。
+    pub surplus: Vec<SyncId>,
+}
+
+/// 本地节点之上叠一批刚从对端取来、还没有落盘的节点。
+struct Overlay<'a> {
+    local: ReadNodes<'a>,
+    fetched: &'a HashMap<NodeHash, Vec<u8>>,
+}
+
+impl NodeSource for Overlay<'_> {
+    fn load(&self, hash: &NodeHash) -> Result<Vec<u8>, TreeError> {
+        match self.fetched.get(hash) {
+            Some(body) => Ok(body.clone()),
+            None => self.local.load(hash),
+        }
+    }
+}
 
 impl Volume {
     /// main 的 `blockset` 根。还没有块时是 `None`。
@@ -29,6 +59,81 @@ impl Volume {
             Err(synap_core::TreeError::Missing(_)) => Ok(None),
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// 对端这批节点的孩子里，main 还没有整棵拥有的那些。
+    ///
+    /// 不能只看节点表里有没有同一个哈希：草稿和旧根的节点也在那张表里。
+    pub fn blockset_unknown(
+        &self,
+        nodes: &[(NodeHash, Vec<u8>)],
+    ) -> Result<Vec<NodeHash>, StoreError> {
+        let view = self.view(MAIN_ROOT)?;
+        let local = ReadNodes::new(&view.txn, Sealing::Plain);
+        let mut unknown = Vec::new();
+        for (_, body) in nodes {
+            let OpenedNode::Internal { children } = open_node(body)? else {
+                continue;
+            };
+            for (first, child) in children {
+                if !tree::holds(&local, view.record().blockset, &first, &child)? {
+                    unknown.push(child);
+                }
+            }
+        }
+        Ok(unknown)
+    }
+
+    /// 对端的树和 main 差在哪里。`fetched` 要盖住对端树上 main 没有的节点。
+    pub fn blockset_diff(
+        &self,
+        remote: Option<NodeHash>,
+        fetched: &HashMap<NodeHash, Vec<u8>>,
+    ) -> Result<Difference, StoreError> {
+        let view = self.view(MAIN_ROOT)?;
+        let nodes = Overlay {
+            local: ReadNodes::new(&view.txn, Sealing::Plain),
+            fetched,
+        };
+        let mut difference = Difference {
+            main: view.record().blockset,
+            ..Difference::default()
+        };
+        for change in tree::diff(&nodes, remote, view.record().blockset)? {
+            let id = sync_id(&change.key)?;
+            if change.after.is_none() {
+                difference.missing.push(id);
+            } else if change.before.is_none() {
+                difference.surplus.push(id);
+            }
+        }
+        Ok(difference)
+    }
+
+    /// 从 `base` 到现在 main 多了哪些身份。`base` 的节点已经被回收时是 `None`，
+    /// 调用方改为向对端比较。
+    pub fn blockset_since(
+        &self,
+        base: Option<NodeHash>,
+    ) -> Result<Option<Vec<SyncId>>, StoreError> {
+        match self.blockset_diff(base, &HashMap::new()) {
+            Ok(difference) => Ok(Some(difference.surplus)),
+            Err(StoreError::MissingNode(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 这些身份里 main 还没有的，保持原来的次序。
+    pub fn blockset_lacks(&self, ids: &[SyncId]) -> Result<Vec<SyncId>, StoreError> {
+        let view = self.view(MAIN_ROOT)?;
+        let nodes = ReadNodes::new(&view.txn, Sealing::Plain);
+        let mut lacks = Vec::new();
+        for id in ids {
+            if tree::get(&nodes, view.record().blockset, id.as_bytes())?.is_none() {
+                lacks.push(*id);
+            }
+        }
+        Ok(lacks)
     }
 
     /// main 的全部同步身份，按字节序。
