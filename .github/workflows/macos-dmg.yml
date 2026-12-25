@@ -16,14 +16,9 @@ on:
       - ".cargo/**"
       - ".fvmrc"
       - ".github/workflows/macos-dmg.yml"
-  # 开发线覆盖整个内核；PR 只在客户端、桥接层或打包配置变化时生成预览包。
+  # 事件的 paths 可能只包含栈顶这一层；在分配 macOS runner 前检查累计改动。
   pull_request:
     branches: [main]
-    paths:
-      - "client/**"
-      - "crates/synap-bridge/**"
-      - ".fvmrc"
-      - ".github/workflows/macos-dmg.yml"
 
 permissions:
   contents: read
@@ -33,9 +28,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  preview:
+    if: github.event_name == 'pull_request' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.filter.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.stack.base.sha || github.event.pull_request.base.sha }}
+        run: |
+          if ! git rev-parse --verify --quiet "$BASE_SHA^{commit}" >/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          fi
+          changed="$(git diff --no-renames --name-only "$BASE_SHA" HEAD -- client/ crates/synap-bridge/ .fvmrc .github/workflows/macos-dmg.yml)"
+          if [ -n "$changed" ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build-dmg:
-    # 预览包只构建栈顶的集成版本；每层的代码检查仍由 ci.yml 执行。
-    if: github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
+    needs: preview
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.preview.outputs.needed == 'true') }}
     runs-on: macos-15
     timeout-minutes: 60
     env:
