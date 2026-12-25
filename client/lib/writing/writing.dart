@@ -580,9 +580,11 @@ class _Offline implements Exception {
 
 String newWritingId() {
   final random = math.Random.secure();
+  // Web 的位移按 32 位计算，1 << 32 会得到 0。
+  const wordRange = 0x100000000;
   return [
     for (var i = 0; i < 4; i++)
-      random.nextInt(1 << 32).toRadixString(16).padLeft(8, '0'),
+      random.nextInt(wordRange).toRadixString(16).padLeft(8, '0'),
   ].join();
 }
 
