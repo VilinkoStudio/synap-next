@@ -13,6 +13,7 @@
 import argparse
 import http.client
 import json
+import math
 import os
 import platform
 import shutil
@@ -31,7 +32,15 @@ import elf_size  # noqa: E402
 
 SMOKE_RECORDS, SMOKE_REPEAT = 32, 3
 NOTE = "synap.workspace/note@1"
+PREVIEWS = "synap.workspace/previews"
 ROWS = "/v1/rows?projection=synap.workspace%2Fpreviews&limit="
+REOPEN_ROWS, VERIFY_ROWS, MAX_PAGE_ROWS = 200, 200, 1000
+DEFAULT_TIMEOUT = 100
+SMOKE_IDLE = 6
+MAX_TIMEOUT = 2**31 - 1
+SAMPLE_BASE_S, PER_RECORD_S = 5, 0.02
+IDLE_WINDOW_BASE_S = 15
+TIMEOUT_MARGIN_S, RELAY_MARGIN_S = 30, 30
 TICKS = os.sysconf("SC_CLK_TCK")
 MS = 1000
 
@@ -100,9 +109,6 @@ class Server:
         start = now()
         value = self.call(method, path, body)
         return value, (now() - start) * MS
-
-    def rows(self, limit=200):
-        return self.call("GET", ROWS + str(limit))["rows"]
 
     def usage(self):
         """进程到此刻的占用。
@@ -221,6 +227,26 @@ def write(server, index, draft=None):
     return server.timed("POST", path, note(index))
 
 
+def count_rows(server, page_size=VERIFY_ROWS):
+    """用窗口游标分页数完整投影行数；首屏计时不含这里的翻页请求。"""
+    if not 0 < page_size <= MAX_PAGE_ROWS:
+        raise ValueError(f"每页应在 1 到 {MAX_PAGE_ROWS} 条之间")
+    window = {"kind": "page", "limit": page_size}
+    request = {"queries": {"notes": {"projection": PREVIEWS, "window": window}}}
+    total, seen = 0, set()
+    while True:
+        result = server.call("POST", "/v1/read", request)
+        page = result["results"]["notes"]
+        total += len(page["rows"])
+        after = page["next"]
+        if after is None:
+            return total
+        if not page["rows"] or after in seen:
+            raise Failed("分页游标没有前进，无法确认总数")
+        seen.add(after)
+        window["after"] = after
+
+
 def open_and_use(node, vault, records, limit):
     """空库第一次打开 → 填数据 → 重新打开 → 读、写、草稿。返回这一轮的全部读数。"""
     out = {}
@@ -228,18 +254,25 @@ def open_and_use(node, vault, records, limit):
         out["new_listen_ms"] = server.listening_ms
         out["new_first_query_ms"] = server.timed("GET", ROWS + "50")[1]
         out.update(memory(server, "new"))
-        presets = len(server.rows())
+        presets = count_rows(server)
         spent = [write(server, index)[1] for index in range(records)]
-        out["new_first_write_ms"], out["new_next_write_ms"] = spent[0], statistics.median(spent[1:])
+        out["new_first_write_ms"] = spent[0]
+        if len(spent) > 1:
+            out["new_next_write_ms"] = statistics.median(spent[1:])
         server.stop()
 
     with Server.node(node, vault, limit) as server:
         out["reopen_listen_ms"] = server.listening_ms
-        found, out["reopen_first_query_ms"] = server.timed("GET", ROWS + "200")
-        if len(found["rows"]) != presets + records:
-            raise Failed(f"重开后应有 {presets + records} 条，读到 {len(found['rows'])} 条")
+        found, out["reopen_first_query_ms"] = server.timed("GET", ROWS + str(REOPEN_ROWS))
+        expected = presets + records
+        first = len(found["rows"])
+        if first != min(expected, REOPEN_ROWS):
+            raise Failed(f"重开后首屏应有 {min(expected, REOPEN_ROWS)} 条，读到 {first} 条")
         out["reopen_cpu_ms"] = server.usage()["cpu_ms"]
         out.update(memory(server, "reopen"))
+        counted = count_rows(server)
+        if counted != expected:
+            raise Failed(f"重开后应有 {expected} 条，分页数到 {counted} 条")
         out["read_again_ms"] = statistics.median(
             server.timed("GET", ROWS + "50")[1] for _ in range(10)
         )
@@ -256,8 +289,9 @@ def open_and_use(node, vault, records, limit):
         _, out["draft_apply_ms"] = server.timed(
             "POST", f"/v1/drafts/{draft}/apply", {"expected_root": review.get("root")}
         )
-        if len(server.rows()) != presets + records + 9:
-            raise Failed("草稿应用后的条数不对")
+        counted = count_rows(server)
+        if counted != presets + records + 9:
+            raise Failed(f"草稿应用后应有 {presets + records + 9} 条，分页数到 {counted} 条")
         out.update(memory(server, "after_draft"))
         out["exit_ms"] = server.stop()
     return out
@@ -291,10 +325,11 @@ def idle_window(server, seconds, wire=None):
 def wait_rows(server, count, limit):
     start = now()
     while now() - start < limit:
-        if len(server.rows()) == count:
+        found = count_rows(server)
+        if found == count:
             return (now() - start) * MS
         time.sleep(0.05)
-    raise Failed(f"{limit} 秒内没有追平到 {count} 条，现有 {len(server.rows())} 条")
+    raise Failed(f"{limit} 秒内没有追平到 {count} 条，现有 {count_rows(server)} 条")
 
 
 def closed_port():
@@ -309,7 +344,7 @@ def idle_and_return(node, relay, work, records, seconds, limit):
     with Server.node(node, left, limit) as server:
         for index in range(records):
             write(server, index)
-        records = len(server.rows())  # 连同自带的预设行
+        records = count_rows(server)  # 连同自带的预设行
         time.sleep(0.5)
         out["同步关闭"] = idle_window(server, seconds)
         server.stop()
@@ -336,7 +371,7 @@ def idle_and_return(node, relay, work, records, seconds, limit):
                 far.stop()
             near.stop()
         with Server.node(node, right, limit) as far:
-            if len(far.rows()) != records + 2:
+            if count_rows(far) != records + 2:
                 raise Failed("副本重开后丢了记录")
             out["副本重开后仍在"] = True
             far.stop()
@@ -359,13 +394,19 @@ def mb(size):
 
 def size_command(args):
     found = [elf_size.describe(path, args.top) for path in args.files]
+    print("实际文件读数来自磁盘；模拟估算只在内存里计算，不生成压缩包或裁剪后的 ELF。")
     for item in found:
-        print(f"\n{item['path']}\n  {item['arch']}  {item['bytes']} 字节  build-id {item['build_id']}")
-        print(f"  压缩后 {mb(item['gzip'])}，去掉可分离部分再压缩 {mb(item['gzip_without_separable'])}")
+        estimates = item["estimates"]
+        print(f"\n实际文件 {item['path']}\n  {item['arch']}  {item['bytes']} 字节  build-id {item['build_id']}")
+        print(f"  模拟估算（不生成产物）：gzip 后约 {mb(estimates['gzip_bytes'])}")
+        print(
+            "  模拟估算（不生成产物）：去掉可分离符号与调试段后约 "
+            f"{mb(estimates['without_separable_bytes'])}，再 gzip 约 "
+            f"{mb(estimates['gzip_without_separable_bytes'])}"
+        )
         print(f"  编译与链接：{'; '.join(item['producers']) or '未记录'}")
         for name, size in item["groups"].items():
             print(f"  {mb(size)} {size / item['bytes']:6.1%}  {name}")
-        print(f"  {mb(item['without_separable'])}         去掉可分离部分以后")
         code = item["code_by_crate"]
         if not code["available"]:
             print("  没有符号表，机器码来源未知")
@@ -393,18 +434,61 @@ def cpu_name():
     return platform.machine()
 
 
+def estimated_timeout(args):
+    """没给 --timeout 时，按写库样本和空闲状态预算留足余量。"""
+    nodes = len(args.node)
+    windows = 3 if args.relay else 2
+    samples = nodes * args.repeat * (SAMPLE_BASE_S + args.records * PER_RECORD_S)
+    quiet = nodes * windows * (args.idle + IDLE_WINDOW_BASE_S) if args.idle else 0
+    fixed = TIMEOUT_MARGIN_S + (RELAY_MARGIN_S if args.relay else 0)
+    return max(DEFAULT_TIMEOUT, math.ceil(samples + quiet + fixed))
+
+
+def run_timeout(args):
+    if args.records < 1:
+        raise ValueError("--records 至少是 1")
+    if args.repeat < 1:
+        raise ValueError("--repeat 至少是 1")
+    if not (math.isfinite(args.idle) and 0 <= args.idle <= MAX_TIMEOUT):
+        raise ValueError(f"--idle 必须在 0 到 {MAX_TIMEOUT} 秒之间")
+    if not (math.isfinite(args.limit) and 0 < args.limit <= MAX_TIMEOUT):
+        raise ValueError(f"--limit 必须在 0 到 {MAX_TIMEOUT} 秒之间")
+    if args.timeout is not None and not 1 <= args.timeout <= MAX_TIMEOUT:
+        raise ValueError(f"--timeout 必须在 1 到 {MAX_TIMEOUT} 秒之间")
+    if not args.dedicated:
+        if (args.records > SMOKE_RECORDS or args.repeat > SMOKE_REPEAT
+                or args.idle > SMOKE_IDLE or len(args.node) > 2
+                or (args.timeout or 0) > DEFAULT_TIMEOUT):
+            raise ValueError(
+                f"冒烟上限：{SMOKE_RECORDS} 条、{SMOKE_REPEAT} 次、每段空闲 {SMOKE_IDLE} 秒、"
+                f"两个产物、整轮 {DEFAULT_TIMEOUT} 秒；专用机器请加 --dedicated"
+            )
+        return args.timeout or DEFAULT_TIMEOUT
+    if args.timeout is not None:
+        return args.timeout
+    try:
+        seconds = estimated_timeout(args)
+    except OverflowError as err:
+        raise ValueError("按参数估算的超时过大，请缩小参数或显式指定 --timeout") from err
+    if seconds > MAX_TIMEOUT:
+        raise ValueError(f"整轮超时超过上限 {MAX_TIMEOUT} 秒")
+    return seconds
+
+
 def run_command(args):
-    if (args.records > SMOKE_RECORDS or args.repeat > SMOKE_REPEAT) and not args.dedicated:
-        sys.exit(f"超过 {SMOKE_RECORDS} 条或 {SMOKE_REPEAT} 次要在专用机器上跑，确认后加 --dedicated")
+    try:
+        timeout = run_timeout(args)
+    except ValueError as err:
+        sys.exit(str(err))
     if len({label for label, _ in args.node}) != len(args.node):
         sys.exit("每个 --node 要有不同的标签，例如 --node 旧=… --node 新=…")
 
     def expire(*_):
-        raise Failed(f"整轮超过 {args.timeout} 秒，已停止")
+        raise Failed(f"整轮超过 {timeout} 秒，已停止")
 
     for name in (signal.SIGALRM, signal.SIGTERM):
         signal.signal(name, expire)
-    signal.alarm(args.timeout)
+    signal.alarm(timeout)
     started = now()
     body = {
         "platform": f"{platform.system()} {platform.release()} {platform.machine()}",
@@ -547,11 +631,16 @@ def main():
     run = commands.add_parser("run", help="在临时目录里跑一轮小样本（仅 Linux）")
     run.add_argument("--node", type=labelled, action="append", required=True, metavar="标签=路径")
     run.add_argument("--relay", type=Path, help="给了才测对齐后的空闲和副本回来")
-    run.add_argument("--records", type=int, default=SMOKE_RECORDS)
-    run.add_argument("--repeat", type=int, default=SMOKE_REPEAT)
-    run.add_argument("--idle", type=float, default=0, help="每种空闲状态看多少秒，0 为不看")
+    run.add_argument("--records", type=int, default=SMOKE_RECORDS, help="记录条数，至少 1；超过 32 要加 --dedicated")
+    run.add_argument("--repeat", type=int, default=SMOKE_REPEAT, help="重复次数，至少 1；超过 3 要加 --dedicated")
+    run.add_argument("--idle", type=float, default=0, help="每种空闲状态看多少秒，0 为不看；长实验请加 --dedicated")
     run.add_argument("--limit", type=float, default=20, help="单个请求或退出最多等多少秒")
-    run.add_argument("--timeout", type=int, default=100, help="整轮硬超时（秒）")
+    run.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="整轮硬超时（秒）；冒烟默认且最多 100，专用机器默认按样本和空闲窗口估算",
+    )
     run.add_argument("--dedicated", action="store_true", help="确认这是专用机器，放开样本上限")
     run.set_defaults(run=run_command)
 

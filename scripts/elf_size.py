@@ -166,8 +166,8 @@ def owner(symbol):
 
 
 def gzip_size(pieces):
-    """按发布包用的 gzip 默认级别压缩后有多大。只算大小，不留结果。"""
-    packer = zlib.compressobj(6)
+    """模拟按发布包用的 gzip 默认级别压缩后有多大；只在内存算大小，不生成压缩包。"""
+    packer = zlib.compressobj(6, wbits=16 + zlib.MAX_WBITS)
     return sum(len(packer.compress(piece)) for piece in pieces) + len(packer.flush())
 
 
@@ -177,12 +177,17 @@ def identity(path):
 
 
 def describe(path, top=25):
+    """读实际 ELF 文件；顶层的体积与身份来自磁盘，`estimates` 只是内存里的模拟估算。
+
+    模拟估算不会生成压缩后的文件，也不会改写或裁剪原文件。
+    """
     elf = Elf(path)
-    kept = [
-        elf.body(item)
+    data = memoryview(elf.data)
+    kept = (
+        data[item["offset"] : item["offset"] + item["size"]]
         for item in elf.sections
         if item["type"] != SHT_NOBITS and not SEPARABLE.match(item["name"])
-    ]
+    )
     groups = defaultdict(int)
     for item in elf.sections:
         if item["type"] == SHT_NOBITS or not item["name"]:
@@ -215,15 +220,18 @@ def describe(path, top=25):
     ranked = sorted(code.items(), key=lambda item: -item[1])
     return {
         "path": str(path),
-        **identity(path),
+        "bytes": total,
+        "sha256": hashlib.sha256(data).hexdigest(),
         "build_id": elf.build_id(),
         "arch": elf.machine,
         "producers": elf.producers(),
         "needed": elf.needed(),
         "groups": dict(sorted(groups.items(), key=lambda item: -item[1])),
-        "gzip": gzip_size([elf.data]),
-        "gzip_without_separable": gzip_size(kept),
-        "without_separable": total - groups["可分离的符号与调试信息"],
+        "estimates": {
+            "gzip_bytes": gzip_size([elf.data]),
+            "without_separable_bytes": total - groups["可分离的符号与调试信息"],
+            "gzip_without_separable_bytes": gzip_size(kept),
+        },
         "code_by_crate": {
             "available": has_symbols,
             "unattributed": groups["机器码"] - known if has_symbols else groups["机器码"],
