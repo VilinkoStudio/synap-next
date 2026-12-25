@@ -423,14 +423,20 @@ fn engine_thread(
     let mut gc = crate::gc::Scheduler::new(Instant::now());
     let mut idle = false;
     loop {
-        let wait = gc.tick(engine.volume(), Instant::now(), idle);
-        let job = match rx.recv_timeout(wait) {
-            Ok(job) => job,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                idle = !wait.is_zero();
-                continue;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let job = match gc.tick(engine.volume(), Instant::now(), idle) {
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(job) => job,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    idle = !wait.is_zero();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            // 没有要回收的：一直睡到下一个请求，不定时醒来看。
+            None => match rx.recv() {
+                Ok(job) => job,
+                Err(mpsc::RecvError) => break,
+            },
         };
         idle = false;
         match job {

@@ -303,6 +303,7 @@ Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重�
 | [014](docs/014-gc.md) | 回收：根的生命周期、空间诊断与离线压实 |
 | [015](docs/015-records-and-attachments.md) | 开放记录、独立挂载与关系投影（设计决策与待选方案） |
 | [016](docs/016-search-and-recall.md) | 搜索与回忆：语料契约、BM25、关系扩展与可选决策评分 |
+| [018](docs/018-footprint.md) | 占用：下载体积、打开与后台开销的测法和上次结果 |
 
 ---
 

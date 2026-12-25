@@ -240,6 +240,8 @@ struct Sandbox {
     lua: Lua,
     env: Table,
     meter: Rc<Meter>,
+    #[cfg(feature = "measure")]
+    _counted: crate::measure::Counted,
 }
 
 impl Sandbox {
@@ -288,7 +290,13 @@ impl Sandbox {
         env.raw_set("_G", env.clone())?;
         env.set_readonly(true);
 
-        Ok(Self { lua, env, meter })
+        Ok(Self {
+            lua,
+            env,
+            meter,
+            #[cfg(feature = "measure")]
+            _counted: crate::measure::Counted::new(),
+        })
     }
 
     fn begin(&self, budget: Budget) {
@@ -771,5 +779,49 @@ pub(crate) fn push_args(lua: &Lua, args: &CanonicalValue) -> Result<Table, Plugi
         Value::Table(table) => Ok(table),
         Value::Nil => Ok(lua.create_table()?),
         _ => Err(PluginError::manifest("arguments must be a map")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use synap_core::CanonicalValue;
+
+    use super::Plugin;
+    use crate::{Registry, VersionedName};
+
+    fn plugin(id: &str) -> Plugin {
+        let source = format!(
+            r#"
+plugin "{id}" {{ api = 1 }}
+schema "{id}/item" {{
+  fields = {{ n = "i64" }},
+  args = {{ n = "i64" }},
+  construct = function(a) return {{ n = a.n }} end,
+}}
+"#
+        );
+        Plugin::load(source.as_bytes()).unwrap()
+    }
+
+    fn construct(registry: &Registry, id: &str) -> Result<CanonicalValue, crate::PluginError> {
+        let schema = VersionedName::parse(&format!("{id}/item@1")).unwrap();
+        let args = CanonicalValue::Map([("n".to_owned(), CanonicalValue::Int(1))].into());
+        registry.construct(&schema, &args)
+    }
+
+    #[test]
+    fn a_failed_interpreter_fails_only_the_calls_that_need_it() {
+        // 定义已经校验过，只有解释状态建不起来。
+        let mut broken = plugin("test.broken");
+        broken.source = b"error('no interpreter')".to_vec();
+        let registry = Registry::from_plugins(vec![broken, plugin("test.fine")]).unwrap();
+
+        assert_eq!(registry.schemas().count(), 2, "查定义不受影响");
+        for _ in 0..2 {
+            // 第二次仍是同一个错误：失败没有留下半成品。
+            let error = construct(&registry, "test.broken").unwrap_err();
+            assert!(error.to_string().contains("no interpreter"), "{error}");
+        }
+        construct(&registry, "test.fine").unwrap();
     }
 }
