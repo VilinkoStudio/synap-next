@@ -53,8 +53,9 @@ enum _Panel { history, tasks, entry }
 final _composerSaved =
     Expando<Map<String, ({String id, String text, String? into})>>();
 
-Map<String, ({String id, String text, String? into})> _savedOf(Object binding) =>
-    _composerSaved[binding] ??=
+Map<String, ({String id, String text, String? into})> _savedOf(
+  Object binding,
+) => _composerSaved[binding] ??=
     <String, ({String id, String text, String? into})>{};
 
 class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
@@ -188,8 +189,8 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
   }
 
   /// 命令和给 AI 的追问不是正文，不存成草稿，也不会被当成一篇写作列出来。
-  void _classify() => _writing?.paused =
-      replyTo != null || _Command.parse(_input.text) != null;
+  void _classify() =>
+      _writing?.paused = replyTo != null || _Command.parse(_input.text) != null;
 
   void _replyTo(String? id) {
     setState(() => replyTo = id);
@@ -388,12 +389,11 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     if (id == null) return null;
     await writing.consumed(text);
     final live = _stillHere(origin, backend);
-    _storeSaved(
-      binding,
-      slot,
-      (id: id, text: text.trim(), into: into),
-      live: live,
-    );
+    _storeSaved(binding, slot, (
+      id: id,
+      text: text.trim(),
+      into: into,
+    ), live: live);
     if (live) setState(() {});
     return id;
   }
@@ -426,12 +426,11 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     );
     if (receipt == null) return false;
     final live = _stillHere(origin, backend);
-    _storeSaved(
-      binding,
-      slot,
-      (id: receipt.entity, text: text.trim(), into: into),
-      live: live,
-    );
+    _storeSaved(binding, slot, (
+      id: receipt.entity,
+      text: text.trim(),
+      into: into,
+    ), live: live);
     if (mounted) {
       setState(() {
         if (writing.isOver) _expanded = false;
@@ -676,10 +675,16 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     Widget bounded(Widget child) => Center(
       heightFactor: 1,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 780),
-        child: Padding(
-          padding: EdgeInsets.symmetric(horizontal: t.gap(SynapGap.sm)),
-          child: child,
+        constraints: const BoxConstraints(maxWidth: SynapLayout.column + 40),
+        child: LayoutBuilder(
+          builder: (context, constraints) => Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: constraints.maxWidth < SynapBreakpoints.padding
+                  ? 8
+                  : SynapLayout.margin(constraints.maxWidth),
+            ),
+            child: child,
+          ),
         ),
       ),
     );
@@ -698,6 +703,24 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
               fit: StackFit.expand,
               children: [
                 widget.stage ?? const SizedBox.shrink(),
+                // 内容滚到输入框上沿时淡出，不被硬切一刀。
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: 24,
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [t.canvasBg.withValues(alpha: 0), t.canvasBg],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
                 if (floating != null && !expanded)
                   Align(
                     alignment: Alignment.bottomCenter,
@@ -784,7 +807,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
                   ),
                 if (!expanded)
                   Padding(
-                    padding: EdgeInsets.symmetric(vertical: t.gap(SynapGap.xs)),
+                    padding: const EdgeInsets.only(top: 2, bottom: 14),
                     child: _TerminalComposer(
                       focus: focus,
                       reply: entry(replyTo),

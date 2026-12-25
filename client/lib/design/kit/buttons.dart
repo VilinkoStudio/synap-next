@@ -40,10 +40,21 @@ class SynapButton extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             if (icon != null) ...[
-              Icon(icon, size: compact ? 15 : 16),
+              Icon(
+                icon,
+                size: compact ? 15 : 16,
+                color: kind == SynapButtonKind.ghost ? t.textMuted : null,
+              ),
               const SizedBox(width: 6),
             ],
-            Text(label, style: TextStyle(fontSize: compact ? 12.5 : 13.5)),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: compact ? 12.5 : 13.5,
+                fontWeight: FontWeight.w500,
+                color: kind == SynapButtonKind.ghost ? t.textSecondary : null,
+              ),
+            ),
           ],
         ),
       );

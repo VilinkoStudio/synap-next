@@ -316,8 +316,11 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
                   ),
                 ],
               ),
-              Text(_scopeHint, style: Theme.of(context).textTheme.bodyMedium),
-              const SizedBox(height: 8),
+              Text(
+                _scopeHint,
+                style: SynapTokens.of(context).textStyle(SynapTextRole.caption),
+              ),
+              const SizedBox(height: 16),
               if (loading) const LinearProgressIndicator(),
               if (choices.isNotEmpty && !writing.isEdit)
                 DropdownButtonFormField<String>(

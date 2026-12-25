@@ -209,20 +209,21 @@ class _RecordUsesState extends State<_RecordUses> {
         ? _entries(widget.traits)
         : const <RecordEntry>[];
     return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.only(bottom: 20),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           TextFieldTapRegion(
             child: Wrap(
-              spacing: 8,
+              spacing: 4,
               runSpacing: 4,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Text('用途', style: t.sectionLabelStyle),
+                const _SectionLabel('用途'),
                 for (final entry in entries)
                   SynapButton(
                     compact: true,
+                    kind: SynapButtonKind.ghost,
                     icon: Icons.add_rounded,
                     label: entry.label,
                     onPressed: _busy ? null : () => _create(entry),
@@ -259,7 +260,7 @@ class _RecordUsesState extends State<_RecordUses> {
         .where((row) => _isUseOf(widget.sourceId, row.value))
         .toList();
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (error != null)
           Row(
@@ -289,7 +290,7 @@ class _RecordUsesState extends State<_RecordUses> {
           ))
             _openCreated(id),
         if (rows.isNotEmpty) ...[
-          const SizedBox(height: 10),
+          const SizedBox(height: 4),
           HostContainer(
             key: ObjectKey(store),
             embedded: true,

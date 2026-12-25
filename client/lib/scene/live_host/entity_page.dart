@@ -348,27 +348,48 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     }
   }
 
-  Widget? _deletionActions(Map<String, dynamic> entity) {
-    final buttons = <Widget>[
+  /// 不常用的和会丢东西的操作收在这里，不和正文抢注意力。
+  Widget? _moreActions(
+    Map<String, dynamic> entity, {
+    VoidCallback? onEditTags,
+  }) {
+    final danger = SynapTokens.of(context).danger;
+    final items = <Widget>[
+      if (onEditTags != null)
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.sell_outlined),
+          onPressed: onEditTags,
+          child: const Text('编辑标签'),
+        ),
       if (_verifiedContextId != null && _boundWorkspace && !_saving)
-        SynapButton(
-          label: DeleteTarget.membership.label,
-          icon: Icons.playlist_remove,
-          kind: SynapButtonKind.secondary,
-          compact: true,
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.playlist_remove),
           onPressed: () => _confirmRemove(entity),
+          child: Text(DeleteTarget.membership.label),
         ),
       if (_canOfferDelete(entity))
-        SynapButton(
-          label: deletionTargetOf(entity).label,
-          icon: Icons.delete_outline,
-          kind: SynapButtonKind.danger,
-          compact: true,
+        MenuItemButton(
+          leadingIcon: Icon(Icons.delete_outline, color: danger),
           onPressed: () => _confirmDelete(entity),
+          child: Text(
+            deletionTargetOf(entity).label,
+            style: TextStyle(color: danger),
+          ),
         ),
     ];
-    if (buttons.isEmpty) return null;
-    return Wrap(spacing: 6, runSpacing: 4, children: buttons);
+    if (items.isEmpty) return null;
+    return MenuAnchor(
+      consumeOutsideTap: true,
+      alignmentOffset: const Offset(-120, 4),
+      menuChildren: items,
+      builder: (_, controller, _) => SynapIconButton(
+        icon: Icons.more_horiz_rounded,
+        tooltip: '更多操作',
+        active: controller.isOpen,
+        onPressed: () =>
+            controller.isOpen ? controller.close() : controller.open(),
+      ),
+    );
   }
 
   Future<void> _call(
@@ -444,10 +465,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     key: ObjectKey(edit),
     writing: edit,
     expand: false,
-    header: Text(
-      '编辑正文',
-      style: SynapTokens.of(context).sectionLabelStyle,
-    ),
+    header: Text('编辑正文', style: SynapTokens.of(context).sectionLabelStyle),
     onSubmit: edit.submit,
     onClose: () => setState(() => _openEdit(null)),
     onFocus: () => openWritingPage(context, edit, title: title),
@@ -621,24 +639,18 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
           onPressed: () => widget.onOpenEntity(sourceId),
         ),
       if (untitledText && temporal == null && updated is int)
-        Text(formatTime(updated), style: t.textStyle(SynapTextRole.caption)),
+        _TimeStamp(updated, clock: true),
       if (temporal is Map && isHlc(temporal['at']))
-        Text(
-          formatTime((temporal['at'][r'$hlc'] as List).first as int),
-          style: t.textStyle(SynapTextRole.caption),
-        ),
+        _TimeStamp((temporal['at'][r'$hlc'] as List).first as int, clock: true),
       if (heads != 1)
         const SynapBadge(label: '多 Head 分叉 · 只读', tone: SynapTone.warn),
       if (unknownPlugin)
         const SynapBadge(label: '定义未加载 · 只读', tone: SynapTone.warn),
       for (final tag in tags)
         SynapBadge(label: '#$tag', tone: SynapTone.neutral),
-      if (_writable && !_saving && tagged is Map)
-        SynapBadge(
-          label: '编辑标签',
-          icon: Icons.edit_outlined,
-          tone: SynapTone.neutral,
-          onTap: () => _editDialog(
+    ];
+    final editTags = _writable && !_saving && tagged is Map
+        ? () => _editDialog(
             '编辑标签（逗号分隔）',
             tags.join('，'),
             maxLines: 2,
@@ -649,9 +661,8 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
                   .where((e) => e.isNotEmpty)
                   .toList(),
             }, '标签已更新'),
-          ),
-        ),
-    ];
+          )
+        : null;
 
     final target = _Evidence.entity(widget.entityId, entity);
     final matcher = _matcher;
@@ -675,16 +686,6 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         : Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (!untitledText) ...[
-                Row(
-                  children: [
-                    Text('正文', style: t.sectionLabelStyle),
-                    const Spacer(),
-                    ?editBody,
-                  ],
-                ),
-                const SizedBox(height: 8),
-              ],
               if (paused != null && !paused.isBlank) ...[
                 _unfinishedEdit(paused),
                 const SizedBox(height: 8),
@@ -707,11 +708,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
             ],
           );
 
-    final defaultTrail = untitledText
-        ? editBody
-        : _writable && !_saving && titled is Map
+    final editTitle = !untitledText && _writable && !_saving && titled is Map
         ? SynapIconButton(
-            icon: Icons.edit_outlined,
+            icon: Icons.drive_file_rename_outline_rounded,
             tooltip: '编辑标题',
             onPressed: () => _editDialog(
               '编辑标题',
@@ -723,16 +722,13 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
             ),
           )
         : null;
-    final deletion = _deletionActions(entity);
-    final trail = deletion == null
-        ? defaultTrail
+    final more = _moreActions(entity, onEditTags: editTags);
+    final trail = editBody == null && editTitle == null && more == null
+        ? null
         : Row(
             mainAxisSize: MainAxisSize.min,
-            children: [
-              ?defaultTrail,
-              if (defaultTrail != null) const SizedBox(width: 4),
-              deletion,
-            ],
+            spacing: 2,
+            children: [?editBody, ?editTitle, ?more],
           );
 
     final backend = widget.backend;
@@ -803,18 +799,19 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
                 {r'$ref': widget.entityId},
               ],
               itemDensity: Density.row,
-              header: (_, count, partial) => Text(
-                partial ? '成员 · 当前显示 $count' : '成员 · $count',
-                style: t.sectionLabelStyle,
-              ),
+              header: (_, count, partial) =>
+                  _SectionLabel(partial ? '成员 · 当前显示 $count' : '成员 · $count'),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 20),
           ],
           if (properties is Map && properties.isNotEmpty) ...[
-            Text('属性', style: t.sectionLabelStyle),
+            const _SectionLabel('属性'),
             for (final item in properties.entries)
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 6),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: SynapLayout.inset,
+                  vertical: 6,
+                ),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -836,7 +833,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
               ),
           ],
           if (remainingTraits.isNotEmpty) ...[
-            Text('更多信息', style: t.sectionLabelStyle),
+            const _SectionLabel('更多信息'),
             const SizedBox(height: 10),
             for (final id in remainingTraits.keys.toList()..sort()) ...[
               _LiveTraitCard(
@@ -853,7 +850,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     );
 
     Widget ordinary(Widget body) => SynapScrollCanvas(
-      maxWidth: 780,
+      maxWidth: SynapLayout.column,
       children: [
         if (lensMatches.isNotEmpty)
           Align(
@@ -866,7 +863,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
           ),
         if (lensMatches.isNotEmpty) const SizedBox(height: 8),
         body,
-        const SizedBox(height: 16),
+        const SizedBox(height: 24),
         _buildHostCheckPanel(entity),
       ],
     );
@@ -887,7 +884,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done &&
             _failedRoot != slot) {
-          return const Center(child: CircularProgressIndicator());
+          return Center(
+            child: CircularProgressIndicator(strokeWidth: 2.5, color: t.accent),
+          );
         }
         if (!snapshot.hasData) {
           _failedRoot = slot;
@@ -899,7 +898,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
           host: composition.children,
           title: widget.showStreamHeading ? titleStr : null,
           tabs: group.tabs,
-          actions: deletion,
+          actions: more,
           lens: lensMatches.length > 1 || _pinnedViewId != null
               ? _LensMenu(
                   matches: lensMatches,

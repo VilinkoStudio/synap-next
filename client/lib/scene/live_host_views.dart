@@ -22,7 +22,15 @@ import '../writing/writing.dart';
 import '../writing/writing_store.dart' show bodyOf, headOf;
 import '../writing/writing_view.dart';
 import '../views/generic_trait_view.dart'
-    show fieldLabel, formatTime, isHlc, isTypedRef, prettify, refIdOf, shortId;
+    show
+        fieldLabel,
+        formatTime,
+        formatTimeShort,
+        isHlc,
+        isTypedRef,
+        prettify,
+        refIdOf,
+        shortId;
 import 'declarative_view.dart';
 import 'host_containers.dart';
 import 'view_types.dart';

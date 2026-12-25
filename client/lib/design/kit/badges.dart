@@ -8,7 +8,11 @@ class SynapBadge extends StatelessWidget {
     this.tone = SynapTone.neutral,
     this.icon,
     this.onTap,
+    this.plain = false,
   });
+
+  /// 只有文字，不画底色。同一行里第二个以后的标签用它，避免一排胶囊。
+  final bool plain;
 
   final String label;
   final SynapTone tone;
@@ -18,15 +22,16 @@ class SynapBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
-    final (fg, bg) = t.tone(tone);
+    final (hue, bg) = t.tone(tone);
+    // 小字压在同色相的浅底上，往正文色靠一些才读得清。
+    final fg = Color.lerp(hue, t.textPrimary, 0.3)!;
     final radius = t.style == PlatformStyle.windows ? 4.0 : 999.0;
 
     final content = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      padding: EdgeInsets.symmetric(horizontal: plain ? 2 : 8, vertical: 2.5),
       decoration: BoxDecoration(
-        color: bg,
+        color: plain ? null : bg,
         borderRadius: BorderRadius.circular(radius),
-        border: Border.all(color: fg.withValues(alpha: 0.14), width: 0.75),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -42,8 +47,8 @@ class SynapBadge extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 11.5,
-                fontWeight: FontWeight.w500,
-                color: fg,
+                fontWeight: plain ? FontWeight.w400 : FontWeight.w500,
+                color: plain ? t.textMuted : fg,
               ),
             ),
           ),
@@ -107,16 +112,18 @@ class SynapDivider extends StatelessWidget {
     this.vertical = false,
     this.indent = 0,
     this.pane = false,
+    this.color,
   });
 
   final bool vertical;
   final double indent;
   final bool pane;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
-    final color = pane ? t.paneDivider : t.border;
+    final color = this.color ?? (pane ? t.paneDivider : t.border);
     if (vertical) {
       return Container(
         width: t.borderWidth,

@@ -1,4 +1,5 @@
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -11,6 +12,7 @@ import '../scene/live_host_views.dart';
 import 'live_terminal.dart';
 import 'capture_destination.dart';
 import 'mobile_capture_sheet.dart';
+import 'scrolled_title.dart';
 import 'workspace_directory.dart';
 import 'workspace_switcher.dart';
 
@@ -118,6 +120,9 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     }
     return page?.title ?? 'Synap';
   }
+
+  ValueNotifier<bool> _pastTitle = ValueNotifier(false);
+  (String?, String?)? _titlePage;
 
   void _popEntity() {
     final depth = viewport.entityStack.length;
@@ -398,7 +403,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
 
   Widget _stageBody() {
     final stage = LiveHostStage(
-      showProjectionHeading: false,
+      showProjectionHeading: true,
       onEntityTitle: _onTitle,
       session: live,
       viewport: viewport,
@@ -444,6 +449,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
 
   PreferredSizeWidget _bar(
     String title, {
+    ValueListenable<bool>? past,
     bool back = false,
     bool capture = false,
     required bool narrow,
@@ -456,16 +462,20 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
           )
         : null;
     final actions = _actions(capture: capture);
+    final text = Text(title, maxLines: 1, overflow: TextOverflow.ellipsis);
+    final heading = past == null
+        ? text
+        : TitleWhenScrolled(past: past, child: text);
     if (widget.apple) {
       return CupertinoNavigationBar(
         transitionBetweenRoutes: false,
         automaticallyImplyLeading: false,
         leading: leading,
-        middle: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        middle: heading,
         trailing: Row(mainAxisSize: MainAxisSize.min, children: actions),
       );
     }
-    return AppBar(leading: leading, title: Text(title), actions: actions);
+    return AppBar(leading: leading, title: heading, actions: actions);
   }
 
   Widget _directoryScaffold(bool narrow) {
@@ -485,6 +495,11 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
 
   Widget _stageScaffold(bool narrow) {
     final showBack = viewport.entityStack.isNotEmpty || narrow;
+    final page = (viewport.currentPage?.id, viewport.currentEntityId);
+    if (page != _titlePage) {
+      _titlePage = page;
+      _pastTitle = ValueNotifier(false);
+    }
     return PopScope(
       canPop: viewport.entityStack.isEmpty,
       onPopInvokedWithResult: (didPop, _) {
@@ -493,11 +508,12 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       child: Scaffold(
         appBar: _bar(
           _stageTitle(),
+          past: _pastTitle,
           back: showBack,
           capture: true,
           narrow: narrow,
         ),
-        body: _stageBody(),
+        body: ScrolledPastTitle(past: _pastTitle, child: _stageBody()),
       ),
     );
   }

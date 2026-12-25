@@ -699,7 +699,7 @@ List<InlineSpan> _buildInlineSpans(
                   color: t.surfaceSubtleBg,
                   borderRadius: BorderRadius.circular(4),
                   border: Border.all(
-                    color: t.border.withValues(alpha: 0.7),
+                    color: t.border.faded(0.7),
                     width: 0.75,
                   ),
                 ),
