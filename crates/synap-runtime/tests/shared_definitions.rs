@@ -266,14 +266,109 @@ fn a_revision_first_seen_through_sync_is_settled_by_the_next_apply() {
     assert_eq!(notes(&local, MAIN_ROOT), ["本机"]);
 
     // 草稿的定义没变，应用时也要把头上的新修订认下来。
+    let watch = local
+        .volume()
+        .watch(
+            local.projection_namespace("test.memo/all").unwrap(),
+            KeyWindow::All,
+        )
+        .unwrap();
+    let draft = local.open_draft().unwrap();
+    let root = Volume::draft_root_name(&draft);
+    assert_eq!(notes(&local, &root), ["旧修订", "本机"]);
+    local
+        .create_in_draft(&draft, &schema(), &args("临时"))
+        .unwrap();
+    local.undo_draft(&draft, 1).unwrap();
+    assert_eq!(notes(&local, &root), ["旧修订", "本机"]);
+    local
+        .create_in_draft(&draft, &schema(), &args("草稿"))
+        .unwrap();
+    assert_eq!(notes(&local, &root), ["旧修订", "本机", "草稿"]);
+    assert_eq!(notes(&local, MAIN_ROOT), ["本机"]);
+    assert!(watch.try_recv().is_none());
+    apply(&mut local, &draft);
+    assert_eq!(notes(&local, MAIN_ROOT), ["旧修订", "本机", "草稿"]);
+    assert_eq!(watch.try_recv().unwrap().changes.len(), 2);
+    assert!(watch.try_recv().is_none(), "补算和草稿要一起发布");
+    local.create(&schema(), &args("之后")).unwrap();
+    assert_same_as_rebuilt(&local, MAIN_ROOT, &["之后", "旧修订", "本机", "草稿"]);
+    let settled = local.volume().root(MAIN_ROOT).unwrap();
+    drop(local);
+    let reopened = reopen(&dir.0.join("left"));
+    assert_eq!(reopened.volume().root(MAIN_ROOT).unwrap(), settled);
+    assert_same_as_rebuilt(&reopened, MAIN_ROOT, &["之后", "旧修订", "本机", "草稿"]);
+}
+
+#[test]
+fn undo_uses_the_drafts_own_revision_state_after_another_draft_settles_main() {
+    let dir = Dir::new();
+    let (mut local, peer, theirs) = pair(&dir, MEMO);
+    local
+        .ingest_sync_frames(&foreign_frames(&peer, theirs, "旧修订"))
+        .unwrap();
+    let draft = local.open_draft().unwrap();
+    let root = Volume::draft_root_name(&draft);
+    local.note_query(&draft, "test.memo/all").unwrap();
+    local
+        .create_in_draft(&draft, &schema(), &args("临时"))
+        .unwrap();
+    let other = local.open_draft().unwrap();
+    local
+        .create_in_draft(&other, &schema(), &args("新主库"))
+        .unwrap();
+    apply(&mut local, &other);
+    local.undo_draft(&draft, 1).unwrap();
+    assert_same_as_rebuilt(&local, &root, &["旧修订", "本机"]);
+    assert_eq!(notes(&local, MAIN_ROOT), ["新主库", "旧修订", "本机"]);
+}
+
+#[test]
+fn a_replay_includes_newly_recognized_heads_without_an_extra_write() {
+    let dir = Dir::new();
+    let (mut local, peer, theirs) = pair(&dir, MEMO);
     let draft = local.open_draft().unwrap();
     local
         .create_in_draft(&draft, &schema(), &args("草稿"))
         .unwrap();
-    apply(&mut local, &draft);
-    local.create(&schema(), &args("之后")).unwrap();
-    local.rebuild_projections(MAIN_ROOT).unwrap();
-    assert_eq!(notes(&local, MAIN_ROOT), ["之后", "旧修订", "本机", "草稿"]);
+    local
+        .ingest_sync_frames(&foreign_frames(&peer, theirs, "旧修订"))
+        .unwrap();
+    assert_eq!(
+        local.apply_draft(&draft, true).unwrap(),
+        DraftApply::Applied
+    );
+    assert_same_as_rebuilt(&local, MAIN_ROOT, &["旧修订", "本机", "草稿"]);
+}
+
+#[test]
+fn reopening_recovers_a_revision_without_its_definition_block() {
+    let dir = Dir::new();
+    let (mut local, peer, theirs) = pair(&dir, MEMO);
+    local
+        .ingest_sync_frames(&foreign_frames(&peer, theirs, "旧修订"))
+        .unwrap();
+    drop(local);
+    let reopened = reopen(&dir.0.join("left"));
+    assert_same_as_rebuilt(&reopened, MAIN_ROOT, &["旧修订", "本机"]);
+}
+
+#[test]
+fn a_later_definition_batch_repairs_an_unchanged_index_in_the_same_commit() {
+    let dir = Dir::new();
+    let (mut local, peer, theirs) = pair(&dir, MEMO);
+    local
+        .ingest_sync_frames(&foreign_frames(&peer, theirs, "旧修订"))
+        .unwrap();
+    let ns = local.projection_namespace("test.memo/all").unwrap();
+    let watch = local.volume().watch(ns.clone(), KeyWindow::All).unwrap();
+    let plugin = br#"plugin "test.other" { api = 1 }
+        schema "test.other/item" { fields = { title = "text" } }"#;
+    local.install_plugin_on(MAIN_ROOT, plugin).unwrap();
+    assert_eq!(local.projection_namespace("test.memo/all"), Some(ns));
+    assert_eq!(watch.try_recv().unwrap().changes.len(), 1);
+    assert!(watch.try_recv().is_none());
+    assert_same_as_rebuilt(&local, MAIN_ROOT, &["旧修订", "本机"]);
 }
 
 #[test]

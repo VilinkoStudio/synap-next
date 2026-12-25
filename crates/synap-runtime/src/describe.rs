@@ -11,7 +11,7 @@ use std::rc::Rc;
 use serde_json::{json, Value};
 use synap_core::{Block, BlockHash, EntityId, SchemaId};
 
-use crate::engine::{is_runtime_block, schema_for_block, Engine, EngineError};
+use crate::engine::{is_runtime_block, remember_revision, schema_for_block, Engine, EngineError};
 use crate::registry::Registry;
 use crate::revision::{self, DefKey};
 use crate::text::to_json;
@@ -496,26 +496,7 @@ fn metadata_versions(
         }
     }
     for (schema_id, version) in heads {
-        if versions.contains_key(version) {
-            continue;
-        }
-        let mut owner: Option<String> = None;
-        let mut ambiguous = false;
-        for (plugin, def) in registry.definitions().schemas() {
-            if def.id.name != *schema_id {
-                continue;
-            }
-            if owner.is_some() {
-                ambiguous = true;
-                break;
-            }
-            owner = Some(plugin.id().to_owned());
-        }
-        if !ambiguous {
-            if let Some(owner) = owner {
-                versions.insert(*version, owner);
-            }
-        }
+        remember_revision(&mut versions, registry.definitions(), schema_id, *version);
     }
     (plugins, versions)
 }

@@ -129,6 +129,10 @@ pub struct NamespaceWrite {
 pub trait ProjectionDriver: Send + Sync {
     /// 这个驱动维护的全部命名空间。根的投影映射里不在这里面的，提交时摘掉。
     fn namespaces(&self) -> BTreeSet<ProjNamespace>;
+    /// 旧树的输入语义已变，不能再根据头块差异增量更新。与本批写入在同一事务重算。
+    fn requires_rebuild(&self) -> bool {
+        false
+    }
     /// 按 `World` 算出这次提交要写的行。返回错误则整个提交回滚。
     fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError>;
 }

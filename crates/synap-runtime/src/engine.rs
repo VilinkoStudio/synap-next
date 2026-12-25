@@ -287,7 +287,7 @@ pub struct Engine {
     plugins: BTreeMap<String, BlockHash>,
     /// 见过的 Schema 修订 → 插件 id。旧修订上的数据用当前代码读。
     versions: BTreeMap<BlockHash, String>,
-    /// main 的头上可能有 `versions` 不认识的修订，下次重载要扫一遍头来认。
+    /// main 上有待补算的旧修订；仅缓存当前根的状态，撤销要以恢复的根为准。
     unsettled: bool,
     startup_plugins: BTreeSet<String>,
     /// 实体操作的唯一执行者：时钟、署名和删除保护都在里面。
@@ -602,13 +602,15 @@ impl Engine {
         // 每个定义身份的当前记录。磁盘上的源码再盖过来。
         let mut stored: BTreeMap<DefKey, DefinitionRecord> = BTreeMap::new();
         let mut loaded_defs;
-        let mut head_versions = BTreeSet::new();
+        let mut head_versions = BTreeMap::new();
+        let pending;
 
         // 1. 生效的定义只看 main 根上的 `defs` 树。库里别的定义块（旧修订、同步来的）
         //    不生效，只用来认出旧数据写在哪个 Schema 修订上。顺带把时钟追到库里最新的块。
         {
             let view = volume.view(MAIN_ROOT)?;
             loaded_defs = view.record().defs;
+            pending = view.projection_exists(&pending_revisions())?;
             for (key, hash) in view.defs()? {
                 let record = view
                     .block(&hash)?
@@ -640,7 +642,11 @@ impl Engine {
                     // 定义块不在时间轴上，不能推时钟。
                     if block.header.schema_id.as_str() != "sys/definition" {
                         clock.observe(block.header.hlc);
-                        head_versions.insert(block.header.schema_version);
+                        if !block.header.is_tombstone && !is_runtime_block(&block.header.schema_id)
+                        {
+                            head_versions
+                                .insert(block.header.schema_version, block.header.schema_id);
+                        }
                         continue;
                     }
                     if let Ok(record) = DefinitionRecord::decode(&block.payload) {
@@ -683,14 +689,17 @@ impl Engine {
 
         let issues = Arc::new(Mutex::new(issues));
         let executor = EntityExecutor::new(clock, volume.device_id());
-        let unsettled = has_unknown_revision(&versions, head_versions);
+        // 旧修订不一定带定义块。每次重开都要恢复归属，只有尚未补算的根需要重建。
+        for (version, schema) in head_versions {
+            remember_revision(&mut versions, registry.definitions(), &schema, version);
+        }
         let mut engine = Self {
             volume,
             main: Loaded::new(loaded_defs, registry, workers)?,
             trial: RefCell::new(None),
             plugins,
             versions,
-            unsettled,
+            unsettled: false,
             startup_plugins: BTreeSet::new(),
             executor,
             issues: Arc::clone(&issues),
@@ -701,7 +710,8 @@ impl Engine {
             .set_driver(Some(Arc::new(EngineDriver::new(&engine))))?;
         // 回填：库里已有的数据（驱动注册之前落盘的）在这里一次性追上投影；
         // 已经追上的话就是一次空转，不写新根。
-        let target = engine.main_target();
+        let mut target = engine.main_target();
+        target.driver.rebuild = pending;
         target.commit(&engine.volume, None, CommitBatch::default())?;
         // 收件箱：每个源码开草稿、装、应用。失败记 issue，main 的 defs 不动。
         engine.accept_sources(sources);
@@ -953,7 +963,15 @@ impl Engine {
 
     /// 开一份草稿。
     pub fn open_draft(&self) -> Result<String, EngineError> {
-        Ok(self.volume.open_draft(now_ms())?)
+        let id = self.volume.open_draft(now_ms())?;
+        if self.unsettled {
+            // 草稿从第零步就按唯一大版本解释旧修订，不能沿用缺行的索引。
+            if let Err(error) = self.rebuild_projections(&Volume::draft_root_name(&id)) {
+                self.volume.discard_draft(&id)?;
+                return Err(error);
+            }
+        }
+        Ok(id)
     }
 
     /// 还开着的草稿。
@@ -971,7 +989,19 @@ impl Engine {
 
     /// 退回 n 步。再读这份草稿，就是那一步之前的状态。
     pub fn undo_draft(&self, id: &str, n: u32) -> Result<(), EngineError> {
-        Ok(self.volume.undo_draft(id, n, now_ms())?)
+        self.volume.undo_draft(id, n, now_ms())?;
+        // 退回到开草稿时的快照（包括只剩读操作、失败步骤）时，main 可能早已推进。
+        if n != 0 {
+            let root = Volume::draft_root_name(id);
+            if self
+                .volume
+                .view(&root)?
+                .projection_exists(&pending_revisions())?
+            {
+                self.rebuild_projections(&root)?;
+            }
+        }
+        Ok(())
     }
 
     /// `get` 记进日志：重放时如果这个实体在 main 上变了，要提醒。
@@ -1236,6 +1266,12 @@ impl Engine {
             }
         }
         let temp = self.volume.fork_replay_root(id)?;
+        if self.unsettled {
+            if let Err(error) = self.rebuild_projections(&temp) {
+                self.volume.drop_replay_root(&temp)?;
+                return Err(error);
+            }
+        }
         let mut conflicts = Vec::new();
         for step in &steps {
             // 先记下这一步开始前的定义，再重放：重放本身的错误（比如迁移闸门）
@@ -2102,13 +2138,17 @@ impl Engine {
             defs.push((record.key().encode(), Some(block.hash()?)));
         }
         if defs.is_empty() {
-            self.unsettled |= has_unknown_revision(
-                &self.versions,
-                blocks.iter().map(|block| block.header.schema_version),
-            );
-            let report =
-                self.main_target()
-                    .commit(self.volume(), None, CommitBatch { blocks, defs })?;
+            let unknown = blocks.iter().any(|block| {
+                let head = &block.header;
+                !head.is_tombstone
+                    && !head.schema_version.is_zero()
+                    && !self.versions.contains_key(&head.schema_version)
+                    && self.main.registry.sole_schema(&head.schema_id).is_some()
+            });
+            let mut target = self.main_target();
+            target.driver.pending |= unknown;
+            let report = target.commit(self.volume(), None, CommitBatch { blocks, defs })?;
+            self.unsettled |= unknown && report.accepted != 0;
             return Ok(report.accepted + report.skipped);
         }
         // 候选注册表和迁移块先算出来：任何一步失败都不落盘，main 上不会留下半套定义。
@@ -2761,10 +2801,10 @@ impl Engine {
         root: &'a str,
         registry: &'a Registry,
     ) -> Result<CommitTarget<'a>, EngineError> {
-        Ok(CommitTarget {
-            root,
-            driver: self.driver_for_registry(registry)?,
-        })
+        let mut driver = self.driver_for_registry(registry)?;
+        // 直接装定义或同步带定义的批次不经过草稿，必须随这笔写入一起补算。
+        driver.rebuild = root == MAIN_ROOT && self.unsettled;
+        Ok(CommitTarget { root, driver })
     }
 
     /// 重算这个根上的全部投影行：块、定义和历史都不动，只按当前定义把索引整棵重建。
@@ -2804,6 +2844,8 @@ impl Engine {
             versions: current_versions(&defs),
             defs,
             by_name: true,
+            pending: false,
+            rebuild: false,
             notes: Arc::clone(&self.issues),
         })
     }
@@ -2843,7 +2885,6 @@ impl Engine {
     /// 头上见过、但定义树里已经换掉的修订，在这个 Schema 只有一个大版本时记到同一个插件。
     fn remember_head_versions(&mut self) -> Result<(), EngineError> {
         let view = self.volume.view(MAIN_ROOT)?;
-        let mut extra = Vec::new();
         for entity in view.entities()? {
             for hash in view.heads(&entity)? {
                 let Some(block) = view.block(&hash)? else {
@@ -2854,31 +2895,13 @@ impl Engine {
                 {
                     continue;
                 }
-                if self.versions.contains_key(&block.header.schema_version) {
-                    continue;
-                }
-                let mut owner = None;
-                let mut ambiguous = false;
-                for (plugin, def) in self.main.registry.definitions().schemas() {
-                    if def.id.name != block.header.schema_id {
-                        continue;
-                    }
-                    if owner.is_some() {
-                        ambiguous = true;
-                        break;
-                    }
-                    owner = Some(plugin.id().to_owned());
-                }
-                if ambiguous {
-                    continue;
-                }
-                if let Some(owner) = owner {
-                    extra.push((block.header.schema_version, owner));
-                }
+                remember_revision(
+                    &mut self.versions,
+                    self.main.registry.definitions(),
+                    &block.header.schema_id,
+                    block.header.schema_version,
+                );
             }
-        }
-        for (version, owner) in extra {
-            self.versions.insert(version, owner);
         }
         Ok(())
     }
@@ -2942,14 +2965,30 @@ fn already_current(stored: &BTreeMap<DefKey, DefinitionRecord>, plugin: &Plugin)
     installed.collect::<BTreeMap<_, _>>() == declared.collect()
 }
 
-/// 数据头写在 `versions` 不认识的修订上。零修订是运行时块，不算。
-fn has_unknown_revision(
-    versions: &BTreeMap<BlockHash, String>,
-    heads: impl IntoIterator<Item = BlockHash>,
-) -> bool {
-    heads
-        .into_iter()
-        .any(|version| !version.is_zero() && !versions.contains_key(&version))
+/// 只取命名空间是否存在这一位，不存行。随数据帧一起写入，随候选根重建摘掉。
+/// 这样重开和撤销都能区分「尚未补算」和「已按名字补算但仍没有定义块」。
+fn pending_revisions() -> ProjNamespace {
+    ProjNamespace {
+        proj_id: format!("{}pending_revisions", projection::INTERNAL),
+        def_hash: *blake3::hash(b"synap:pending_revisions@1").as_bytes(),
+    }
+}
+
+/// 旧修订没有定义块时，只有唯一大版本能确定其归属。
+pub(crate) fn remember_revision(
+    versions: &mut BTreeMap<BlockHash, String>,
+    defs: &Definitions,
+    id: &SchemaId,
+    version: BlockHash,
+) {
+    if version.is_zero() || versions.contains_key(&version) {
+        return;
+    }
+    if let Some(schema) = defs.sole_schema(id) {
+        if let Some(owner) = defs.schema_plugin_id(&schema) {
+            versions.insert(version, owner.to_owned());
+        }
+    }
 }
 
 /// 同号定义的结构被改坏时，拒绝这份源码，库里的旧定义继续用。
@@ -2979,6 +3018,8 @@ pub(crate) struct EngineDriver {
     /// `versions` 不认识的修订按名字归属：这个 Schema 只有一个大版本时用它。
     /// main 的驱动不猜：只来了数据、定义还没到的修订先不进投影，见 [`Engine::unsettled`]。
     by_name: bool,
+    pending: bool,
+    rebuild: bool,
     notes: Arc<Mutex<Vec<Issue>>>,
 }
 
@@ -2989,6 +3030,8 @@ impl EngineDriver {
             defs: engine.main.registry.definitions_arc(),
             versions: engine.versions.clone(),
             by_name: false,
+            pending: engine.unsettled,
+            rebuild: false,
             notes: Arc::clone(&engine.issues),
         }
     }
@@ -3001,6 +3044,10 @@ type SideRows = Result<EntityRows, String>;
 type JobOut = (SideRows, SideRows);
 
 impl ProjectionDriver for EngineDriver {
+    fn requires_rebuild(&self) -> bool {
+        self.rebuild
+    }
+
     fn namespaces(&self) -> BTreeSet<ProjNamespace> {
         let mut set: BTreeSet<_> = self
             .defs
@@ -3010,11 +3057,19 @@ impl ProjectionDriver for EngineDriver {
             .cloned()
             .collect();
         set.extend([sys_timeline_namespace(), sys_backlinks_namespace()]);
+        // 直连驱动可能早于这一轮同步注册。只有重建能清除旧根上的标记。
+        set.insert(pending_revisions());
         set
     }
 
     fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
         let mut writes = Vec::new();
+        if self.pending && !world.has(&pending_revisions()) {
+            writes.push(NamespaceWrite {
+                namespace: pending_revisions(),
+                ops: Vec::new(),
+            });
+        }
         // 全量实体只在有命名空间要整棵建时读，而且只读一次。
         let mut all = None;
 
