@@ -30,5 +30,10 @@ thiserror.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+axum = "0.8"
+synap-net = { path = "../synap-net" }
+synap-relay = { path = "../synap-relay" }
+
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
