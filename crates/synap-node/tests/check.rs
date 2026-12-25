@@ -60,7 +60,8 @@ impl Node {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let addr = BufReader::new(child.stdout.take().unwrap())
+        // 节点还会打印 MCP 地址；只借用读端，让 Child 持有它直到节点退出。
+        let addr = BufReader::new(child.stdout.as_mut().unwrap())
             .lines()
             .map(Result::unwrap)
             .find_map(|line| line.strip_prefix("synap-node app on ").map(str::to_owned))
