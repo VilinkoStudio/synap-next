@@ -19,27 +19,38 @@ extension _HostCheckPanel on _LiveEntityPageViewState {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          MouseRegion(
-            cursor: SystemMouseCursors.click,
-            child: GestureDetector(
-              onTap: () => _update(() => _showHostPanel = !_showHostPanel),
-              child: Row(
-                children: [
-                  Icon(
-                    _showHostPanel
-                        ? Icons.keyboard_arrow_down_rounded
-                        : Icons.keyboard_arrow_right_rounded,
-                    size: 16,
-                    color: t.textMuted,
+          Semantics(
+            button: true,
+            expanded: _showHostPanel,
+            child: Material(
+              type: MaterialType.transparency,
+              child: InkWell(
+                onTap: () => _update(() => _showHostPanel = !_showHostPanel),
+                mouseCursor: SystemMouseCursors.click,
+                borderRadius: BorderRadius.circular(t.controlRadius),
+                hoverColor: t.hoverBg,
+                focusColor: t.hoverBg,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Row(
+                    children: [
+                      Icon(
+                        _showHostPanel
+                            ? Icons.keyboard_arrow_down_rounded
+                            : Icons.keyboard_arrow_right_rounded,
+                        size: 16,
+                        color: t.textMuted,
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          '版本与原始数据',
+                          style: t.textStyle(SynapTextRole.caption),
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 4),
-                  Expanded(
-                    child: Text(
-                      '版本与原始数据',
-                      style: t.textStyle(SynapTextRole.caption),
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
           ),

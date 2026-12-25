@@ -15,6 +15,7 @@ import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
 import '../shell/delete_confirmation.dart';
 import '../shell/scene_actions.dart';
+import '../shell/scrolled_title.dart';
 import '../store/range_store.dart';
 import '../store/ui_settings.dart';
 import '../views/create_form.dart' show openEntryForm;

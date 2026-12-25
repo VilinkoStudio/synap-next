@@ -773,6 +773,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
             ),
       title: titleStr,
       done: done == true,
+      anchorTitle: true,
       trail: trail,
       meta: meta,
       body: defaultBody,

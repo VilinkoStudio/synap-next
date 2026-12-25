@@ -74,12 +74,12 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     live.removeListener(_syncVault);
     searchFocus.dispose();
     search.dispose();
+    _pastTitle.dispose();
     super.dispose();
   }
 
   void _syncVault() {
-    if (live.generation == _generation &&
-        identical(live.backend, _backend)) {
+    if (live.generation == _generation && identical(live.backend, _backend)) {
       return;
     }
     _forgetSaved();
@@ -498,7 +498,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     final page = (viewport.currentPage?.id, viewport.currentEntityId);
     if (page != _titlePage) {
       _titlePage = page;
-      _pastTitle = ValueNotifier(false);
+      _pastTitle = replaceScrolledTitleNotifier(_pastTitle);
     }
     return PopScope(
       canPop: viewport.entityStack.isEmpty,

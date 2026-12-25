@@ -334,14 +334,18 @@ class _Timeline extends StatefulWidget {
 }
 
 class _TimelineState extends State<_Timeline> {
-  /// 行首槽位的中心：行内边距 6 加槽宽 32 的一半，减去半条线宽。
-  static const double _axis = 21.5;
   final _expanded = <String>{};
 
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
     final gap = t.gap(SynapGap.sm);
+    // 行首槽位中心：行内边距 + 占位宽度的一半，再减去半条轴线。
+    final axis =
+        SynapLayout.inset -
+        SynapLayout.leadGap +
+        SynapLayout.lead / 2 -
+        t.borderWidth / 2;
     final rows = widget.rows;
     final today = DateUtils.dateOnly(DateTime.now());
     final periods = [for (final row in rows) _period(row, today)];
@@ -392,7 +396,7 @@ class _TimelineState extends State<_Timeline> {
               key: ValueKey(row.key),
               children: [
                 Positioned(
-                  left: _axis,
+                  left: axis,
                   top: 0,
                   bottom: 0,
                   child: SynapDivider(vertical: true, color: t.border),
@@ -407,7 +411,7 @@ class _TimelineState extends State<_Timeline> {
             Stack(
               children: [
                 Positioned(
-                  left: _axis,
+                  left: axis,
                   top: 0,
                   bottom: 0,
                   child: SynapDivider(vertical: true, color: t.border),

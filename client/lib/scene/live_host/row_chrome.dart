@@ -21,7 +21,7 @@ class _StreamRowChrome extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
     // 回链和挂载接在正文下面，与标题左缘对齐。
-    const indent = EdgeInsets.only(left: SynapLayout.inset - 6 + 38);
+    const indent = EdgeInsets.only(left: SynapLayout.inset + SynapLayout.lead);
     final links = <Widget>[
       for (final (key, label) in const [
         ('previous', '上一条'),

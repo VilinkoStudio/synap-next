@@ -110,7 +110,9 @@ class SynapFrame extends StatelessWidget {
     final t = SynapTokens.of(context);
     return SynapSurface(
       padding: EdgeInsets.fromLTRB(
-        lead == null ? SynapLayout.inset : SynapLayout.inset - 6,
+        lead == null
+            ? SynapLayout.inset
+            : SynapLayout.inset - SynapLayout.leadGap,
         below.isEmpty ? 7 : 10,
         SynapLayout.inset,
         below.isEmpty ? 7 : 14,
@@ -152,12 +154,12 @@ class SynapFrame extends StatelessWidget {
               if (lead != null) ...[
                 ConstrainedBox(
                   constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
+                    minWidth: SynapLayout.lead,
+                    minHeight: SynapLayout.lead,
                   ),
                   child: Center(widthFactor: 1, heightFactor: 1, child: lead),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: SynapLayout.leadGap),
               ],
               Expanded(
                 child: Column(
@@ -165,7 +167,9 @@ class SynapFrame extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 32),
+                      constraints: const BoxConstraints(
+                        minHeight: SynapLayout.lead,
+                      ),
                       child: Row(
                         crossAxisAlignment: bare
                             ? CrossAxisAlignment.start

@@ -131,6 +131,7 @@ class _ViewComposition {
     Widget? content,
     bool done = false,
     bool flat = false,
+    bool anchorTitle = false,
     Widget? stamp,
     VoidCallback? onTap,
   }) {
@@ -141,7 +142,12 @@ class _ViewComposition {
       titleStrikethrough: done,
       flat: flat,
       stamp: stamp,
-      titleBuilder: (fallback) => _slot('title', fallback)!,
+      titleBuilder: (fallback) {
+        final titleWidget = _slot('title', fallback)!;
+        return anchorTitle
+            ? ScrolledTitleAnchor(child: titleWidget)
+            : titleWidget;
+      },
       lead: _slot('lead', lead),
       trail: _slot('trail', trail),
       onTap: onTap,

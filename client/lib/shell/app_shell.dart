@@ -124,6 +124,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
   void dispose() {
     _router?.onNavigate = null;
     if (!kIsWeb) _chrome.setMethodCallHandler(null);
+    _pastTitle.dispose();
     super.dispose();
   }
 
@@ -393,7 +394,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
     final page = (viewport.currentPage?.id, viewport.currentEntityId);
     if (page != _titlePage) {
       _titlePage = page;
-      _pastTitle = ValueNotifier(false);
+      _pastTitle = replaceScrolledTitleNotifier(_pastTitle);
     }
 
     final shell = Scaffold(
@@ -690,13 +691,20 @@ class _BreadcrumbItem extends StatelessWidget {
       ),
     );
     if (onTap == null) return text;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-          child: text,
+    return Semantics(
+      button: true,
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: onTap,
+          mouseCursor: SystemMouseCursors.click,
+          borderRadius: BorderRadius.circular(t.controlRadius),
+          hoverColor: t.hoverBg,
+          focusColor: t.hoverBg,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+            child: text,
+          ),
         ),
       ),
     );
