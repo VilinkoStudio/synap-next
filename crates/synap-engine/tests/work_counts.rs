@@ -149,22 +149,22 @@ fn every_step_has_a_known_interpreter_cost() {
             .create_in("me.count/item@1", json!({ "score": 3 }), None)
             .unwrap();
     });
-    // 主线程和一个 worker 各留一套，写不写都一样。
-    assert_eq!(created, (20 * ALL, 2 * ALL));
-    assert_eq!(reopened, (4 * ALL, 2 * ALL));
-    assert_eq!(read, (0, 2 * ALL));
-    assert_eq!(first_write, (0, 2 * ALL));
-    assert_eq!(next_write, (0, 2 * ALL));
-    assert_eq!(opened, (0, 2 * ALL));
-    assert_eq!(draft_write, (3 * ALL, 2 * ALL));
-    assert_eq!(draft_again, (3 * ALL, 2 * ALL));
-    assert_eq!(reviewed, (0, 2 * ALL));
-    assert_eq!(applied, (3 * ALL, 2 * ALL));
-    assert_eq!(after_apply, (0, 2 * ALL));
-    assert_eq!(installed, (19, 2 * ALL));
-    assert_eq!(trial_write, (18, 2 * ALL));
-    assert_eq!(trial_again, (18, 2 * ALL));
-    assert_eq!(trial_read, (36, 2 * ALL));
-    assert_eq!(published, (18, 2 * ALL + 2));
-    assert_eq!(after_publish, (0, 2 * ALL + 2));
+    // 解析定义要各跑一遍源码，跑完就放掉；留着的只有真正执行过函数的插件。
+    assert_eq!(created, (43, 3));
+    assert_eq!(reopened, (2 * ALL, 0));
+    assert_eq!(read, (0, 0));
+    assert_eq!(first_write, (3, 3));
+    assert_eq!(next_write, (0, 3));
+    assert_eq!(opened, (0, 3));
+    assert_eq!(draft_write, (8, 3));
+    assert_eq!(draft_again, (8, 3));
+    assert_eq!(reviewed, (0, 3));
+    assert_eq!(applied, (ALL, 0));
+    assert_eq!(after_apply, (3, 3));
+    assert_eq!(installed, (8, 3));
+    assert_eq!(trial_write, (8, 3));
+    assert_eq!(trial_again, (8, 3));
+    assert_eq!(trial_read, (18, 3));
+    assert_eq!(published, (6, 0));
+    assert_eq!(after_publish, (2, 2));
 }

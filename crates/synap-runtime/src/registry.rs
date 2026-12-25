@@ -4,6 +4,7 @@
 //! [`Registry`] 把定义和每个插件自己的 Lua 状态配在一起，执行纯函数。
 //! 任务跨线程只携带 `CanonicalValue`，不携带 Lua 指针。
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -1026,9 +1027,11 @@ impl Definitions {
 }
 
 /// 定义 + 每个插件自己的 Lua 状态。
+///
+/// Lua 状态第一次要跑这个插件的函数时才建：查定义、读索引和搜索都不需要它。
 pub struct Registry {
     defs: Arc<Definitions>,
-    interpreters: Vec<Interpreter>,
+    interpreters: Vec<OnceCell<Interpreter>>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -1042,28 +1045,34 @@ impl std::fmt::Debug for Registry {
 impl Registry {
     /// 解析并加载所有插件。
     pub fn load<'a>(sources: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, PluginError> {
-        let defs = Definitions::load(sources)?;
-        Self::from_definitions(defs)
+        Ok(Self::from_definitions(Definitions::load(sources)?))
     }
 
     /// 从已解析的插件构造。
     pub fn from_plugins(plugins: Vec<Plugin>) -> Result<Self, PluginError> {
-        let defs = Definitions::from_plugins(plugins)?;
-        Self::from_definitions(defs)
+        Ok(Self::from_definitions(Definitions::from_plugins(plugins)?))
     }
 
-    /// 在调用线程里为每个插件创建解释器。
-    pub fn from_definitions(defs: Definitions) -> Result<Self, PluginError> {
+    /// 从已校验的定义构造。
+    pub fn from_definitions(defs: Definitions) -> Self {
         Self::from_shared(Arc::new(defs))
     }
 
-    /// 用一份共享定义建一套解释器。多个 worker 可以各建一套，定义只解析一次。
-    pub fn from_shared(defs: Arc<Definitions>) -> Result<Self, PluginError> {
-        let mut interpreters = Vec::with_capacity(defs.plugins.len());
-        for plugin in &defs.plugins {
-            interpreters.push(Interpreter::load(plugin)?);
+    /// 用一份共享定义构造。多个 worker 各有一套解释器，定义只解析一次。
+    pub fn from_shared(defs: Arc<Definitions>) -> Self {
+        let interpreters = defs.plugins.iter().map(|_| OnceCell::new()).collect();
+        Self { defs, interpreters }
+    }
+
+    /// 这个插件的解释器，第一次用到时在当前线程里建。
+    /// 建不起来就把错误交给这一次调用，不留半成品，下次重新建。
+    fn interpreter(&self, plugin: usize) -> Result<&Interpreter, PluginError> {
+        let slot = &self.interpreters[plugin];
+        if let Some(ready) = slot.get() {
+            return Ok(ready);
         }
-        Ok(Self { defs, interpreters })
+        let ready = Interpreter::load(&self.defs.plugins[plugin])?;
+        Ok(slot.get_or_init(|| ready))
     }
 
     /// 纯元数据。
@@ -1233,7 +1242,7 @@ impl Registry {
                 }
             }
             let index = resolved.site.0;
-            let lua = self.interpreters[index].lua();
+            let lua = self.interpreter(index)?.lua();
             let args_table = lua.create_table()?;
             for (name, spec) in signature {
                 match args.get(name) {
@@ -1302,7 +1311,7 @@ impl Registry {
             }
             let site = *resolved.components.get(alias).expect("resolved site");
             let (_, component) = self.defs.component(site);
-            let lua = self.interpreters[site.0].lua();
+            let lua = self.interpreter(site.0)?.lua();
             let args_table = lua_value::push_fields(lua, &args, |name| component.fields.get(name))?;
             let value = self.invoke(site.0, &component.construct, (args_table,), budget)?;
             let Value::Table(table) = value else {
@@ -1401,7 +1410,7 @@ impl Registry {
         component: &ComponentDef,
         flat: &BTreeMap<String, CanonicalValue>,
     ) -> Result<mlua::Table, PluginError> {
-        let lua = self.interpreters[plugin].lua();
+        let lua = self.interpreter(plugin)?.lua();
         let table = lua.create_table()?;
         for (name, spec) in &component.fields {
             if let Some(value) = flat.get(name) {
@@ -1435,7 +1444,7 @@ impl Registry {
         let (plugin, extract, input) = match self.defs.impl_site(schema, resolved, trait_id)? {
             ImplSite::Explicit(site) => {
                 let (_, def) = self.defs.impl_def(&site);
-                let lua = self.interpreters[site.0].lua();
+                let lua = self.interpreter(site.0)?.lua();
                 (
                     site.0,
                     &def.extract,
@@ -1550,7 +1559,7 @@ impl Registry {
                 continue;
             };
             fields.remove(PARTITION_REV);
-            let lua = self.interpreters[site.0].lua();
+            let lua = self.interpreter(site.0)?.lua();
             let table = lua_value::push_fields(lua, &fields, |name| component.fields.get(name))?;
             let value = self.invoke(site.0, function, (table,), Budget::default())?;
             let Value::Table(returned) = value else {
@@ -1610,7 +1619,7 @@ impl Registry {
         match &def.upgrade {
             Some(function) => {
                 let index = resolved.site.0;
-                let lua = self.interpreters[index].lua();
+                let lua = self.interpreter(index)?.lua();
                 let table = self.defs.push_record(lua, resolved, &flat)?;
                 let value = self.invoke(index, function, (table,), Budget::default())?;
                 let Value::Table(returned) = value else {
@@ -1760,7 +1769,7 @@ impl Registry {
                             trait_id: trait_id.to_string(),
                             method: method.to_owned(),
                         })?;
-                let lua = self.interpreters[site.0].lua();
+                let lua = self.interpreter(site.0)?.lua();
                 (
                     site.0,
                     function,
@@ -1804,7 +1813,7 @@ impl Registry {
                 )
             }
         };
-        let lua = self.interpreters[plugin].lua();
+        let lua = self.interpreter(plugin)?.lua();
         let args_table = lua_value::push_fields(lua, &args, |name| signature.args.get(name))?;
         let ctx = lua.create_table()?;
         ctx.raw_set("now", lua_value::push(lua, &CanonicalValue::Hlc(now))?)?;
@@ -1909,7 +1918,7 @@ impl Registry {
         left: &CanonicalValue,
         right: Option<&CanonicalValue>,
     ) -> Result<BTreeMap<IndexKey, Vec<u8>>, PluginError> {
-        let lua = self.interpreters[meta.plugin].lua();
+        let lua = self.interpreter(meta.plugin)?.lua();
         let push = |row| lua_value::push_typed(lua, row, &TypeSpec::Map);
         let table = if let Some(right) = right {
             let pair = lua.create_table_with_capacity(0, 2)?;
@@ -1996,7 +2005,7 @@ impl Registry {
         others.sort_by_key(|id| (!id.name().starts_with("std/"), (*id).clone()));
         ordered.extend(others);
 
-        let lua = self.interpreters[meta.plugin].lua();
+        let lua = self.interpreter(meta.plugin)?.lua();
         let table = lua.create_table()?;
         // 完整名只指向声明的来源。放在 __index 中，不改变 pairs(t) 的旧形状。
         let sources = lua.create_table()?;
@@ -2056,7 +2065,8 @@ impl Registry {
         table: mlua::Table,
     ) -> Result<BTreeMap<IndexKey, Vec<u8>>, PluginError> {
         let values =
-            self.interpreters[meta.plugin].invoke_multi(id, (table,), Budget::default())?;
+            self.interpreter(meta.plugin)?
+                .invoke_multi(id, (table,), Budget::default())?;
         let mut values = values.into_iter();
         let key = values.next().unwrap_or(Value::Nil);
         let value = values.next().unwrap_or(Value::Nil);
@@ -2082,7 +2092,8 @@ impl Registry {
         table: mlua::Table,
     ) -> Result<BTreeMap<IndexKey, Vec<u8>>, PluginError> {
         let values =
-            self.interpreters[meta.plugin].invoke_multi(id, (table,), Budget::default())?;
+            self.interpreter(meta.plugin)?
+                .invoke_multi(id, (table,), Budget::default())?;
         let rows = values.into_iter().next().unwrap_or(Value::Nil);
         let Value::Table(rows) = rows else {
             return Ok(BTreeMap::new());
@@ -2139,15 +2150,12 @@ impl Registry {
             .iter()
             .position(|plugin| plugin.id() == task.plugin)
             .ok_or_else(|| PluginError::manifest(format!("no plugin `{}`", task.plugin)))?;
-        let lua = self.interpreters[index].lua();
+        let interpreter = self.interpreter(index)?;
+        let lua = interpreter.lua();
         let invoked = match task.args.as_slice() {
-            [] => self.interpreters[index].invoke(&task.function, (), task.budget),
-            [one] => self.interpreters[index].invoke(
-                &task.function,
-                (push_args(lua, one)?,),
-                task.budget,
-            ),
-            [one, two] => self.interpreters[index].invoke(
+            [] => interpreter.invoke(&task.function, (), task.budget),
+            [one] => interpreter.invoke(&task.function, (push_args(lua, one)?,), task.budget),
+            [one, two] => interpreter.invoke(
                 &task.function,
                 (push_args(lua, one)?, push_args(lua, two)?),
                 task.budget,
@@ -2171,7 +2179,7 @@ impl Registry {
         args: impl mlua::IntoLuaMulti,
         budget: Budget,
     ) -> Result<Value, PluginError> {
-        match self.interpreters[plugin].invoke(function, args, budget)? {
+        match self.interpreter(plugin)?.invoke(function, args, budget)? {
             Invoked::Value(value) => Ok(value),
             Invoked::Preempted => Err(PluginError::Preempted),
         }
