@@ -11,14 +11,16 @@
 
 use serde::Serialize;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use synap_core::{
     Block, BlockHash, BlockHeader, CanonicalValue, EntityId, Hlc, IndexKey, KeyComponent,
-    KeyScalar, ProjNamespace, SchemaId, TraitId,
+    KeyScalar, NodeHash, ProjNamespace, SchemaId, TraitId,
 };
 use synap_store::{
     CommitBatch, CommitReport, DraftDep, DraftStep, DraftStepCommit, KeyWindow, NamespaceWrite,
@@ -242,18 +244,54 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 一棵定义树在内存里的样子：注册表、它的解释器和 worker。
+///
+/// 定义树按内容寻址，根哈希相同就是同一批定义，所以各个根可以共用一份。
+struct Loaded {
+    /// 出自哪棵树。`None` 是空树，或者有定义块没读出来：都不拿来共用。
+    defs: Option<NodeHash>,
+    registry: Rc<Registry>,
+    pool: Arc<Pool>,
+}
+
+impl Loaded {
+    fn new(
+        defs: Option<NodeHash>,
+        registry: Registry,
+        workers: usize,
+    ) -> Result<Self, EngineError> {
+        Ok(Self {
+            defs,
+            pool: Arc::new(Pool::new(registry.definitions_arc(), workers)?),
+            registry: Rc::new(registry),
+        })
+    }
+
+    fn is(&self, defs: Option<NodeHash>) -> bool {
+        defs.is_some() && self.defs == defs
+    }
+
+    fn owns(&self, registry: &Registry) -> bool {
+        std::ptr::eq(&*self.registry, registry)
+    }
+}
+
 /// 一个库的运行时：插件、写入、投影。
 pub struct Engine {
     volume: Volume,
-    registry: Registry,
+    /// main 上生效的定义。
+    main: Loaded,
+    /// 最近一次用到的另一套定义，通常是正在试装插件的草稿。最多留一套。
+    trial: RefCell<Option<Loaded>>,
     /// 当前加载的每个插件的定义指纹。不写进数据块。
     plugins: BTreeMap<String, BlockHash>,
     /// 见过的 Schema 修订 → 插件 id。旧修订上的数据用当前代码读。
     versions: BTreeMap<BlockHash, String>,
+    /// main 上有待补算的旧修订；仅缓存当前根的状态，撤销要以恢复的根为准。
+    unsettled: bool,
     startup_plugins: BTreeSet<String>,
     /// 实体操作的唯一执行者：时钟、署名和删除保护都在里面。
     executor: EntityExecutor,
-    pool: Arc<Pool>,
     issues: Arc<Mutex<Vec<Issue>>>,
 }
 
@@ -563,11 +601,16 @@ impl Engine {
         let mut versions: BTreeMap<BlockHash, String> = BTreeMap::new();
         // 每个定义身份的当前记录。磁盘上的源码再盖过来。
         let mut stored: BTreeMap<DefKey, DefinitionRecord> = BTreeMap::new();
+        let mut loaded_defs;
+        let mut head_versions = BTreeMap::new();
+        let pending;
 
         // 1. 生效的定义只看 main 根上的 `defs` 树。库里别的定义块（旧修订、同步来的）
         //    不生效，只用来认出旧数据写在哪个 Schema 修订上。顺带把时钟追到库里最新的块。
         {
             let view = volume.view(MAIN_ROOT)?;
+            loaded_defs = view.record().defs;
+            pending = view.projection_exists(&pending_revisions())?;
             for (key, hash) in view.defs()? {
                 let record = view
                     .block(&hash)?
@@ -582,10 +625,13 @@ impl Engine {
                         subject: format!("definition {}", record.key()),
                         message: "is filed under another key; ignored".to_owned(),
                     }),
-                    Err(error) => issues.push(Issue {
-                        subject: format!("definition block {hash}"),
-                        message: format!("cannot be loaded: {error}"),
-                    }),
+                    Err(error) => {
+                        loaded_defs = None;
+                        issues.push(Issue {
+                            subject: format!("definition block {hash}"),
+                            message: format!("cannot be loaded: {error}"),
+                        });
+                    }
                 }
             }
             for entity in view.entities()? {
@@ -596,6 +642,11 @@ impl Engine {
                     // 定义块不在时间轴上，不能推时钟。
                     if block.header.schema_id.as_str() != "sys/definition" {
                         clock.observe(block.header.hlc);
+                        if !block.header.is_tombstone && !is_runtime_block(&block.header.schema_id)
+                        {
+                            head_versions
+                                .insert(block.header.schema_version, block.header.schema_id);
+                        }
                         continue;
                     }
                     if let Ok(record) = DefinitionRecord::decode(&block.payload) {
@@ -636,17 +687,21 @@ impl Engine {
             }
         }
 
-        let pool = Arc::new(Pool::new(registry.definitions_arc(), workers)?);
         let issues = Arc::new(Mutex::new(issues));
         let executor = EntityExecutor::new(clock, volume.device_id());
+        // 旧修订不一定带定义块。每次重开都要恢复归属，只有尚未补算的根需要重建。
+        for (version, schema) in head_versions {
+            remember_revision(&mut versions, registry.definitions(), &schema, version);
+        }
         let mut engine = Self {
             volume,
-            registry,
+            main: Loaded::new(loaded_defs, registry, workers)?,
+            trial: RefCell::new(None),
             plugins,
             versions,
+            unsettled: false,
             startup_plugins: BTreeSet::new(),
             executor,
-            pool: Arc::clone(&pool),
             issues: Arc::clone(&issues),
         };
         // 登记 main 的默认驱动：只给不经过 Engine 的直连提交（同步收帧等）兜底。
@@ -655,7 +710,8 @@ impl Engine {
             .set_driver(Some(Arc::new(EngineDriver::new(&engine))))?;
         // 回填：库里已有的数据（驱动注册之前落盘的）在这里一次性追上投影；
         // 已经追上的话就是一次空转，不写新根。
-        let target = engine.main_target();
+        let mut target = engine.main_target();
+        target.driver.rebuild = pending;
         target.commit(&engine.volume, None, CommitBatch::default())?;
         // 收件箱：每个源码开草稿、装、应用。失败记 issue，main 的 defs 不动。
         engine.accept_sources(sources);
@@ -705,7 +761,7 @@ impl Engine {
 
     /// 已加载的插件。
     pub fn registry(&self) -> &Registry {
-        &self.registry
+        &self.main.registry
     }
 
     /// 某个插件当前定义的指纹。全部修订的哈希，不写进数据块。
@@ -715,12 +771,12 @@ impl Engine {
 
     /// 投影 worker 数。
     pub fn worker_count(&self) -> usize {
-        self.pool.size()
+        self.main.pool.size()
     }
 
     /// 投影的物理命名空间。名字不存在时是 `None`。
     pub fn projection_namespace(&self, name: &str) -> Option<ProjNamespace> {
-        namespace_in(&self.registry, name)
+        namespace_in(&self.main.registry, name)
     }
 
     /// 某个根上的投影物理命名空间：main 用缓存的注册表，草稿用该根的定义。
@@ -735,7 +791,7 @@ impl Engine {
     /// 在 main 上直接做一项操作：算完就提交，随后追平投影。
     fn write_main(&mut self, op: &EntityOp<'_>) -> Result<(), EngineError> {
         self.main_target()
-            .commit_op(&self.volume, &mut self.executor, &self.registry, op)
+            .commit_op(&self.volume, &mut self.executor, &self.main.registry, op)
     }
 
     /// 在草稿里做一项操作，记成一步。
@@ -877,7 +933,7 @@ impl Engine {
         {
             return Ok(None);
         }
-        let current = entity::bring_current(&self.registry, head_hash, &head)?;
+        let current = entity::bring_current(&self.main.registry, head_hash, &head)?;
         let Some(block) = current.migration else {
             return Ok(None);
         };
@@ -907,7 +963,15 @@ impl Engine {
 
     /// 开一份草稿。
     pub fn open_draft(&self) -> Result<String, EngineError> {
-        Ok(self.volume.open_draft(now_ms())?)
+        let id = self.volume.open_draft(now_ms())?;
+        if self.unsettled {
+            // 草稿从第零步就按唯一大版本解释旧修订，不能沿用缺行的索引。
+            if let Err(error) = self.rebuild_projections(&Volume::draft_root_name(&id)) {
+                self.volume.discard_draft(&id)?;
+                return Err(error);
+            }
+        }
+        Ok(id)
     }
 
     /// 还开着的草稿。
@@ -917,12 +981,27 @@ impl Engine {
 
     /// 丢掉一份草稿。
     pub fn discard_draft(&self, id: &str) -> Result<(), EngineError> {
-        Ok(self.volume.discard_draft(id)?)
+        self.volume.discard_draft(id)?;
+        // 试装的定义多半跟着这份草稿一起不要了；还有别的草稿在用就再解析一次。
+        self.trial.take();
+        Ok(())
     }
 
     /// 退回 n 步。再读这份草稿，就是那一步之前的状态。
     pub fn undo_draft(&self, id: &str, n: u32) -> Result<(), EngineError> {
-        Ok(self.volume.undo_draft(id, n, now_ms())?)
+        self.volume.undo_draft(id, n, now_ms())?;
+        // 退回到开草稿时的快照（包括只剩读操作、失败步骤）时，main 可能早已推进。
+        if n != 0 {
+            let root = Volume::draft_root_name(id);
+            if self
+                .volume
+                .view(&root)?
+                .projection_exists(&pending_revisions())?
+            {
+                self.rebuild_projections(&root)?;
+            }
+        }
+        Ok(())
     }
 
     /// `get` 记进日志：重放时如果这个实体在 main 上变了，要提醒。
@@ -1187,6 +1266,12 @@ impl Engine {
             }
         }
         let temp = self.volume.fork_replay_root(id)?;
+        if self.unsettled {
+            if let Err(error) = self.rebuild_projections(&temp) {
+                self.volume.drop_replay_root(&temp)?;
+                return Err(error);
+            }
+        }
         let mut conflicts = Vec::new();
         for step in &steps {
             // 先记下这一步开始前的定义，再重放：重放本身的错误（比如迁移闸门）
@@ -1438,7 +1523,7 @@ impl Engine {
                 logical: 0,
                 node_id: 0,
             };
-            let block = entity::construct(&self.registry, entity, schema, args, genesis)?;
+            let block = entity::construct(&self.main.registry, entity, schema, args, genesis)?;
             self.main_target()
                 .commit(self.volume(), None, CommitBatch::of_blocks(vec![block]))?;
         }
@@ -1467,8 +1552,11 @@ impl Engine {
             });
         }
         let block = if let Some(args) = replacement {
-            let payload = self.registry.construct_at(schema, args, head.header.hlc)?;
-            entity::migration_block(&self.registry, parent, &head, schema, &payload)?
+            let payload = self
+                .main
+                .registry
+                .construct_at(schema, args, head.header.hlc)?;
+            entity::migration_block(&self.main.registry, parent, &head, schema, &payload)?
         } else {
             Block {
                 header: BlockHeader {
@@ -1624,7 +1712,7 @@ impl Engine {
             )));
         }
         let draft_registry = self.registry_on(root)?;
-        let registry = draft_registry.as_ref().unwrap_or_else(|| self.registry());
+        let registry = draft_registry.as_deref().unwrap_or_else(|| self.registry());
         let view = self.volume().view(root)?;
         let snapshot = view.root().hex();
         // `{"snapshot":` + snapshot + `,"results":[` + items + `]}`
@@ -1867,7 +1955,7 @@ impl Engine {
             let Some((source, plugin)) = by_owner.get(owner) else {
                 continue;
             };
-            if self.source_already_current(plugin) {
+            if already_current(&stored, plugin) {
                 continue;
             }
             match self.plugin_via_draft(source, true) {
@@ -1896,43 +1984,6 @@ impl Engine {
                 Err(error) => self.note(format!("plugin {}", plugin.id()), error.to_string()),
             }
         }
-    }
-
-    /// 这份源码声明的定义，和 main 上该插件的定义是同一批修订。
-    fn source_already_current(&self, plugin: &Plugin) -> bool {
-        let Ok(view) = self.volume.view(MAIN_ROOT) else {
-            return false;
-        };
-        let Ok(defs) = view.defs() else {
-            return false;
-        };
-        let mut stored = Vec::new();
-        for (key, hash) in defs {
-            let Ok(Some(block)) = view.block(&hash) else {
-                continue;
-            };
-            let Ok(record) = DefinitionRecord::decode(&block.payload) else {
-                continue;
-            };
-            if record.owner() != plugin.id() || record.key().encode() != key {
-                continue;
-            }
-            let Some(next) = plugin
-                .records()
-                .iter()
-                .find(|item| item.key() == record.key())
-            else {
-                return false;
-            };
-            if next.revision() != record.revision() {
-                return false;
-            }
-            stored.push(record.key().clone());
-        }
-        plugin
-            .records()
-            .iter()
-            .all(|record| stored.iter().any(|key| key == record.key()))
     }
 
     /// 每个插件版本的实体数：谁还是当前版本，谁只剩旧数据。
@@ -2087,9 +2138,17 @@ impl Engine {
             defs.push((record.key().encode(), Some(block.hash()?)));
         }
         if defs.is_empty() {
-            let report =
-                self.main_target()
-                    .commit(self.volume(), None, CommitBatch { blocks, defs })?;
+            let unknown = blocks.iter().any(|block| {
+                let head = &block.header;
+                !head.is_tombstone
+                    && !head.schema_version.is_zero()
+                    && !self.versions.contains_key(&head.schema_version)
+                    && self.main.registry.sole_schema(&head.schema_id).is_some()
+            });
+            let mut target = self.main_target();
+            target.driver.pending |= unknown;
+            let report = target.commit(self.volume(), None, CommitBatch { blocks, defs })?;
+            self.unsettled |= unknown && report.accepted != 0;
             return Ok(report.accepted + report.skipped);
         }
         // 候选注册表和迁移块先算出来：任何一步失败都不落盘，main 上不会留下半套定义。
@@ -2685,15 +2744,24 @@ impl Engine {
         Ok((json!({ "migrated": migrated, "failed": failed }), blocks))
     }
 
-    pub(crate) fn registry_at(&self, root: &str) -> Result<Registry, EngineError> {
+    pub(crate) fn registry_at(&self, root: &str) -> Result<Rc<Registry>, EngineError> {
         self.registry_in(self.volume.view(root)?.record())
     }
 
     /// 按一份根记录上的定义建注册表。块表是全局的，视图只用来取定义块。
+    /// 和 main 或最近用过的那套是同一棵树时直接共用，否则解析一遍并留作最近一套。
     pub(crate) fn registry_in(
         &self,
         record: &synap_store::RootRecord,
-    ) -> Result<Registry, EngineError> {
+    ) -> Result<Rc<Registry>, EngineError> {
+        if self.main.is(record.defs) {
+            return Ok(Rc::clone(&self.main.registry));
+        }
+        if let Some(trial) = &*self.trial.borrow() {
+            if trial.is(record.defs) {
+                return Ok(Rc::clone(&trial.registry));
+            }
+        }
         let view = self.volume.view(MAIN_ROOT)?;
         let mut records = Vec::new();
         for (key, hash) in self.volume.defs_in(record)? {
@@ -2712,6 +2780,9 @@ impl Engine {
                 format!("disabled: {rejection}"),
             );
         }
+        let loaded = Loaded::new(record.defs, registry, self.worker_count())?;
+        let registry = Rc::clone(&loaded.registry);
+        self.trial.replace(Some(loaded));
         Ok(registry)
     }
 
@@ -2730,10 +2801,10 @@ impl Engine {
         root: &'a str,
         registry: &'a Registry,
     ) -> Result<CommitTarget<'a>, EngineError> {
-        Ok(CommitTarget {
-            root,
-            driver: self.driver_for_registry(root, registry)?,
-        })
+        let mut driver = self.driver_for_registry(registry)?;
+        // 直接装定义或同步带定义的批次不经过草稿，必须随这笔写入一起补算。
+        driver.rebuild = root == MAIN_ROOT && self.unsettled;
+        Ok(CommitTarget { root, driver })
     }
 
     /// 重算这个根上的全部投影行：块、定义和历史都不动，只按当前定义把索引整棵重建。
@@ -2755,90 +2826,56 @@ impl Engine {
         Ok(())
     }
 
-    /// 用 `registry` 的定义和 `root` 上的块建一个投影驱动，不登记到卷上。
-    fn driver_for_registry(
-        &self,
-        root: &str,
-        registry: &Registry,
-    ) -> Result<EngineDriver, EngineError> {
-        let mut versions = BTreeMap::new();
-        for plugin in registry.definitions().plugins() {
-            for record in plugin.records() {
-                if record.schema_name().is_some() {
-                    versions.insert(
-                        BlockHash::from_bytes(record.revision()),
-                        plugin.id().to_owned(),
-                    );
-                }
-            }
-        }
-        let view = self.volume.view(root)?;
-        for entity in view.entities()? {
-            for hash in view.heads(&entity)? {
-                let Some(block) = view.block(&hash)? else {
-                    continue;
-                };
-                if is_runtime_block(&block.header.schema_id)
-                    || block.header.schema_version.is_zero()
-                {
-                    continue;
-                }
-                if versions.contains_key(&block.header.schema_version) {
-                    continue;
-                }
-                let mut owner = None;
-                let mut ambiguous = false;
-                for (plugin, def) in registry.definitions().schemas() {
-                    if def.id.name != block.header.schema_id {
-                        continue;
-                    }
-                    if owner.is_some() {
-                        ambiguous = true;
-                        break;
-                    }
-                    owner = Some(plugin.id().to_owned());
-                }
-                if ambiguous {
-                    continue;
-                }
-                if let Some(owner) = owner {
-                    versions.insert(block.header.schema_version, owner);
-                }
-            }
-        }
-        let pool = Arc::new(Pool::new(registry.definitions_arc(), self.worker_count())?);
+    /// 用 `registry` 的定义建一个投影驱动，不登记到卷上。已经加载的定义用它现成的 worker，
+    /// 还没落盘的候选定义单独建一组。
+    fn driver_for_registry(&self, registry: &Registry) -> Result<EngineDriver, EngineError> {
+        let trial = self.trial.borrow();
+        let loaded = [Some(&self.main), trial.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|loaded| loaded.owns(registry));
+        let defs = registry.definitions_arc();
+        let pool = match loaded {
+            Some(loaded) => Arc::clone(&loaded.pool),
+            None => Arc::new(Pool::new(Arc::clone(&defs), self.worker_count())?),
+        };
         Ok(EngineDriver {
             pool,
-            defs: registry.definitions_arc(),
-            versions,
+            versions: current_versions(&defs),
+            defs,
+            by_name: true,
+            pending: false,
+            rebuild: false,
             notes: Arc::clone(&self.issues),
         })
     }
 
+    /// main 换根之后刷新内存里的定义。定义树没变时，注册表、解释器和 worker 都照用。
     fn reload_main(&mut self) -> Result<(), EngineError> {
-        let registry = self.registry_at(MAIN_ROOT)?;
-        let mut plugins = BTreeMap::new();
-        let mut versions = BTreeMap::new();
-        for plugin in registry.definitions().plugins() {
-            plugins.insert(
-                plugin.id().to_owned(),
-                revision::fingerprint(plugin.records()),
-            );
-            for record in plugin.records() {
-                if record.schema_name().is_some() {
-                    versions.insert(
-                        BlockHash::from_bytes(record.revision()),
-                        plugin.id().to_owned(),
-                    );
-                }
+        let record = self.volume.view(MAIN_ROOT)?.record().clone();
+        let unchanged = self.main.is(record.defs);
+        if unchanged && !self.unsettled {
+            return Ok(());
+        }
+        if !unchanged {
+            let registry = self.registry_in(&record)?;
+            self.plugins = registry
+                .definitions()
+                .plugins()
+                .iter()
+                .map(|plugin| {
+                    let fingerprint = revision::fingerprint(plugin.records());
+                    (plugin.id().to_owned(), fingerprint)
+                })
+                .collect();
+            self.versions = current_versions(registry.definitions());
+            // `registry_in` 刚把它放在最近一套里：转正，不另建。
+            if let Some(loaded) = self.trial.take() {
+                self.main = loaded;
             }
         }
-        let workers = self.worker_count();
-        self.pool = Arc::new(Pool::new(registry.definitions_arc(), workers)?);
-        self.registry = registry;
-        self.plugins = plugins;
-        self.versions = versions;
         self.remember_head_versions()?;
+        self.unsettled = false;
         self.volume
             .set_driver(Some(Arc::new(EngineDriver::new(self))))?;
         Ok(())
@@ -2848,7 +2885,6 @@ impl Engine {
     /// 头上见过、但定义树里已经换掉的修订，在这个 Schema 只有一个大版本时记到同一个插件。
     fn remember_head_versions(&mut self) -> Result<(), EngineError> {
         let view = self.volume.view(MAIN_ROOT)?;
-        let mut extra = Vec::new();
         for entity in view.entities()? {
             for hash in view.heads(&entity)? {
                 let Some(block) = view.block(&hash)? else {
@@ -2859,31 +2895,13 @@ impl Engine {
                 {
                     continue;
                 }
-                if self.versions.contains_key(&block.header.schema_version) {
-                    continue;
-                }
-                let mut owner = None;
-                let mut ambiguous = false;
-                for (plugin, def) in self.registry.definitions().schemas() {
-                    if def.id.name != block.header.schema_id {
-                        continue;
-                    }
-                    if owner.is_some() {
-                        ambiguous = true;
-                        break;
-                    }
-                    owner = Some(plugin.id().to_owned());
-                }
-                if ambiguous {
-                    continue;
-                }
-                if let Some(owner) = owner {
-                    extra.push((block.header.schema_version, owner));
-                }
+                remember_revision(
+                    &mut self.versions,
+                    self.main.registry.definitions(),
+                    &block.header.schema_id,
+                    block.header.schema_version,
+                );
             }
-        }
-        for (version, owner) in extra {
-            self.versions.insert(version, owner);
         }
         Ok(())
     }
@@ -2895,11 +2913,27 @@ impl Engine {
     ) -> Result<Option<VersionedName>, EngineError> {
         schema_for_block(
             &self.versions,
-            self.registry.definitions(),
+            self.main.registry.definitions(),
             schema_id,
             version,
         )
     }
+}
+
+/// 当前定义里每个 Schema 修订归哪个插件。
+fn current_versions(defs: &Definitions) -> BTreeMap<BlockHash, String> {
+    let mut versions = BTreeMap::new();
+    for plugin in defs.plugins() {
+        for record in plugin.records() {
+            if record.schema_name().is_some() {
+                versions.insert(
+                    BlockHash::from_bytes(record.revision()),
+                    plugin.id().to_owned(),
+                );
+            }
+        }
+    }
+    versions
 }
 
 /// 只对外暴露已注册的索引。中间流和计数树在任何根上都不能通过名字读取。
@@ -2915,6 +2949,46 @@ fn namespace_in(registry: &Registry, name: &str) -> Option<ProjNamespace> {
 /// `sys/plugin` 与 `sys/definition` 是运行时自己的块，不是业务实体。
 pub(crate) fn is_runtime_block(schema: &SchemaId) -> bool {
     matches!(schema.as_str(), "sys/plugin" | "sys/definition")
+}
+
+/// 这份源码声明的定义，和已装的该插件的定义是同一批修订。
+/// 装一个插件只动它自己的定义，所以一轮收件箱里 `stored` 读一次就够。
+fn already_current(stored: &BTreeMap<DefKey, DefinitionRecord>, plugin: &Plugin) -> bool {
+    let installed = stored
+        .values()
+        .filter(|record| record.owner() == plugin.id())
+        .map(|record| (record.key(), record.revision()));
+    let declared = plugin
+        .records()
+        .iter()
+        .map(|record| (record.key(), record.revision()));
+    installed.collect::<BTreeMap<_, _>>() == declared.collect()
+}
+
+/// 只取命名空间是否存在这一位，不存行。随数据帧一起写入，随候选根重建摘掉。
+/// 这样重开和撤销都能区分「尚未补算」和「已按名字补算但仍没有定义块」。
+fn pending_revisions() -> ProjNamespace {
+    ProjNamespace {
+        proj_id: format!("{}pending_revisions", projection::INTERNAL),
+        def_hash: *blake3::hash(b"synap:pending_revisions@1").as_bytes(),
+    }
+}
+
+/// 旧修订没有定义块时，只有唯一大版本能确定其归属。
+pub(crate) fn remember_revision(
+    versions: &mut BTreeMap<BlockHash, String>,
+    defs: &Definitions,
+    id: &SchemaId,
+    version: BlockHash,
+) {
+    if version.is_zero() || versions.contains_key(&version) {
+        return;
+    }
+    if let Some(schema) = defs.sole_schema(id) {
+        if let Some(owner) = defs.schema_plugin_id(&schema) {
+            versions.insert(version, owner.to_owned());
+        }
+    }
 }
 
 /// 同号定义的结构被改坏时，拒绝这份源码，库里的旧定义继续用。
@@ -2941,15 +3015,23 @@ pub(crate) struct EngineDriver {
     pool: Arc<Pool>,
     defs: Arc<Definitions>,
     versions: BTreeMap<BlockHash, String>,
+    /// `versions` 不认识的修订按名字归属：这个 Schema 只有一个大版本时用它。
+    /// main 的驱动不猜：只来了数据、定义还没到的修订先不进投影，见 [`Engine::unsettled`]。
+    by_name: bool,
+    pending: bool,
+    rebuild: bool,
     notes: Arc<Mutex<Vec<Issue>>>,
 }
 
 impl EngineDriver {
     pub(crate) fn new(engine: &Engine) -> Self {
         Self {
-            pool: Arc::clone(&engine.pool),
-            defs: engine.registry.definitions_arc(),
+            pool: Arc::clone(&engine.main.pool),
+            defs: engine.main.registry.definitions_arc(),
             versions: engine.versions.clone(),
+            by_name: false,
+            pending: engine.unsettled,
+            rebuild: false,
             notes: Arc::clone(&engine.issues),
         }
     }
@@ -2962,6 +3044,10 @@ type SideRows = Result<EntityRows, String>;
 type JobOut = (SideRows, SideRows);
 
 impl ProjectionDriver for EngineDriver {
+    fn requires_rebuild(&self) -> bool {
+        self.rebuild
+    }
+
     fn namespaces(&self) -> BTreeSet<ProjNamespace> {
         let mut set: BTreeSet<_> = self
             .defs
@@ -2971,11 +3057,19 @@ impl ProjectionDriver for EngineDriver {
             .cloned()
             .collect();
         set.extend([sys_timeline_namespace(), sys_backlinks_namespace()]);
+        // 直连驱动可能早于这一轮同步注册。只有重建能清除旧根上的标记。
+        set.insert(pending_revisions());
         set
     }
 
     fn plan(&self, world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
         let mut writes = Vec::new();
+        if self.pending && !world.has(&pending_revisions()) {
+            writes.push(NamespaceWrite {
+                namespace: pending_revisions(),
+                ops: Vec::new(),
+            });
+        }
         // 全量实体只在有命名空间要整棵建时读，而且只读一次。
         let mut all = None;
 
@@ -3037,6 +3131,70 @@ impl ProjectionDriver for EngineDriver {
 }
 
 impl EngineDriver {
+    /// 头块解成投影输入。墓碑和不带 Schema 修订的运行时块按缺席算；其余实体读不出
+    /// Schema 或 payload 就是 [`HeadState::Unknown`]——不能当成“旧行是空集”。
+    fn head_state(&self, entity: EntityId, blocks: &[Block]) -> HeadState {
+        let Some(block) = blocks.iter().max_by_key(|block| block.header.hlc) else {
+            return HeadState::Absent;
+        };
+        // 墓碑删掉了实体；`sys/plugin`/`sys/definition` 这类运行时块没有 Schema 修订。
+        // 其余块（包括 `synap.workspace/*`、`synap.settings/*`）都是可投影的数据。
+        if block.header.is_tombstone
+            || is_runtime_block(&block.header.schema_id)
+            || block.header.schema_version.is_zero()
+        {
+            return HeadState::Absent;
+        }
+        match self.state_for(entity, blocks) {
+            Ok(Some((schema, payload))) => HeadState::Known(schema, payload),
+            Ok(None) => HeadState::Unknown(format!(
+                "schema `{}` revision is unknown",
+                block.header.schema_id
+            )),
+            Err(error) => HeadState::Unknown(error.to_string()),
+        }
+    }
+
+    /// 一组头块解成当前状态。分叉时取 Hlc 最新的一个并记下来；删掉的返回 `None`。
+    fn state_for(
+        &self,
+        entity: EntityId,
+        blocks: &[Block],
+    ) -> Result<Option<(VersionedName, CanonicalValue)>, EngineError> {
+        let block = match blocks {
+            [] => return Ok(None),
+            [block] => block,
+            _ => {
+                // merge 还没落地：先显示 Hlc 最新的一个，并记下分叉。
+                note(
+                    &self.notes,
+                    format!("entity {entity}"),
+                    format!(
+                        "has {} heads; showing the latest until merge lands",
+                        blocks.len()
+                    ),
+                );
+                blocks
+                    .iter()
+                    .max_by_key(|block| block.header.hlc)
+                    .expect("not empty")
+            }
+        };
+        if block.header.is_tombstone {
+            return Ok(None);
+        }
+        let id = &block.header.schema_id;
+        let mut schema =
+            schema_for_block(&self.versions, &self.defs, id, block.header.schema_version)?;
+        if schema.is_none() && self.by_name {
+            schema = self.defs.sole_schema(id);
+        }
+        let Some(schema) = schema else {
+            return Ok(None);
+        };
+        Ok(Some((schema, CanonicalValue::decode(&block.payload)?)))
+    }
+
     fn build_source(
         &self,
         stage: &Stage,
@@ -3046,13 +3204,7 @@ impl EngineDriver {
         let mut jobs = Vec::with_capacity(states.len());
         for state in states {
             let entity = state.entity;
-            let head = head_state(
-                &self.versions,
-                &self.defs,
-                &self.notes,
-                entity,
-                &state.blocks,
-            );
+            let head = self.head_state(entity, &state.blocks);
             if matches!(head, HeadState::Absent) {
                 continue;
             }
@@ -3084,11 +3236,8 @@ impl EngineDriver {
         let mut jobs = Vec::with_capacity(world.changed().len());
         for unit in world.changed() {
             let entity = unit.entity;
-            let state = |blocks: &[Block]| {
-                head_state(&self.versions, &self.defs, &self.notes, entity, blocks)
-            };
-            let before = state(&unit.before);
-            let after = state(&unit.after);
+            let before = self.head_state(entity, &unit.before);
+            let after = self.head_state(entity, &unit.after);
             if matches!((&before, &after), (HeadState::Absent, HeadState::Absent)) {
                 continue;
             }
@@ -3419,48 +3568,6 @@ pub(crate) fn schema_for_block(
     Ok(found)
 }
 
-/// 一组头块解成当前状态。分叉时取 Hlc 最新的一个并记下来；删掉的返回 `None`。
-fn state_for(
-    versions: &BTreeMap<BlockHash, String>,
-    defs: &Definitions,
-    notes: &Mutex<Vec<Issue>>,
-    entity: EntityId,
-    blocks: &[Block],
-) -> Result<Option<(VersionedName, CanonicalValue)>, EngineError> {
-    let block = match blocks {
-        [] => return Ok(None),
-        [block] => block,
-        _ => {
-            // merge 还没落地：先显示 Hlc 最新的一个，并记下分叉。
-            note(
-                notes,
-                format!("entity {entity}"),
-                format!(
-                    "has {} heads; showing the latest until merge lands",
-                    blocks.len()
-                ),
-            );
-            blocks
-                .iter()
-                .max_by_key(|block| block.header.hlc)
-                .expect("not empty")
-        }
-    };
-    if block.header.is_tombstone {
-        return Ok(None);
-    }
-    let Some(schema) = schema_for_block(
-        versions,
-        defs,
-        &block.header.schema_id,
-        block.header.schema_version,
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok(Some((schema, CanonicalValue::decode(&block.payload)?)))
-}
-
 /// 一个实体在某个头上的投影输入。
 ///
 /// [`HeadState::Absent`] 是“这条投影里没有它”（墓碑、运行时块、根本没有头）；
@@ -3483,35 +3590,5 @@ impl HeadState {
                     .map_err(|error| error.to_string())
             }
         }
-    }
-}
-
-/// 头块解成投影输入。墓碑和不带 Schema 修订的运行时块按缺席算；其余实体读不出
-/// Schema 或 payload 就是 [`HeadState::Unknown`]——不能当成“旧行是空集”。
-fn head_state(
-    versions: &BTreeMap<BlockHash, String>,
-    defs: &Definitions,
-    notes: &Mutex<Vec<Issue>>,
-    entity: EntityId,
-    blocks: &[Block],
-) -> HeadState {
-    let Some(block) = blocks.iter().max_by_key(|block| block.header.hlc) else {
-        return HeadState::Absent;
-    };
-    // 墓碑删掉了实体；`sys/plugin`/`sys/definition` 这类运行时块没有 Schema 修订。
-    // 其余块（包括 `synap.workspace/*`、`synap.settings/*`）都是可投影的数据。
-    if block.header.is_tombstone
-        || is_runtime_block(&block.header.schema_id)
-        || block.header.schema_version.is_zero()
-    {
-        return HeadState::Absent;
-    }
-    match state_for(versions, defs, notes, entity, blocks) {
-        Ok(Some((schema, payload))) => HeadState::Known(schema, payload),
-        Ok(None) => HeadState::Unknown(format!(
-            "schema `{}` revision is unknown",
-            block.header.schema_id
-        )),
-        Err(error) => HeadState::Unknown(error.to_string()),
     }
 }
