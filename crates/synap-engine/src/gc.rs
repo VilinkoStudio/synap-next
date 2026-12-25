@@ -33,21 +33,24 @@ impl Scheduler {
 
     /// An opening pass covers work left by interrupted sessions or offline writes.
     /// While running, poll the job queue after every slice rather than waiting for idle.
-    pub(crate) fn tick(&mut self, volume: &Volume, now: Instant, idle: bool) -> Duration {
+    ///
+    /// `None` means there is nothing to come back for: only a job on this thread can
+    /// add work, so the caller sleeps until the next one instead of waking to look.
+    pub(crate) fn tick(&mut self, volume: &Volume, now: Instant, idle: bool) -> Option<Duration> {
         let work = volume.gc_work();
         let pending = work.wrapping_sub(self.completed);
         if self.cycle.is_none() {
             if now < self.retry_after {
-                return self.retry_after - now;
+                return Some(self.retry_after - now);
             }
             if self.last.is_some_and(|report| !report.interrupted)
                 && self.error.is_none()
                 && pending == 0
             {
-                return IDLE;
+                return None;
             }
             if !idle && pending < GC_PRESSURE && now < self.due {
-                return IDLE.min(self.due - now);
+                return Some(IDLE.min(self.due - now));
             }
             self.sampled = work;
         }
@@ -55,7 +58,7 @@ impl Scheduler {
             Some(cycle) => cycle.step(volume),
             None => volume.start_gc(MAIN_HISTORY).map(ControlFlow::Continue),
         };
-        self.record(result, now)
+        Some(self.record(result, now))
     }
 
     fn record(
@@ -156,7 +159,7 @@ mod tests {
             .is_some());
         volume.reclaim_replay_roots().unwrap();
         for _ in 0..16 {
-            if !gc.tick(&volume, now, false).is_zero() {
+            if gc.tick(&volume, now, false) != Some(Duration::ZERO) {
                 break;
             }
         }
@@ -167,7 +170,7 @@ mod tests {
             .block(&hash)
             .unwrap()
             .is_none());
-        assert_eq!(gc.tick(&volume, now, true), IDLE);
+        assert_eq!(gc.tick(&volume, now, true), None);
     }
 
     #[test]
@@ -178,24 +181,26 @@ mod tests {
             .volume;
         let now = Instant::now();
         let mut gc = Scheduler::new(now);
-        assert_eq!(gc.tick(&volume, now, false), IDLE);
+        assert_eq!(gc.tick(&volume, now, false), Some(IDLE));
         let due = now + MAX_DELAY;
-        assert!(gc.tick(&volume, due, false).is_zero());
+        assert_eq!(gc.tick(&volume, due, false), Some(Duration::ZERO));
         gc.cycle = None;
         gc.record(Err(StoreError::CorruptValue), due);
         let mut meta = json!({"issues": []});
         gc.append_issue(&mut meta);
         assert_eq!(meta["issues"][0]["subject"], "storage/gc");
-        assert_eq!(gc.tick(&volume, due, true), IDLE);
-        while gc.tick(&volume, due + IDLE, false).is_zero() {}
+        assert_eq!(gc.tick(&volume, due, true), Some(IDLE));
+        while gc.tick(&volume, due + IDLE, false) == Some(Duration::ZERO) {}
         assert!(gc.last.is_some());
         assert!(gc.error.is_none());
-        assert_eq!(gc.tick(&volume, due + MAX_DELAY, true), IDLE);
+        // Nothing left: no timer, however much time passes.
+        assert_eq!(gc.tick(&volume, due + MAX_DELAY, true), None);
+        assert_eq!(gc.tick(&volume, due + MAX_DELAY * 1000, false), None);
         volume
             .commit(MAIN_ROOT, None, CommitBatch::default())
             .unwrap();
         let draft = volume.open_draft(1).unwrap();
         volume.discard_draft(&draft).unwrap();
-        assert!(gc.tick(&volume, due + IDLE, true).is_zero());
+        assert_eq!(gc.tick(&volume, due + IDLE, true), Some(Duration::ZERO));
     }
 }
