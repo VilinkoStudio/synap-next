@@ -146,6 +146,18 @@ HTTP 用 `POST /v1/read/entities`，请求体与批量 `get` 相同。读取草�
 
 默认 `serve` 起两个 listener：`127.0.0.1:8790` 给 App，`127.0.0.1:8791` 给 AI。`--listen` / `--mcp-listen` 分别改它们；暴露到公网时分开授权。
 
+### 导入 Markdown 对话
+
+对已打开的库运行 `python3 -B scripts/import_chats.py <目录或文件>`（Python 3.10+）。默认连接本机 App 端口 `8790`，核对库路径是 `~/.local/share/synap/memory`；其他库用 `--port` 和 `--vault` 指定。目录只读第一层的 `.md` 文件。
+
+默认在草稿中试装 [chat 插件](../evals/plugins/chat.lua)、导入、逐条核对后丢弃。`--stage` 保留有改动的草稿，供 MCP 阅读和确认；`--apply` 核对通过后直接发布。原文件不改。脚本会拒绝一些常见凭据格式，不能代替导入前的隐私检查。导入本身不调用模型。发布后，对话和库里的其他资料一样可以同步，也可能在显式开启[决策评分](016-search-and-recall.md)时送评。
+
+支持以 `# 标题` 开头、以 `## 图标 User`、`## 图标 Assistant` 等二级标题区分角色的导出。标题与正文间空一行，发言间空一行再写 `---`，下一行紧接角色标题。用户发言开头粘贴的 JSON 对话导出单独存会话，`quoted_session` 指向它，后面的追问留在外层。只取可见发言、角色与已有的毫秒时间，不导入推理、调试和请求配置；保留原文件以核对导出格式和未导入的字段。
+
+- 同一标题和开场白再次导入时，已有内容必须逐条吻合，只追加新发言。标题或开场白变化会视为不同会话。没有原始时间的发言不拿入库时间冒充原时间。
+- 用 `chat/sessions` 列会话；MCP `recall` 传 `scope: {"projection":"chat/by_role","key":["user"]}` 只查用户发言。用 `get` 查命中的 `session`，在 `chat/transcript` 用会话引用作 `key` 前缀、消息引用作 `around` 锚点读上下文。`previous` 表示导出顺序，不等同于明确回复。
+- 跨会话的接续由人指定：在新会话上调用 `chat/Session@1.set_continues_from`，传 `{"session":{"$ref":"旧会话 UUID"}}`。用 `chat/continuations` 按旧会话引用查下一段。引用过另一段话不等于接着它聊。
+
 ### 归档思源笔记本和 JSON 记录
 
 ```bash
