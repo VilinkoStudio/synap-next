@@ -13,7 +13,8 @@ use synap_runtime::{Engine, EngineError, Issue, VersionedName, SEARCH_PLUGIN, ST
 use synap_store::{StoreError, Volume, MAIN_ROOT};
 use synap_surface::{
     draft_target as shared_draft_target, page_limit, DraftAction, DraftCommand, ErrorCode, Library,
-    LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT, MAX_BATCH_ENTITIES,
+    LibraryError, MetadataQuery, VaultFacts, WritingCommand, DEFAULT_ROWS_LIMIT,
+    MAX_BATCH_ENTITIES,
 };
 use synap_sync::{Comparison, Progress, SyncError};
 
@@ -143,6 +144,10 @@ enum Job {
         entity: EntityId,
         draft: Option<String>,
         reply: mpsc::Sender<Result<(), LibraryError>>,
+    },
+    Writing {
+        command: WritingCommand,
+        reply: mpsc::Sender<Result<serde_json::Value, LibraryError>>,
     },
     Call {
         entity: EntityId,
@@ -663,6 +668,13 @@ fn engine_thread(
                 let applied = command.action() == DraftAction::Apply;
                 let _ = reply.send(draft_command(&mut engine, command));
                 if applied {
+                    broadcast_main(&engine, &watch_tx);
+                }
+            }
+            Job::Writing { command, reply } => {
+                let touches_main = crate::writing::touches_main(&command);
+                let _ = reply.send(crate::writing::run(&mut engine, command));
+                if touches_main {
                     broadcast_main(&engine, &watch_tx);
                 }
             }
@@ -2044,15 +2056,20 @@ impl Library for EngineLibrary {
         let (reply, rx) = mpsc::channel();
         self.ask(Job::Draft { command, reply }, rx)
     }
+
+    fn writing(&self, command: WritingCommand) -> Result<serde_json::Value, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::Writing { command, reply }, rx)
+    }
 }
 
-fn parse_entity(entity: &str) -> Result<EntityId, LibraryError> {
+pub(crate) fn parse_entity(entity: &str) -> Result<EntityId, LibraryError> {
     entity
         .parse()
         .map_err(|_| LibraryError::invalid(format!("entity id `{entity}` is not a uuid v7")))
 }
 
-fn parse_head_hash(text: &str) -> Option<BlockHash> {
+pub(crate) fn parse_head_hash(text: &str) -> Option<BlockHash> {
     let bytes = text.as_bytes();
     if bytes.len() != 64 {
         return None;
@@ -2079,7 +2096,7 @@ fn stopped() -> LibraryError {
     LibraryError::internal("library thread stopped")
 }
 
-fn object_args(value: serde_json::Value) -> Result<CanonicalValue, LibraryError> {
+pub(crate) fn object_args(value: serde_json::Value) -> Result<CanonicalValue, LibraryError> {
     if value.is_null() {
         return Ok(CanonicalValue::map());
     }
@@ -2103,7 +2120,7 @@ fn ingest_error(err: synap_runtime::EngineError) -> LibraryError {
     }
 }
 
-fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
+pub(crate) fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
     let message = err.to_string();
     match &err {
         synap_runtime::EngineError::EntityNotFound(entity) => {
@@ -2149,6 +2166,7 @@ fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
         synap_runtime::EngineError::TooLarge(_) => {
             LibraryError::coded(413, ErrorCode::QueryTooLarge, message)
         }
+        synap_runtime::EngineError::Writing(reason) => crate::writing::conflict(reason),
         synap_runtime::EngineError::AppliedReload { .. } => LibraryError::applied_reload(message),
         synap_runtime::EngineError::Store(_)
         | synap_runtime::EngineError::Pool(_)

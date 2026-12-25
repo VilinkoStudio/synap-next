@@ -9,9 +9,18 @@ import 'package:synap_client/backend/backend_factory_io.dart';
 import 'package:synap_client/backend/ffi_backend.dart';
 import 'package:synap_client/backend/demo_preset.dart';
 import 'package:synap_client/backend/record_actions.dart';
+import 'package:synap_client/backend/synap_backend.dart';
 import 'package:synap_client/backend/workspace_controller.dart';
 import 'package:synap_client/backend/workspace_pages.dart';
 import 'package:synap_client/store/range_store.dart';
+
+Future<String> _record(SynapBackend backend, String text, [String? context]) =>
+    createInScene(
+      backend,
+      QuickRecord.record.schema,
+      QuickRecord.record.args(text),
+      context,
+    );
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -59,11 +68,7 @@ void main() {
     final other = await main.createEntity(workspaceContextSchema, {
       'title': '不固定',
     });
-    final otherMember = await QuickRecord.record.save(
-      main,
-      '别处的记录',
-      contextId: other,
-    );
+    final otherMember = await _record(main, '别处的记录', other);
     await viewport.createContext(title: '雨天');
     await until(
       () =>
@@ -76,11 +81,7 @@ void main() {
     final context = await viewport.resolveCaptureContext();
     expect(context, page.entityId);
     expect(context, isNot(page.id));
-    final member = await QuickRecord.record.save(
-      main,
-      '听雨',
-      contextId: context,
-    );
+    final member = await _record(main, '听雨', context);
     viewport.openEntity(member);
     expect(await viewport.resolveCaptureContext(), isNull);
     await workspace.setPageListed(page.id, false);
@@ -221,8 +222,8 @@ void main() {
     expect(right.projectionLens, 'card');
     expect(left.projectionLens, isNot('card'));
 
-    final note = await QuickRecord.record.save(backend, '原文');
-    final other = await QuickRecord.record.save(backend, '注解');
+    final note = await _record(backend, '原文');
+    final other = await _record(backend, '注解');
     left.openEntity(note);
     right.openEntity(note);
     final detail = right.origin;

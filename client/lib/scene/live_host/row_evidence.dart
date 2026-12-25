@@ -81,6 +81,25 @@ class _Evidence {
   final Map<String, dynamic>? preview;
   final String? sourceLabel;
 
+  /// 能读的正文。完整的正文按 Markdown 排；只有摘录、或者只是名字像正文的
+  /// 普通字段，就照字面显示，也绝不当成全文。
+  ///
+  /// 新增一个只读的正文入口，只要在这里说清它凭什么。
+  _Passage? get passage {
+    final body = traits['std/HasText@1']?['body'];
+    if (body is String && body.trim().isNotEmpty) return _Passage.body(body);
+    for (final value in [
+      fields?['excerpt'],
+      preview?['excerpt'],
+      for (final key in const ['body', 'text', 'summary']) fields?[key],
+    ]) {
+      if (value is String && value.trim().isNotEmpty) {
+        return _Passage.plain(value.trim());
+      }
+    }
+    return null;
+  }
+
   /// 类型化来源（挂在谁上）和情景（在谁里面）。
   String? get subject => refIdOf(fields?['subject']);
   String? get context => refIdOf(fields?['context']);
@@ -113,6 +132,18 @@ class _Evidence {
       sourceLabel: _labelOf(source),
     );
   }
+}
+
+/// 一段可读的文字，和它能不能当 Markdown 正文读。
+class _Passage {
+  const _Passage.body(this.text) : isBody = true;
+  const _Passage.plain(this.text) : isBody = false;
+  final String text;
+  final bool isBody;
+
+  /// 只放得下一行时用的名字。
+  String? get label =>
+      _firstLine(isBody ? markdownFirstLine(text) ?? text : text);
 }
 
 String? _schemaOf(Map? value) =>
@@ -155,8 +186,7 @@ String? _labelOf(Map<String, dynamic>? preview) {
   if (preview == null) return null;
   final traits = _traitValues(preview['traits']);
   return _firstLine(traits['std/Titled@1']?['title']) ??
-      _firstLine(traits['std/HasText@1']?['body']) ??
-      _firstLine(preview['excerpt']);
+      _Evidence._(traits: traits, preview: preview).passage?.label;
 }
 
 String? _firstLine(Object? value) {

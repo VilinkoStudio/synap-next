@@ -19,13 +19,21 @@ enum QuickRecord {
     return null;
   }
 
-  Future<String> save(SynapBackend backend, String text, {String? contextId}) {
-    final args = switch (this) {
-      record => {'body': text},
-      note => {'title': text.trim().split('\n').first, 'text': text},
-    };
-    return createInScene(backend, schema, args, contextId);
-  }
+  /// 一段正文写成这种记录时的构造参数。
+  Map<String, dynamic> args(
+    String text, {
+    Map<String, dynamic> attributes = const {},
+  }) => switch (this) {
+    record => {
+      'body': text,
+      if (attributes.isNotEmpty) 'attributes': attributes,
+    },
+    note when attributes.isEmpty => {
+      'title': text.trim().split('\n').first,
+      'text': text,
+    },
+    note => throw StateError('当前库不支持给记录加关联'),
+  };
 }
 
 Future<String> createInScene(

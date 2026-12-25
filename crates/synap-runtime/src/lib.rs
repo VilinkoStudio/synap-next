@@ -35,8 +35,9 @@ mod view_validate;
 
 pub use describe::AUTHORING_GUIDE;
 pub use engine::{
-    sys_backlinks_namespace, BatchOp, DraftApply, Engine, EngineError, Issue, BATCH_OP_LIMIT,
-    MAX_BATCH_ENTITIES, SYS_BACKLINKS, SYS_TIMELINE,
+    sys_backlinks_namespace, BatchOp, DraftApply, Engine, EngineError, Issue, Writing,
+    WritingConflict, WritingPublish, WritingReceipt, BATCH_OP_LIMIT, MAX_BATCH_ENTITIES,
+    SYS_BACKLINKS, SYS_TIMELINE,
 };
 pub use error::PluginError;
 pub use fnid::FnId;

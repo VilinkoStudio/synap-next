@@ -1,19 +1,13 @@
 import 'package:adwaitter/adwaitter.dart' as adw;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:synap_client/backend/ai_controller.dart';
-import 'package:synap_client/backend/live_session.dart';
-import 'package:synap_client/backend/synap_backend.dart';
-import 'package:synap_client/backend/workspace_pages.dart';
-import 'package:synap_client/design/markdown/markdown_blocks.dart';
+import 'package:synap_client/design/markdown/markdown_controller.dart';
 import 'package:synap_client/design/markdown/markdown_editor.dart';
-import 'package:synap_client/design/markdown/markdown_inline_style.dart';
 import 'package:synap_client/design/markdown/markdown_view.dart';
 import 'package:synap_client/design/platform_style.dart';
 import 'package:synap_client/design/synap_tokens.dart';
-import 'package:synap_client/scene/live_host_views.dart';
-import 'package:synap_client/shell/live_terminal.dart';
 
 Widget _wrap(Widget child) => adw.AdwTheme(
   data: buildSynapAdwTheme(Brightness.dark),
@@ -23,190 +17,62 @@ Widget _wrap(Widget child) => adw.AdwTheme(
   ),
 );
 
-class _FakeBackend extends Fake implements SynapBackend, DraftWrites {
-  final calls = <(String, String, String, Map<String, dynamic>)>[];
-  final creates = <(String, Map<String, dynamic>)>[];
-  String body = '# 标题\n\n第一段 **粗体** 文字\n\n- [ ] 待办 A\n- [x] 已完成 B';
-  bool failWrite = false;
-
-  Map<String, dynamic> get _catalog => {
-    'projections': [
-      {'name': workspacePages},
-      {'name': workspaceAllPages},
-      {'name': workspaceContexts},
-    ],
-    'schemas': [
-      {'id': 'std/record@1'},
-      {'id': 'synap.workspace/note@1'},
-    ],
-    'views': const [],
-  };
-
-  @override
-  Future<Map<String, dynamic>> catalog() async => _catalog;
-
-  @override
-  Future<Map<String, dynamic>> read(Map<String, dynamic> queries) async => {
-    'type': 'snapshot',
-    'snapshot': 's1',
-    'results': {
-      for (final k in queries.keys) k: {'rows': const []},
-    },
-  };
-
-  @override
-  Stream<WatchFrame> watch(Map<String, dynamic> queries) async* {
-    yield await read(queries);
-  }
-
-  @override
-  Future<Map<String, dynamic>> getEntity(String id) async => {
-    'id': id,
-    'schema': 'synap.workspace/note@1',
-    'heads': 1,
-    'deleted': false,
-    'traits': {
-      'std/Titled@1': {'title': '测试笔记'},
-      'std/HasText@1': {'body': body},
-    },
-    'history': const [],
-  };
-
-  @override
-  Future<Map<String, dynamic>> schemaInfo(String id, {String? draft}) async => {
-    'id': id,
-    'fields': const {},
-  };
-
-  @override
-  Future<Map<String, dynamic>> traitInfo(String id, {String? draft}) async => {
-    'id': id,
-    'read': const {},
-    'write': const {},
-  };
-
-  @override
-  Future<Map<String, dynamic>> callEntity(
-    String id,
-    String trait,
-    String method,
-    Map<String, dynamic> args, {
-    String? draft,
-  }) async {
-    calls.add((id, trait, method, args));
-    if (failWrite) throw StateError('模拟写入失败');
-    if (trait == 'std/HasText@1' && method == 'set_body') {
-      body = args['body'] as String;
+/// 编辑器里实际排出来的一段文字：看不见的标记字号趋近于零。
+String _visible(WidgetTester tester) {
+  final shown = StringBuffer();
+  final editable = tester.allRenderObjects.whereType<RenderEditable>().first;
+  editable.text!.visitChildren((span) {
+    if (span is TextSpan && (span.style?.fontSize ?? 14) > 1) {
+      shown.write(span.text ?? '');
     }
-    return {'ok': true};
-  }
-
-  @override
-  Future<String> createEntity(
-    String schema,
-    Map<String, dynamic> args, {
-    String? draft,
-  }) async {
-    creates.add((schema, args));
-    return 'new-record-1';
-  }
+    return true;
+  });
+  return shown.toString();
 }
 
-class _TestSession extends LiveSessionController {
-  _TestSession(this._fakeBackend)
-    : super(
-        initialNodeUrl: '',
-        autoConnect: false,
-        initialMode: BackendMode.remoteHttp,
-      );
+Future<MarkdownController> _editor(
+  WidgetTester tester,
+  String text, {
+  VoidCallback? onSubmit,
+  VoidCallback? onCancel,
+}) async {
+  final controller = MarkdownController()..open(text);
+  await tester.pumpWidget(
+    _wrap(
+      SizedBox(
+        height: 500,
+        child: SynapMarkdownEditor(
+          controller: controller,
+          expand: true,
+          autofocus: true,
+          onSubmit: onSubmit,
+          onCancel: onCancel,
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return controller;
+}
 
-  final _FakeBackend _fakeBackend;
-
-  @override
-  SynapBackend get backend => _fakeBackend;
-
-  @override
-  Map<String, dynamic> get catalog => _fakeBackend._catalog;
-
-  @override
-  Future<void> refreshCatalog() async {}
+Future<void> _keys(
+  WidgetTester tester,
+  LogicalKeyboardKey key, {
+  bool control = false,
+  bool shift = false,
+}) async {
+  if (control) await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+  if (shift) await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+  await tester.sendKeyEvent(key);
+  if (shift) await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+  if (control) await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+  await tester.pump();
 }
 
 void main() {
-  group('markdown_blocks lossless round-trip', () {
-    test('preserves diverse blocks, separators, and CRLF', () {
-      const sample =
-          '\n\n# 标题 1\n'
-          '紧跟标题的段落\n'
-          '第二行\n\n'
-          '> 引用行 1\n'
-          '> 引用行 2\n\n'
-          '```dart\n'
-          '# 不是标题\n'
-          '- [ ] 代码里的复选框\n'
-          '```\n\n'
-          '- [ ] 第一项\n'
-          '- [x] 第二项\n\n'
-          '| 列 A | 列 B |\n'
-          '| --- | ---: |\n'
-          '| 1 | 2 |\n\n'
-          '---\n\n'
-          '结尾段落\n';
-      final blocks = splitMarkdownBlocks(sample);
-      expect(joinMarkdownBlocks(blocks), sample);
-      expect(
-        blocks.any((b) => b.kind == MarkdownBlockKind.codeFence),
-        isTrue,
-      );
-      expect(blocks.any((b) => b.kind == MarkdownBlockKind.table), isTrue);
-      expect(blocks.any((b) => b.kind == MarkdownBlockKind.list), isTrue);
-      expect(
-        blocks.any((b) => b.kind == MarkdownBlockKind.blockquote),
-        isTrue,
-      );
-      expect(
-        blocks.any((b) => b.kind == MarkdownBlockKind.thematicBreak),
-        isTrue,
-      );
-      expect(countMarkdownTasks(sample), 2);
-    });
-
-    test('toggleMarkdownTaskAt flips only requested checkbox outside fences', () {
-      const src =
-          '```md\n- [ ] fenced\n```\n\n- [ ] first\n- [x] second\n- [ ] third';
-      final after0 = toggleMarkdownTaskAt(src, 0);
-      expect(after0, contains('- [ ] fenced'));
-      expect(after0, contains('- [x] first'));
-      expect(after0, contains('- [x] second'));
-      final after1 = toggleMarkdownTaskAt(after0, 1);
-      expect(after1, contains('- [ ] second'));
-      expect(after1, contains('- [ ] third'));
-    });
-
-    test('empty string produces single empty paragraph block', () {
-      final blocks = splitMarkdownBlocks('');
-      expect(blocks.length, 1);
-      expect(blocks.first.text, '');
-      expect(joinMarkdownBlocks(blocks), '');
-    });
-  });
-
-  test('MarkdownInlineEditingController preserves exact character length', () {
-    const sample = '# 标题\n**粗体** *斜体* `code` ~~删除~~ [链接](https://a.b)\n- [x] 完成';
-    final ctrl = MarkdownInlineEditingController(
-      text: sample,
-      tokens: tokensFor(PlatformStyle.linux, Brightness.dark),
-    );
-    expect(ctrl.text, sample);
-    ctrl.dispose();
-  });
-
-  group('SynapMarkdownView', () {
-    testWidgets('renders headings, inline styles, code block, table, and tasks', (
-      tester,
-    ) async {
-      int? toggled;
-      const md = '''
+  group('阅读', () {
+    testWidgets('标题、行内格式、代码、表格、任务都排出来，HTML 只当文字', (tester) async {
+      const source = '''
 # 大标题
 
 这是 **粗体** 和 `inline` 以及 [官网](https://example.com)
@@ -228,29 +94,38 @@ fn main() {}
 ''';
       await tester.pumpWidget(
         _wrap(
-          SingleChildScrollView(
-            child: SynapMarkdownView(
-              data: md,
-              onToggleTask: (i) => toggled = i,
-            ),
-          ),
+          const SingleChildScrollView(child: SynapMarkdownView(data: source)),
         ),
       );
       expect(find.text('大标题'), findsOneWidget);
       expect(find.text('rust'), findsOneWidget);
-      expect(find.text('复制'), findsOneWidget);
       expect(find.text('一段引用'), findsOneWidget);
       expect(find.text('fn main() {}'), findsOneWidget);
       expect(find.text('A'), findsOneWidget);
       expect(find.text('<script>alert(1)</script>'), findsOneWidget);
-
+      // 读的时候勾选框不能点：那是正文的一部分，要改就进编辑。
       await tester.tap(find.byIcon(Icons.check_box_outline_blank_rounded));
-      expect(toggled, 0);
+      expect(tester.takeException(), isNull);
     });
 
-    testWidgets('compact mode flattens markdown cleanly for card excerpts', (
-      tester,
-    ) async {
+    testWidgets('没写完的围栏和链接定义不影响旁边那一篇', (tester) async {
+      await tester.pumpWidget(
+        _wrap(
+          const Column(
+            children: [
+              SynapMarkdownView(data: '[说明][a]\n\n[a]: https://a.example'),
+              SynapMarkdownView(data: '```\n没写完的代码'),
+              SynapMarkdownView(data: '# 下一篇\n\n[说明][a]'),
+            ],
+          ),
+        ),
+      );
+      expect(find.text('下一篇'), findsOneWidget);
+      expect(find.text('[说明][a]'), findsOneWidget, reason: '别篇的定义不算数');
+      expect(find.text('没写完的代码'), findsOneWidget);
+    });
+
+    testWidgets('摘要压成几行', (tester) async {
       await tester.pumpWidget(
         _wrap(
           const SynapMarkdownView(
@@ -260,204 +135,221 @@ fn main() {}
           ),
         ),
       );
-      final textWidget = tester.widget<Text>(find.byType(Text));
-      expect(textWidget.maxLines, 2);
-      expect(textWidget.overflow, TextOverflow.ellipsis);
+      final text = tester.widget<Text>(find.byType(Text));
+      expect(text.maxLines, 2);
+      expect(text.overflow, TextOverflow.ellipsis);
     });
   });
 
-  group('SynapMarkdownEditor', () {
-    testWidgets('clicks block to edit, toggles source mode losslessly', (
-      tester,
-    ) async {
-      final ctrl = TextEditingController(text: '# 标题\n\n正文段落');
-      addTearDown(ctrl.dispose);
+  group('编辑', () {
+    testWidgets('标记平时藏起来，光标到了才露出来，原文一个字不变', (tester) async {
+      const source = '# 标题\n\n今天**下雪**了，见[官网](https://a.b)';
+      final controller = await _editor(tester, source);
+      controller.selection = const TextSelection.collapsed(offset: 6);
+      await tester.pump();
+      expect(_visible(tester), isNot(contains('#')));
+      expect(_visible(tester), isNot(contains('**')));
+      expect(_visible(tester), isNot(contains('https')));
+      controller.selection = TextSelection.collapsed(
+        offset: source.indexOf('下雪') + 1,
+      );
+      await tester.pump();
+      expect(_visible(tester), contains('**下雪**'));
+      expect(_visible(tester), isNot(contains('https')));
+      controller.selection = const TextSelection.collapsed(offset: 0);
+      await tester.pump();
+      expect(_visible(tester), contains('# '));
+      expect(controller.text, source);
+    });
 
-      await tester.pumpWidget(
-        _wrap(
-          SizedBox(
-            height: 400,
-            child: SynapMarkdownEditor(controller: ctrl, expand: true),
-          ),
+    testWidgets('一篇只有一个输入框，选区可以跨过标题、列表和表格', (tester) async {
+      const source = '# 标题\n\n- 一\n- 二\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n尾';
+      final controller = await _editor(tester, source);
+      expect(find.byType(EditableText), findsOneWidget);
+      await _keys(tester, LogicalKeyboardKey.keyA, control: true);
+      expect(controller.selection.textInside(controller.text), source);
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async =>
+            call.method == 'Clipboard.getData' ? {'text': '贴进来\n两行'} : null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
         ),
       );
-
-      // 非聚焦块以渲染态展示。
-      expect(find.byType(SynapMarkdownView), findsNWidgets(2));
-      expect(find.byType(TextField), findsNothing);
-
-      // 点击第二块原位展开编辑。
-      await tester.tap(find.text('正文段落'));
-      await tester.pumpAndSettle();
-      expect(find.byType(TextField), findsOneWidget);
-
-      await tester.enterText(find.byType(TextField), '修改后的正文');
+      await _keys(tester, LogicalKeyboardKey.keyV, control: true);
       await tester.pump();
-      expect(ctrl.text, '# 标题\n\n修改后的正文');
+      expect(controller.text, '贴进来\n两行');
+      await _keys(tester, LogicalKeyboardKey.keyZ, control: true);
+      expect(controller.text, source);
+      await _keys(tester, LogicalKeyboardKey.keyZ, control: true, shift: true);
+      expect(controller.text, '贴进来\n两行');
+    });
 
-      // 切换到源码模式，内容无损保留。
+    testWidgets('切到源码再切回来，字、光标、选区和撤销都接着用', (tester) async {
+      final controller = await _editor(tester, '今天**下雪**了');
+      await tester.enterText(find.byType(TextField), '今天**下雪**了，很大');
+      controller.selection = const TextSelection(
+        baseOffset: 2,
+        extentOffset: 8,
+      );
+      final field = tester.state(find.byType(EditableText));
       await tester.tap(find.text('源码'));
       await tester.pumpAndSettle();
-      final sourceField = tester.widget<TextField>(find.byType(TextField));
-      expect(sourceField.controller!.text, '# 标题\n\n修改后的正文');
-
-      // 再切回所见即所得预览。
-      await tester.tap(find.text('预览'));
-      await tester.pumpAndSettle();
-      expect(find.byType(SynapMarkdownView), findsNWidgets(2));
-    });
-
-    testWidgets('toggling task checkbox in non-active block updates source', (
-      tester,
-    ) async {
-      final ctrl = TextEditingController(text: '- [ ] 写测试');
-      addTearDown(ctrl.dispose);
-
-      await tester.pumpWidget(
-        _wrap(SynapMarkdownEditor(controller: ctrl, expand: false)),
-      );
-      await tester.tap(find.byIcon(Icons.check_box_outline_blank_rounded));
-      await tester.pump();
-      expect(ctrl.text, '- [x] 写测试');
-    });
-
-    testWidgets('Ctrl+Enter invokes onSubmit', (tester) async {
-      final ctrl = TextEditingController(text: '内容');
-      addTearDown(ctrl.dispose);
-      var submitted = false;
-
-      await tester.pumpWidget(
-        _wrap(
-          SynapMarkdownEditor(
-            controller: ctrl,
-            autofocus: true,
-            onSubmit: () => submitted = true,
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
-      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
-      await tester.pump();
-      expect(submitted, isTrue);
-    });
-  });
-
-  group('LiveEntityPageView inline body editor', () {
-    testWidgets('edits inline without dialog, preserves input on error, saves', (
-      tester,
-    ) async {
-      final backend = _FakeBackend();
-      await tester.pumpWidget(
-        _wrap(
-          LiveEntityPageView(
-            backend: backend,
-            entityId: 'note-1',
-            catalog: backend._catalog,
-            onOpenEntity: (_) {},
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.byType(SynapMarkdownView), findsOneWidget);
-      expect(find.text('编辑正文'), findsOneWidget);
-
-      await tester.tap(find.text('编辑正文'));
-      await tester.pumpAndSettle();
-
-      // 确认没有弹出旧的 AlertDialog。
-      expect(find.byType(AlertDialog), findsNothing);
-      expect(find.byType(SynapMarkdownEditor), findsOneWidget);
-
-      // 切到源码模式方便直接输入并测试失败保留。
-      await tester.tap(find.text('源码'));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), '# 新标题\n\n新正文');
-      await tester.pump();
-
-      backend.failWrite = true;
-      await tester.tap(find.text('保存'));
-      await tester.pumpAndSettle();
-      expect(find.textContaining('写入失败'), findsOneWidget);
-      expect(find.byType(SynapMarkdownEditor), findsOneWidget);
-
-      // 恢复成功后正常保存并退回阅读态。
-      backend.failWrite = false;
-      await tester.tap(find.text('保存'));
-      await tester.pumpAndSettle();
-      expect(backend.calls.last.$2, 'std/HasText@1');
-      expect(backend.calls.last.$3, 'set_body');
-      expect(backend.calls.last.$4['body'], '# 新标题\n\n新正文');
-      expect(find.byType(SynapMarkdownEditor), findsNothing);
-      expect(find.text('新标题'), findsOneWidget);
-    });
-  });
-
-  group('LiveSceneTerminal expandable composer', () {
-    testWidgets('expands, preserves draft on collapse, and submits markdown', (
-      tester,
-    ) async {
-      final backend = _FakeBackend();
-      final session = _TestSession(backend);
-      addTearDown(session.dispose);
-      final ai = AiController();
-      addTearDown(ai.dispose);
-
-      await tester.pumpWidget(
-        _wrap(
-          LiveSceneTerminal(
-            session: session,
-            viewport: session.workspace.viewport,
-            ai: ai,
-            stage: const Center(child: Text('stage')),
-            onSettings: () {},
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      // 在单行输入框里先写一点内容。
-      await tester.enterText(find.byType(TextField), '半句话');
-      await tester.pump();
-
-      // 点击「展开写作」打开大编辑器，草稿自动带入。
-      await tester.tap(find.byTooltip('展开写作'));
-      await tester.pumpAndSettle();
-      expect(find.byType(SynapMarkdownEditor), findsOneWidget);
-      expect(find.text('收起'), findsOneWidget);
-
-      // 切到源码编辑并追加长文。
-      await tester.tap(find.text('源码'));
-      await tester.pumpAndSettle();
-      await tester.enterText(
-        find.byType(TextField),
-        '# 长随手记\n\n第一段内容\n\n- [ ] 待办',
-      );
-      await tester.pump();
-
-      // 收起后草稿保留在单行输入框中。
-      await tester.tap(find.text('收起'));
-      await tester.pumpAndSettle();
-      expect(find.byType(SynapMarkdownEditor), findsNothing);
-      final compactField = tester.widget<TextField>(find.byType(TextField));
-      expect(compactField.controller!.text, '# 长随手记\n\n第一段内容\n\n- [ ] 待办');
-
-      // 再次展开并直接点击「记下」。
-      await tester.tap(find.byTooltip('展开写作'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('记下'));
-      await tester.pumpAndSettle();
-
-      expect(backend.creates.length, 1);
-      expect(backend.creates.single.$1, 'std/record@1');
       expect(
-        backend.creates.single.$2['body'],
-        '# 长随手记\n\n第一段内容\n\n- [ ] 待办',
+        controller.selection,
+        const TextSelection(baseOffset: 2, extentOffset: 8),
       );
-      expect(find.byType(SynapMarkdownEditor), findsNothing);
+      expect(tester.state(find.byType(EditableText)), same(field));
+      expect(_visible(tester), contains('今天**下雪**了，很大'));
+      await tester.tap(find.text('排版'));
+      await tester.pumpAndSettle();
+      expect(controller.text, '今天**下雪**了，很大');
+      expect(
+        controller.selection,
+        const TextSelection(baseOffset: 2, extentOffset: 8),
+      );
+      expect(FocusManager.instance.primaryFocus?.hasFocus, isTrue);
+      await _keys(tester, LogicalKeyboardKey.keyZ, control: true);
+      expect(controller.text, '今天**下雪**了');
+    });
+
+    testWidgets('组词时不动标记、不记撤销、不吃回车', (tester) async {
+      var submitted = 0;
+      final controller = await _editor(
+        tester,
+        '今天',
+        onSubmit: () => submitted++,
+      );
+      await tester.showKeyboard(find.byType(TextField));
+      for (final text in ['n', 'ni', 'nih']) {
+        tester.testTextInput.updateEditingValue(
+          TextEditingValue(
+            text: '今天$text',
+            selection: TextSelection.collapsed(offset: 2 + text.length),
+            composing: TextRange(start: 2, end: 2 + text.length),
+          ),
+        );
+        await tester.pump();
+      }
+      expect(controller.value.composing, const TextRange(start: 2, end: 5));
+      await _keys(tester, LogicalKeyboardKey.enter, control: true);
+      expect(submitted, 0);
+      expect(controller.text, '今天nih');
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '今天你好',
+          selection: TextSelection.collapsed(offset: 4),
+        ),
+      );
+      await tester.pump();
+      controller.undo();
+      expect(controller.text, '今天', reason: '一次组词是一步，不退回到拼音');
+      await _keys(tester, LogicalKeyboardKey.enter, control: true);
+      expect(submitted, 1);
+    });
+
+    testWidgets('点勾选框改原文，不挪光标，可以撤销', (tester) async {
+      const source = '写在前面\n\n- [ ] 买牛奶\n- [x] 扫雪';
+      final controller = await _editor(tester, source);
+      controller.selection = const TextSelection.collapsed(offset: 2);
+      await tester.pump();
+      final editable = tester.allRenderObjects
+          .whereType<RenderEditable>()
+          .first;
+      final at = source.indexOf('[ ]');
+      final box = editable
+          .getBoxesForSelection(
+            TextSelection(baseOffset: at, extentOffset: at + 1),
+          )
+          .first
+          .toRect();
+      await tester.tapAt(editable.localToGlobal(box.center));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(controller.text, '写在前面\n\n- [x] 买牛奶\n- [x] 扫雪');
+      expect(controller.selection, const TextSelection.collapsed(offset: 2));
+      controller.undo();
+      expect(controller.text, source);
+    });
+
+    testWidgets('不认识 Markdown 也能用：选中以后出现加粗', (tester) async {
+      final controller = await _editor(tester, '今天下雪了');
+      expect(find.byTooltip('加粗'), findsNothing);
+      controller.selection = const TextSelection(
+        baseOffset: 2,
+        extentOffset: 4,
+      );
+      await tester.pump();
+      await tester.tap(find.byTooltip('加粗'));
+      await tester.pump();
+      expect(controller.text, '今天**下雪**了');
+      await _keys(tester, LogicalKeyboardKey.keyB, control: true);
+      expect(controller.text, '今天下雪了');
+    });
+
+    testWidgets('回车是换行，接着列表往下写；Ctrl+Enter 才是保存，Esc 收起', (tester) async {
+      var submitted = 0, closed = 0;
+      final controller = await _editor(
+        tester,
+        '- 一',
+        onSubmit: () => submitted++,
+        onCancel: () => closed++,
+      );
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '- 一\n',
+          selection: TextSelection.collapsed(offset: 4),
+        ),
+      );
+      await tester.pump();
+      expect(controller.text, '- 一\n- ');
+      expect(submitted, 0);
+      await _keys(tester, LogicalKeyboardKey.enter, control: true);
+      expect(submitted, 1);
+      await _keys(tester, LogicalKeyboardKey.escape);
+      expect(closed, 1);
+    });
+
+    testWidgets('写长文时每一下只有编辑器自己重排', (tester) async {
+      final source = [
+        for (var i = 0; i < 500; i++) '第 $i 段，**重点**和一些普通的话，写得长一点。',
+      ].join('\n\n');
+      var around = 0;
+      final controller = MarkdownController()..open(source);
+      await tester.pumpWidget(
+        _wrap(
+          Builder(
+            builder: (context) {
+              around++;
+              return SizedBox(
+                height: 500,
+                child: SynapMarkdownEditor(
+                  controller: controller,
+                  expand: true,
+                ),
+              );
+            },
+          ),
+        ),
+      );
+      final before = controller.outline.lines;
+      for (var i = 0; i < 20; i++) {
+        controller.value = controller.value.replaced(
+          const TextRange.collapsed(10),
+          '字',
+        );
+        await tester.pump();
+      }
+      expect(around, 1);
+      final after = controller.outline.lines;
+      final kept = [
+        for (var i = 0; i < after.length; i++)
+          if (identical(after[i], before[i])) i,
+      ];
+      expect(kept.length, after.length - 1, reason: '只重新解析改过的那一行');
+      expect(tester.takeException(), isNull);
     });
   });
 }

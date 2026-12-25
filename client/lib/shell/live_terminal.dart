@@ -10,13 +10,16 @@ import '../backend/live_session.dart';
 import '../backend/record_actions.dart';
 import '../backend/synap_backend.dart';
 import '../backend/workspace_pages.dart';
-import '../design/markdown/markdown_editor.dart';
+import '../design/markdown/markdown_controller.dart';
+import '../design/markdown/markdown_editor.dart' show MarkdownUndo;
 import '../design/markdown/markdown_view.dart';
 import '../design/synap_kit.dart';
 import '../design/synap_tokens.dart';
 import '../scene/live_host_views.dart';
 import '../store/range_store.dart';
 import '../views/create_form.dart';
+import '../writing/writing.dart';
+import '../writing/writing_view.dart';
 import 'capture_destination.dart';
 import 'scene_actions.dart';
 
@@ -46,27 +49,26 @@ class LiveSceneTerminal extends StatefulWidget {
 
 enum _Panel { history, tasks, entry }
 
-/// Drafts survive remounts keyed by viewport binding, page and drill-down.
-final _composerDrafts = Expando<Map<String, String>>();
+/// What was just saved, per viewport binding, page and drill-down.
 final _composerSaved =
     Expando<Map<String, ({String id, String text, String? into})>>();
 
-String _composerSlot(WorkspaceViewport viewport) =>
-    '${viewport.currentPage?.id ?? ''}\u0000${viewport.currentEntityId ?? ''}';
-
-Map<String, String> _draftsOf(Object binding) =>
-    _composerDrafts[binding] ??= <String, String>{};
-
-Map<String, ({String id, String text, String? into})> _savedOf(Object binding) =>
-    _composerSaved[binding] ??=
+Map<String, ({String id, String text, String? into})> _savedOf(
+  Object binding,
+) => _composerSaved[binding] ??=
     <String, ({String id, String text, String? into})>{};
 
 class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
   final focus = FocusNode();
-  final _expandedCtrl = TextEditingController();
-  bool _expandedComposer = false;
-  bool _expandedSending = false;
-  String? _expandedError;
+
+  /// 正在写的这一份。文字、草稿和保存都归它，这里只是它的界面。
+  Writing? _writing;
+  WritingShelf? _shelf;
+
+  /// 没有连接时也能打字，只是没地方存。
+  final _unbound = MarkdownController();
+  MarkdownController get _input => _writing?.text ?? _unbound;
+  bool _expanded = false;
   _Panel? panel;
   String? selectedId, replyTo, completionId;
   ({String id, String text, String? into})? saved;
@@ -75,24 +77,30 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
   late Map<String, String> statuses;
   Object? _binding;
   String _slot = '';
-  String draft = '';
   int _scope = 0;
   String? _rootContextId;
-  // null follows the page. A selected null ID explicitly saves to the library.
-  ({String? id, String? label})? _destination;
 
   String get scene => widget.viewport.currentPage?.id ?? 'workspace';
   LiveAiEntry? entry(String? id) =>
       widget.ai.entries.where((e) => e.id == id).firstOrNull;
 
-  String? get _effectiveContextId =>
-      _destination == null ? _rootContextId : _destination!.id;
+  /// 人特意选过的去处；没选就跟着页面走。
+  NewRecord? get _chosen => switch (_writing?.target) {
+    NewRecord(chosen: true) && final target => target,
+    _ => null,
+  };
+
+  String? get _effectiveContextId {
+    final chosen = _chosen;
+    return chosen == null ? _rootContextId : chosen.context;
+  }
 
   String _contextLabel(String id) {
     final viewport = widget.viewport;
     final page = viewport.currentPage;
+    final chosen = _chosen;
     return viewport.workspace.contextTitle(id) ??
-        (_destination?.id == id ? _destination?.label : null) ??
+        (chosen?.context == id ? chosen?.into : null) ??
         (page?.entityId == id ? page?.title : null) ??
         id;
   }
@@ -143,58 +151,67 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
 
   void sessionChanged() => _adoptScope();
 
+  void _shelfChanged() {
+    if (mounted) _adoptScope();
+  }
+
   void viewportChanged() => _adoptScope();
 
   void _adoptScope({bool notify = true}) {
     final backend = widget.session.backend;
     final binding = widget.viewport.binding;
-    final slot = _composerSlot(widget.viewport);
-    final bindingChanged = !identical(_binding, binding);
-    final slotChanged = slot != _slot;
-    if (!bindingChanged && !slotChanged) {
-      if (notify && mounted) setState(() {});
-      return;
-    }
+    final slot = writingPlace(widget.viewport);
+    final moved = !identical(_binding, binding) || slot != _slot;
     _binding = binding;
     _slot = slot;
-    draft = backend == null ? '' : (_draftsOf(binding)[slot] ?? '');
-    saved = backend == null ? null : _savedOf(binding)[slot];
-    _expandedError = null;
-    if (_expandedCtrl.text != draft) {
-      _expandedCtrl.value = TextEditingValue(
-        text: draft,
-        selection: TextSelection.collapsed(offset: draft.length),
-      );
+    final shelf = widget.session.writings;
+    if (!identical(shelf, _shelf)) {
+      _shelf?.removeListener(_shelfChanged);
+      _shelf = shelf?..addListener(_shelfChanged);
     }
-    _scope++;
-    _rootContextId = null;
-    _destination = null;
+    final writing = shelf?.at(widget.viewport, slot);
+    final other = !identical(writing, _writing);
+    _writing = writing;
+    if (moved || other) {
+      _scope++;
+      _classify();
+    }
+    if (moved) {
+      saved = backend == null ? null : _savedOf(binding)[slot];
+      _rootContextId = null;
+    }
     if (notify && mounted) setState(() {});
-    _refreshContext();
-  }
-
-  void rememberDraft(String text) {
-    draft = text;
-    final binding = _binding;
-    if (binding == null || widget.session.backend == null) return;
-    _draftsOf(binding)[_slot] = text;
-  }
-
-  void _clearSubmittedDraft(
-    Object binding,
-    String slot,
-    String submitted, {
-    required bool live,
-  }) {
-    final drafts = _draftsOf(binding);
-    if (drafts[slot] == submitted) drafts.remove(slot);
-    if (live &&
-        identical(_binding, binding) &&
-        _slot == slot &&
-        draft == submitted) {
-      draft = '';
+    if (moved) {
+      _refreshContext();
+    } else if (other) {
+      _follow(_rootContextId);
     }
   }
+
+  /// 命令和给 AI 的追问不是正文，不存成草稿，也不会被当成一篇写作列出来。
+  void _classify() =>
+      _writing?.paused = replyTo != null || _Command.parse(_input.text) != null;
+
+  void _replyTo(String? id) {
+    setState(() => replyTo = id);
+    _classify();
+  }
+
+  /// 页面自己的情景。人没特意选去处时，草稿跟着记下它。
+  void _follow(String? contextId) {
+    _rootContextId = contextId;
+    final target = _writing?.target;
+    if (target is NewRecord && !target.chosen) {
+      _writing!.aim(_recordIn(contextId));
+    }
+  }
+
+  NewRecord _recordIn(String? contextId, {bool chosen = false}) => NewRecord(
+    place: _slot,
+    context: contextId,
+    into: contextId == null ? null : _contextLabel(contextId),
+    chosen: chosen,
+  );
 
   void _storeSaved(
     Object binding,
@@ -222,7 +239,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
       return;
     }
     if (viewport.workspace.groupOf(page) == PageGroup.contexts) {
-      _rootContextId = page.entityId;
+      _follow(page.entityId);
       return;
     }
     // A page can arrive before the capability projection's first frame.
@@ -234,7 +251,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
           id == _rootContextId) {
         return;
       }
-      setState(() => _rootContextId = id);
+      setState(() => _follow(id));
     } catch (error) {
       // Saving always resolves the target again; never retry as unscoped.
       if (mounted && scope == _scope && origin.isCurrent) {
@@ -270,25 +287,28 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     if (!mounted || scope != _scope || !origin.isCurrent || chosen == null) {
       return;
     }
-    setState(() {
-      final id = chosen.isEmpty ? null : chosen;
-      _destination = (id: id, label: choices[chosen]);
-    });
+    final id = chosen.isEmpty ? null : chosen;
+    setState(
+      () => _writing?.aim(
+        NewRecord(
+          place: _slot,
+          context: id,
+          into: choices[chosen],
+          chosen: true,
+        ),
+      ),
+    );
   }
 
   Future<String?> _resolveWriteTarget(WorkspaceViewport viewport) {
-    final destination = _destination;
-    return destination == null
+    final chosen = _chosen;
+    return chosen == null
         ? viewport.resolveCaptureContext()
-        : Future.value(destination.id);
+        : Future.value(chosen.context);
   }
 
   String? _savedInto(String? target) =>
       target == null ? null : _contextLabel(target);
-
-  void _restoreDestination(Object binding, String slot) {
-    if (identical(_binding, binding) && _slot == slot) _destination = null;
-  }
 
   void updated() {
     final entries = widget.ai.entries;
@@ -332,7 +352,8 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     widget.session.removeListener(sessionChanged);
     widget.ai.removeListener(updated);
     completionTimer?.cancel();
-    _expandedCtrl.dispose();
+    _shelf?.removeListener(_shelfChanged);
+    _unbound.dispose();
     focus.dispose();
     super.dispose();
   }
@@ -342,14 +363,15 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     widget.viewport.openEntity(id);
   }
 
-  Future<String?> moreCreate(String text) async {
+  Future<String?> moreCreate() async {
     final backend = widget.session.backend;
-    if (backend == null) throw StateError('请先连接一个库');
+    final writing = _writing;
+    if (backend == null || writing == null) throw StateError('请先连接一个库');
     final viewport = widget.viewport;
     final origin = viewport.origin;
     final binding = viewport.binding;
-    final slot = _composerSlot(viewport);
-    final submittedDraft = draft;
+    final slot = writingPlace(viewport);
+    final text = writing.text.text;
     final target = await _resolveWriteTarget(viewport);
     if (!mounted) return null;
     if (!_stillHere(origin, backend)) {
@@ -362,30 +384,69 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
       viewport: viewport,
       initialText: text,
       destination: (id: target),
+      writing: writing,
     );
     if (id == null) return null;
+    await writing.consumed(text);
     final live = _stillHere(origin, backend);
-    _clearSubmittedDraft(binding, slot, submittedDraft, live: live);
-    if (live) _restoreDestination(binding, slot);
-    _storeSaved(
-      binding,
-      slot,
-      (id: id, text: text.trim(), into: into),
-      live: live,
-    );
+    _storeSaved(binding, slot, (
+      id: id,
+      text: text.trim(),
+      into: into,
+    ), live: live);
     if (live) setState(() {});
     return id;
   }
 
+  /// 把正在写的这份正式保存一次。没成时原因在写作自己身上。
+  Future<bool> _save() async {
+    final backend = widget.session.backend;
+    final writing = _writing;
+    if (backend == null || writing == null) throw StateError('请先连接一个库');
+    final viewport = widget.viewport;
+    final origin = viewport.origin;
+    final binding = viewport.binding;
+    final slot = writingPlace(viewport);
+    final text = writing.text.text;
+    // 接着改刚保存的那条时，去处还是原来的。
+    var into = writing.isEdit ? _savedOf(binding)[slot]?.into : null;
+    final receipt = await writing.submit(
+      // 去处在保存前重新核对，核对时页面不能已经换掉。
+      to: writing.isEdit
+          ? null
+          : () async {
+              final chosen = _chosen != null;
+              final target = await _resolveWriteTarget(viewport);
+              if (!_stillHere(origin, backend)) {
+                throw StateError('当前页面已变化，请重新保存');
+              }
+              into = _savedInto(target);
+              return _recordIn(target, chosen: chosen);
+            },
+    );
+    if (receipt == null) return false;
+    final live = _stillHere(origin, backend);
+    _storeSaved(binding, slot, (
+      id: receipt.entity,
+      text: text.trim(),
+      into: into,
+    ), live: live);
+    if (mounted) {
+      setState(() {
+        if (writing.isOver) _expanded = false;
+      });
+    }
+    return true;
+  }
+
   Future<bool> submit(_Command? command, String text) async {
+    final used = _input.text;
+    final writing = _writing;
     if (command == _Command.createRecord) {
       final backend = widget.session.backend;
       if (backend == null) throw StateError('请先连接一个库');
       final viewport = widget.viewport;
       final origin = viewport.origin;
-      final binding = viewport.binding;
-      final slot = _composerSlot(viewport);
-      final submittedDraft = draft;
       final target = await _resolveWriteTarget(viewport);
       if (!mounted) return false;
       if (!_stillHere(origin, backend)) {
@@ -403,54 +464,17 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
           return createInScene(backend, schema, args, target);
         },
       );
-      if (id != null) {
-        final live = _stillHere(origin, backend);
-        _clearSubmittedDraft(binding, slot, submittedDraft, live: live);
-        if (live) {
-          _restoreDestination(binding, slot);
-          openEntity(id);
-        }
-      }
-      return id != null;
-    }
-    final parent = entry(replyTo)?.id;
-    if (command == null && parent == null) {
-      final backend = widget.session.backend;
-      if (backend == null) throw StateError('请先连接一个库');
-      final writer = QuickRecord.fromCatalog(widget.session.catalog);
-      if (writer == null) throw StateError('当前库不支持随手记，请用「更多创建」');
-      final viewport = widget.viewport;
-      final origin = viewport.origin;
-      final binding = viewport.binding;
-      final slot = _composerSlot(viewport);
-      final submittedDraft = draft;
-      final target = await _resolveWriteTarget(viewport);
-      if (!_stillHere(origin, backend)) {
-        throw StateError('当前页面已变化，请重新保存');
-      }
-      final into = _savedInto(target);
-      final id = await writer.save(backend, text, contextId: target);
-      final live = _stillHere(origin, backend);
-      _clearSubmittedDraft(binding, slot, submittedDraft, live: live);
-      if (live) _restoreDestination(binding, slot);
-      _storeSaved(
-        binding,
-        slot,
-        (id: id, text: text.trim(), into: into),
-        live: live,
-      );
-      if (live) setState(() {});
+      if (id == null) return false;
+      await writing?.consumed(used);
+      if (_stillHere(origin, backend)) openEntity(id);
       return true;
     }
+    final parent = entry(replyTo)?.id;
+    if (command == null && parent == null) return _save();
     if (!widget.ai.isConfigured) {
       throw StateError(widget.ai.supported ? '请先设置 AI' : '当前连接不支持 AI');
     }
-    final backend = widget.session.backend;
     final viewport = widget.viewport;
-    final origin = viewport.origin;
-    final binding = viewport.binding;
-    final slot = _composerSlot(viewport);
-    final submittedDraft = draft;
     if (parent != null && command == null) {
       await widget.ai.draftAction(
         itemId: parent,
@@ -465,15 +489,12 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
         intentHint: command?.hint,
       );
     }
-    final live = backend == null
-        ? mounted && origin.isCurrentFor(widget.viewport)
-        : _stillHere(origin, backend);
-    if (backend != null) {
-      _clearSubmittedDraft(binding, slot, submittedDraft, live: live);
+    if (writing == null) {
+      _unbound.clear();
+    } else {
+      await writing.consumed(used);
     }
-    if (live && replyTo == parent && parent != null) {
-      setState(() => replyTo = null);
-    }
+    if (mounted && replyTo == parent && parent != null) _replyTo(null);
     return true;
   }
 
@@ -495,187 +516,91 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     );
   }
 
-  void _openExpandedComposer() {
-    setState(() {
-      _expandedError = null;
-      _expandedCtrl.value = TextEditingValue(
-        text: draft,
-        selection: TextSelection.collapsed(offset: draft.length),
-      );
-      _expandedComposer = true;
-    });
-  }
+  void _expand() => setState(() => _expanded = true);
 
-  void _collapseExpandedComposer() {
-    if (_expandedSending) return;
-    setState(() {
-      _expandedError = null;
-      _expandedComposer = false;
-      _scope++;
-    });
+  void _collapse() {
+    setState(() => _expanded = false);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) focus.requestFocus();
     });
   }
 
-  Future<void> _submitExpanded() async {
-    if (_expandedSending) return;
-    final text = _expandedCtrl.text;
-    if (text.trim().isEmpty) return;
-    final scope = _scope;
-    setState(() {
-      _expandedSending = true;
-      _expandedError = null;
-    });
+  Future<void> _attempt(Future<void> Function() run) async {
     try {
-      final accepted = await submit(null, text);
-      if (!mounted || scope != _scope) return;
-      if (accepted && _expandedCtrl.text == text) {
-        _expandedCtrl.clear();
-        setState(() {
-          _expandedComposer = false;
-          _scope++;
-        });
+      await run();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('提交失败 · $error')));
       }
-    } catch (e) {
-      if (mounted && scope == _scope) {
-        setState(() => _expandedError = '提交失败 · $e');
-      }
-    } finally {
-      if (mounted) setState(() => _expandedSending = false);
     }
   }
 
-  Future<void> _moreCreateExpanded() async {
-    if (_expandedSending) return;
-    final text = _expandedCtrl.text;
-    final scope = _scope;
-    setState(() {
-      _expandedSending = true;
-      _expandedError = null;
-    });
-    try {
-      final id = await moreCreate(text);
-      if (!mounted || scope != _scope) return;
-      if (id != null && _expandedCtrl.text == text) {
-        _expandedCtrl.clear();
-        setState(() {
-          _expandedComposer = false;
-          _scope++;
-        });
-      }
-    } catch (e) {
-      if (mounted && scope == _scope) {
-        setState(() => _expandedError = '提交失败 · $e');
-      }
-    } finally {
-      if (mounted) setState(() => _expandedSending = false);
-    }
-  }
+  /// 写到哪里。接着改刚保存的那条时没有选择，只说明一下。
+  Widget _destinationOf(Writing writing) => writing.isEdit
+      ? Text(
+          '接着改刚保存的那条',
+          style: SynapTokens.of(context).textStyle(SynapTextRole.caption),
+        )
+      : CaptureDestinationButton(
+          label: _effectiveContextLabel,
+          enabled: writing.state != WritingState.publishing,
+          onPressed: _pickCaptureDestination,
+        );
 
-  Widget _buildExpandedComposer(SynapTokens t) {
-    final canSubmit = _expandedCtrl.text.trim().isNotEmpty && !_expandedSending;
-    return Positioned.fill(
-      child: ColoredBox(
-        color: t.canvasBg.withValues(alpha: 0.72),
-        child: Padding(
-          padding: EdgeInsets.all(t.gap(SynapGap.md)),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 860),
-              child: SynapSurface(
-                padding: EdgeInsets.all(t.gap(SynapGap.md)),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        if (widget.session.backend != null)
-                          CaptureDestinationButton(
-                            label: _effectiveContextLabel,
-                            enabled: !_expandedSending,
-                            onPressed: _pickCaptureDestination,
-                          ),
-                        const Spacer(),
-                        SynapButton(
-                          label: '收起',
-                          icon: Icons.close_fullscreen_rounded,
-                          kind: SynapButtonKind.ghost,
-                          compact: true,
-                          onPressed: _expandedSending
-                              ? null
-                              : _collapseExpandedComposer,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Expanded(
-                      child: SynapMarkdownEditor(
-                        controller: _expandedCtrl,
-                        expand: true,
-                        autofocus: true,
-                        hintText: hint,
-                        onChanged: (text) {
-                          rememberDraft(text);
-                          setState(() {});
-                        },
-                        onSubmit: _submitExpanded,
-                        onCancel: _collapseExpandedComposer,
-                      ),
-                    ),
-                    if (_expandedError != null) ...[
-                      const SizedBox(height: 8),
-                      Text(
-                        _expandedError!,
-                        style: t
-                            .textStyle(SynapTextRole.caption)
-                            .copyWith(color: t.danger),
-                      ),
-                    ],
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        SynapButton(
-                          label: '更多创建',
-                          icon: Icons.add,
-                          kind: SynapButtonKind.ghost,
-                          compact: true,
-                          onPressed: _expandedSending
-                              ? null
-                              : _moreCreateExpanded,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'Ctrl+Enter 记下 · Esc 收起',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: t.textStyle(SynapTextRole.caption),
-                          ),
-                        ),
-                        SynapButton(
-                          label: _expandedSending ? '提交中…' : '记下',
-                          kind: SynapButtonKind.primary,
-                          compact: true,
-                          onPressed: canSubmit ? _submitExpanded : null,
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+  Widget _buildExpanded(SynapTokens t, Writing writing) => Positioned.fill(
+    child: ColoredBox(
+      color: t.canvasBg.withValues(alpha: 0.72),
+      child: Padding(
+        padding: EdgeInsets.all(t.gap(SynapGap.md)),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 860),
+            child: SynapSurface(
+              padding: EdgeInsets.all(t.gap(SynapGap.md)),
+              child: WritingSurface(
+                writing: writing,
+                header: _destinationOf(writing),
+                submitLabel: '记下',
+                hintText: hint,
+                onSubmit: () => _attempt(_save),
+                onClose: _collapse,
+                onFocus: () => _attempt(() async {
+                  await openWritingPage(
+                    context,
+                    writing,
+                    title: _effectiveContextLabel,
+                    submitLabel: '记下',
+                    onSubmit: () async =>
+                        await _save() ? writing.receipt : null,
+                  );
+                }),
+                tools: [
+                  SynapButton(
+                    label: '更多创建',
+                    icon: Icons.add,
+                    kind: SynapButtonKind.ghost,
+                    compact: true,
+                    onPressed: () => _attempt(() async {
+                      if (await moreCreate() != null && mounted) _collapse();
+                    }),
+                  ),
+                  const SizedBox(width: 8),
+                ],
               ),
             ),
           ),
         ),
       ),
-    );
-  }
+    ),
+  );
 
   bool escape() {
-    if (_expandedComposer) {
-      _collapseExpandedComposer();
+    if (_expanded) {
+      _collapse();
     } else if (replyTo != null) {
-      setState(() => replyTo = null);
+      _replyTo(null);
     } else if (panel != null) {
       setState(() => panel = null);
     } else if (saved != null) {
@@ -716,7 +641,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
           onRetry: () =>
               widget.ai.draftAction(itemId: selected.id, action: 'retry'),
           onFollow: () {
-            setState(() => replyTo = selected.id);
+            _replyTo(selected.id);
             focus.requestFocus();
           },
           onParent: entry(selected.parentId) == null
@@ -745,6 +670,8 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
         tasks.firstOrNull;
     final done = entry(completionId);
     final floating = floatingPanel(entries, tasks);
+    final writing = _writing;
+    final expanded = _expanded && writing != null;
     Widget bounded(Widget child) => Center(
       heightFactor: 1,
       child: ConstrainedBox(
@@ -794,7 +721,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
                     ),
                   ),
                 ),
-                if (floating != null && !_expandedComposer)
+                if (floating != null && !expanded)
                   Align(
                     alignment: Alignment.bottomCenter,
                     child: bounded(
@@ -804,7 +731,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
                       ),
                     ),
                   ),
-                if (_expandedComposer) _buildExpandedComposer(t),
+                if (expanded) _buildExpanded(t, writing),
               ],
             ),
           ),
@@ -878,7 +805,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
                       ),
                     ],
                   ),
-                if (!_expandedComposer)
+                if (!expanded)
                   Padding(
                     padding: const EdgeInsets.only(top: 2, bottom: 14),
                     child: _TerminalComposer(
@@ -887,14 +814,15 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
                       configured: widget.ai.isConfigured,
                       supported: widget.ai.supported,
                       hint: hint,
-                      draft: draft,
+                      input: _input,
+                      writing: writing,
                       scope: _scope,
-                      onDraft: rememberDraft,
+                      onChanged: _classify,
                       onSubmit: submit,
                       onMoreCreate: moreCreate,
                       onSettings: widget.onSettings,
-                      onCancelReply: () => setState(() => replyTo = null),
-                      onExpand: _openExpandedComposer,
+                      onCancelReply: () => _replyTo(null),
+                      onExpand: writing == null ? null : _expand,
                       onHistory: entries.isEmpty
                           ? null
                           : () => setState(
@@ -902,10 +830,12 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
                                   ? null
                                   : _Panel.history,
                             ),
-                      captureLabel: _effectiveContextLabel,
-                      onCaptureTarget: widget.session.backend == null
+                      destination: writing == null
                           ? null
-                          : _pickCaptureDestination,
+                          : _destinationOf(writing),
+                      unfinished: _shelf == null
+                          ? null
+                          : UnfinishedWritings(shelf: _shelf!, here: writing),
                     ),
                   ),
               ],

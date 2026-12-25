@@ -40,9 +40,11 @@ use crate::SEARCH_PROJECTION;
 mod batch;
 mod entity;
 mod oplog;
+mod writing;
 
 pub use batch::{BatchOp, BATCH_OP_LIMIT};
 use entity::{EntityExecutor, EntityOp};
+pub use writing::{Writing, WritingConflict, WritingPublish, WritingReceipt};
 
 pub(crate) type Row = (IndexKey, Vec<u8>);
 
@@ -178,6 +180,9 @@ pub enum EngineError {
         /// 升级失败或升级结果仍不可用的原因。
         reason: String,
     },
+    /// 工作稿没存上或没发布：已有的正文和工作稿都没动。
+    #[error("writing: {0}")]
+    Writing(#[from] WritingConflict),
     /// 草稿已经换到 main 上，但重新加载失败：不能当作没应用。
     #[error("draft applied to main, but reloading it failed: {message}")]
     AppliedReload {

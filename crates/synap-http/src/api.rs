@@ -12,8 +12,8 @@ use serde::Deserialize;
 
 use synap_surface::{
     capabilities, draft_target, page_limit, required_draft_id, DraftAction, DraftCommand,
-    ErrorCode, LibraryError, MetadataQuery, NodeState, DEFAULT_CHANGESET_LIMIT, DEFAULT_ROWS_LIMIT,
-    DEFAULT_SEARCH_LIMIT,
+    ErrorCode, LibraryError, MetadataQuery, NodeState, WritingCommand, DEFAULT_CHANGESET_LIMIT,
+    DEFAULT_ROWS_LIMIT, DEFAULT_SEARCH_LIMIT,
 };
 
 /// One failed App call: the HTTP status plus the same JSON error envelope the
@@ -45,6 +45,7 @@ pub(crate) fn library_routes() -> Router<Arc<NodeState>> {
         .route("/v1/drafts/{id}/undo", post(undo_draft))
         .route("/v1/drafts/{id}/apply", post(apply_draft))
         .route("/v1/drafts/{id}/batch", post(draft_batch))
+        .route("/v1/writings", post(writing))
         .route("/v1/capabilities", get(capabilities_route))
 }
 
@@ -554,6 +555,15 @@ async fn draft_batch(
 fn draft(state: &NodeState, command: DraftCommand) -> Result<serde_json::Value, LibraryError> {
     let library = state.library.as_ref().ok_or_else(LibraryError::not_open)?;
     library.draft(command)
+}
+
+async fn writing(
+    State(state): State<Arc<NodeState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let command = WritingCommand::parse(body).map_err(fail)?;
+    let library = state.library.as_ref().ok_or_else(closed)?;
+    library.writing(command).map(Json).map_err(fail)
 }
 
 async fn capabilities_route() -> Json<serde_json::Value> {

@@ -128,21 +128,26 @@ class SynapFrame extends StatelessWidget {
             maxItems: wide ? 3 : 4,
             tokens: t,
           );
-          final heading = Text(
-            title,
-            maxLines: titleLines,
-            overflow: TextOverflow.ellipsis,
-            style: t
-                .textStyle(SynapTextRole.title)
-                .copyWith(
-                  fontSize: 14.5,
-                  fontWeight: below.isEmpty ? FontWeight.w500 : FontWeight.w600,
-                  color: titleStrikethrough ? t.textMuted : t.textPrimary,
-                  decoration: titleStrikethrough
-                      ? TextDecoration.lineThrough
-                      : null,
-                ),
-          );
+          final bare = title.isEmpty && body != null && flat;
+          final heading = bare
+              ? body!
+              : Text(
+                  title,
+                  maxLines: titleLines,
+                  overflow: TextOverflow.ellipsis,
+                  style: t
+                      .textStyle(SynapTextRole.title)
+                      .copyWith(
+                        fontSize: 14.5,
+                        fontWeight: below.isEmpty
+                            ? FontWeight.w500
+                            : FontWeight.w600,
+                        color: titleStrikethrough ? t.textMuted : t.textPrimary,
+                        decoration: titleStrikethrough
+                            ? TextDecoration.lineThrough
+                            : null,
+                      ),
+                );
           return Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -166,6 +171,9 @@ class SynapFrame extends StatelessWidget {
                         minHeight: SynapLayout.lead,
                       ),
                       child: Row(
+                        crossAxisAlignment: bare
+                            ? CrossAxisAlignment.start
+                            : CrossAxisAlignment.center,
                         children: [
                           Expanded(child: _title(heading)),
                           if (wide && visibleMeta.isNotEmpty) ...[
@@ -217,9 +225,10 @@ class SynapFrame extends StatelessWidget {
   }
 
   /// `card` 密度：全部槽位开启，body 限高摘要、figures 限 4 项、children 紧凑预览。
-  /// 标签和时间落在卡片底部，先读内容。
+  /// 没有标题时直接读正文，不留空标题行。
   Widget _buildCard(BuildContext context) {
     final t = SynapTokens.of(context);
+    final untitled = title.isEmpty && body != null;
     final visibleFigures = figures.take(4).toList();
     if (flat) {
       return _line(
@@ -227,7 +236,7 @@ class SynapFrame extends StatelessWidget {
         titleLines: 2,
         below: [
           if (media != null) ...[const SizedBox(height: 6), media!],
-          if (body != null) ...[const SizedBox(height: 2), body!],
+          if (body != null && !untitled) ...[const SizedBox(height: 2), body!],
           if (visibleFigures.isNotEmpty) ...[
             const SizedBox(height: 10),
             Wrap(spacing: 8, runSpacing: 8, children: visibleFigures),
@@ -255,28 +264,30 @@ class SynapFrame extends StatelessWidget {
               ],
               Expanded(
                 child: _title(
-                  Text(
-                    title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: t
-                        .textStyle(SynapTextRole.title)
-                        .copyWith(
-                          color: titleStrikethrough
-                              ? t.textMuted
-                              : t.textPrimary,
-                          decoration: titleStrikethrough
-                              ? TextDecoration.lineThrough
-                              : null,
+                  untitled
+                      ? body!
+                      : Text(
+                          title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: t
+                              .textStyle(SynapTextRole.title)
+                              .copyWith(
+                                color: titleStrikethrough
+                                    ? t.textMuted
+                                    : t.textPrimary,
+                                decoration: titleStrikethrough
+                                    ? TextDecoration.lineThrough
+                                    : null,
+                              ),
                         ),
-                  ),
                 ),
               ),
               if (trail != null) ...[const SizedBox(width: 8), trail!],
             ],
           ),
           if (media != null) ...[const SizedBox(height: 10), media!],
-          if (body != null) ...[const SizedBox(height: 6), body!],
+          if (body != null && !untitled) ...[const SizedBox(height: 6), body!],
           if (visibleFigures.isNotEmpty) ...[
             const SizedBox(height: 10),
             Wrap(spacing: 8, runSpacing: 8, children: visibleFigures),
@@ -316,11 +327,7 @@ class SynapFrame extends StatelessWidget {
       builder: (context, constraints) {
         // 窄屏把操作放到标题下面，标题不被挤成两三个字一行。
         final wide = constraints.maxWidth >= SynapBreakpoints.dialogNarrow;
-        final info = [
-          ...meta,
-          ?stamp,
-          if (!wide) ?trail,
-        ];
+        final info = [...meta, ?stamp, if (!wide) ?trail];
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -380,9 +387,6 @@ class SynapFrame extends StatelessWidget {
   }) {
     if (items.length <= maxItems) return items;
     final extra = items.length - maxItems;
-    return [
-      ...items.take(maxItems),
-      SynapBadge(label: '+$extra', plain: true),
-    ];
+    return [...items.take(maxItems), SynapBadge(label: '+$extra', plain: true)];
   }
 }
