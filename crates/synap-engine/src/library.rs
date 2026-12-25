@@ -60,6 +60,27 @@ impl std::fmt::Debug for DecisionService {
     }
 }
 
+/// 库线程为什么没有做成一件同步的事。直连和中继都按它归类，错误码只在这里解释。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncRefusal {
+    /// 本机读写失败，和对端给的东西无关。
+    Storage,
+    /// 差异超过一次比较能装下的量。
+    TooLarge,
+    /// 对端给的东西没有通过检查。
+    Rejected,
+}
+
+impl From<&LibraryError> for SyncRefusal {
+    fn from(err: &LibraryError) -> Self {
+        match err.status {
+            413 => Self::TooLarge,
+            400..500 => Self::Rejected,
+            _ => Self::Storage,
+        }
+    }
+}
+
 /// main 相对某个旧 `blockset` 根的样子，同一次库线程操作读出。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MainSince {
@@ -754,7 +775,7 @@ fn engine_thread(
             }
             Job::IngestFrames { frames, reply } => {
                 // 走运行时的安装同款校验：帧里的定义块先过兼容性检查，整批通过才落盘。
-                let _ = reply.send(engine.ingest_sync_frames(&frames).map_err(engine_error));
+                let _ = reply.send(engine.ingest_sync_frames(&frames).map_err(ingest_error));
                 // 同步入库直接写 main；根没变（失败写）则 `send_if_modified` 不唤醒。
                 broadcast_main(&engine, &watch_tx);
             }
@@ -2060,6 +2081,18 @@ fn object_args(value: serde_json::Value) -> Result<CanonicalValue, LibraryError>
 
 /// The one place an engine failure becomes a typed surface error. The reason
 /// comes from the variant, never from a status code chosen afterwards.
+/// 存储层说「这批帧不对」的那几种错是对端内容的问题，不能报成本机读写故障。
+fn ingest_error(err: synap_runtime::EngineError) -> LibraryError {
+    use StoreError::*;
+    match &err {
+        synap_runtime::EngineError::Store(
+            Crypto(_) | Core(_) | BadFrame | SyncMismatch | MissingParent | ParentEntity
+            | SchemaMismatch | MissingBlock,
+        ) => LibraryError::new(422, err.to_string()),
+        _ => engine_error(err),
+    }
+}
+
 fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
     let message = err.to_string();
     match &err {

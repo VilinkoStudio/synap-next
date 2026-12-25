@@ -33,19 +33,19 @@ pub struct Comparison {
 }
 
 impl Comparison {
-    /// 从对端报出的根开始。两边的根相同，或对端是空库时一个节点都不用要。
+    /// 从对端报出的根开始。对端停在本机经过的某个根（包括现在的根和空库）时，
+    /// 它的节点本地都还在，当场就能比完，一个节点都不用要。
     pub fn start(local: &Volume, remote: Option<NodeHash>) -> Result<Progress, SyncError> {
-        let wants = match remote {
-            Some(root) if local.blockset_root()? != Some(root) => vec![root],
-            _ => Vec::new(),
-        };
-        Self {
-            remote,
-            wants,
-            fetched: HashMap::new(),
-            bytes: 0,
+        let fetched = HashMap::new();
+        match (local.blockset_diff(remote, &fetched), remote) {
+            (Err(StoreError::MissingNode(_)), Some(root)) => Ok(Progress::Asking(Self {
+                remote,
+                wants: vec![root],
+                fetched,
+                bytes: 0,
+            })),
+            (difference, _) => Ok(Progress::Settled(difference?)),
         }
-        .proceed(local)
     }
 
     /// 接下来要向对端要的节点，不超过 [`NODE_BATCH`] 个。

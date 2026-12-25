@@ -21,7 +21,7 @@ use iroh::{
     EndpointId,
 };
 use synap_core::{NodeHash, SyncId};
-use synap_engine::{EngineLibrary, MainWatcher};
+use synap_engine::{EngineLibrary, MainWatcher, SyncRefusal};
 use synap_surface::LibraryError;
 use synap_sync::{Ledger, Plan, Progress, Root, Word};
 use tokio::{
@@ -484,11 +484,7 @@ impl Session<'_> {
             .map(|(id, body)| (SyncId::from_bytes(id), body))
             .collect();
         let stored = blocking(self.library, move |library| library.ingest_frames(&frames)).await?;
-        match stored {
-            Ok(_) => {}
-            Err(err) if err.status >= 500 => return Err(Trouble::Storage.into()),
-            Err(_) => return Err(Trouble::Content.into()),
-        }
+        stored.map_err(|err| refused(&err, Trouble::Content))?;
         self.meter.commits(1);
         self.at(Step::Stored)?;
         Ok(())
@@ -498,14 +494,18 @@ impl Session<'_> {
         &self,
         call: impl FnOnce(&EngineLibrary) -> Result<T, LibraryError> + Send + 'static,
     ) -> Result<T, Ended> {
-        blocking(self.library, call).await?.map_err(|err| {
-            Ended::Trouble(match err.status {
-                413 => Trouble::TooLarge,
-                400..500 => Trouble::Protocol,
-                _ => Trouble::Storage,
-            })
-        })
+        let answer = blocking(self.library, call).await?;
+        answer.map_err(|err| refused(&err, Trouble::Protocol))
     }
+}
+
+/// `rejected` says what it means when the library turns the peer's data down.
+fn refused(err: &LibraryError, rejected: Trouble) -> Ended {
+    Ended::Trouble(match SyncRefusal::from(err) {
+        SyncRefusal::Storage => Trouble::Storage,
+        SyncRefusal::TooLarge => Trouble::TooLarge,
+        SyncRefusal::Rejected => rejected,
+    })
 }
 
 /// The library answers on its own thread. Never wait for it on a tokio worker.
