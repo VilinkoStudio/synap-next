@@ -7,6 +7,7 @@ import '../store/ui_settings.dart';
 import 'backend_factory.dart';
 import 'http_backend.dart';
 import 'synap_backend.dart';
+import 'sync_pool.dart';
 import 'vault_maintenance.dart';
 import 'workspace_controller.dart';
 
@@ -290,6 +291,7 @@ class LiveSessionController extends ChangeNotifier {
       if (gen != _connectGen) return;
       _loadedExistingTable = true;
       _connecting = false;
+      _keepJoinedCopies(backend);
       notifyListeners();
     } catch (e) {
       if (gen != _connectGen) return;
@@ -419,6 +421,41 @@ class LiveSessionController extends ChangeNotifier {
       for (final item in _workspaces)
         if (item.id != created.id) item,
     ], created.id);
+  }
+
+  /// 从别的设备加入得到的副本，一装好就登记成工作区。内核只在这次运行里记得
+  /// 它放在哪；人可能选了以后再打开，也可能早就离开了设置页。
+  void _keepJoinedCopies(SynapBackend backend) {
+    if (backend is! SyncPoolHost) return;
+    final SyncPool pool;
+    try {
+      pool = (backend as SyncPoolHost).syncPool;
+    } on StateError {
+      return;
+    }
+    pool.addListener(() {
+      final pairing = pool.snapshot.pairing;
+      final directory = pairing?.directory;
+      if (pairing == null ||
+          pairing.outgoing ||
+          pairing.step != PairingStep.complete ||
+          directory == null ||
+          !identical(backend, _backend)) {
+        return;
+      }
+      final copy = makeWorkspace(
+        mode: BackendMode.localFfi,
+        location: directory,
+        name: pairing.peerName.isEmpty ? null : '${pairing.peerName} 的资料库',
+      );
+      if (copy == null || _workspaceById(copy.id) != null) return;
+      unawaited(
+        _saveWorkspaces([
+          ..._workspaces,
+          copy,
+        ], _selectedWorkspaceId).then((_) => notifyListeners()),
+      );
+    });
   }
 
   Future<void> _saveWorkspaces(

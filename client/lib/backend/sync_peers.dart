@@ -1,5 +1,9 @@
 import 'package:flutter/foundation.dart';
 
+import 'sync_trouble.dart';
+
+export 'sync_trouble.dart';
+
 /// A backend that can own relay sync peers (currently the local FFI vault).
 ///
 /// The settings pane checks `backend is SyncPeerHost`; remote HTTP backends do
@@ -11,8 +15,11 @@ abstract interface class SyncPeerHost {
 /// One configured relay endpoint.
 ///
 /// [state] is one of [connecting], [syncing], [live], [retrying], [paused] or
-/// [error]. [paused] and [error] are local states; the three active states plus
-/// [retrying] come from the native coordinator.
+/// [error]. [paused] and [error] (it could not even be started) are local; the
+/// others come from the native coordinator.
+///
+/// A relay is not a device: [alignedAt] says that it holds this library's
+/// ciphertext, not that anyone has read it.
 @immutable
 class SyncPeer {
   const SyncPeer({
@@ -21,8 +28,10 @@ class SyncPeer {
     this.state = SyncPeer.paused,
     this.enabled = false,
     this.hasKey = false,
-    this.message,
-    this.retrySecs,
+    this.trouble,
+    this.durable,
+    this.alignedAt,
+    this.behind,
   });
 
   static const String connecting = 'connecting';
@@ -40,19 +49,18 @@ class SyncPeer {
   /// True when an API key exists in the native secure store. The key itself is
   /// never part of this model or of the preferences file.
   final bool hasKey;
-  final String? message;
-  final int? retrySecs;
-}
 
-/// User-facing sync failure. [toString] is already safe to show; it never
-/// contains an API key or a raw bridge payload.
-class SyncPeerError implements Exception {
-  const SyncPeerError(this.message);
+  /// [SyncTrouble.code] while [retrying] or in [error].
+  final String? trouble;
 
-  final String message;
+  /// Whether the relay keeps its data across a restart; null if it won't say.
+  final bool? durable;
 
-  @override
-  String toString() => message;
+  /// When the relay last held exactly what this device holds.
+  final DateTime? alignedAt;
+
+  /// Changes made here since then, if they can be counted.
+  final int? behind;
 }
 
 /// Normalize a relay endpoint without ever accepting embedded credentials.
@@ -61,33 +69,27 @@ class SyncPeerError implements Exception {
 /// `relay.example.com` -> `ws://relay.example.com/v1/sync/ws`.
 /// Explicit `ws://` / `wss://` URLs keep their path (an empty path defaults to
 /// `/v1/sync/ws`). Query strings, fragments, user info and any other scheme are
-/// rejected.
+/// rejected with a [SyncTrouble].
 String normalizeSyncUrl(String input) {
   final raw = input.trim();
-  if (raw.isEmpty) throw const SyncPeerError('请输入中继地址');
-  if (raw.contains(RegExp(r'\s'))) {
-    throw const SyncPeerError('中继地址不能包含空格');
-  }
+  if (raw.isEmpty) throw const SyncTrouble(SyncTrouble.addressEmpty);
   final hasScheme = raw.contains('://');
   final candidate = hasScheme
       ? raw
       : raw.startsWith('//')
       ? 'ws:$raw'
       : 'ws://$raw';
-  final uri = Uri.tryParse(candidate);
-  if (uri == null) throw const SyncPeerError('中继地址格式不正确');
+  final uri = raw.contains(RegExp(r'\s')) ? null : Uri.tryParse(candidate);
+  if (uri == null) throw const SyncTrouble(SyncTrouble.address);
   final scheme = uri.scheme.toLowerCase();
   if (scheme != 'ws' && scheme != 'wss') {
-    throw const SyncPeerError('只支持 ws:// 或 wss:// 中继地址');
+    throw const SyncTrouble(SyncTrouble.addressScheme);
   }
-  if (uri.host.isEmpty) throw const SyncPeerError('中继地址缺少主机名');
-  if (uri.userInfo.isNotEmpty) {
-    throw const SyncPeerError('中继地址不能包含用户名或密码');
+  if (uri.userInfo.isNotEmpty || uri.hasQuery || uri.hasFragment) {
+    throw const SyncTrouble(SyncTrouble.addressExtra);
   }
-  if (uri.hasQuery) throw const SyncPeerError('中继地址不能包含查询参数');
-  if (uri.hasFragment) throw const SyncPeerError('中继地址不能包含片段');
-  if (uri.hasPort && (uri.port <= 0 || uri.port > 65535)) {
-    throw const SyncPeerError('中继端口无效');
+  if (uri.host.isEmpty || uri.hasPort && (uri.port <= 0 || uri.port > 65535)) {
+    throw const SyncTrouble(SyncTrouble.address);
   }
   final path = uri.path.isEmpty || uri.path == '/' ? '/v1/sync/ws' : uri.path;
   return uri
@@ -104,13 +106,14 @@ String normalizeSyncUrl(String input) {
 /// Relay peers of the currently opened local vault.
 ///
 /// Mutations are serialized, persist before returning, and throw
-/// [SyncPeerError] with a message suitable for direct display. [refresh] is
-/// safe to call from a timer; it never throws, coalesces concurrent calls and
+/// [SyncTrouble]. [refresh] never throws, coalesces concurrent calls and
 /// leaves [busy] alone.
 abstract class SyncPeers extends ChangeNotifier {
   List<SyncPeer> get peers;
   bool get busy;
-  String? get error;
+
+  /// Stored settings or their native side could not be read.
+  SyncTrouble? get error;
 
   /// Add a peer or update an existing one.
   ///

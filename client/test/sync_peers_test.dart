@@ -24,8 +24,6 @@ class _FakeBridge {
   bool failStarts = false;
   Completer<void>? gate;
   String nextState = 'connecting';
-  String? nextMessage;
-  int? nextRetry;
 
   Future<String> call({
     required String session,
@@ -50,11 +48,7 @@ class _FakeBridge {
         if (id == null || url == null) {
           throw StateError('start requires id and url');
         }
-        active[id] = <String, dynamic>{
-          'state': nextState,
-          if (nextMessage != null) 'message': nextMessage,
-          if (nextRetry != null) 'retry_secs': nextRetry,
-        };
+        active[id] = <String, dynamic>{'state': nextState};
         break;
       case 'stop':
         if (id != null) active.remove(id);
@@ -153,26 +147,26 @@ void main() {
     ]) {
       expect(
         () => normalizeSyncUrl(bad),
-        throwsA(isA<SyncPeerError>()),
+        throwsA(isA<SyncTrouble>()),
         reason: bad,
       );
     }
 
     final bridge = _FakeBridge();
     final peers = await _open(bridge);
-    await peers.save(url:'wss://relay.example.com');
+    await peers.save(url: 'wss://relay.example.com');
     expect(peers.peers.single.url, 'wss://relay.example.com/v1/sync/ws');
     expect(bridge.calls.single.action, 'start');
     expect(bridge.calls.single.url, 'wss://relay.example.com/v1/sync/ws');
     expect(bridge.calls.single.apiKey, isNull);
 
     await expectLater(
-      peers.save(url:'wss://relay.example.com/'),
-      throwsA(isA<SyncPeerError>()),
+      peers.save(url: 'wss://relay.example.com/'),
+      throwsA(isA<SyncTrouble>()),
     );
     await expectLater(
-      peers.save(url:'http://relay.example.com'),
-      throwsA(isA<SyncPeerError>()),
+      peers.save(url: 'http://relay.example.com'),
+      throwsA(isA<SyncTrouble>()),
     );
     expect(peers.peers, hasLength(1));
     expect(bridge.calls.where((call) => call.action == 'start'), hasLength(1));
@@ -181,7 +175,7 @@ void main() {
   test('偏好按库路径与设备 ID 隔离，重新打开可恢复并重连', () async {
     final bridge = _FakeBridge();
     final first = await _open(bridge);
-    await first.save(url:'relay.example.com', apiKey:'first-secret');
+    await first.save(url: 'relay.example.com', apiKey: 'first-secret');
     final id = first.peers.single.id;
     expect(first.peers.single.hasKey, isTrue);
 
@@ -217,7 +211,7 @@ void main() {
   test('换地址不会静默转发旧密钥，显式 null/空串语义正确', () async {
     final bridge = _FakeBridge();
     final peers = await _open(bridge);
-    await peers.save(url:'relay.one', apiKey:'alpha-secret');
+    await peers.save(url: 'relay.one', apiKey: 'alpha-secret');
     final id = peers.peers.single.id;
 
     await peers.save(id: id, url: 'relay.one');
@@ -245,7 +239,7 @@ void main() {
   test('暂停、启用、重连与删除同步持久化和原生动作', () async {
     final bridge = _FakeBridge();
     final peers = await _open(bridge);
-    await peers.save(url:'relay.example.com', apiKey:'secret-key');
+    await peers.save(url: 'relay.example.com', apiKey: 'secret-key');
     final id = peers.peers.single.id;
 
     await peers.setEnabled(id, false);
@@ -253,7 +247,7 @@ void main() {
     expect(peers.peers.single.state, SyncPeer.paused);
     expect(bridge.calls.last.action, 'stop');
 
-    await expectLater(peers.reconnect(id), throwsA(isA<SyncPeerError>()));
+    await expectLater(peers.reconnect(id), throwsA(isA<SyncTrouble>()));
 
     await peers.setEnabled(id, true);
     expect(peers.peers.single.enabled, isTrue);
@@ -280,50 +274,64 @@ void main() {
     expect(secure.values, isNot(contains('secret-key')));
   });
 
-  test('状态刷新映射 retrying/live 且失败不清空已显示状态', () async {
+  test('状态按字段读出来，刷新失败不清空已显示的', () async {
     final bridge = _FakeBridge();
     final peers = await _open(bridge);
-    await peers.save(url:'relay.example.com');
+    await peers.save(url: 'relay.example.com');
     final id = peers.peers.single.id;
 
     bridge.active[id] = <String, dynamic>{
-      'state': 'retrying',
-      'message': '暂时无法连接',
-      'retry_secs': 5,
+      'state': 'live',
+      'durable': false,
+      'aligned': {'at': 5000, 'behind': 0},
     };
     await peers.refresh();
-    expect(peers.peers.single.state, SyncPeer.retrying);
-    expect(peers.peers.single.message, '暂时无法连接');
-    expect(peers.peers.single.retrySecs, 5);
-    expect(peers.error, isNull);
+    var relay = peers.peers.single;
+    expect(relay.state, SyncPeer.live);
+    expect(relay.durable, isFalse);
+    expect(relay.alignedAt, DateTime.fromMillisecondsSinceEpoch(5000));
+    expect(relay.behind, 0);
+    expect(relay.trouble, isNull);
 
-    bridge.active[id] = <String, dynamic>{'state': 'live'};
+    bridge.active[id] = <String, dynamic>{
+      'state': 'retrying',
+      'trouble': 'unreachable',
+      'retry_at': 9000,
+      'durable': false,
+      'aligned': {'at': 5000, 'behind': 3},
+    };
     await peers.refresh();
-    expect(peers.peers.single.state, SyncPeer.live);
-    expect(peers.peers.single.message, isNull);
-    expect(peers.peers.single.retrySecs, isNull);
+    relay = peers.peers.single;
+    expect(relay.state, SyncPeer.retrying);
+    expect(relay.trouble, 'unreachable');
+    expect(relay.behind, 3);
+    expect(peers.error, isNull);
 
     bridge.failNext = StateError('relay status unavailable');
     await peers.refresh();
-    expect(peers.error, isNotNull);
-    expect(peers.peers.single.state, SyncPeer.live);
+    expect(peers.error, const SyncTrouble(SyncTrouble.unavailable));
+    expect(peers.peers.single.state, SyncPeer.retrying);
+
+    // 后台任务没了要说出来，不能一直显示上一次的状态。
+    bridge.active[id] = <String, dynamic>{'state': 'stopped'};
+    await peers.refresh();
+    expect(peers.error, isNull);
+    expect(peers.peers.single.state, SyncPeer.error);
+    expect(peers.peers.single.trouble, SyncTrouble.stopped);
   });
 
   test('并发的保存串行执行，恢复失败不阻塞打开库', () async {
     final bridge = _FakeBridge();
     final peers = await _open(bridge);
-    final first = peers.save(url:'relay.one');
-    final second = peers.save(url:'relay.two');
+    final first = peers.save(url: 'relay.one');
+    final second = peers.save(url: 'relay.two');
     await Future.wait(<Future<void>>[first, second]);
     expect(peers.peers, hasLength(2));
-    expect(
-      bridge.calls.where((call) => call.action == 'start'),
-      hasLength(2),
-    );
+    expect(bridge.calls.where((call) => call.action == 'start'), hasLength(2));
 
     final gate = Completer<void>();
     bridge.gate = gate;
-    final pending = peers.save(url:'relay.three');
+    final pending = peers.save(url: 'relay.three');
     await Future<void>.delayed(Duration.zero);
     expect(peers.busy, isTrue);
     gate.complete();
@@ -335,7 +343,10 @@ void main() {
     final reopened = await _open(bridge);
     await reopened.restoreEnabled();
     expect(reopened.peers, hasLength(3));
-    expect(reopened.peers.every((peer) => peer.state == SyncPeer.error), isTrue);
+    expect(
+      reopened.peers.every((peer) => peer.state == SyncPeer.error),
+      isTrue,
+    );
     expect(reopened.error, isNotNull);
   });
 
@@ -348,13 +359,13 @@ void main() {
       bridgeCall: bridge.call,
       storage: const _UnavailableStorage(),
     );
-    await peers.save(url:'relay.example.com');
+    await peers.save(url: 'relay.example.com');
     expect(peers.peers.single.hasKey, isFalse);
     expect(peers.peers.single.state, SyncPeer.connecting);
 
     await expectLater(
-      peers.save(url:'relay.two', apiKey: 'secret-key'),
-      throwsA(isA<SyncPeerError>()),
+      peers.save(url: 'relay.two', apiKey: 'secret-key'),
+      throwsA(isA<SyncTrouble>()),
     );
     expect(peers.peers, hasLength(1));
     expect(peers.peers.single.url, 'ws://relay.example.com/v1/sync/ws');
@@ -375,7 +386,7 @@ void main() {
   test('丢失的安全密钥仍允许清除、替换和移除', () async {
     final bridge = _FakeBridge();
     final peers = await _open(bridge);
-    await peers.save(url:'relay.example.com', apiKey: 'lost-key');
+    await peers.save(url: 'relay.example.com', apiKey: 'lost-key');
     final id = peers.peers.single.id;
 
     FlutterSecureStorage.setMockInitialValues({});
@@ -396,19 +407,16 @@ void main() {
   test('释放后的控制器不再发起变更或刷新', () async {
     final bridge = _FakeBridge();
     final peers = await _open(bridge);
-    await peers.save(url:'relay.example.com');
+    await peers.save(url: 'relay.example.com');
     final id = peers.peers.single.id;
     final calls = bridge.calls.length;
     peers.dispose();
 
     await expectLater(
-      peers.save(url:'relay.two'),
-      throwsA(isA<SyncPeerError>()),
+      peers.save(url: 'relay.two'),
+      throwsA(isA<SyncTrouble>()),
     );
-    await expectLater(
-      peers.setEnabled(id, false),
-      throwsA(isA<SyncPeerError>()),
-    );
+    await expectLater(peers.setEnabled(id, false), throwsA(isA<SyncTrouble>()));
     await peers.refresh();
     expect(bridge.calls, hasLength(calls));
   });
@@ -416,31 +424,31 @@ void main() {
   test('刷新成功不会抹掉加载失败', () async {
     final bridge = _FakeBridge();
     final peers = await _open(bridge);
-    await peers.save(url:'relay.example.com');
+    await peers.save(url: 'relay.example.com');
     final preferences = await SharedPreferences.getInstance();
-    final key = preferences
-        .getKeys()
-        .singleWhere((value) => value.startsWith('synap.sync.peers.v1.'));
+    final key = preferences.getKeys().singleWhere(
+      (value) => value.startsWith('synap.sync.peers.v1.'),
+    );
     await preferences.setString(key, 'not-json');
 
     final reopened = await _open(bridge);
     expect(reopened.error, isNotNull);
     await reopened.refresh();
-    expect(reopened.error, contains('同步设置'));
+    expect(reopened.error?.code, SyncTrouble.preferences);
   });
 
   test('损坏的偏好退化为空列表并给出可显示错误', () async {
     final bridge = _FakeBridge();
     final peers = await _open(bridge);
-    await peers.save(url:'relay.example.com');
+    await peers.save(url: 'relay.example.com');
     final preferences = await SharedPreferences.getInstance();
-    final key = preferences
-        .getKeys()
-        .singleWhere((value) => value.startsWith('synap.sync.peers.v1.'));
+    final key = preferences.getKeys().singleWhere(
+      (value) => value.startsWith('synap.sync.peers.v1.'),
+    );
     await preferences.setString(key, 'not-json');
 
     final reopened = await _open(bridge);
     expect(reopened.peers, isEmpty);
-    expect(reopened.error, contains('同步设置'));
+    expect(reopened.error?.code, SyncTrouble.preferences);
   });
 }
