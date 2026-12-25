@@ -1,0 +1,149 @@
+{
+  "layouts": {
+    "android": {
+      "app_id": "dev.synap.synap_app",
+      "components": {
+        "flutter": ["lib/{arch}/libflutter.so"],
+        "dart": ["lib/{arch}/libapp.so"],
+        "rust": ["lib/{arch}/libsynap_bridge.so"]
+      },
+      "require": ["AndroidManifest.xml", "classes.dex", "assets/flutter_assets/AssetManifest.bin"]
+    },
+    "windows": {
+      "components": {
+        "flutter": ["flutter_windows.dll", "data/icudtl.dat"],
+        "dart": ["data/app.so"],
+        "rust": ["synap_bridge.dll"]
+      },
+      "require": ["synap_app.exe", "data/flutter_assets/AssetManifest.bin"],
+      "smoke": "bridge"
+    },
+    "macos": {
+      "components": {
+        "flutter": ["Synap.app/Contents/Frameworks/FlutterMacOS.framework/Versions/A/FlutterMacOS"],
+        "dart": ["Synap.app/Contents/Frameworks/App.framework/Versions/A/App"],
+        "rust": ["Synap.app/Contents/Frameworks/synap_bridge.framework/Versions/A/synap_bridge"]
+      },
+      "require": ["Synap.app/Contents/MacOS/Synap", "Synap.app/Contents/Info.plist"],
+      "smoke": "bridge"
+    },
+    "linux": {
+      "components": {
+        "flutter": ["lib/libflutter_linux_gtk.so", "data/icudtl.dat"],
+        "dart": ["lib/libapp.so"],
+        "rust": ["lib/libsynap_bridge.so"]
+      },
+      "require": ["synap_app", "data/flutter_assets/version.json"],
+      "executable": ["synap_app"],
+      "smoke": "bridge"
+    },
+    "server": {
+      "components": { "node": ["synap-node"], "relay": ["synap-relay"] },
+      "require": ["synap-build.json"],
+      "executable": ["synap-node", "synap-relay"],
+      "glibc_max": "2.36",
+      "smoke": "server"
+    },
+    "web": {
+      "components": { "flutter": ["canvaskit/*"], "dart": ["main.dart.js"] },
+      "require": ["index.html", "flutter_bootstrap.js", "canvaskit/canvaskit.wasm", "version.json", "manifest.json"],
+      "smoke": "web"
+    }
+  },
+  "targets": [
+    {
+      "id": "client-android-arm64-v8a",
+      "layout": "android",
+      "arch": "arm64-v8a",
+      "flutter_platform": "android-arm64",
+      "channel": "release",
+      "runner": "ubuntu-latest",
+      "file": "synap-client-{label}-android-arm64-v8a.apk",
+      "who": "**Android 手机和平板，先选这个**（64 位 ARM，也写作 arm64、aarch64）"
+    },
+    {
+      "id": "client-android-armeabi-v7a",
+      "layout": "android",
+      "arch": "armeabi-v7a",
+      "flutter_platform": "android-arm",
+      "channel": "release",
+      "runner": "ubuntu-latest",
+      "file": "synap-client-{label}-android-armeabi-v7a.apk",
+      "who": "只有 32 位系统的旧 Android 设备，上一个提示不兼容时再用"
+    },
+    {
+      "id": "client-android-x86_64",
+      "layout": "android",
+      "arch": "x86_64",
+      "flutter_platform": "android-x64",
+      "channel": "release",
+      "runner": "ubuntu-latest",
+      "file": "synap-client-{label}-android-x86_64.apk",
+      "who": "Intel / AMD 芯片的 Android 设备和模拟器"
+    },
+    {
+      "id": "client-windows-x86_64",
+      "layout": "windows",
+      "arch": "x86_64",
+      "channel": "release",
+      "runner": "windows-latest",
+      "file": "synap-client-{label}-windows-x86_64.zip",
+      "who": "Windows 电脑（Intel / AMD）"
+    },
+    {
+      "id": "client-macos-universal",
+      "layout": "macos",
+      "arch": "universal",
+      "channel": "release",
+      "runner": "macos-15",
+      "file": "synap-client-{label}-macos-universal.dmg",
+      "who": "Mac，Apple 芯片和 Intel 芯片都用这一个"
+    },
+    {
+      "id": "client-linux-x86_64",
+      "layout": "linux",
+      "arch": "x86_64",
+      "channel": "release",
+      "runner": "ubuntu-24.04",
+      "file": "synap-client-{label}-linux-x86_64.tar.gz",
+      "who": "Linux 桌面（Intel / AMD）"
+    },
+    {
+      "id": "client-linux-arm64",
+      "layout": "linux",
+      "arch": "arm64",
+      "channel": "preview",
+      "runner": "ubuntu-24.04-arm",
+      "file": "synap-client-{label}-linux-arm64.tar.gz",
+      "who": "Linux 桌面（ARM64）"
+    },
+    {
+      "id": "server-linux-x86_64",
+      "layout": "server",
+      "arch": "x86_64",
+      "channel": "release",
+      "runner": "ubuntu-24.04",
+      "file": "synap-{label}-linux-x86_64.tar.gz",
+      "who": "常开的 Linux 主机、NAS、云服务器（Intel / AMD），运行个人节点或中继"
+    },
+    {
+      "id": "server-linux-arm64",
+      "layout": "server",
+      "arch": "arm64",
+      "channel": "release",
+      "runner": "ubuntu-24.04-arm",
+      "file": "synap-{label}-linux-arm64.tar.gz",
+      "who": "树莓派、ARM 小主机和 NAS（64 位系统，`uname -m` 显示 aarch64），运行个人节点或中继"
+    },
+    {
+      "id": "client-web",
+      "layout": "web",
+      "arch": "any",
+      "channel": "release",
+      "runner": "ubuntu-latest",
+      "needs": ["server-linux-x86_64"],
+      "file": "synap-web-{label}.tar.gz",
+      "who": "已经在跑个人节点，想用浏览器打开它。只是网页，不含本地库"
+    }
+  ]
+}

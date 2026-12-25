@@ -208,6 +208,8 @@ Synap 的底层模型并不是凭空发明的。回头看，CouchDB 在二十年
 
 ## 先跑起来
 
+不想自己编译，可以直接下载安装包：[我的设备该选哪个、怎么核验和运行](docs/019-distribution.md)。
+
 ### 1. 无头节点（当前最稳的一条路）
 
 需要 Rust 工具链与 C 编译器（LuaJIT 随源码编译）：
@@ -304,6 +306,7 @@ Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重�
 | [015](docs/015-records-and-attachments.md) | 开放记录、独立挂载与关系投影（设计决策与待选方案） |
 | [016](docs/016-search-and-recall.md) | 搜索与回忆：语料契约、BM25、关系扩展与可选决策评分 |
 | [018](docs/018-footprint.md) | 占用：下载体积、打开与后台开销的测法和上次结果 |
+| [019](docs/019-distribution.md) | 下载与发布：选哪个包、怎么核验，发布清单、预演和校验 |
 
 ---
 
