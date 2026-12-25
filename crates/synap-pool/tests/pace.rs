@@ -17,19 +17,6 @@ fn median(mut samples: Vec<f64>) -> f64 {
     samples[samples.len() / 2]
 }
 
-/// Let both sides finish acknowledging before reading the counters.
-async fn rest(a: &Device, b: &Device) {
-    let mut last = (a.meter(), b.meter());
-    loop {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let now = (a.meter(), b.meter());
-        if now == last {
-            return;
-        }
-        last = now;
-    }
-}
-
 async fn measure(records: usize) {
     let lab = Lab::new();
     let a = lab.found("A").await;
@@ -49,10 +36,12 @@ async fn measure(records: usize) {
 
     let first = Instant::now();
     lab.connect("A", "B");
-    b.status_reaches("contact", |s| s["devices"][0]["last_sync"].is_u64())
-        .await;
+    b.status_reaches("settled", |s| {
+        s["devices"][0]["exchange"]["stage"] == "settled"
+    })
+    .await;
     println!("first contact to confirmed      {:9.1} ms", millis(first));
-    rest(&a, &b).await;
+    lab.quiet(&[&a, &b]).await;
 
     let before = (a.meter(), b.meter());
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -69,7 +58,7 @@ async fn measure(records: usize) {
         let written = Instant::now();
         b.reads(&id, &body).await;
         readable.push(millis(written));
-        rest(&a, &b).await;
+        lab.quiet(&[&a, &b]).await;
     }
     println!(
         "one record, commit to readable  {:9.2} ms (median of 20)",
@@ -90,7 +79,7 @@ async fn measure(records: usize) {
         "200 writes in {written:.0} ms, all readable after {:.0} ms",
         millis(burst)
     );
-    rest(&a, &b).await;
+    lab.quiet(&[&a, &b]).await;
     println!(
         "  cost                          {:?}",
         total(before, &a, &b)
@@ -106,20 +95,15 @@ async fn measure(records: usize) {
     let before = (a.meter(), b.meter());
     let back = Instant::now();
     b.pause(false).await;
-    b.status_reaches("session", |s| {
-        !matches!(
-            s["devices"][0]["state"].as_str(),
-            Some("offline" | "connecting")
-        )
-    })
-    .await;
+    b.status_reaches("session", |s| s["devices"][0]["contact"] == "present")
+        .await;
     let session = millis(back);
     lab.settle("backlog", &[&a, &b]).await;
     println!(
         "500 + 50 while apart: session after {session:.0} ms, caught up after {:.0} ms",
         millis(back)
     );
-    rest(&a, &b).await;
+    lab.quiet(&[&a, &b]).await;
     println!(
         "  cost                          {:?}",
         total(before, &a, &b)

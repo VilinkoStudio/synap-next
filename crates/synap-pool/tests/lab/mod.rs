@@ -16,10 +16,10 @@ use iroh::EndpointId;
 use serde_json::{json, Value};
 use synap_core::{NodeHash, SyncId};
 use synap_engine::{open_session, EngineLibrary, MainWatcher, Session};
-use synap_pool::{Conditions, Coordinator, Outcome, Pace, Reach, Reading, Step};
+use synap_pool::{Conditions, Coordinator, Outcome, Pace, Reach, Reading, Step, Trouble};
 use synap_surface::Library;
 use tempfile::TempDir;
-use tokio::{runtime::Handle, task::JoinSet, time::timeout};
+use tokio::{runtime::Handle, sync::watch, task::JoinSet, time::timeout};
 
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -43,6 +43,7 @@ pub struct Air {
     met: Mutex<BTreeSet<(Name, Name)>>,
     faults: Mutex<BTreeMap<(Name, Name), Plan>>,
     fired: Mutex<Vec<(Name, Name, Step)>>,
+    struck: watch::Sender<()>,
 }
 
 struct Seat {
@@ -62,7 +63,9 @@ impl Conditions for Seat {
         let Some(&peer) = self.air.names.lock().unwrap().get(&peer.to_string()) else {
             return Outcome::Cut;
         };
-        self.air.met.lock().unwrap().insert(pair(self.me, peer));
+        if self.air.open.lock().unwrap().contains(&pair(self.me, peer)) {
+            self.air.met.lock().unwrap().insert(pair(self.me, peer));
+        }
         let mut faults = self.air.faults.lock().unwrap();
         let Some(queue) = faults.get_mut(&(self.me, peer)) else {
             return Outcome::Proceed;
@@ -75,10 +78,21 @@ impl Conditions for Seat {
             Some(&(planned, outcome)) if same(planned) => {
                 queue.pop_front();
                 self.air.fired.lock().unwrap().push((self.me, peer, step));
+                self.air.struck.send_replace(());
                 outcome
             }
             _ => Outcome::Proceed,
         }
+    }
+}
+
+/// Quick to retry, and no sweep that could hide a missing wake-up.
+pub fn brisk() -> Pace {
+    Pace {
+        first_retry: Duration::from_millis(100),
+        longest_retry: Duration::from_millis(400),
+        sweep: Duration::from_secs(3600),
+        ..Pace::default()
     }
 }
 
@@ -91,11 +105,7 @@ pub struct Lab {
 
 impl Lab {
     pub fn new() -> Self {
-        Self::paced(Pace {
-            first_retry: Duration::from_millis(100),
-            longest_retry: Duration::from_millis(400),
-            sweep: Duration::from_secs(3600),
-        })
+        Self::paced(brisk())
     }
 
     pub fn paced(pace: Pace) -> Self {
@@ -116,7 +126,7 @@ impl Lab {
         self.air.open.lock().unwrap().insert(pair(a, b));
     }
 
-    /// Take the path away. Existing sessions end when either side reconnects.
+    /// Take the path away. A session in progress ends at its next step.
     pub fn separate(&self, a: Name, b: Name) {
         self.air.open.lock().unwrap().remove(&pair(a, b));
     }
@@ -134,6 +144,28 @@ impl Lab {
 
     pub fn fired(&self) -> usize {
         self.air.fired.lock().unwrap().len()
+    }
+
+    /// Wait until none of these devices has any replication work left.
+    pub async fn quiet(&self, devices: &[&Device]) {
+        let read = || devices.iter().map(|d| d.meter()).collect::<Vec<_>>();
+        let mut last = read();
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = read();
+            if now == last {
+                return;
+            }
+            last = now;
+        }
+    }
+
+    /// Wait until `count` planned faults have happened.
+    pub async fn until_fired(&self, count: usize) {
+        let mut struck = self.air.struck.subscribe();
+        let reached = struck.wait_for(|_| self.fired() >= count);
+        let reached = timeout(PATIENCE, reached).await;
+        assert!(reached.is_ok(), "only {} faults happened", self.fired());
     }
 
     /// Pairs whose sessions ever got as far as replicating.
@@ -196,9 +228,14 @@ impl Lab {
             side.ask(json!({"action": "cancel"})).await.expect("clear");
         }
         *self.reception.lock().unwrap() = Some(reception);
+        self.reopen(name).await
+    }
+
+    /// Open a copy that pairing left behind.
+    pub async fn reopen(&self, name: Name) -> Device {
         let mut device = Device {
             name,
-            dir,
+            dir: self.path(name),
             air: self.air.clone(),
             pace: self.pace,
             running: None,
@@ -289,6 +326,7 @@ impl Device {
     /// Quit the app. The vault lock is released before this returns.
     pub fn close(&mut self) {
         if let Some(running) = self.running.take() {
+            tokio::task::block_in_place(|| Handle::current().block_on(running.coord.close()));
             drop(running.coord);
             running.session.library.close();
         }
@@ -312,12 +350,13 @@ impl Device {
         running.session.library.clone()
     }
 
-    async fn introduce_to_lab(&self) {
+    /// Lets the lab recognise this device. Needed once it has an identity.
+    pub async fn introduce_to_lab(&self) {
         let id = self.status().await["device_id"].as_str().unwrap().into();
         self.air.names.lock().unwrap().insert(id, self.name);
     }
 
-    pub async fn ask(&self, request: Value) -> Result<Value, String> {
+    pub async fn ask(&self, request: Value) -> Result<Value, Trouble> {
         let raw = self.coord().command(&request.to_string()).await?;
         Ok(serde_json::from_str(&raw).expect("status is JSON"))
     }
@@ -338,7 +377,7 @@ impl Device {
             .unwrap_or(Value::Null)
     }
 
-    pub async fn invite(&self, introducer: bool) -> Result<String, String> {
+    pub async fn invite(&self, introducer: bool) -> Result<String, Trouble> {
         let reply = self
             .ask(json!({"action": "invite", "allow_invite": introducer}))
             .await?;
@@ -365,6 +404,22 @@ impl Device {
                 panic!("{}: {label} never happened: {status:#}", self.name);
             }
         }
+    }
+
+    /// Wait for something this device says about `peer`.
+    pub async fn device_reaches(
+        &self,
+        peer: Name,
+        label: &str,
+        ready: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let find = |status: &Value| {
+            let devices = status["devices"].as_array().into_iter().flatten();
+            let mut found = devices.filter(|d| d["name"] == peer);
+            found.next().cloned().unwrap_or(Value::Null)
+        };
+        let label = format!("{peer} {label}");
+        find(&self.status_reaches(&label, |s| ready(&find(s))).await)
     }
 
     pub async fn pairing_reaches(&self, state: &str) -> Value {
@@ -435,6 +490,21 @@ impl Device {
     /// The checkboxes shown under a record, read the way the client reads them.
     pub fn todos_under(&self, record: &str) -> Vec<(String, bool)> {
         todos_of(self.library(), record)
+    }
+
+    /// The heads of one entity, sorted. More than one is a fork.
+    pub fn heads(&self, id: &str) -> Vec<String> {
+        let nobody = BTreeMap::from([(id.to_owned(), vec!["0".repeat(64)])]);
+        let seen = self.library().get_many(&[id.to_owned()], &nobody, None);
+        let seen = seen.expect("heads");
+        let heads = seen["results"][0]["heads"].as_array().cloned();
+        let mut heads: Vec<_> = heads
+            .unwrap_or_else(|| panic!("no heads in {seen}"))
+            .iter()
+            .map(|head| head.as_str().unwrap().to_owned())
+            .collect();
+        heads.sort();
+        heads
     }
 
     pub fn root(&self) -> Option<NodeHash> {

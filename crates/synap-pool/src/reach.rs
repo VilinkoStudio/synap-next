@@ -51,6 +51,8 @@ pub struct Pace {
     pub longest_retry: Duration,
     /// How often a quiet session re-examines whether both sides still agree.
     pub sweep: Duration,
+    /// How long an invitation can be used.
+    pub invitation: Duration,
 }
 
 impl Default for Pace {
@@ -59,6 +61,7 @@ impl Default for Pace {
             first_retry: Duration::from_secs(2),
             longest_retry: Duration::from_secs(60),
             sweep: Duration::from_secs(60),
+            invitation: Duration::from_secs(300),
         }
     }
 }
@@ -72,7 +75,8 @@ impl Pace {
     }
 }
 
-/// Points where an experiment can interfere with one peer's session.
+/// Points where an experiment can interfere with one peer's session, or with
+/// the first copy while pairing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// A change of the local library is about to be looked at.

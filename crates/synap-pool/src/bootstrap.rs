@@ -8,6 +8,9 @@
 //! commits them into `main`, and opens the runtime once to build local
 //! projections before reporting success.
 //!
+//! `progress` hears how many of how many blocks have moved, and stops the
+//! transfer by returning `false`.
+//!
 //! Neither function finishes the stream or reads past the snapshot boundary, so
 //! the caller can reuse the same stream for later protocol messages. Drafts are
 //! never sent, and the receiver does not install bundled plugin sources or seed
@@ -43,6 +46,7 @@ struct Manifest {
 pub(crate) async fn send(
     library: &Arc<synap_engine::EngineLibrary>,
     stream: &mut iroh::endpoint::SendStream,
+    progress: &(dyn Fn(usize, usize) -> bool + Sync),
 ) -> Result<(), String> {
     let (sync_ids, active_defs) = snapshot(library).await?;
     let manifest = encode_manifest(&sync_ids, &active_defs)?;
@@ -52,6 +56,7 @@ pub(crate) async fn send(
     }
     write_message(stream, &manifest).await?;
 
+    let mut done = 0;
     for chunk in sync_ids.chunks(FETCH_BATCH) {
         let frames = fetch_frames(library, chunk.to_vec()).await?;
         let frames = order_frames(chunk, frames)?;
@@ -78,6 +83,10 @@ pub(crate) async fn send(
             sent_bytes = reserve_bytes(sent_bytes, payload.len())?;
             write_message(stream, &payload).await?;
         }
+        done += chunk.len();
+        if !progress(done, sync_ids.len()) {
+            return Err("pool bootstrap stopped".to_owned());
+        }
     }
     Ok(())
 }
@@ -85,6 +94,7 @@ pub(crate) async fn send(
 pub(crate) async fn receive(
     volume: synap_store::Volume,
     stream: &mut iroh::endpoint::RecvStream,
+    progress: &(dyn Fn(usize, usize) -> bool + Sync),
 ) -> Result<(), String> {
     let manifest_bytes = read_message(stream).await?;
     let manifest = decode_manifest(&manifest_bytes)?;
@@ -108,6 +118,9 @@ pub(crate) async fn receive(
                 return Err("pool bootstrap sent an unexpected frame".to_owned());
             }
             frames.push((id, body));
+        }
+        if !progress(frames.len(), manifest.sync_ids.len()) {
+            return Err("pool bootstrap stopped".to_owned());
         }
     }
 
