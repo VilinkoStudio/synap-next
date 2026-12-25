@@ -57,6 +57,7 @@ const MAX_PACKET: usize = 2 * 1024 * 1024;
 // Close codes. Without them the other side could only say "connection lost".
 const CANCELLED: u32 = 2;
 const NOT_INVITED: u32 = 3;
+const EXPIRED: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 struct Ticket {
@@ -259,7 +260,11 @@ impl Pairing {
             Ok(()) => Stage::Complete,
             Err(trouble) => Stage::Failed(trouble),
         };
-        self.connection = None;
+        let conn = self.connection.take();
+        if let (Some(conn), Err(Trouble::Expired)) = (conn, result) {
+            // Otherwise the other person reads that this device is unreachable.
+            conn.close(EXPIRED.into(), b"expired");
+        }
         self.code = None;
         self.approve = None;
         self.ticket = None;
@@ -298,6 +303,7 @@ fn explain(conn: &Connection, trouble: Trouble) -> Trouble {
             match close.error_code.into_inner() as u32 {
                 CANCELLED => Trouble::Cancelled,
                 NOT_INVITED => Trouble::Invitation,
+                EXPIRED => Trouble::Expired,
                 _ => trouble,
             }
         }

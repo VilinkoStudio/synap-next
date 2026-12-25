@@ -114,7 +114,7 @@ async fn an_invitation_runs_out_on_both_sides() {
         .await
         .expect("confirm");
     fails(&host, "expired").await;
-    guest.pairing_reaches("error").await;
+    fails(&guest, "expired").await;
     nothing_left(&lab, "copy").await;
     assert_eq!(host.status().await["devices"], json!([]));
 }
