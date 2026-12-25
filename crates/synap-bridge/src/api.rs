@@ -560,19 +560,25 @@ pub fn bridge_status() -> Result<String, String> {
     let custody = library
         .custody()
         .map_err(|err| json_error("internal", err))?;
+    let volume_bytes = library
+        .volume_bytes()
+        .map_err(|err| json_error("internal", err))?;
     let uptime_ms = bridge
         .opened_at
         .map(|t| t.elapsed().as_millis() as u64)
         .unwrap_or(0);
     drop(bridge);
-    Ok(serde_json::json!({
+    let mut status = serde_json::json!({
         "service": "synap-bridge",
         "server_name": library_server_name(),
         "uptime_ms": uptime_ms,
         "root": root,
         "custody": custody,
-    })
-    .to_string())
+    });
+    if let Some(bytes) = volume_bytes {
+        status["volume_bytes"] = serde_json::json!(bytes);
+    }
+    Ok(status.to_string())
 }
 
 fn library_server_name() -> String {
@@ -2156,6 +2162,34 @@ schema "test.staged2/thing" { fields = { text = "text" } }
         );
         assert_eq!(row_count(None), 2, "the replay must not publish again");
 
+        bridge_close_vault();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bridge_status_reports_open_volume_bytes_without_backups() {
+        let _session = SESSION_TEST.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "synap-bridge-status-size-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        bridge_open_vault(dir.display().to_string(), "size".to_owned()).expect("open vault");
+        std::fs::write(dir.join("volume.bak"), vec![0u8; 80 * 1024]).unwrap();
+        let expected = std::fs::metadata(dir.join(synap_engine::vault::VOLUME_FILE))
+            .unwrap()
+            .len();
+        let status: serde_json::Value =
+            serde_json::from_str(&bridge_status().expect("status")).unwrap();
+        assert_eq!(status["volume_bytes"].as_u64(), Some(expected), "{status}");
+        assert!(
+            status.get("data_dir").is_none(),
+            "FFI status should not expose the vault path: {status}"
+        );
         bridge_close_vault();
         std::fs::remove_dir_all(dir).unwrap();
     }

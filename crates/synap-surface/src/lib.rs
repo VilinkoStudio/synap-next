@@ -13,6 +13,10 @@ pub trait VaultFacts: Send + Sync {
     fn root(&self) -> Result<Option<String>, String>;
     /// 主密钥放在哪：`embedded` 或 `external`。
     fn custody(&self) -> Result<String, String>;
+    /// 当前打开卷文件的磁盘字节数。实现未提供时为 `None`。
+    fn volume_bytes(&self) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
 }
 
 /// Metadata read at one target. The catalog is a summary; only Describe includes
