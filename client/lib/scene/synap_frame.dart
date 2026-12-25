@@ -150,8 +150,10 @@ class SynapFrame extends StatelessWidget {
   }
 
   /// `card` 密度：全部槽位开启，body 限高摘要、figures 限 4 项、children 紧凑预览。
+  /// 没有标题时正文就在标题的位置上，和 lead、trail 齐平。
   Widget _buildCard(BuildContext context) {
     final t = SynapTokens.of(context);
+    final untitled = title.isEmpty && body != null;
     final visibleMeta = _boundedMeta(meta, maxItems: 4, tokens: t);
     final visibleFigures = figures.take(4).toList();
 
@@ -172,7 +174,7 @@ class SynapFrame extends StatelessWidget {
               ],
               Expanded(
                 child: _title(
-                  Text(
+                  untitled ? body! : Text(
                     title,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
@@ -202,7 +204,10 @@ class SynapFrame extends StatelessWidget {
             ),
           ],
           if (media != null) ...[const SizedBox(height: 10), media!],
-          if (body != null) ...[const SizedBox(height: 10), body!],
+          if (body != null && !untitled) ...[
+            const SizedBox(height: 10),
+            body!,
+          ],
           if (visibleFigures.isNotEmpty) ...[
             const SizedBox(height: 10),
             Wrap(spacing: 8, runSpacing: 8, children: visibleFigures),

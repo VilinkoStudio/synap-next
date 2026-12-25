@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:ui' show AppExitResponse;
+
 import 'package:adwaitter/adwaitter.dart' as adw;
 import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:fluent_ui/fluent_ui.dart' show FluentLocalizations;
@@ -122,6 +125,12 @@ class _SynapClientAppState extends State<SynapClientApp> {
     _lifecycle = AppLifecycleListener(
       onResume: () {
         if (_liveSession.backend case final SyncPoolHost host) host.wakeSync();
+      },
+      // 切走以后系统可能随时把应用收掉，还没落盘的字趁现在存好。
+      onHide: () => unawaited(_liveSession.flushWritings()),
+      onExitRequested: () async {
+        await _liveSession.flushWritings();
+        return AppExitResponse.exit;
       },
     );
   }

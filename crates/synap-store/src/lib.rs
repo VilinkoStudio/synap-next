@@ -32,6 +32,7 @@ mod tables;
 mod testing;
 mod view;
 mod volume;
+mod writing;
 
 pub use commit::{CommitBatch, CommitReport};
 pub use crypto::{
@@ -54,3 +55,4 @@ pub use sync::Difference;
 pub use tables::{BLOCKS, DRAFTS, META, NODES, ROOTS, SYNC_IDS};
 pub use view::View;
 pub use volume::{CreatedVolume, Volume, VolumeLock};
+pub use writing::{WritingEdit, WritingEntry};

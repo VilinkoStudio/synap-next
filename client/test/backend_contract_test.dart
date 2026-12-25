@@ -4,6 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:synap_client/backend/http_backend.dart';
+import 'package:synap_client/backend/writing_host.dart';
+import 'package:synap_client/writing/writing_store.dart';
 
 /// T13 client contract: the HTTP backend sends the shared target/limit/body
 /// shapes and surfaces an error instead of an empty result.
@@ -59,6 +61,46 @@ void main() {
 
     expect(seen, contains('POST http://node.test/v1/read'));
     await backend.close();
+  });
+
+  test('工作稿走一个入口；拒绝带着原因回来，旧节点明说不支持', () async {
+    final commands = <Map<String, dynamic>>[];
+    late http.Response answer;
+    final client = MockClient((request) async {
+      expect('${request.method} ${request.url.path}', 'POST /v1/writings');
+      commands.add(jsonDecode(request.body) as Map<String, dynamic>);
+      return answer;
+    });
+    final store = HostedWritings(
+      HttpBackend(baseUrl: 'http://node.test', client: client),
+      'phone',
+      WritingHome.node,
+    );
+
+    answer = http.Response('{"revision":1}', 200);
+    expect(await store.put('w1', 0, '一句话', {'place': 'today'}), 1);
+    expect(commands.last, {
+      'op': 'put', 'owner': 'phone', 'id': 'w1', 'expected': 0,
+      'body': '一句话', 'target': {'place': 'today'},
+    });
+
+    answer = http.Response(
+      '{"error":{"code":"writing_conflict","message":"changed",'
+      '"details":{"reason":"changed","head":"h2"}}}',
+      409,
+    );
+    await expectLater(
+      store.publish('w1', 1, const ReplaceBody('e1', 'h1', body: '一句话')),
+      throwsA(
+        isA<WritingRefused>()
+            .having((e) => e.reason, 'reason', WritingReason.changed)
+            .having((e) => e.head, 'head', 'h2'),
+      ),
+    );
+    expect(commands.last['write'], {'kind': 'edit', 'entity': 'e1', 'base': 'h1'});
+
+    answer = http.Response('', 404);
+    await expectLater(store.list(), throwsUnsupportedError);
   });
 
   test('a missing draft is thrown, never an empty result', () async {

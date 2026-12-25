@@ -20,6 +20,7 @@ use crate::round::{self, EntityState, EntityUnit, ProjectionDriver, World};
 use crate::tables::{BLOCKS, ROOTS, SYNC_IDS};
 use crate::view::{entity_key, everything, open_block};
 use crate::volume::Volume;
+use crate::writing::{edit_in_txn, WritingEdit};
 
 /// 一次提交带进来的东西。投影行不在这里：由这次提交带的驱动根据新旧根算出来。
 #[derive(Debug, Default)]
@@ -50,6 +51,24 @@ pub struct CommitReport {
     pub accepted: usize,
     /// 已经在这个根里、跳过的块数。
     pub skipped: usize,
+}
+
+/// 和新根同一个事务落盘的本机记录。
+pub(crate) enum Alongside {
+    /// 草稿日志追加一步。
+    Step(Box<DraftStepCommit>),
+    /// 工作稿收尾。
+    Writing(WritingEdit),
+}
+
+impl Alongside {
+    /// `record` 是提交之后这个根的记录；没有变化时就是原来那一份。
+    fn write(self, txn: &redb::WriteTransaction, record: &RootRecord) -> Result<(), StoreError> {
+        match self {
+            Self::Step(step) => append_step_in_txn(txn, *step, hex_bytes(&record.encode())),
+            Self::Writing(edit) => edit_in_txn(txn, &edit),
+        }
+    }
 }
 
 impl Volume {
@@ -136,16 +155,23 @@ impl Volume {
         if crate::draft::draft_root_name(&step.draft) != root_name {
             return Err(StoreError::DraftRootMismatch(root_name.to_owned()));
         }
-        self.commit_impl(root_name, expected, batch, driver, Some(step), false)
+        self.commit_impl(
+            root_name,
+            expected,
+            batch,
+            driver,
+            Some(Alongside::Step(Box::new(step))),
+            false,
+        )
     }
 
-    fn commit_impl(
+    pub(crate) fn commit_impl(
         &self,
         root_name: &str,
         expected: Option<RootHash>,
         batch: CommitBatch,
         driver: Option<&dyn ProjectionDriver>,
-        step: Option<DraftStepCommit>,
+        alongside: Option<Alongside>,
         rebuild: bool,
     ) -> Result<CommitReport, StoreError> {
         let _guard = self.coord.begin()?;
@@ -366,10 +392,10 @@ impl Volume {
             ..new.clone()
         } == old;
         if let Some(old_hash) = old_hash.filter(|_| unchanged) {
-            // 没有根要写，但这一步仍要落进日志（`root_after` 就是现在的根）。
-            match step {
-                Some(step) => {
-                    append_step_in_txn(&txn, step, hex_bytes(&old.encode()))?;
+            // 没有根要写，但随行的本机记录仍要落盘（日志里的 `root_after` 就是现在的根）。
+            match alongside {
+                Some(alongside) => {
+                    alongside.write(&txn, &old)?;
                     txn.commit()?;
                 }
                 None => txn.abort()?,
@@ -388,8 +414,8 @@ impl Volume {
         if root_name == MAIN_ROOT {
             crate::roots::remember(&txn, &new)?;
         }
-        if let Some(step) = step {
-            append_step_in_txn(&txn, step, hex_bytes(&new.encode()))?;
+        if let Some(alongside) = alongside {
+            alongside.write(&txn, &new)?;
         }
         txn.commit()?;
         // 提交真的写了树才记账；空转（根没变）不制造垃圾。

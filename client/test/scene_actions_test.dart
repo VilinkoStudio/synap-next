@@ -6,6 +6,9 @@ import 'package:synap_client/backend/synap_backend.dart';
 import 'package:synap_client/backend/workspace_controller.dart';
 import 'package:synap_client/backend/workspace_pages.dart';
 import 'package:synap_client/shell/scene_actions.dart';
+import 'package:synap_client/design/platform_style.dart';
+import 'package:synap_client/design/synap_tokens.dart';
+import 'package:synap_client/writing/writing.dart';
 
 const _pageA = 'page-a';
 const _pageB = 'page-b';
@@ -341,6 +344,10 @@ class _HostState extends State<_Host> {
               backend: widget.backend,
               viewport: widget.viewport,
               initialText: widget.initialText,
+              writing: WritingShelf.of(widget.backend).at(
+                widget.viewport,
+                'here',
+              )..text.text = widget.initialText,
             ),
           ),
           child: const Text('打开创建'),
@@ -392,6 +399,7 @@ Future<({_Backend backend, WorkspaceController workspace})> _open(
   );
   await tester.pumpWidget(
     MaterialApp(
+      theme: buildSynapThemeData(PlatformStyle.material, Brightness.light),
       home: _Host(
         backend: backend,
         viewport: workspace.viewport,
@@ -552,7 +560,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), '续写一句');
       await tester.pump();
-      await tester.tap(find.text('创建'));
+      await tester.tap(find.text('保存'));
       await tester.pumpAndSettle();
       final follow = _created(env.backend, 'std/record@1');
       expect(follow['args']['body'], '续写一句');

@@ -7,6 +7,10 @@ import '../store/projection_rows.dart';
 const captureLibraryLabel = '资料库';
 const captureUnspecifiedLabel = '不指定';
 
+/// 一处写作的位置：页面和打开的记录。回到这里就接着写。
+String writingPlace(WorkspaceViewport viewport) =>
+    '${viewport.currentPage?.id ?? ''}\u0000${viewport.currentEntityId ?? ''}';
+
 String captureDestinationLabel(String? id, Map<String, String> contexts) {
   if (id == null || id.isEmpty) return captureLibraryLabel;
   return contexts[id] ?? id;

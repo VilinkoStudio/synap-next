@@ -5,12 +5,15 @@ import '../backend/record_actions.dart';
 import '../backend/synap_backend.dart';
 import '../backend/workspace_controller.dart';
 import '../backend/workspace_pages.dart';
+import '../design/markdown/markdown_syntax.dart' show markdownFirstLine;
 import '../scene/declarative_view.dart';
 import '../scene/view_matcher.dart';
 import '../scene/view_types.dart';
 import '../store/ui_settings.dart';
 import '../views/create_form.dart';
 import '../views/generic_trait_view.dart' show refIdOf;
+import '../writing/writing.dart';
+import '../writing/writing_view.dart';
 import 'delete_confirmation.dart';
 
 bool entityAllowsDeletion(Map entity) {
@@ -50,7 +53,7 @@ String deletionTitleOf(Map entity, String fallbackId) {
     final text = traits['std/HasText@1'];
     final body = text is Map ? text['body'] : null;
     if (body is String && body.trim().isNotEmpty) {
-      return body.trim().split('\n').first;
+      return markdownFirstLine(body) ?? body.trim().split('\n').first;
     }
   }
   return fallbackId;
@@ -128,6 +131,7 @@ Future<String?> showSceneCreateMenu(
   required SynapBackend backend,
   required WorkspaceViewport viewport,
   required String initialText,
+  required Writing writing,
   ({String? id})? destination,
 }) async {
   final workspace = viewport.workspace;
@@ -270,12 +274,21 @@ Future<String?> showSceneCreateMenu(
         final id = await _pickRecord(context, backend);
         if (id == null) return null;
         guard();
-        return createInScene(backend, 'std/record@1', {
-          'body': initialText,
-          'attributes': {
-            'source': {r'$ref': id},
+        final receipt = await writing.submit(
+          to: () async => switch (writing.target) {
+            NewRecord(:final place, :final into) => NewRecord(
+              place: place,
+              context: target,
+              into: into,
+              attributes: {
+                'source': {r'$ref': id},
+              },
+            ),
+            BodyEdit() => throw StateError('正在改的正文不能再关联来源'),
           },
-        }, target);
+        );
+        if (receipt == null) throw StateError(writing.trouble ?? '没有保存');
+        return receipt.entity;
       },
     ));
   } else if (target != null && initialText.trim().isEmpty) {
@@ -351,24 +364,31 @@ Future<void> showSceneRowActions(
         (
           icon: Icons.reply_outlined,
           label: '接着写',
-          run: () => openEntryForm(
-            context,
-            backend,
-            label: '接着写',
-            schema: 'std/record@1',
-            parameters: const {'body': 'text'},
-            prefill: 'body',
-            selection: '',
-            create: (values) async {
-              await check();
-              return createInScene(backend, 'std/record@1', {
-                ...values,
-                'attributes': {
-                  'previous': {r'$ref': entityId},
-                },
-              }, contextId);
-            },
-          ),
+          run: () async {
+            final target = NewRecord(
+              place: 'previous:$entityId',
+              context: contextId,
+              into: workspace?.contextTitle(contextId),
+              attributes: {
+                'previous': {r'$ref': entityId},
+              },
+            );
+            final writing = WritingShelf.of(backend).begin(target);
+            final receipt = await openWritingPage(
+              context,
+              writing,
+              title: '接着「$title」写',
+              onSubmit: () => writing.submit(
+                to: writing.isEdit
+                    ? null
+                    : () async {
+                        await check();
+                        return target;
+                      },
+              ),
+            );
+            return receipt?.entity;
+          },
         ),
       for (final entry in recordEntries(catalog, traits))
         (

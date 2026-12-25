@@ -43,9 +43,10 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   Object? _save;
   bool get _saving => _save != null;
   bool _showHostPanel = false;
-  bool _editingBody = false;
-  String? _bodyEditError;
-  final TextEditingController _bodyEditCtrl = TextEditingController();
+
+  /// 正在改正文的那份写作。离开这一页它还在，回来接着改。
+  Writing? _edit;
+  WritingShelf? _shelf;
   String _selection = '';
   int _loadVersion = 0;
   String? _verifiedContextId;
@@ -72,6 +73,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   void initState() {
     super.initState();
     _bindChoice();
+    _bindShelf();
     _choice.addListener(_choiceChanged);
     _load();
   }
@@ -85,9 +87,45 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     );
   }
 
+  void _bindShelf() {
+    final shelf = WritingShelf.of(widget.backend);
+    if (identical(shelf, _shelf)) return;
+    _shelf?.removeListener(_choiceChanged);
+    _shelf = shelf..addListener(_choiceChanged);
+  }
+
+  void _openEdit(Writing? edit) {
+    _edit?.removeListener(_followEdit);
+    _edit = edit?..addListener(_followEdit);
+  }
+
+  /// 写作到头了就收起编辑，不管是在这里、全屏页还是别的窗口保存的。
+  void _followEdit() {
+    final edit = _edit;
+    if (edit == null || !edit.isOver || !mounted) return;
+    setState(() => _openEdit(null));
+    if (edit.state != WritingState.published) return;
+    final saved = edit.receipt!.entity;
+    final here = saved == widget.entityId;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text(here ? '正文已更新' : '已另存为新记录'),
+        action: here
+            ? null
+            : SnackBarAction(
+                label: '查看',
+                onPressed: () => widget.onOpenEntity(saved),
+              ),
+      ),
+    );
+    if (here) _load();
+  }
+
   @override
   void dispose() {
-    _bodyEditCtrl.dispose();
+    _openEdit(null);
+    _shelf?.removeListener(_choiceChanged);
     _choice.dispose();
     super.dispose();
   }
@@ -96,21 +134,24 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   void didUpdateWidget(LiveEntityPageView oldWidget) {
     super.didUpdateWidget(oldWidget);
     _bindChoice();
+    _bindShelf();
     if (oldWidget.catalog != widget.catalog) {
       _matcher = ViewMatcher.fromCatalog(widget.catalog);
     }
     if (oldWidget.entityId != widget.entityId ||
         !identical(oldWidget.backend, widget.backend) ||
-        oldWidget.catalog != widget.catalog ||
         !identical(oldWidget.viewport, widget.viewport)) {
       _entity = null;
       _error = null;
       _traitDefs.clear();
       _save = null;
       _showHostPanel = false;
-      _editingBody = false;
-      _bodyEditError = null;
+      _openEdit(null);
       _verifiedContextId = null;
+      _load();
+    } else if (oldWidget.catalog != widget.catalog) {
+      // 只是目录变了：重读一遍，不拆掉正在读写的内容。
+      _traitDefs.clear();
       _load();
     }
   }
@@ -383,130 +424,63 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     return _canWriteRecord(e) && _schema != null;
   }
 
-  void _startBodyEdit(String currentBody) {
-    if (!_writable || _saving) return;
-    setState(() {
-      _bodyEditCtrl.value = TextEditingValue(
-        text: currentBody,
-        selection: TextSelection.collapsed(offset: currentBody.length),
-      );
-      _bodyEditError = null;
-      _editingBody = true;
-    });
-  }
-
-  void _cancelBodyEdit() {
-    if (_saving) return;
-    setState(() {
-      _editingBody = false;
-      _bodyEditError = null;
-    });
-  }
-
-  Future<void> _saveBodyEdit() async {
-    if (!_writable || _saving) return;
-    final current = _openedRecord();
-    final source = _entity;
-    final nextBody = _bodyEditCtrl.text;
-    final save = Object();
-    setState(() {
-      _save = save;
-      _bodyEditError = null;
-    });
-    try {
-      await widget.backend.callEntity(
-        widget.entityId,
-        'std/HasText@1',
-        'set_body',
-        {'body': nextBody},
-      );
-      if (!mounted || !current() || source != _entity) return;
-      setState(() {
-        _editingBody = false;
-        _bodyEditError = null;
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          behavior: SnackBarBehavior.floating,
-          content: Text('正文已更新'),
+  void _startBodyEdit(String body) {
+    final entity = _entity;
+    if (entity == null || !_writable || _saving) return;
+    final title = entity['traits']?['std/Titled@1']?['title'];
+    setState(
+      () => _openEdit(
+        _shelf!.edit(
+          widget.entityId,
+          headOf(entity),
+          body,
+          title: title is String && title.trim().isNotEmpty ? title : null,
         ),
-      );
-      await _load();
-    } catch (e) {
-      if (!mounted || !current() || source != _entity) return;
-      setState(() => _bodyEditError = '写入失败：$e');
-    } finally {
-      _finish(save);
-    }
+      ),
+    );
   }
 
-  Future<void> _openBodyFocusEditor(String titleStr) async {
-    final isCurrent = _openedRecord();
-    // 详情页可能在全屏路由之前销毁。路由独占控制器，退场动画结束后再释放。
-    final editor = TextEditingController.fromValue(_bodyEditCtrl.value);
-    final route = MaterialPageRoute<bool>(
-      fullscreenDialog: true,
-      builder: (ctx) {
-        final t = SynapTokens.of(ctx);
-        // 记录换掉后不关编辑器，写下的内容还能复制走。
-        void save() => isCurrent() && _writable && !_saving
-            ? Navigator.pop(ctx, true)
-            : ScaffoldMessenger.of(ctx).showSnackBar(
-                const SnackBar(
-                  behavior: SnackBarBehavior.floating,
-                  content: Text(_recordChanged),
-                ),
-              );
-        return Scaffold(
-          backgroundColor: t.canvasBg,
-          appBar: AppBar(
-            title: Text(
-              titleStr.isEmpty ? '专注编辑正文' : titleStr,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: t.textStyle(SynapTextRole.title),
-            ),
-            leading: IconButton(
-              tooltip: '退出全屏',
-              icon: const Icon(Icons.close_fullscreen_rounded),
-              onPressed: () => Navigator.pop(ctx, false),
-            ),
-            actions: [
-              Padding(
-                padding: const EdgeInsets.only(right: 12),
-                child: SynapButton(
-                  label: '保存',
-                  kind: SynapButtonKind.primary,
-                  compact: true,
-                  onPressed: save,
-                ),
-              ),
-            ],
-          ),
-          body: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 860),
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: SynapMarkdownEditor(
-                  controller: editor,
-                  expand: true,
-                  autofocus: true,
-                  hintText: '写下正文，支持 Markdown…',
-                  onSubmit: save,
-                  onCancel: () => Navigator.pop(ctx, false),
-                ),
-              ),
+  Widget _bodyEditor(Writing edit, String title) => WritingSurface(
+    key: ObjectKey(edit),
+    writing: edit,
+    expand: false,
+    header: Text(
+      '编辑正文',
+      style: SynapTokens.of(context).sectionLabelStyle,
+    ),
+    onSubmit: edit.submit,
+    onClose: () => setState(() => _openEdit(null)),
+    onFocus: () => openWritingPage(context, edit, title: title),
+  );
+
+  /// 上次改到一半的。继续还是放弃由人决定，不自己打开也不自己丢掉。
+  Widget _unfinishedEdit(Writing edit) {
+    final t = SynapTokens.of(context);
+    return SynapSurface(
+      subtle: true,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              '正文改到一半，还没保存',
+              style: t.textStyle(SynapTextRole.caption),
             ),
           ),
-        );
-      },
+          SynapButton(
+            label: '放弃修改',
+            kind: SynapButtonKind.ghost,
+            compact: true,
+            onPressed: () => confirmDiscard(context, edit),
+          ),
+          SynapButton(
+            label: '继续',
+            compact: true,
+            onPressed: () => setState(() => _openEdit(edit)),
+          ),
+        ],
+      ),
     );
-    unawaited(route.completed.then((_) => editor.dispose()));
-    final result = await Navigator.of(context).push(route);
-    if (!isCurrent()) return;
-    _bodyEditCtrl.value = editor.value;
-    if (result == true) await _saveBodyEdit();
   }
 
   Future<void> _editDialog(
@@ -683,7 +657,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     final matcher = _matcher;
 
     final canEditBody = bodyStr != null && _writable && !_saving;
-    final editBody = canEditBody && !_editingBody
+    final edit = _edit;
+    final paused = edit == null ? _shelf?.editing(widget.entityId) : null;
+    final editBody = canEditBody && edit == null
         ? SynapButton(
             label: '编辑正文',
             icon: Icons.edit_outlined,
@@ -694,68 +670,8 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         : null;
     final defaultBody = bodyStr == null
         ? null
-        : _editingBody && _writable
-        ? Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Text('编辑正文', style: t.sectionLabelStyle),
-                  const Spacer(),
-                  SynapButton(
-                    label: '专注全屏',
-                    icon: Icons.open_in_full_rounded,
-                    kind: SynapButtonKind.ghost,
-                    compact: true,
-                    onPressed: _saving
-                        ? null
-                        : () => _openBodyFocusEditor(titleStr),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              SynapMarkdownEditor(
-                controller: _bodyEditCtrl,
-                autofocus: true,
-                minHeight: 180,
-                hintText: '写下正文，支持 Markdown…',
-                onSubmit: _saveBodyEdit,
-                onCancel: _cancelBodyEdit,
-              ),
-              if (_bodyEditError != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  _bodyEditError!,
-                  style: t
-                      .textStyle(SynapTextRole.caption)
-                      .copyWith(color: t.danger),
-                ),
-              ],
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Text(
-                    'Ctrl+Enter 保存 · Esc 取消',
-                    style: t.textStyle(SynapTextRole.caption),
-                  ),
-                  const Spacer(),
-                  SynapButton(
-                    label: '取消',
-                    kind: SynapButtonKind.ghost,
-                    compact: true,
-                    onPressed: _saving ? null : _cancelBodyEdit,
-                  ),
-                  const SizedBox(width: 8),
-                  SynapButton(
-                    label: _saving ? '保存中…' : '保存',
-                    kind: SynapButtonKind.primary,
-                    compact: true,
-                    onPressed: _saving ? null : _saveBodyEdit,
-                  ),
-                ],
-              ),
-            ],
-          )
+        : edit != null
+        ? _bodyEditor(edit, titleStr)
         : Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -767,6 +683,10 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
                     ?editBody,
                   ],
                 ),
+                const SizedBox(height: 8),
+              ],
+              if (paused != null && !paused.isBlank) ...[
+                _unfinishedEdit(paused),
                 const SizedBox(height: 8),
               ],
               GestureDetector(

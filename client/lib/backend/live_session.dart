@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 
 import '../store/device_workspaces.dart';
 import '../store/ui_settings.dart';
+import '../writing/writing.dart';
+import '../writing/writing_store.dart';
 import 'backend_factory.dart';
 import 'http_backend.dart';
 import 'synap_backend.dart';
@@ -70,6 +72,27 @@ class LiveSessionController extends ChangeNotifier {
   Map<String, dynamic>? _catalog;
   List<String> _projections = const [];
 
+  /// 每个库没写完的东西。换库、断线重连都留着，回来接着写。
+  final _shelves = <String, WritingShelf>{};
+
+  /// 只用来在远端节点上认出这台设备自己的草稿，不含任何内容。
+  late final String _writer = () {
+    const key = 'writing.device';
+    final known = settings?.text(key);
+    if (known != null) return known;
+    final fresh = newWritingId();
+    settings?.setText(key, fresh).ignore();
+    return fresh;
+  }();
+
+  /// 当前库没写完的东西。重连期间也在，换到还没连上的库时没有。
+  WritingShelf? get writings =>
+      _shelves[_location] ??
+      (backend == null ? null : WritingShelf.of(backend!));
+
+  Future<void> flushWritings() =>
+      Future.wait([for (final shelf in _shelves.values) shelf.flush()]);
+
   int _catalogRequest = 0;
 
   int _connectGen = 0;
@@ -80,9 +103,9 @@ class LiveSessionController extends ChangeNotifier {
   /// 连接代次：每次 `connect()`（含切库重连）递增。异步结果与订阅回调
   /// 都按它丢弃迟到结果；backend 对象身份之外的第二个判据。
   int get generation => _connectGen;
-  String get _viewPreferenceKey => _mode == BackendMode.localFfi
-      ? 'activeView.local.$_localVaultDir'
-      : 'activeView.remote.$_nodeUrl';
+  String get _location => _mode == BackendMode.localFfi
+      ? 'local.$_localVaultDir'
+      : 'remote.$_nodeUrl';
   String get localVaultDir => _localVaultDir;
   SynapBackend? get backend => _backend;
   bool get connecting => _connecting;
@@ -268,7 +291,17 @@ class LiveSessionController extends ChangeNotifier {
       _status = status;
       _catalog = catalog;
       _projections = projs;
-      final key = _viewPreferenceKey;
+      final local = _mode == BackendMode.localFfi;
+      final shelf = _shelves[_location] ??= WritingShelf();
+      unawaited(
+        shelf.connect(
+          backend,
+          owner: local ? 'local' : _writer,
+          home: local ? WritingHome.device : WritingHome.node,
+        ),
+      );
+      shelf.catalog = catalog;
+      final key = 'activeView.$_location';
       void failed(Object error) {
         if (gen != _connectGen) return;
         _disconnected = true;
@@ -329,6 +362,7 @@ class LiveSessionController extends ChangeNotifier {
     final catalog = await backend.catalog();
     if (!identical(backend, _backend) || request != _catalogRequest) return;
     _catalog = catalog;
+    _shelves[_location]?.catalog = catalog;
     _projections = [
       for (final p in catalog['projections'] as List? ?? [])
         if (p is Map && p['name'] is String) p['name'] as String,
@@ -345,6 +379,7 @@ class LiveSessionController extends ChangeNotifier {
     _status = null;
     await workspace.unbind();
     if (prev != null) {
+      await WritingShelf.release(prev);
       try {
         await prev.close();
       } catch (_) {}
@@ -478,7 +513,10 @@ class LiveSessionController extends ChangeNotifier {
     workspace.dispose();
     final backend = _backend;
     _backend = null;
-    backend?.close();
+    if (backend != null) {
+      WritingShelf.release(backend).ignore();
+      backend.close();
+    }
     super.dispose();
   }
 }

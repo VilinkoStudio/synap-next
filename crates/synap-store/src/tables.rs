@@ -1,10 +1,11 @@
-//! 六张固定表。块是真相（内容寻址、只增不改）；状态是树（节点只增不改，根记录串起来）。
+//! 六张固定表，加一张用到才建的工作稿表。块是真相（内容寻址、只增不改）；状态是树（节点只增不改，根记录串起来）。
 //!
 //! * `blocks`：`BlockHash -> 密封帧`。数据块、定义块、Blob，全部内容寻址，和过去相同。
 //! * `nodes`：节点哈希 `-> 节点帧`。树的节点，只增不改，内容相同只存一份。
 //!   `blockset` 树的节点存原文（不加密，盲中继要比较）；其余树的节点走帧管道加密。
 //! * `roots`：名字 `-> 根记录`。`main` 是库本身，`draft/<id>` 是草稿。
 //! * `drafts`：草稿的操作日志。本机状态，不进树，不同步（阶段 4 填充）。
+//! * `writings`：还没正式保存的写作。本机状态，不进树，不同步，见 `writing` 模块。
 //! * `sync_ids`：`SyncId -> BlockHash`。只增的辅助索引，凭对端给的 `SyncId` 找到块。
 //! * `meta`：布局版本等少量本机状态。键用带前缀的字节串，避开已删除的旧单字节标签。
 
@@ -21,6 +22,9 @@ pub const ROOTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("roots");
 
 /// 草稿 id → 操作日志（阶段 4 填充）。
 pub const DRAFTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("drafts");
+
+/// 工作稿 → 当前内容。第一次写时才建，旧库没有它也照常打开，所以不占布局版本。
+pub const WRITINGS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("writings");
 
 /// 同步身份 → 块哈希。只增的辅助索引。
 pub const SYNC_IDS: TableDefinition<[u8; 32], [u8; 32]> = TableDefinition::new("sync_ids");

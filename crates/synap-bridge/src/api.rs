@@ -38,7 +38,8 @@ use synap_net::{FaultKind, RelayStatus, SyncConfig};
 use synap_pool::{Coordinator, Trouble};
 use synap_surface::{
     capabilities, draft_target, page_limit, required_draft_id, DraftAction, DraftCommand, Library,
-    LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT, DEFAULT_SEARCH_LIMIT,
+    LibraryError, MetadataQuery, VaultFacts, WritingCommand, DEFAULT_ROWS_LIMIT,
+    DEFAULT_SEARCH_LIMIT,
 };
 use tokio::sync::{watch, Notify};
 
@@ -862,6 +863,14 @@ pub fn bridge_draft(
     .map_err(lib_error)?;
     let library = bridge_state()?.opened()?;
     let out = library.draft(command).map_err(lib_error)?;
+    Ok(out.to_string())
+}
+
+/// `POST /v1/writings` 的镜像：工作稿的自动保存、恢复、放弃和正式保存。
+pub fn bridge_writing(command_json: String) -> Result<String, String> {
+    let command = WritingCommand::parse(parse_json(&command_json)?).map_err(lib_error)?;
+    let library = bridge_state()?.opened()?;
+    let out = library.writing(command).map_err(lib_error)?;
     Ok(out.to_string())
 }
 

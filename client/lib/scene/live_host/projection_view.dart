@@ -354,18 +354,11 @@ class _DefaultRowFrame extends StatelessWidget {
         _firstLine(map['title']) ??
         _firstLine(map['name']) ??
         _firstLine(map['label']);
-    final body = traits['std/HasText@1']?['body'] ?? row.preview?['excerpt'];
-    String? excerpt = body is String ? body : null;
-    if (stream) {
-      final raw = map['excerpt'];
-      if (raw is String && raw.trim().isNotEmpty) excerpt = raw;
-    }
-    for (final k in const ['excerpt', 'body', 'text', 'summary']) {
-      if (excerpt != null) break;
-      final value = map[k];
-      if (value is String && value.trim().isNotEmpty) excerpt = value.trim();
-    }
-    title ??= _firstLine(excerpt);
+    final passage = row.passage;
+    // 没有标题的短记在流里直接读正文，不再编一个标题重复一遍。
+    final bare = stream && title == null && passage != null;
+    final named = title != null;
+    title ??= bare ? '' : passage?.label;
     if (stream) title ??= '记录';
     if (isTodo) {
       title ??= row.sourceLabel ?? (subject == null ? '无标题待办' : '来源暂无预览');
@@ -468,19 +461,25 @@ class _DefaultRowFrame extends StatelessWidget {
       }
     }
 
-    final showExcerpt =
-        excerpt != null &&
-        excerpt != title &&
-        (stream || density == Density.card || density == Density.page);
-    final isFullBody = stream || density == Density.page;
-    final bodyWidget = showExcerpt
-        ? SynapMarkdownView(
-            data: excerpt,
-            compact: !isFullBody,
-            maxLines: isFullBody ? null : 4,
-            baseStyle: t.textStyle(SynapTextRole.body),
-          )
-        : null;
+    // 名字已经把唯一的一行说完了，就不再说第二遍。
+    final said =
+        passage != null &&
+        !bare &&
+        (named
+            ? passage.text.trim() == title
+            : !passage.text.trim().contains('\n'));
+    final bodyWidget =
+        passage == null ||
+            said ||
+            (!stream && density != Density.card && density != Density.page)
+        ? null
+        : _RowBody(
+            key: ValueKey(('body', openId)),
+            passage: passage,
+            reading: stream || density == Density.page,
+            host: composition.host,
+            id: openId,
+          );
     final trailWidget =
         trail ??
         (openId == null

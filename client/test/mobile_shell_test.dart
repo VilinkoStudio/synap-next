@@ -282,6 +282,12 @@ Future<_Session> _open(WidgetTester tester, {required Size size}) async {
   return session;
 }
 
+/// 底部终端和录入面板是同一份写作的两个界面，这里只看面板。
+Finder _sheet(String text) => find.descendant(
+  of: find.byType(MobileCaptureSheet),
+  matching: find.textContaining(text),
+);
+
 void main() {
   testWidgets('手机目录按能力分组，未列出的页仍可搜到', (tester) async {
     await _open(tester, size: const Size(390, 844));
@@ -426,7 +432,7 @@ void main() {
 
     await tester.tap(find.byTooltip('记一条').hitTestable());
     await tester.pumpAndSettle();
-    expect(find.text('还没写完'), findsOneWidget);
+    expect(_sheet('还没写完'), findsOneWidget);
   });
 
   testWidgets('换页不带走草稿，下钻记录另存一份', (tester) async {
@@ -470,7 +476,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('记一条').hitTestable());
     await tester.pumpAndSettle();
-    expect(find.text('情景草稿'), findsOneWidget);
+    expect(_sheet('情景草稿'), findsOneWidget);
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(session.workspace.viewport.currentEntityId, isNull);
@@ -485,7 +491,8 @@ void main() {
     expect(
       tester
           .widget<MobileCaptureSheet>(find.byType(MobileCaptureSheet))
-          .controller
+          .writing
+          .text
           .text,
       isEmpty,
     );
@@ -510,7 +517,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('记一条').hitTestable());
     await tester.pumpAndSettle();
-    expect(find.text('下钻草稿'), findsOneWidget);
+    expect(_sheet('下钻草稿'), findsOneWidget);
   });
 
   testWidgets('保存失败保留输入，成功后清空且停在当前页', (tester) async {
@@ -529,8 +536,8 @@ void main() {
     session.fake.writeError = StateError('连接中断');
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('连接中断'), findsOneWidget);
-    expect(find.text('过滤页里的新记录'), findsOneWidget);
+    expect(_sheet('连接中断'), findsOneWidget);
+    expect(_sheet('过滤页里的新记录'), findsOneWidget);
     expect(find.byType(MobileCaptureSheet), findsOneWidget);
 
     session.fake.writeError = null;
@@ -585,10 +592,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('记一条').hitTestable());
     await tester.pumpAndSettle();
-    expect(find.text('不能丢'), findsOneWidget);
+    expect(_sheet('不能丢'), findsOneWidget);
   });
 
-  testWidgets('切换资料库后不带回上一库的草稿', (tester) async {
+  testWidgets('断线重连接着写，换到别的库不带过去，换回来还在', (tester) async {
     final session = await _open(tester, size: const Size(390, 844));
     await tester.tap(find.text('客户项目').hitTestable());
     await tester.pumpAndSettle();
@@ -613,11 +620,32 @@ void main() {
     expect(oldBackend._windows, isEmpty);
     expect(session.connecting, isFalse);
     expect(session.fake, isNot(same(oldBackend)));
-    await tester.tap(find.text('客户项目').hitTestable());
+    Future<void> capture() async {
+      await tester.tap(find.text('客户项目').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('记一条').hitTestable());
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> leave() async {
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('返回'));
+      await tester.pumpAndSettle();
+    }
+
+    await capture();
+    expect(_sheet('旧库草稿'), findsOneWidget);
+    await leave();
+    await session.switchMode(BackendMode.remoteHttp, nodeUrl: 'http://other');
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('记一条').hitTestable());
-    await tester.pumpAndSettle();
+    await capture();
     expect(find.text('旧库草稿'), findsNothing);
+    await leave();
+    await session.switchMode(BackendMode.remoteHttp, nodeUrl: 'http://fake');
+    await tester.pumpAndSettle();
+    await capture();
+    expect(_sheet('旧库草稿'), findsOneWidget);
   });
 
   testWidgets('切走再回到同一情景，旧录入面板保留文字但不能提交', (tester) async {
@@ -641,7 +669,7 @@ void main() {
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(find.textContaining('当前页面已变化'), findsOneWidget);
-    expect(find.text('未提交的记录'), findsOneWidget);
+    expect(_sheet('未提交的记录'), findsOneWidget);
     expect(session.fake.writes, isEmpty);
   });
   testWidgets('录入面板打开后切库，旧面板不能把新输入写到另一个库', (tester) async {
@@ -692,8 +720,8 @@ void main() {
     session.fake.writeError = StateError('连接中断');
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('连接中断'), findsOneWidget);
-    expect(find.text('先不挂情景'), findsOneWidget);
+    expect(_sheet('连接中断'), findsOneWidget);
+    expect(_sheet('先不挂情景'), findsOneWidget);
     expect(find.text('将记入资料库'), findsOneWidget);
     expect(session.fake.members[_contextEntity], isNull);
 
