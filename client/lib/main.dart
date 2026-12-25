@@ -9,6 +9,7 @@ import 'backend/ai_controller.dart';
 import 'store/ui_settings.dart';
 import 'backend/backend_factory.dart';
 import 'backend/live_session.dart';
+import 'backend/sync_pool.dart';
 import 'design/platform_style.dart';
 import 'design/synap_tokens.dart';
 import 'shell/app_shell.dart';
@@ -81,6 +82,7 @@ class _SynapClientAppState extends State<SynapClientApp> {
   late final LiveSessionController _liveSession;
   late final AiController _aiController;
   late final WorkspaceRouter _router;
+  late final AppLifecycleListener _lifecycle;
 
   @override
   void initState() {
@@ -120,6 +122,12 @@ class _SynapClientAppState extends State<SynapClientApp> {
     );
     _liveSession.addListener(_bindAi);
     _bindAi();
+    // 合上盖子、切到后台以后，连接多半已经断了。回来时马上去找，不等退避。
+    _lifecycle = AppLifecycleListener(
+      onResume: () {
+        if (_liveSession.backend case final SyncPoolHost host) host.wakeSync();
+      },
+    );
   }
 
   void _bindAi() => _aiController.bind(_liveSession);
@@ -134,6 +142,7 @@ class _SynapClientAppState extends State<SynapClientApp> {
 
   @override
   void dispose() {
+    _lifecycle.dispose();
     _liveSession.removeListener(_bindAi);
     _router.dispose();
     _aiController.dispose();

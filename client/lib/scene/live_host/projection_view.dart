@@ -54,9 +54,7 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
 
   void _bindChoice() => _choice.bind(
     !widget.preview &&
-            (widget.catalog?['projections'] as List? ?? const []).any(
-              (p) => p['name'] == 'synap.settings/view_preferences',
-            )
+            _publishes(widget.catalog, 'synap.settings/view_preferences')
         ? widget.store.backend
         : null,
     'projection/${widget.page?.id ?? widget.store.projection}',
@@ -98,11 +96,17 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
       _matcher = ViewMatcher.fromCatalog(catalog);
     }
     final matcher = _matcher!;
+    final backend = store.backend;
     final host = _ViewHost(
-      backend: store.backend,
+      backend: backend,
       matcher: matcher,
       catalog: catalog,
       open: widget.onOpenEntity,
+      isCurrent: _bindingOf(
+        widget.viewport,
+        backend,
+        () => mounted && identical(widget.store.backend, backend),
+      ),
     );
     final lensDensity = lens.density;
     final lensMatches = matcher.match(
@@ -263,244 +267,52 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
   }
 }
 
-class _ProjectionRowRenderer {
-  const _ProjectionRowRenderer({
-    required this.host,
-    required this.projection,
-    this.pinnedViewId,
-  });
-  final _ViewHost host;
-  final String? projection;
-  final String? pinnedViewId;
-
-  Widget container({
-    required Key key,
-    required HostLens lens,
-    required List<WindowRow> rows,
-    ScrollController? controller,
-    bool embedded = false,
-    Density? itemDensity,
-    VoidCallback? onLoadMore,
-    ValueChanged<HostLens>? onLensChanged,
-  }) {
-    Widget layout(_PreviewRows covers) {
-      Widget withAttachments(_AttachmentRows attached) => HostContainer(
-        key: key,
-        lens: lens,
-        rows: rows,
-        controller: controller,
-        embedded: embedded,
-        itemDensity: itemDensity,
-        onLoadMore: onLoadMore,
-        onLensChanged: onLensChanged,
-        rowAction: action,
-        buildRow: (row, density) =>
-            build(row, density, covers: covers, attached: attached),
-      );
-      final backend = host.backend;
-      final projections = host.catalog?['projections'];
-      final streamIds = <String>{};
-      for (final row in rows) {
-        final value = row.value;
-        if (!_isStreamRow(value)) continue;
-        final id = refIdOf((value as Map)['id']);
-        if (id != null && !host.ancestors.contains(id)) streamIds.add(id);
-      }
-      if (backend == null ||
-          streamIds.isEmpty ||
-          projections is! List ||
-          !projections.any(
-            (p) => p is Map && p['name'] == _attachmentsProjection,
-          )) {
-        return withAttachments(const {});
-      }
-      return _StreamAttachmentWindows(
-        backend: backend,
-        ids: streamIds,
-        builder: withAttachments,
-      );
-    }
-
-    final projections = host.catalog?['projections'];
-    final backend = host.backend;
-    final density = itemDensity ?? lens.density;
-    final needsEntity =
-        projection == _membersProjection ||
-        (projection == 'sys/timeline' &&
-            pinnedViewId != kDefaultFrameLens &&
-            host.matcher.views.any(
-              (v) =>
-                  (v.projection == null || v.projection == projection) &&
-                  v.supports(density) &&
-                  density.allows(v.slot) &&
-                  (v.traits.isNotEmpty || v.schema != null),
-            ));
-    if (backend == null ||
-        (!needsEntity && projection != workspaceTodos) ||
-        projections is! List ||
-        !projections.any((p) => p is Map && p['name'] == _previewProjection)) {
-      return layout(const {});
-    }
-    final ids = <String>{};
-    for (final row in rows) {
-      final value = row.value;
-      if (value is! Map || _isStreamRow(value)) continue;
-      if (!needsEntity && _firstLine(value['title']) != null) continue;
-      final id = refIdOf(value[needsEntity ? 'id' : 'subject']);
-      if (id != null && !host.ancestors.contains(id)) ids.add(id);
-    }
-    if (ids.isEmpty) return layout(const {});
-    return _ReferencePreviews(backend: backend, ids: ids, builder: layout);
-  }
-
-  HostRowAction? action(WindowRow row, String field) {
-    final backend = host.backend;
-    final map = row.value;
-    if (backend == null || map is! Map) return null;
-    if (_isStreamRow(map) && field == 'done') {
-      return _streamCheckAction(host, row);
-    }
-    final id = refIdOf(map['id']);
-    final value = map[field];
-    final trait = switch (field) {
-      'done' when value is bool => 'std/Checkable@1',
-      'reason' when value is String => 'std/Attention@1',
-      'title' when value is String => 'std/Titled@1',
-      'body' when value is String => 'std/HasText@1',
-      _ => null,
-    };
-    if (id == null || trait == null) return null;
-    final declared = map['traits'];
-    if (host.ancestors.contains(id) ||
-        !(declared is List
-            ? declared.contains(trait)
-            : _coveredTraits(projection, map).containsKey(trait))) {
-      return null;
-    }
-    return (
-      entityId: id,
-      quickLabel: value is bool ? (value ? '重新打开' : '标记完成') : null,
-      moveTo: (next) async {
-        // 写入前只校验行本身的 Trait、当前值与 Heads，不使用来源预览。
-        final entity = await backend.getEntity(id);
-        if (entity['deleted'] == true || (entity['heads'] ?? 1) != 1) {
-          throw StateError('记录已删除或有冲突');
-        }
-        final traits = entity['traits'];
-        final current = traits is Map ? traits[trait] : null;
-        if (current is! Map || !current.containsKey(field)) {
-          throw StateError('记录不支持修改该字段');
-        }
-        if (current[field] == next) return;
-        if (current[field] != value) throw StateError('字段已更新，请刷新窗口后重试');
-        await backend.callEntity(id, trait, 'set_$field', {field: next});
-      },
-    );
-  }
-
-  Widget build(
-    WindowRow row,
+/// 列表、嵌套容器、流式卡片、挂载和显式嵌入都从这里画一个目标：
+/// 同一套证据、视图选择和默认卡框，入口只决定密度和自己多出的控件。
+extension _TargetPresentation on _ViewHost {
+  /// [beforeCall] 由持有额外约束的入口给出，缺省按行上的证据核对。
+  Widget present(
+    _Evidence target,
     Density density, {
-    _PreviewRows covers = const {},
+    String? pinned,
     _AttachmentRows attached = const {},
     Widget? lead,
     Widget? trail,
-    Future<void> Function(String, String)? beforeCall,
+    Future<void> Function(String trait, String method)? beforeCall,
   }) {
-    final raw = row.value;
-    final map = raw is Map ? raw.cast<String, dynamic>() : null;
-    final stream = _isStreamRow(map);
-    final itemDensity = stream && density == Density.row
+    // 流式行在列表里也按卡片密度展开，读完整摘录。
+    final given = target.isStream && density == Density.row
         ? Density.card
         : density;
-    final id = refIdOf(map?['id']);
-    if (id != null && host.ancestors.contains(id)) {
-      return host.link(id, itemDensity);
-    }
-    // Todo previews are indexed by source. A todo can itself be a source of
-    // another row; that must never replace its own projection evidence.
-    // Stream rows already carry schema and lightweight traits.
-    final cover = id == null || projection == workspaceTodos || stream
-        ? null
-        : covers[id];
-    final schema = cover?['schema'] ?? map?['schema'];
-    final traits = _coveredTraits(projection, cover ?? map ?? const {});
-    final declared = map?['traits'];
-    final target = ViewTarget(
-      id: id,
-      projection: projection,
-      schema: schema is String ? schema : null,
-      traits: declared is List
-          ? declared.whereType<String>().toList()
-          : traits.keys.toList(),
-    );
-    final backend = host.backend;
-    Future<void> validate(String trait, String method) async {
-      final current = await backend!.getEntity(id!);
-      final values = _traitValues(current['traits']);
-      if (current['deleted'] == true ||
-          current['error'] != null ||
-          current['writable'] == false ||
-          current['stale'] == true ||
-          (current['heads'] ?? 1) != 1 ||
-          !values.containsKey(trait) ||
-          (trait == 'std/Checkable@1' &&
-              map?['done'] is bool &&
-              values[trait]['done'] != map?['done'])) {
-        throw StateError('记录已变化或不可写');
-      }
-      if (projection == 'std/attachments' &&
-          refIdOf(values['std/AttachedTo@1']?['subject']) !=
-              refIdOf(map?['subject'])) {
-        throw StateError('挂载关系已变化');
-      }
-    }
-
-    final data = ViewData(
-      entityId: id,
-      row: projection == null ? null : map,
-      traits: traits,
-      beforeCall: stream
-          ? beforeCall
-          : beforeCall ?? (id == null || backend == null ? null : validate),
-    );
+    final id = target.id;
+    if (id != null && ancestors.contains(id)) return link(id, given);
     final composition = _ViewComposition(
-      host,
-      itemDensity,
+      this,
+      given,
       target,
-      data,
-      pinned: pinnedViewId,
+      pinned: pinned,
+      beforeCall: beforeCall ?? _rowGuard(this, target),
     );
-    final subject = projection == workspaceTodos
-        ? refIdOf(map?['subject'])
-        : null;
     final frame = composition.root(
       _DefaultRowFrame(
         composition: composition,
-        row: row,
-        cover: cover,
-        sourceLabel: subject == null ? null : _sourceLabel(covers[subject]),
-        doneAction: stream
-            ? _streamCheckAction(host, row)
-            : projection == workspaceTodos
-            ? action(row, 'done')
+        doneAction: target.isStream || target.projection == workspaceTodos
+            ? _rowAction(this, target, 'done')
             : null,
         lead: lead,
         trail: trail,
-        projection: projection,
-        stream: stream,
       ),
     );
-    if (stream && map != null) {
+    if (target.isStream) {
       return _StreamRowChrome(
-        host: host,
-        row: map,
-        attachments: id == null ? const [] : attached[id] ?? const [],
+        host: this,
+        row: target,
+        attachments: attached[id] ?? const [],
         child: frame,
       );
     }
-    if (projection == _membersProjection && map != null) {
-      return _MemberRowChrome(host: host, row: map, child: frame);
+    if (target.projection == _membersProjection && target.fields != null) {
+      return _MemberRowChrome(host: this, row: target, child: frame);
     }
     return frame;
   }
@@ -509,47 +321,40 @@ class _ProjectionRowRenderer {
 class _DefaultRowFrame extends StatelessWidget {
   const _DefaultRowFrame({
     required this.composition,
-    required this.row,
-    required this.projection,
-    this.cover,
-    this.sourceLabel,
     this.lead,
     this.trail,
     this.doneAction,
-    this.stream = false,
   });
   final _ViewComposition composition;
-  final WindowRow row;
-  final String? projection;
-  final Map<String, dynamic>? cover;
-  final String? sourceLabel;
   final HostRowAction? doneAction;
   final Widget? lead;
   final Widget? trail;
-  final bool stream;
 
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
     final density = composition.density;
     final onOpenEntity = composition.host.open;
-    final map = row.value;
-    if (map is! Map) return composition.frame(title: '${row.value}');
-    final openId = composition.data.entityId;
-    final traits = composition.data.traits;
+    final row = composition.target;
+    final map = row.fields;
+    if (map == null) return composition.frame(title: '${row.scalar}');
+    final openId = row.id;
+    final traits = row.traits;
+    final projection = row.projection;
+    final stream = row.isStream;
     final check =
-        traits['std/Checkable@1']?['done'] ??
+        traits[_checkable]?['done'] ??
         (projection == 'sys/timeline' ? map['done'] : null);
     final done = check is bool ? check : null;
     final isTodo = projection == workspaceTodos;
-    final subject = isTodo ? refIdOf(map['subject']) : null;
+    final subject = isTodo ? row.subject : null;
 
     String? title = _firstLine(traits['std/Titled@1']?['title']);
     title ??=
         _firstLine(map['title']) ??
         _firstLine(map['name']) ??
         _firstLine(map['label']);
-    final body = traits['std/HasText@1']?['body'] ?? cover?['excerpt'];
+    final body = traits['std/HasText@1']?['body'] ?? row.preview?['excerpt'];
     String? excerpt = body is String ? body : null;
     if (stream) {
       final raw = map['excerpt'];
@@ -562,8 +367,10 @@ class _DefaultRowFrame extends StatelessWidget {
     }
     title ??= _firstLine(excerpt);
     if (stream) title ??= '记录';
-    if (isTodo) title ??= sourceLabel ?? (subject == null ? '无标题待办' : '来源暂无预览');
-    if (projection == 'std/attachments') {
+    if (isTodo) {
+      title ??= row.sourceLabel ?? (subject == null ? '无标题待办' : '来源暂无预览');
+    }
+    if (projection == _attachmentsProjection) {
       title ??= done == null ? '关联记录' : '待办事项';
     }
     if (projection == 'sys/timeline' ||
@@ -571,16 +378,13 @@ class _DefaultRowFrame extends StatelessWidget {
         projection == null) {
       title ??= done != null
           ? (done ? '已完成的事项' : '待办事项')
-          : projection == _membersProjection && cover == null
+          : projection == _membersProjection && row.preview == null
           ? '成员暂无预览'
           : '记录';
     }
     if (title == null) {
       final fields =
-          map.keys
-              .whereType<String>()
-              .where((key) => key != 'traits' && key != 'schema')
-              .toList()
+          map.keys.where((key) => key != 'traits' && key != 'schema').toList()
             ..sort();
       title = fields
           .where(
@@ -654,12 +458,8 @@ class _DefaultRowFrame extends StatelessWidget {
         'done',
         if (stream) ...['context', 'previous', 'source', 'schema'],
       };
-      final extraKeys =
-          map.keys
-              .whereType<String>()
-              .where((k) => !consumed.contains(k))
-              .toList()
-            ..sort();
+      final extraKeys = map.keys.where((k) => !consumed.contains(k)).toList()
+        ..sort();
       for (final k in extraKeys.take(3)) {
         final val = map[k];
         if (val is num || val is bool) {
@@ -672,14 +472,13 @@ class _DefaultRowFrame extends StatelessWidget {
         excerpt != null &&
         excerpt != title &&
         (stream || density == Density.card || density == Density.page);
+    final isFullBody = stream || density == Density.page;
     final bodyWidget = showExcerpt
-        ? Text(
-            excerpt,
-            maxLines: stream || density == Density.page ? null : 4,
-            overflow: stream || density == Density.page
-                ? TextOverflow.visible
-                : TextOverflow.ellipsis,
-            style: t.textStyle(SynapTextRole.body),
+        ? SynapMarkdownView(
+            data: excerpt,
+            compact: !isFullBody,
+            maxLines: isFullBody ? null : 4,
+            baseStyle: t.textStyle(SynapTextRole.body),
           )
         : null;
     final trailWidget =

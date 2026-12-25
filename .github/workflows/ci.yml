@@ -27,7 +27,7 @@ jobs:
   # 到 main 的 PR 标题 = squash 后的提交标题 = release note 的一行，所以在这里挡住不合规的。
   # 开发线上的提交不进发布说明，不校验。
   pr-title:
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: 校验 PR 标题
@@ -60,13 +60,15 @@ jobs:
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request'
         with:
-          # PR 的临时合并提交和它的父提交就足够做两棵树的比较。
           fetch-depth: 2
 
       - name: 判断受影响模块
         id: filter
+        env:
+          # Stack 上层 PR 的直接 base 是上一层分支，不一定在临时合并提交的父节点里。
+          BASE_SHA: ${{ github.event.pull_request.stack.base.sha || github.event.pull_request.base.sha }}
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "client=true" >> "$GITHUB_OUTPUT"
             echo "design=true" >> "$GITHUB_OUTPUT"
@@ -74,7 +76,10 @@ jobs:
             exit 0
           fi
 
-          changed="$(git diff --no-renames --name-only "${{ github.event.pull_request.base.sha }}" HEAD)"
+          if ! git rev-parse --verify --quiet "$BASE_SHA^{commit}" >/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          fi
+          changed="$(git diff --no-renames --name-only "$BASE_SHA" HEAD)"
           echo "Changed files:"
           echo "$changed"
 
@@ -83,13 +88,13 @@ jobs:
           design=false
           release=false
 
-          if echo "$changed" | grep -Eq '^(Cargo\.toml|Cargo\.lock|\.cargo/|crates/|evals/|\.github/workflows/ci\.yml$)'; then
+          if grep -Eq '^(Cargo\.toml|Cargo\.lock|\.cargo/|crates/|evals/|tools/|\.github/workflows/ci\.yml$)' <<< "$changed"; then
             rust=true
           fi
-          if echo "$changed" | grep -Eq '^(client/|\.fvmrc$|\.github/workflows/ci\.yml$)'; then
+          if grep -Eq '^(client/|\.fvmrc$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
             client=true
           fi
-          if echo "$changed" | grep -Eq '^(design/|\.github/workflows/ci\.yml$)'; then
+          if grep -Eq '^(design/|\.github/workflows/ci\.yml$)' <<< "$changed"; then
             design=true
           fi
           if echo "$changed" | grep -Eq '^(release/|scripts/(test_)?release\.py$|docs/019-distribution\.md$|\.github/workflows/)'; then
@@ -132,6 +137,13 @@ jobs:
       - name: cargo clippy
         if: hashFiles('Cargo.toml') != ''
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # 静态检查的测试拿它对照；CI 里缺它算失败，不跳过。
+      - name: 构建 Luau 静态分析器
+        if: hashFiles('tools/luau-check/CMakeLists.txt') != ''
+        run: |
+          cmake -S tools/luau-check -B target/luau-check -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/luau-check --target synap-luau-check --parallel
 
       - name: cargo nextest
         if: hashFiles('Cargo.toml') != ''

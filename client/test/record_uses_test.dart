@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show SelectedContent;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synap_client/backend/synap_backend.dart';
 import 'package:synap_client/design/platform_style.dart';
@@ -234,11 +235,8 @@ void main() {
       expect(find.text('std/Attributes@1'), findsNothing);
       expect(find.text('删除笔记'), findsNothing);
       expect(find.text('移出情景'), findsNothing);
-      final body = tester.widget<SelectableText>(find.byType(SelectableText));
-      body.onSelectionChanged!(
-        const TextSelection(baseOffset: 7, extentOffset: 4),
-        SelectionChangedCause.drag,
-      );
+      final body = tester.widget<SelectionArea>(find.byType(SelectionArea));
+      body.onSelectionChanged!(const SelectedContent(plainText: ' two '));
       await tester.tap(find.text('基于此新建待办'));
       await tester.pumpAndSettle();
       expect(find.byType(TextField), findsOneWidget);

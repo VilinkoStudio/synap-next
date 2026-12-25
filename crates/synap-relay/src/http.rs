@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use axum::{
     body::Bytes,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade},
         Path, State,
     },
     http::{HeaderMap, Request, StatusCode},
@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::auth::{self, RelayAuth};
 use crate::mailbox::MailboxStore;
 use crate::proto::*;
-use crate::store::{RelayBackend, RelayStore};
+use crate::store::{RelayBackend, RelayStore, Stored, Unavailable};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -138,11 +138,14 @@ impl AppError {
             message: message.into(),
         }
     }
-    fn unavailable(message: impl Into<String>) -> Self {
+}
+
+impl From<Unavailable> for AppError {
+    fn from(err: Unavailable) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code: "backend_unavailable",
-            message: message.into(),
+            message: err.to_string(),
         }
     }
 }
@@ -251,7 +254,7 @@ struct Ready {
 
 async fn readyz(State(state): State<AppState>) -> Result<Json<Ready>, AppError> {
     let relay = state.inner.relay.read().await;
-    relay.health().await.map_err(AppError::unavailable)?;
+    relay.health().await?;
     Ok(Json(Ready {
         ready: true,
         backend: relay.backend_name().to_string(),
@@ -263,6 +266,7 @@ struct StatusResponse {
     service: &'static str,
     server_name: String,
     backend: String,
+    durable: Option<bool>,
     frames: usize,
     bytes: u64,
     mailboxes: usize,
@@ -273,31 +277,32 @@ struct StatusResponse {
     uptime_ms: u64,
 }
 
-async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
+async fn status(State(state): State<AppState>) -> Result<Json<StatusResponse>, AppError> {
     let relay = state.inner.relay.read().await;
     let mailbox = state.inner.mailbox.lock().await;
-    Json(StatusResponse {
+    Ok(Json(StatusResponse {
         service: "synap-relay",
         server_name: state.inner.server_name.clone(),
         backend: relay.backend_name().to_string(),
-        frames: relay.frame_count().await,
-        bytes: relay.total_bytes().await,
+        durable: relay.durable(),
+        frames: relay.frame_count().await?,
+        bytes: relay.total_bytes().await?,
         mailboxes: mailbox.mailbox_count(),
         buffered_slots: mailbox.buffered_slots(),
         total_post: mailbox.total_post,
         total_ack: mailbox.total_ack,
         live_subscribers: state.inner.live.live_count(),
         uptime_ms: now_ms().saturating_sub(state.inner.started_at_ms),
-    })
+    }))
 }
 
 // ---- 同步 REST ----
 
-async fn sync_root(State(state): State<AppState>) -> Json<RootResponse> {
+async fn sync_root(State(state): State<AppState>) -> Result<Json<RootResponse>, AppError> {
     let relay = state.inner.relay.read().await;
-    let count = relay.ids().await.len() as u64;
-    let root = relay.root().await.map(|hash| hex::encode(hash.as_bytes()));
-    Json(RootResponse { root, count })
+    let count = relay.frame_count().await? as u64;
+    let root = relay.root().await?.map(|hash| hex::encode(hash.as_bytes()));
+    Ok(Json(RootResponse { root, count }))
 }
 
 async fn sync_nodes(
@@ -309,7 +314,7 @@ async fn sync_nodes(
     for text in &body.hashes {
         let raw = hash_from_hex(text).map_err(|err| AppError::bad_request("bad_hash", err))?;
         let hash = synap_sync::NodeHash::from_bytes(raw);
-        if let Some(body) = relay.node(&hash).await {
+        if let Some(body) = relay.node(&hash).await? {
             nodes.push(NodeJson {
                 hash: text.clone(),
                 body: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body),
@@ -323,16 +328,10 @@ async fn sync_put(
     State(state): State<AppState>,
     Json(body): Json<PutBody>,
 ) -> Result<Json<PutResponse>, AppError> {
-    let mut relay = state.inner.relay.write().await;
-    let mut accepted = 0;
-    for f in &body.frames {
-        let (id, raw) = f
-            .decode()
-            .map_err(|e| AppError::bad_request("bad_frame", e))?;
-        relay.put(id, raw).await;
-        accepted += 1;
-    }
-    drop(relay);
+    let frames: Result<Vec<_>, _> = body.frames.iter().map(FrameJson::decode).collect();
+    let frames = frames.map_err(|e| AppError::bad_request("bad_frame", e))?;
+    let accepted = frames.len();
+    state.inner.relay.write().await.put(frames).await?;
     // 入库即扇出：已 Subscribe 的长连接以 unsolicited Batch 收到。
     state.inner.live.publish(body.frames.clone());
     Ok(Json(PutResponse { accepted }))
@@ -348,8 +347,8 @@ async fn sync_fetch(
     }
     let relay = state.inner.relay.read().await;
     let frames = relay
-        .batch_get(&ids)
-        .await
+        .get(&ids)
+        .await?
         .iter()
         .map(|(id, raw)| FrameJson::encode(id, raw))
         .collect();
@@ -380,93 +379,23 @@ async fn ws_loop(state: AppState, mut socket: WebSocket) {
                     Ok(m) => m,
                     Err(_) => continue,
                 };
-                let reply: Option<WsMsg> = match incoming {
-                    WsMsg::Hello { .. } => {
-                        let relay = state.inner.relay.read().await;
-                        let root = relay
-                            .root()
-                            .await
-                            .map(|hash| hex::encode(hash.as_bytes()));
-                        Some(WsMsg::Root { root })
+                let subscribe = matches!(incoming, WsMsg::Subscribe {});
+                let reply = match answer(&state, incoming).await {
+                    Ok(reply) => reply,
+                    Err(_) => {
+                        // 说清楚是中继自己的存储出了问题。客户端退避后重来，
+                        // 不会把读失败当成空库，也不会把写失败当成收下。
+                        let _ = socket.send(Message::Close(Some(CloseFrame {
+                            code: close_code::ERROR,
+                            reason: "backend_unavailable".into(),
+                        }))).await;
+                        break;
                     }
-                    WsMsg::NodesReq { hashes } => {
-                        let relay = state.inner.relay.read().await;
-                        let mut nodes = Vec::new();
-                        for text in hashes {
-                            let Ok(raw) = hash_from_hex(&text) else {
-                                continue;
-                            };
-                            let hash = synap_sync::NodeHash::from_bytes(raw);
-                            if let Some(body) = relay.node(&hash).await {
-                                nodes.push(NodeJson {
-                                    hash: text,
-                                    body: base64::Engine::encode(
-                                        &base64::engine::general_purpose::STANDARD,
-                                        body,
-                                    ),
-                                });
-                            }
-                        }
-                        Some(WsMsg::Nodes { nodes })
-                    }
-                    WsMsg::WantReq { ids } => {
-                        let mut wanted = Vec::with_capacity(ids.len());
-                        let mut ok = true;
-                        for s in &ids {
-                            match id_from_hex(s) {
-                                Ok(id) => wanted.push(id),
-                                Err(_) => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if !ok {
-                            None
-                        } else {
-                            let relay = state.inner.relay.read().await;
-                            let frames = relay
-                                .batch_get(&wanted)
-                                .await
-                                .iter()
-                                .map(|(id, raw)| FrameJson::encode(id, raw))
-                                .collect();
-                            Some(WsMsg::Frames { frames })
-                        }
-                    }
-                    WsMsg::Batch { frames } => {
-                        let mut relay = state.inner.relay.write().await;
-                        let mut accepted = 0;
-                        let mut valid = Vec::new();
-                        for f in &frames {
-                            if let Ok((id, raw)) = f.decode() {
-                                relay.put(id, raw).await;
-                                accepted += 1;
-                                valid.push(f.clone());
-                            }
-                        }
-                        drop(relay);
-                        // 入库即扇出（含回声：发送方自己若已订阅也会收到一份，去重即可）。
-                        state.inner.live.publish(valid);
-                        Some(WsMsg::Ack { accepted })
-                    }
-                    WsMsg::Subscribe {} => {
-                        if !live {
-                            live = true;
-                            state.inner.live.mark_live();
-                        }
-                        Some(WsMsg::Subscribed {})
-                    }
-                    WsMsg::Ping {} => Some(WsMsg::Pong {}),
-                    WsMsg::Root { .. }
-                    | WsMsg::Nodes { .. }
-                    | WsMsg::Frames { .. }
-                    | WsMsg::Ack { .. }
-                    | WsMsg::Done {}
-                    | WsMsg::Subscribed {}
-                    | WsMsg::Pong {}
-                    | WsMsg::Stale {} => None,
                 };
+                if subscribe && !live {
+                    live = true;
+                    state.inner.live.mark_live();
+                }
                 if let Some(reply) = reply {
                     let text = serde_json::to_string(&reply).unwrap_or_default();
                     if socket.send(Message::Text(text.into())).await.is_err() {
@@ -491,6 +420,72 @@ async fn ws_loop(state: AppState, mut socket: WebSocket) {
     if live {
         state.inner.live.unmark_live();
     }
+}
+
+/// 对一条 WS 消息的答复。只有后端不可用才是错误，坏消息照旧忽略。
+async fn answer(state: &AppState, incoming: WsMsg) -> Stored<Option<WsMsg>> {
+    Ok(Some(match incoming {
+        WsMsg::Hello { .. } => {
+            let relay = state.inner.relay.read().await;
+            let root = relay.root().await?;
+            WsMsg::Root {
+                root: root.map(|hash| hex::encode(hash.as_bytes())),
+                durable: relay.durable(),
+            }
+        }
+        WsMsg::NodesReq { hashes } => {
+            let relay = state.inner.relay.read().await;
+            let mut nodes = Vec::new();
+            for text in hashes {
+                let Ok(raw) = hash_from_hex(&text) else {
+                    continue;
+                };
+                let hash = synap_sync::NodeHash::from_bytes(raw);
+                if let Some(body) = relay.node(&hash).await? {
+                    let engine = &base64::engine::general_purpose::STANDARD;
+                    nodes.push(NodeJson {
+                        hash: text,
+                        body: base64::Engine::encode(engine, body),
+                    });
+                }
+            }
+            WsMsg::Nodes { nodes }
+        }
+        WsMsg::WantReq { ids } => {
+            let wanted: Result<Vec<_>, _> = ids.iter().map(|id| id_from_hex(id)).collect();
+            let Ok(wanted) = wanted else {
+                return Ok(None);
+            };
+            let frames = state.inner.relay.read().await.get(&wanted).await?;
+            WsMsg::Frames {
+                frames: frames
+                    .iter()
+                    .map(|(id, raw)| FrameJson::encode(id, raw))
+                    .collect(),
+            }
+        }
+        WsMsg::Batch { frames } => {
+            let (valid, decoded): (Vec<_>, Vec<_>) = frames
+                .into_iter()
+                .filter_map(|frame| frame.decode().ok().map(|raw| (frame, raw)))
+                .unzip();
+            let accepted = decoded.len();
+            state.inner.relay.write().await.put(decoded).await?;
+            // 入库即扇出（含回声：发送方自己若已订阅也会收到一份，去重即可）。
+            state.inner.live.publish(valid);
+            WsMsg::Ack { accepted }
+        }
+        WsMsg::Subscribe {} => WsMsg::Subscribed {},
+        WsMsg::Ping {} => WsMsg::Pong {},
+        WsMsg::Root { .. }
+        | WsMsg::Nodes { .. }
+        | WsMsg::Frames { .. }
+        | WsMsg::Ack { .. }
+        | WsMsg::Done {}
+        | WsMsg::Subscribed {}
+        | WsMsg::Pong {}
+        | WsMsg::Stale {} => return Ok(None),
+    }))
 }
 
 // ---- 邮箱信令（一次性消息，保留老语义） ----

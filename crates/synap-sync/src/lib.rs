@@ -1,11 +1,14 @@
-//! synap-sync：同步的一轮对账。
+//! synap-sync：两份 main 之间差什么。
 //!
-//! 两边比较 main 的 `blockset` 树。根相同就已经一致；不同就从上往下要节点，
-//! 只进入本地没有的子树，最后交换缺的帧。不绑定 tokio。
+//! 直连、中继和重连补齐共用 [`Comparison`]；直连会话用 [`Ledger`] 记住对端已经
+//! 证明拥有什么。不绑定 tokio，也不认识连接。
 
-mod exchange;
-mod walk;
+mod compare;
+mod ledger;
+mod nodes;
 
-pub use exchange::{sync_with, SyncEndpoint, SyncError, SyncReport, VolumeEndpoint};
+pub use compare::{Comparison, Progress, SyncError, NODE_BATCH};
+pub use ledger::{Ledger, Plan, Root, Word};
+pub use nodes::MemoryNodes;
 pub use synap_core::{open_node, NodeHash, OpenedNode, SyncId};
-pub use walk::{remote_ids, unresolved, MemoryNodes};
+pub use synap_store::Difference;

@@ -75,14 +75,17 @@ struct Status {
     root: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     custody: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volume_bytes: Option<u64>,
 }
 
 async fn status(State(state): State<Arc<NodeState>>) -> Result<Json<Status>, (StatusCode, String)> {
-    let (root, custody) = match &state.library {
-        None => (None, None),
+    let (root, custody, volume_bytes) = match &state.library {
+        None => (None, None, None),
         Some(vault) => (
             vault.root().map_err(internal)?,
             Some(vault.custody().map_err(internal)?),
+            vault.volume_bytes().map_err(internal)?,
         ),
     };
     Ok(Json(Status {
@@ -92,6 +95,7 @@ async fn status(State(state): State<Arc<NodeState>>) -> Result<Json<Status>, (St
         uptime_ms: synap_surface::uptime_ms(&state),
         root,
         custody,
+        volume_bytes,
     }))
 }
 
@@ -139,6 +143,7 @@ mod tests {
         let (st, body) = get("/v1/status").await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["data_dir"], "/tmp/synap-test");
+        assert!(body.get("volume_bytes").is_none(), "{body}");
     }
 }
 
@@ -259,6 +264,30 @@ view "test.draftui/card@1" {
             get(router, &format!("{path}&draft=missing")).await.0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn status_reports_open_volume_bytes_without_backups() {
+        let dir = temp_dir();
+        let session = synap_engine::open_session(&dir, "size-node").unwrap();
+        let volume = dir.join(synap_engine::vault::VOLUME_FILE);
+        std::fs::write(dir.join("volume.bak"), vec![0u8; 96 * 1024]).unwrap();
+        let expected = std::fs::metadata(&volume).unwrap().len();
+        let router = build_app_router(Arc::new(
+            NodeState::new("size-node".into(), dir.display().to_string())
+                .with_library(session.library.clone()),
+        ));
+        let (status, body) = get(router, "/v1/status").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body = json(&body);
+        assert_eq!(body["volume_bytes"].as_u64(), Some(expected), "{body}");
+        assert_ne!(
+            body["volume_bytes"].as_u64(),
+            Some(expected + 96 * 1024),
+            "backup copies must not be counted: {body}"
+        );
+        session.library.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

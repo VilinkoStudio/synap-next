@@ -1,7 +1,7 @@
 name: synap_client
 description: Synap single client package. One UI on SynapBackend; io bundles the kernel via FFI, web is a pure-Dart thin client over synap-http.
 publish_to: 'none'
-version: 0.1.0-alpha.1
+version: 0.2.0-alpha.1+2
 
 environment:
   sdk: ^3.12.0
@@ -24,6 +24,7 @@ dependencies:
   file_selector: ^1.1.0
   package_info_plus: ^10.2.2
   flutter_file_dialog: ^3.3.6
+  markdown: ^7.4.0
 
 dev_dependencies:
   flutter_test:

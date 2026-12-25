@@ -18,7 +18,7 @@ flowchart LR
   R --> H[synap-http · 远端节点]
 ```
 
-仍然只有一个 Flutter 宿主。创建资料库和加入已有资料库是两个入口；加入会新建副本，不覆盖当前库。原生端「设置 → 同步」分别管理实验性局域网直连和持久中继。桌面也可从工具栏进入；正常时保持安静，待确认、暂停和故障才突出提示。共享 main 的变化由现有 `watch` 原地刷新，普通编辑不需要手动同步。成员与授权只在本机管理，不走普通 Lua / AI 写方法。范围和风险见 [017](017-trust-pool.md)。
+仍然只有一个 Flutter 宿主。创建资料库和加入已有资料库是两个入口；加入会新建副本，不覆盖当前库。原生端的同步只在「设置 → 同步」里，先说这份资料库在哪些设备上、各自确认到哪、要不要做什么，再说可选的持久中继。设备离线是平常的事，不当成故障；只有要人动手时才提醒，并给出下一步。界面只展示内核给的事实和错误代码，不自己推断协议状态。共享 main 的变化由现有 `watch` 原地刷新，普通编辑不需要手动同步。成员与授权只在本机管理，不走普通 Lua / AI 写方法。范围和风险见 [017](017-trust-pool.md)。
 
 下面按 [002](002-architecture.md) 的设计列出六类职责，名称表示逻辑操作。当前各端已开放的能力见 [008 §六](008-synap-node.md#六两套网络接口app-与-ai)。
 
@@ -27,7 +27,7 @@ flowchart LR
 3. `dispatch(WriteReq)`：唯一写入口。`WriteReq` 只有两种形态——`TraitCall { entity_id, trait_id, method, args }` 与 `Construct { schema_id, args }`；插件管理（插件信任升级、归档）走保留的 `sys/*` Trait。资料库的设备成员、授权与撤销属于 `synap-pool` 的协议控制面，不走这类写方法（见 [017](017-trust-pool.md)）。
 4. `inspect_entity(entity_id)`：拉取实体的 `SchemaId`、当前具备的 Trait 列表、Heads、历史版本链与字段级冲突详情（用于 Lens 切换、时间轴和冲突 Diff 界面）。
 5. 元数据目录：`catalog`（插件/Schema/Trait/组件/实现/投影/声明式视图的一行清单，不带写作指南）与 `schema/trait/component/projection/view` 的按需详情（视图匹配见 [012 §5](012-ui-composition.md#五ui-插件存储与生命周期同库按条管理)）。草稿审阅页把同一草稿 ID 传给目录和详情，看到未发布的定义；普通页面省略 ID，读 main。UI 与 Agent 的 `describe` 使用同一份元数据，但 UI 不请求整份 `describe`。
-6. `sync_trigger / export_trigger`：手动触发同步（排障或立即重试）或文件导入导出；普通使用下后台同步自动进行，界面经现有 `watch` 原地刷新，不需要手动同步（多设备同步设计见 [017](017-trust-pool.md)）。
+6. `sync_trigger / export_trigger`：手动触发同步（排障或立即重试）或文件导入导出；应用回到前台时宿主也会触发一次；普通使用下后台同步自动进行，界面经现有 `watch` 原地刷新，不需要手动同步（多设备同步设计见 [017](017-trust-pool.md)）。
 
 视图、`RangeStore` 与宿主按操作能力选择交互，不按本地或远端分支。按 [015](015-records-and-attachments.md#从同一条记录发起操作) 的设计，挂载菜单要从当前目标的定义和来源实体共同得出。只有桥支持草稿参数、Dart 接口还没暴露时，不能拿 main 的定义代替草稿定义。
 

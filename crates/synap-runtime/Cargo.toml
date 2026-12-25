@@ -4,12 +4,18 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+# 只给测试用的工作量计数，发布构建不开。
+measure = []
+
 [dependencies]
 synap-core.workspace = true
 synap-store.workspace = true
 blake3.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 thiserror.workspace = true
 serde_json.workspace = true
 serde.workspace = true
-# LuaJIT。要的是 5.1 语义 + JIT；`vendored` 自带源码，不依赖系统 libluajit。
-mlua = { version = "0.12", features = ["luajit", "vendored"] }
+# Luau 解释器，源码随 crate 固定版本。分析器是另外的工具，见 `tools/luau-check`。
+mlua = { version = "0.12", features = ["luau"] }
+memchr = "2"

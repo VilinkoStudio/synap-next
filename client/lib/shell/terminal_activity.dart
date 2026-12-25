@@ -6,46 +6,10 @@ class _AnswerText extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
-    final spans = <InlineSpan>[];
-    final lines = answer.split('\n');
-    for (var i = 0; i < lines.length; i++) {
-      if (i > 0) spans.add(const TextSpan(text: '\n'));
-      var line = lines[i];
-      final heading = RegExp(r'^#{1,4} +').firstMatch(line);
-      if (heading != null) line = line.substring(heading.end);
-      if (line.startsWith('- ')) line = '• ${line.substring(2)}';
-      final parts = <InlineSpan>[];
-      var start = 0;
-      for (final match in RegExp(r'\*\*(.+?)\*\*|`([^`]+)`').allMatches(line)) {
-        parts.add(TextSpan(text: line.substring(start, match.start)));
-        parts.add(
-          TextSpan(
-            text: match[1] ?? match[2],
-            style: match[1] != null
-                ? const TextStyle(fontWeight: FontWeight.w600)
-                : TextStyle(
-                    fontFamily: 'monospace',
-                    backgroundColor: t.surfaceBg,
-                  ),
-          ),
-        );
-        start = match.end;
-      }
-      parts.add(TextSpan(text: line.substring(start)));
-      spans.add(
-        TextSpan(
-          children: parts,
-          style: heading != null
-              ? const TextStyle(fontWeight: FontWeight.w600)
-              : null,
-        ),
-      );
-    }
-    return SelectableText.rich(
-      TextSpan(
-        children: spans,
-        style: t.textStyle(SynapTextRole.body).copyWith(height: 1.55),
-      ),
+    return SynapMarkdownView(
+      data: answer,
+      selectable: true,
+      baseStyle: t.textStyle(SynapTextRole.body).copyWith(height: 1.55),
     );
   }
 }

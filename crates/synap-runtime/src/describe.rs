@@ -6,11 +6,12 @@
 //! 三个 surface（HTTP / MCP / FFI）都说这些形状，见 `synap-surface::Library`。
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use serde_json::{json, Value};
 use synap_core::{Block, BlockHash, EntityId, SchemaId};
 
-use crate::engine::{is_runtime_block, schema_for_block, Engine, EngineError};
+use crate::engine::{is_runtime_block, remember_revision, schema_for_block, Engine, EngineError};
 use crate::registry::Registry;
 use crate::revision::{self, DefKey};
 use crate::text::to_json;
@@ -20,6 +21,10 @@ use crate::types::{TypeSpec, VersionedName};
 pub const AUTHORING_GUIDE: &str = r#"-- A plugin is one Lua file. Every declaration is `keyword "id" { fields }`; ids are nominal.
 -- Functions are pure: projection inputs are an entity, an upstream row or a joined pair, never a database handle.
 -- The only injected value is `ctx.now`: the write's Hlc, passed to construct and write methods.
+-- synap.date: iso(y,m,d), parts("YYYY-MM-DD") -> {year,month,day,weekday} (Mon=1),
+-- add_days(day,n), from_ms(ms,offset_minutes) (UTC=0). Invalid calendar dates return nil.
+-- synap.text: clip_bytes(text,n) keeps a UTF-8 prefix; excerpt(text,n) collapses whitespace,
+-- keeps up to n Unicode scalars and appends … when truncated. Both limits are nonnegative integers.
 plugin "me.course" { api = 1 }                       -- id; names you declare must not use std/ or sys/
 schema "me.course/grade" {                            -- entity type, default major @1
   compose = { title = "std/Title@1", tags = "std/Tags@1?" },  -- reuse std components; `?` = optional
@@ -106,6 +111,8 @@ projection "me.course/failing" {
 --   compose  ui.embed({ref, density}) ui.container({projection, key_prefix, lens, item_density})
 -- gap: xs|sm|md|lg  align: start|center|end|stretch  role: title|subtitle|body|caption|code
 -- tone: neutral|accent|ok|warn|danger  kind: primary|secondary|ghost|danger
+-- Luau syntax works: type annotations, `if a then b else c`, `x += 1`. With --!strict on line 1,
+-- `synap-node check --file x.lua [--draft id]` finds typos and unchecked optionals without running it.
 -- No os/io/time/random/coroutine; pairs() is sorted. Invalid sums abort the write, not just one row."#;
 
 impl Engine {
@@ -248,7 +255,7 @@ impl Engine {
     pub fn component_info_at(&self, root: &str, id: &str) -> Result<Value, EngineError> {
         let id = VersionedName::parse(id)?;
         let draft = self.registry_on(root)?;
-        let registry = draft.as_ref().unwrap_or_else(|| self.registry());
+        let registry = draft.as_deref().unwrap_or_else(|| self.registry());
         for (plugin, def) in registry.definitions().components() {
             if def.id == id {
                 return Ok(component_entry(plugin.id(), def));
@@ -260,7 +267,7 @@ impl Engine {
     /// Export the Lua reconstructed from the definitions active on this root.
     pub fn plugin_source_at(&self, root: &str, id: &str) -> Result<Value, EngineError> {
         let draft = self.registry_on(root)?;
-        let registry = draft.as_ref().unwrap_or_else(|| self.registry());
+        let registry = draft.as_deref().unwrap_or_else(|| self.registry());
         let plugin = registry
             .definitions()
             .plugins()
@@ -305,7 +312,7 @@ impl Engine {
     pub fn trait_info_at(&self, root: &str, name: &str) -> Result<Value, EngineError> {
         let id = crate::types::parse_trait(name)?;
         let draft = self.registry_on(root)?;
-        let registry = draft.as_ref().unwrap_or_else(|| self.registry());
+        let registry = draft.as_deref().unwrap_or_else(|| self.registry());
         for (plugin, def) in registry.definitions().traits() {
             if def.id == id {
                 return Ok(trait_detail_entry(plugin.id(), def));
@@ -328,7 +335,7 @@ impl Engine {
         if name == crate::engine::SYS_TIMELINE {
             return Ok(sys_timeline_entry());
         }
-        let registry = draft.as_ref().unwrap_or_else(|| self.registry());
+        let registry = draft.as_deref().unwrap_or_else(|| self.registry());
         for meta in registry.projection_metas() {
             if meta.name == name {
                 return Ok(projection_entry(registry, meta));
@@ -347,7 +354,7 @@ impl Engine {
     pub fn view_info_at(&self, root: &str, id: &str) -> Result<Value, EngineError> {
         let want = crate::types::VersionedName::parse(id)?;
         let draft = self.registry_on(root)?;
-        let registry = draft.as_ref().unwrap_or_else(|| self.registry());
+        let registry = draft.as_deref().unwrap_or_else(|| self.registry());
         for (plugin, def) in registry.definitions().views() {
             if def.id == want {
                 return Ok(view_detail_entry(registry, plugin.id(), def));
@@ -372,15 +379,15 @@ impl Engine {
     /// 读一个实体，定义按 `root` 解释。草稿不存在 / 已丢弃时先报缺失。
     pub fn get_entity_at(&self, root: &str, entity: EntityId) -> Result<Value, EngineError> {
         let draft_registry = self.registry_on(root)?;
-        let registry = draft_registry.as_ref().unwrap_or_else(|| self.registry());
+        let registry = draft_registry.as_deref().unwrap_or_else(|| self.registry());
         let view = self.volume().view(root)?;
         let heads = view.heads(&entity)?;
         self.entity_doc(&view, registry, root, entity, &heads)
     }
 
-    /// 这个根上的注册表：main 用引擎缓存的（`None`），草稿按它自己的定义现建。
+    /// 这个根上的注册表：main 用引擎缓存的（`None`），草稿按它自己的定义。
     /// 未知 / 已丢弃的草稿在这里就报错，不会得到一个空库样子的注册表。
-    pub(crate) fn registry_on(&self, root: &str) -> Result<Option<Registry>, EngineError> {
+    pub(crate) fn registry_on(&self, root: &str) -> Result<Option<Rc<Registry>>, EngineError> {
         self.check_draft_root(root)?;
         if root == synap_store::MAIN_ROOT {
             Ok(None)
@@ -391,13 +398,13 @@ impl Engine {
 
     /// 一份根上的元数据事实：定义、每个 Schema 的实体数、各插件指纹与版本归属。
     ///
-    /// main 直接借引擎缓存的注册表，草稿才按自己的定义现建；两种根都只扫一次实体头。
+    /// main 直接借引擎缓存的注册表，草稿按自己的定义；两种根都只扫一次实体头。
     /// `catalog`、`describe`、`version_facts` 都读这一份，不各自重复扫；也不驻留，
     /// 每次调用按所选根现算，所以 main 在草稿打开之后推进不会被带进来。
     pub(crate) fn metadata_at(&self, root: &str) -> Result<RootMetadata<'_>, EngineError> {
         let draft = self.registry_on(root)?;
         let view = self.volume().view(root)?;
-        let registry = draft.as_ref().unwrap_or_else(|| self.registry());
+        let registry = draft.as_deref().unwrap_or_else(|| self.registry());
         // 一次扫实体：Schema 实体数与版本统计同出一份头块。
         let (counts, heads) = scan_root(&view)?;
         let (fingerprints, versions) = metadata_versions(registry, &heads);
@@ -416,9 +423,9 @@ impl Engine {
 ///
 /// 详情与目录都从这里取，形状只有一份；不驻留，也不跨根复用。
 pub(crate) struct RootMetadata<'a> {
-    /// main 时用引擎缓存的注册表；草稿用 `draft` 里现建的那份。
+    /// main 时用引擎缓存的注册表；草稿用 `draft` 里的那份。
     main: &'a Registry,
-    draft: Option<Registry>,
+    draft: Option<Rc<Registry>>,
     fingerprints: BTreeMap<String, BlockHash>,
     versions: BTreeMap<BlockHash, String>,
     counts: SchemaCounts,
@@ -442,9 +449,9 @@ impl RootMetadata<'_> {
         )
     }
 
-    /// 这份根上的注册表。main 用引擎缓存的，草稿按它自己的定义现建。
+    /// 这份根上的注册表。main 用引擎缓存的，草稿按它自己的定义。
     pub(crate) fn registry(&self) -> &Registry {
-        self.draft.as_ref().unwrap_or(self.main)
+        self.draft.as_deref().unwrap_or(self.main)
     }
 
     /// 各插件版本的实体数、`current`、`deprecated`，按 `(插件, 修订)` 排好。
@@ -489,26 +496,7 @@ fn metadata_versions(
         }
     }
     for (schema_id, version) in heads {
-        if versions.contains_key(version) {
-            continue;
-        }
-        let mut owner: Option<String> = None;
-        let mut ambiguous = false;
-        for (plugin, def) in registry.definitions().schemas() {
-            if def.id.name != *schema_id {
-                continue;
-            }
-            if owner.is_some() {
-                ambiguous = true;
-                break;
-            }
-            owner = Some(plugin.id().to_owned());
-        }
-        if !ambiguous {
-            if let Some(owner) = owner {
-                versions.insert(*version, owner);
-            }
-        }
+        remember_revision(&mut versions, registry.definitions(), schema_id, *version);
     }
     (plugins, versions)
 }

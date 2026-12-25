@@ -108,6 +108,7 @@ class _TerminalComposer extends StatefulWidget {
     required this.onCancelReply,
     required this.captureLabel,
     this.onCaptureTarget,
+    this.onExpand,
   });
   final FocusNode focus;
   final LiveAiEntry? reply;
@@ -121,6 +122,7 @@ class _TerminalComposer extends StatefulWidget {
   final VoidCallback? onHistory;
   final String captureLabel;
   final VoidCallback? onCaptureTarget;
+  final VoidCallback? onExpand;
 
   @override
   State<_TerminalComposer> createState() => _TerminalComposerState();
@@ -521,6 +523,12 @@ class _TerminalComposerState extends State<_TerminalComposer> {
                             icon: const Icon(Icons.tune),
                             tooltip: '设置 AI',
                             onPressed: widget.onSettings,
+                          ),
+                        if (plain && widget.onExpand != null)
+                          IconButton(
+                            icon: const Icon(Icons.open_in_full_rounded, size: 17),
+                            tooltip: '展开写作',
+                            onPressed: sending ? null : widget.onExpand,
                           ),
                         if (mode != null)
                           IconButton(

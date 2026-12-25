@@ -33,7 +33,7 @@ flowchart TB
   DM[决策服务]
 
   subgraph rt [synap-runtime · 语义层]
-    LP[类型系统 · Schema/组件/Trait/Impl · LuaJIT 沙箱]
+    LP[类型系统 · Schema/组件/Trait/Impl · Luau 沙箱]
     CG[投影管道 · 有序索引 · GC]
   end
 
@@ -83,7 +83,7 @@ Rust 内核保持绝对的 **Headless（无头）**，不依赖任何图形框�
 
 ### 3. 语义层：`synap-runtime`
 
-Rust 负责类型系统、调度与状态维护，嵌入 LuaJIT（`mlua`）运行插件逻辑（详见 [006 runtime](006-synap-runtime.md)）：
+Rust 负责类型系统、调度与状态维护，嵌入 Luau（`mlua`）运行插件逻辑（详见 [006 runtime](006-synap-runtime.md)）：
 
 * **纯函数沙箱：** 数据插件源码作为创世约定的 Block（见 004）加载进沙箱，屏蔽时间、随机数、文件 IO 等非确定性接口，仅注入原生编解码加速函数。
 * **类型系统原生化：** Schema 由组件组合，解码、按组件委托的合并、Trait 委托都在 Rust 侧完成；Lua 只写组件与 Impl 自己的那点逻辑（`construct`、`extract`、写方法、`upgrade`、可选的自定义 `merge`）。维护一张 `(TraitId, SchemaId) → Impl` 实现表；版本落在每条定义上而不是插件上，依赖一律锁定大版本，某条 Schema 升级时它的全部实体一起迁移，旧版本代码按引用计数回收。
@@ -143,4 +143,4 @@ Rust 负责类型系统、调度与状态维护，嵌入 LuaJIT（`mlua`）运�
 
 整条链路上，数据插件可演进、视图可替换、投影可随时重算，而底层的不可变块历史始终稳如磐石。
 
-以上同步仍由 `synap-net` + `synap-sync` 对账 main 的块集合。进入共享 main 的正式事实（包括模型配置、API Key 等凭据）都同步；草稿、派生状态和只留本机的会话/队列不属于共享 main，后者若持久化应放在独立的本机工作库（当前本地端的 `synap.terminal/entry@2` 快照仍写入 main，见 [013](013-scene-terminal.md)）。多设备如何互认、授权、撤销与发布由独立的 `synap-pool` 管理，见 [017 信任池](017-trust-pool.md)：它属于协议控制面，不是普通 Lua 写方法或 AI 工具编辑的业务实体。现有 HTTP / WebSocket 只是客户端接入同一个库，Flutter Web 薄客户端不是数据库副本；设备副本之间的 iroh/QUIC 连接尚在设计，未接入当前同步。网络中继与持久保存密文的盲数据中继可以是同一次部署的两个角色，但职责不同。普通使用下同步在后台完成，其他设备的界面经现有 `watch` 原地刷新，不要求手动同步。
+以上同步仍由 `synap-net` + `synap-sync` 对账 main 的块集合。进入共享 main 的正式事实（包括模型配置、API Key 等凭据）都同步；草稿、派生状态和只留本机的会话/队列不属于共享 main，后者若持久化应放在独立的本机工作库（当前本地端的 `synap.terminal/entry@2` 快照仍写入 main，见 [013](013-scene-terminal.md)）。多设备如何互认、授权、撤销与发布由独立的 `synap-pool` 管理，见 [017 信任池](017-trust-pool.md)：它属于协议控制面，不是普通 Lua 写方法或 AI 工具编辑的业务实体。现有 HTTP / WebSocket 只是客户端接入同一个库，Flutter Web 薄客户端不是数据库副本；设备副本之间经 iroh/QUIC 在局域网内直连，目前是实验性的。网络中继与持久保存密文的盲数据中继可以是同一次部署的两个角色，但职责不同。普通使用下同步在后台完成，其他设备的界面经现有 `watch` 原地刷新，不要求手动同步。

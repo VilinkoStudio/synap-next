@@ -6,11 +6,13 @@
 //! synap-node describe                          # 库里的定义、实体数与写插件说明
 //! synap-node get    <id>                       # 一条实体
 //! synap-node plugin --file <path> [--install]  # 试插件；--install 时开草稿、装上、应用
+//! synap-node check  --file <path> [--draft <id>] [--json | --types]  # 静态检查插件，不执行也不写库
 //! synap-node create --schema <name@major> --args <json> [--draft <id>]
 //! synap-node attach <id> --trait <name@major> [--schema <provider@major>] [--args <json>] [--draft <id>]
 //! synap-node call   <id> --trait <name@major> --method <name> --args <json> [--draft <id>]
 //! synap-node rows   --projection <name> [--key '["prefix"]'] [--limit N] [--draft <id>]
 //! synap-node draft  open|list|changeset|undo|apply|discard|batch
+//! synap-node ingest --data-dir <dir> --source <name> --from <file> [--id-field <key>] [--stage | --apply]
 //! synap-node status
 //! synap-node version
 //! synap-node export --data-dir <dir> --out <dir>      # 节点停着时用
@@ -23,7 +25,12 @@
 //!
 //! `synap-node --version` 仍是本机这个二进制的版本，不访问服务器。
 
+mod check;
 mod client;
+mod ingest;
+
+// 安装定义会同步建索引；大库的重建和草稿审阅不能按普通查询的十秒限时。
+const MAINTENANCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -63,6 +70,10 @@ enum Commands {
     Delete(EntityArgs),
     /// 试一个插件源码。不带 `--install` 只检查不落盘；`--install` 加 `--draft` 暂存进那份草稿，不带 `--draft` 则装上并应用；失败则 main 不变。
     Plugin(PluginArgs),
+    /// 静态检查一个插件源码：按 main 或 `--draft` 的定义核对类型，不执行、不写库。
+    ///
+    /// 退出码：0 没有错误，1 有诊断错误，2 没能检查（缺分析器、节点不可达等）。
+    Check(check::Args),
     /// 让节点新建一条实体。
     Create(CreateArgs),
     /// 让节点挂一条 Trait 到已有实体上。
@@ -73,6 +84,8 @@ enum Commands {
     Rows(RowsArgs),
     /// 开草稿、看变更集、撤销、应用或丢掉。
     Draft(DraftArgs),
+    /// 在线归档思源笔记本 ZIP 或 JSON 对象数组。默认试跑，不改 main。
+    Ingest(ingest::Args),
     /// 把库导出成明文目录：一个实体一个 Markdown 文件，加上插件源码。节点停着时用。
     Export(ExportArgs),
     /// 从明文目录按差异导入：没变的不写，改了的接新版本。节点停着时用。
@@ -353,10 +366,17 @@ async fn main() -> anyhow::Result<()> {
             });
             // `--draft` 对 `--install` 同样生效：装进那份草稿暂存，而不是装到 main。
             let path = args.remote.data_path("/v1/plugins")?;
-            let body = client::send_json(&args.remote.url, "POST", &path, Some(&payload))?;
+            let body = client::send_with_timeout(
+                &args.remote.url,
+                "POST",
+                &path,
+                Some(&payload),
+                MAINTENANCE_TIMEOUT,
+            )?;
             println!("{}", serde_json::to_string_pretty(&body)?);
             Ok(())
         }
+        Commands::Check(args) => std::process::exit(check::run(&args)),
         Commands::Create(args) => {
             let payload = serde_json::json!({
                 "schema": args.schema,
@@ -431,6 +451,11 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Gc(args) => gc_command(args),
         Commands::Draft(args) => draft_command(args),
+        Commands::Ingest(args) => {
+            let report = ingest::run(args)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         Commands::Import(args) => {
             let from = args.from.clone();
             let options = synap_runtime::ImportOptions {
@@ -738,15 +763,15 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         }
         let sync_stop = stop_rx.clone();
         let (sync_status, mut sync_state) =
-            tokio::sync::watch::channel(synap_net::SyncState::Connecting);
+            tokio::sync::watch::channel(synap_net::RelayStatus::connecting());
         tokio::spawn(async move {
-            synap_net::run_sync(library, config, sync_stop, sync_status).await;
+            synap_net::run_sync(library, config, sync_stop, Arc::default(), sync_status).await;
         });
         tokio::spawn(async move {
             while sync_state.changed().await.is_ok() {
                 eprintln!(
                     "synap-sync: {}",
-                    sync_state_line(&sync_state.borrow_and_update())
+                    sync_state_line(&sync_state.borrow_and_update().state)
                 );
             }
         });
@@ -783,12 +808,7 @@ fn sync_state_line(state: &synap_net::SyncState) -> String {
         synap_net::SyncState::Connecting => "connecting".to_owned(),
         synap_net::SyncState::Syncing => "reconciling".to_owned(),
         synap_net::SyncState::Live => "live".to_owned(),
-        synap_net::SyncState::Retrying {
-            message,
-            retry_secs,
-        } => {
-            format!("{message}; retry in {retry_secs}s")
-        }
+        synap_net::SyncState::Retrying { trouble, .. } => format!("{trouble}; will retry"),
     }
 }
 
@@ -841,6 +861,10 @@ mod tests {
             "{body}"
         );
         assert_eq!(body["custody"], "embedded");
+        let expected = std::fs::metadata(dir.join(vault::VOLUME_FILE))
+            .unwrap()
+            .len();
+        assert_eq!(body["volume_bytes"].as_u64(), Some(expected), "{body}");
         let version_url = url.clone();
         let version =
             tokio::task::spawn_blocking(move || client::get_json(&version_url, "/version"))

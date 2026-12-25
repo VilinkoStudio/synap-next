@@ -11,6 +11,8 @@
 keyword "id" { 字段表 }
 ```
 
+文件按 [Luau](https://luau.org) 解释执行（锁定 0.748），后缀仍是 `.lua`。Lua 5.1 的写法照旧能用，类型注解、`if a then b else c` 表达式、`x += 1`、`continue` 和反引号插值是可选的。
+
 数据声明使用 `plugin`、`trait`、`component`、`schema`、`impl`、`projection`。当前原型还支持可选的 `view` 声明。
 声明顺序无关，函数都是纯函数。定义里的函数**不要捕获文件顶层的 `local`**：每条定义要能单独存取，要复用的辅助函数复制进函数体里。
 
@@ -116,7 +118,76 @@ component "demo/Minutes@1" {
 
 `?` 表示可为 `null`。认不出的类型在加载时报错，不会悄悄关掉校验。
 
-`map` 是字符串键的开放映射，可嵌套规范值。映射中的显式空值在 Lua 里是 `synap.null`，缺键是 `nil`。用 `synap.patch(原映射, 改动映射)` 按顶层键覆盖，保留未改动的值以及空列表、字节串和浮点数的类型。整数经过 Lua 时必须落在 ±2^53 以内。
+`map` 是字符串键的开放映射，可嵌套规范值。映射中的显式空值在 Lua 里是 `synap.null`，缺键是 `nil`。用 `synap.patch(原映射, 改动映射)` 按顶层键覆盖，保留未改动的值以及空列表、字节串和浮点数的类型。
+
+整数除了满足字段类型，还必须落在 −2^53 到 2^53 之间（含端点）。构造参数和插件返回值都按这个范围检查。Luau 用双精度数做运算，检查无法恢复计算中已经舍入的位；要原样保留更大的编号，请用 `text`。
+
+## 静态检查（可选）
+
+在文件第一行写 `--!strict`，再运行 `synap-node check`，拼错的字段、没判空的可选值、错误的参数会在装载之前按行列报出来：
+
+```lua
+--!strict
+plugin "demo.shelf" { api = 1 }
+
+projection "demo.shelf/by_priority" {
+  from = "demo/Priority@1",
+  map = function(t)
+    local title = if t.Titled then t.Titled.title else "无标题"
+    return { t.Priority.priority, title }, { id = t.id, title = title }
+  end,
+  index = true,
+}
+```
+
+```bash
+synap-node check --url "$U" --file shelf.lua                # 按 main 的定义检查
+synap-node check --url "$U" --draft "$D" --file shelf.lua   # 按草稿检查，认得只在草稿里的 Trait
+synap-node check --url "$U" --draft "$D" --file shelf.lua --types   # 只列出可用的类型
+```
+
+```text
+shelf.lua:7:36: error: Key 'titel' not found in table 'Read_std_Titled_1'
+```
+
+- 退出码：0 没有错误，1 有诊断错误，2 没能检查（缺分析器、节点不可达、草稿不存在）。`--json` 输出同样的内容给脚本用。
+- **回调参数不用写注解。** `t`、`args`、`r`、`a` 的类型从同一条声明的 `from`、`args`、`schema` 得出。来源 Trait 的读值一定在；别的能力都可能缺席，用之前先判断。
+- **要写注解时用现成的名字**，规则是种类加 id，标点换成 `_`，大版本总在末尾：`Read_std_Titled_1`、`Record_demo_item_1`、`Args_demo_item_1`、`Args_demo_Priority_1_set_priority`、`Input_demo_shelf_by_priority`。两个 id 拼成同一个名字时都不占用它，改带 `__1`、`__2`，`--types` 的输出里会注明。
+- **上游投影的 `t.value` 是 `unknown`**，因为覆盖值没有声明类型。写明你依赖的形状：`local item = t.value :: { id: Ref, title: string }`。
+- 函数里自己写的辅助函数，参数要写类型。`type` 声明和辅助函数一样写在函数体内，文件顶层的类型不能被定义引用。
+- 文件头以第一条模式指令为准。严格文件里要放宽某条定义，就在它的上一行单独写 `--!nonstrict`，只影响紧接着的第一条声明。没有 `--!strict` 的文件也能检查，只报确定的错误。
+- 循环、变量或函数拼出来的声明读不出 id 和字段，检查器给一条 `warning` 说明没检查到哪里，不猜。
+
+检查只读一次节点的定义元数据（`describe`）。它不执行插件、不开草稿、不写库，源码也不离开本机。它不能代替试装：取值范围、`impl` 是否写全、`ui.get` 的路径、投影是否成环，仍由 `plugin --file` 判断。
+
+检查要用分析器 `synap-luau-check`，开库和运行都不需要它。GitHub Release 的服务端压缩包里已经带上；从源码安装需要 CMake 3.24+ 和 C++17 编译器，首次构建会下载锁定版本的 Luau 源码并核对摘要：
+
+```bash
+just install-luau-check
+# 或者
+cmake -S tools/luau-check -B target/luau-check -DCMAKE_BUILD_TYPE=Release
+cmake --build target/luau-check --target synap-luau-check --parallel
+```
+
+`synap-node` 依次找 `--analyzer`（或环境变量 `SYNAP_LUAU_CHECK`）、自己旁边的同名程序和 `PATH`。分析器与运行时的 Luau 版本不同就拒绝检查。
+
+## 日期与文本
+
+在构造、写方法、`extract` 或投影函数中直接调用 `synap.date` 和 `synap.text`。它们只读参数，不访问设备时钟、时区或语言设置。写入时可传 `ctx.now.physical_ms`；投影里用记录已有的时间。
+
+```lua
+local day = synap.date.from_ms(0, 480)       -- "1970-01-01"，UTC+08:00
+local next_day = synap.date.add_days(day, 1) -- "1970-01-02"
+local p = synap.date.parts(next_day)
+local week = {"一", "二", "三", "四", "五", "六", "日"}
+local title = string.format("%d月%d日 · 周%s", p.month, p.day, week[p.weekday])
+local preview = synap.text.excerpt("  下雪了\n 去实验室  ", 5) -- "下雪了 去…"
+```
+
+- `synap.date.iso(2024, 2, 29)` 用整数年月日生成 `"2024-02-29"`。`parts(day)` 和 `add_days(day, n)` 只读严格的 `YYYY-MM-DD`。`parts` 返回 `year`、`month`、`day`、`weekday`（周一为 1，周日为 7）；天数 `n` 可为负。
+- `from_ms(ms, offset_minutes)` 把 Unix 毫秒数换成本地日历日，必须给出相对 UTC 的固定偏移分钟数（−1439 到 1439）。日期按公历计算。日期串格式错误、日期不存在或年份超出 0001–9999 时返回 `nil`。
+- `synap.text.clip_bytes(text, n)` 取不超过 `n` 字节的最长完整 UTF-8 前缀，保留空白，不加省略号。`excerpt(text, n)` 去掉首尾空白，连续空白合成一个空格，按 Unicode 标量值截取；还有正文时另加 `…`。两者的 `n` 为非负整数，0 返回空串。
+- 参数类型不符、无效 UTF-8、偏移或长度不合法会报 Lua 错误。数值参数须为绝对值小于 2^53 的整数，文本数字先用 `tonumber` 转换。
 
 ## 保存记录，基于它添加能力或创建待办
 
@@ -229,6 +300,10 @@ projection "demo/context_todos" {
 | `construct` 收到没声明的参数 | ``schema `…` constructor does not take `x` `` |
 | 必填字段 / 必填组件缺失 | ``schema `…` field `x` is missing`` / ``schema `…` is missing required component partition `x` `` |
 | 给别人的 schema 写 impl 且带写方法 | ``extension impls are read-only`` |
+| 函数用了文件顶层的 `local` 或 `type` | ``function captures a local from outside its definition: `x`; move it inside the function`` |
+| 改写标准库，如 `table.insert = nil` | `attempt to modify a readonly table` |
+| 对中间有 `nil` 的数组取 `#` 或 `table.concat` | ``length of a list with a gap: [2] is nil but [3] is set; …`` |
+| 不能换成 `continue` 的 `goto`、弱表、另起一行的 `(` | 见 [006 §11](006-synap-runtime.md#11-插件运行环境) |
 | `attach` 的 `args` 带入口绑定的来源参数 | ``attach binds <参数名> from entity; omit it from args`` |
 | `attach` 有多个合格提供者但没给 `schema` | ``multiple attachment providers for …; specify schema: …`` |
 | 没有 `entry.provides` 匹配请求的 Trait，或来源不满足 `requires` | 没有合格提供者的错误，不会降级成普通构造 |
@@ -239,6 +314,7 @@ projection "demo/context_todos" {
 
 - 引用 Trait 或 Schema 处（`impl` 的 `schema`、`entry.requires` / `provides`、以 Trait 为源的 `from`）**必须写 `@major`**；投影引用写 `ns/name`，不带版本（`from = { projection = "ns/name" }`、`join.projection`）。
 - 声明处（`schema`、`component`）可以省略，默认 `@1`。
+- 写了类型、新语法或 `--!strict` 的定义，旧版 Synap（LuaJIT）读不了。先升级同一个库的全部设备，再把这样的插件应用到 main（见 006 §11）。
 - 同一大版本只能做兼容修改（加可选字段、加方法）；删字段、加必填字段、删方法要起新大版本并写 `upgrade`（见 006 §6）。
 
 ## 试装、安装、使用

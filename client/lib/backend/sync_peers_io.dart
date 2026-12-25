@@ -73,13 +73,11 @@ class SyncPeersController extends SyncPeers {
     return controller;
   }
 
-  static const Set<String> _knownStates = <String>{
+  static const Set<String> _activeStates = <String>{
     SyncPeer.connecting,
     SyncPeer.syncing,
     SyncPeer.live,
     SyncPeer.retrying,
-    SyncPeer.paused,
-    SyncPeer.error,
   };
 
   static int _peerSerial = 0;
@@ -94,8 +92,8 @@ class SyncPeersController extends SyncPeers {
   final List<_PeerRecord> _records = <_PeerRecord>[];
   List<SyncPeer> _view = const <SyncPeer>[];
   int _busyCount = 0;
-  String? _error;
-  String? _loadError;
+  SyncTrouble? _error;
+  SyncTrouble? _loadError;
   Future<void> _queue = Future<void>.value();
   Future<void>? _refreshFuture;
   bool _disposed = false;
@@ -107,7 +105,7 @@ class SyncPeersController extends SyncPeers {
   bool get busy => _busyCount > 0;
 
   @override
-  String? get error => _loadError ?? _error;
+  SyncTrouble? get error => _loadError ?? _error;
 
   /// Auto-start peers that were enabled in the previous session.
   ///
@@ -123,7 +121,7 @@ class SyncPeersController extends SyncPeers {
         try {
           await _start(record);
         } catch (error) {
-          _error = _userMessage(error);
+          _error = SyncTrouble.from(error);
           _publish();
         }
       }
@@ -144,7 +142,7 @@ class SyncPeersController extends SyncPeers {
         final existing = id == null ? null : _require(id);
         for (final peer in _records) {
           if (!identical(peer, existing) && peer.url == normalized) {
-            throw const SyncPeerError('该中继地址已存在');
+            throw const SyncTrouble(SyncTrouble.duplicate);
           }
         }
         if (existing == null) {
@@ -217,9 +215,7 @@ class SyncPeersController extends SyncPeers {
     }
 
     record.url = url;
-    record.message = null;
-    record.retrySecs = null;
-    if (record.enabled) record.state = SyncPeer.connecting;
+    record.reset(record.enabled ? SyncPeer.connecting : SyncPeer.paused);
     try {
       await _persist();
     } catch (error) {
@@ -252,25 +248,15 @@ class SyncPeersController extends SyncPeers {
       }
       return;
     }
-    final previousEnabled = record.enabled;
-    final previousState = record.state;
-    final previousMessage = record.message;
-    final previousRetry = record.retrySecs;
     if (enabled) {
       record.enabled = true;
-      record.state = SyncPeer.connecting;
-      record.message = null;
-      record.retrySecs = null;
       try {
         await _persist();
       } catch (error) {
-        record.enabled = previousEnabled;
-        record.state = previousState;
-        record.message = previousMessage;
-        record.retrySecs = previousRetry;
-        _publish();
+        record.enabled = false;
         rethrow;
       }
+      record.reset(SyncPeer.connecting);
       _publish();
       await _start(record);
       return;
@@ -279,19 +265,13 @@ class SyncPeersController extends SyncPeers {
     // than persisting a paused row while the native worker is still running.
     await _stop(record);
     record.enabled = false;
-    record.state = SyncPeer.paused;
-    record.message = null;
-    record.retrySecs = null;
     try {
       await _persist();
     } catch (error) {
-      record.enabled = previousEnabled;
-      record.state = previousState;
-      record.message = previousMessage;
-      record.retrySecs = previousRetry;
-      _publish();
+      record.enabled = true;
       rethrow;
     }
+    record.reset(SyncPeer.paused);
     _publish();
   });
 
@@ -321,7 +301,7 @@ class SyncPeersController extends SyncPeers {
   Future<void> reconnect(String id) => _mutate(() async {
     final record = _require(id);
     if (!record.enabled) {
-      throw const SyncPeerError('该同步对端已暂停，请先启用再重新连接');
+      throw const SyncTrouble('paused');
     }
     await _start(record);
   });
@@ -332,11 +312,9 @@ class SyncPeersController extends SyncPeers {
     final running = _refreshFuture;
     if (running != null) return running;
     late final Future<void> tracked;
-    tracked = _queue
-        .then((_) => _refreshNow())
-        .whenComplete(() {
-          if (identical(_refreshFuture, tracked)) _refreshFuture = null;
-        });
+    tracked = _queue.then((_) => _refreshNow()).whenComplete(() {
+      if (identical(_refreshFuture, tracked)) _refreshFuture = null;
+    });
     _queue = tracked.catchError((Object _) {});
     _refreshFuture = tracked;
     return tracked;
@@ -349,27 +327,24 @@ class SyncPeersController extends SyncPeers {
       _applyStatus(status);
       _error = null;
     } catch (error) {
-      _error = _userMessage(error);
+      _error = SyncTrouble.from(error);
     }
     _publish();
   }
 
   Future<void> _mutate(Future<void> Function() action) {
     if (_disposed) {
-      return Future<void>.error(const SyncPeerError('同步设置已关闭'));
+      return Future<void>.error(const SyncTrouble(SyncTrouble.closed));
     }
     final result = _queue.then((_) async {
-      if (_disposed) throw const SyncPeerError('同步设置已关闭');
+      if (_disposed) throw const SyncTrouble(SyncTrouble.closed);
       _busyCount++;
       _error = null;
       _publish();
       try {
         await action();
       } catch (error) {
-        final message = _userMessage(error);
-        _error = message;
-        _publish();
-        throw SyncPeerError(message);
+        throw SyncTrouble.from(error);
       } finally {
         _busyCount--;
         _publish();
@@ -384,9 +359,7 @@ class SyncPeersController extends SyncPeers {
     String? apiKey,
     bool clearKey = false,
   }) async {
-    record.state = SyncPeer.connecting;
-    record.message = null;
-    record.retrySecs = null;
+    record.reset(SyncPeer.connecting);
     _publish();
     try {
       final String? secret;
@@ -397,7 +370,7 @@ class SyncPeersController extends SyncPeers {
       } else if (record.hasKey) {
         secret = await _readKey(record.id, record.url);
         if (secret == null) {
-          throw const SyncPeerError('无法从系统密钥库读取 API 密钥，请重新保存同步对端');
+          throw const SyncTrouble(SyncTrouble.keystore);
         }
       } else {
         secret = null;
@@ -410,28 +383,17 @@ class SyncPeersController extends SyncPeers {
       );
       _applyStatus(status);
     } catch (error) {
-      _markPeerError(record, error);
+      record
+        ..reset(SyncPeer.error)
+        ..trouble = SyncTrouble.from(error).code;
+      _publish();
       rethrow;
     }
     _publish();
   }
 
   Future<void> _stop(_PeerRecord record) async {
-    try {
-      final status = await _invoke('stop', id: record.id);
-      _applyStatus(status);
-    } catch (error) {
-      _error = _userMessage(error);
-      _publish();
-      throw SyncPeerError(_error!);
-    }
-    _publish();
-  }
-
-  void _markPeerError(_PeerRecord record, Object error) {
-    record.state = SyncPeer.error;
-    record.message = _userMessage(error);
-    record.retrySecs = null;
+    _applyStatus(await _invoke('stop', id: record.id));
     _publish();
   }
 
@@ -441,71 +403,56 @@ class SyncPeersController extends SyncPeers {
     String? url,
     String? apiKey,
   }) async {
+    final raw = await _call(
+      session: _session,
+      action: action,
+      id: id,
+      url: url,
+      apiKey: apiKey,
+    );
     try {
-      final raw = await _call(
-        session: _session,
-        action: action,
-        id: id,
-        url: url,
-        apiKey: apiKey,
-      );
-      return _decode(raw);
-    } catch (error) {
-      throw SyncPeerError(_scrub(_userMessage(error), apiKey));
-    }
-  }
-
-  Map<String, dynamic> _decode(String raw) {
-    final Object? decoded;
-    try {
-      decoded = jsonDecode(raw);
+      if (jsonDecode(raw) case final Map<String, dynamic> status) return status;
     } on FormatException {
-      throw const SyncPeerError('同步服务返回了无法识别的数据');
+      // Falls through to the same answer as any other shape.
     }
-    if (decoded is Map<String, dynamic>) return decoded;
-    if (decoded is Map) return decoded.cast<String, dynamic>();
-    throw const SyncPeerError('同步服务返回了无法识别的数据');
+    throw const SyncTrouble(SyncTrouble.badData);
   }
 
   void _applyStatus(Map<String, dynamic> status) {
-    final rawPeers = status['peers'];
-    if (rawPeers == null) return;
-    if (rawPeers is! Map) {
-      throw const SyncPeerError('同步服务返回了无法识别的状态');
+    final active = status['peers'];
+    if (active is! Map<String, dynamic>) {
+      throw const SyncTrouble(SyncTrouble.badData);
     }
-    final active = <String, Map<dynamic, dynamic>>{};
-    rawPeers.forEach((key, value) {
-      if (key is String && value is Map) active[key] = value;
-    });
     for (final record in _records) {
       if (!record.enabled) {
-        record.state = SyncPeer.paused;
-        record.message = null;
-        record.retrySecs = null;
+        record.reset(SyncPeer.paused);
         continue;
       }
       final entry = active[record.id];
-      if (entry == null) {
-        if (record.state == SyncPeer.error) continue;
-        record.state = SyncPeer.connecting;
-        record.message = null;
-        record.retrySecs = null;
+      if (entry is! Map<String, dynamic>) {
+        // Not running yet. Keep the reason if it could not be started.
+        if (record.state != SyncPeer.error) record.reset(SyncPeer.connecting);
         continue;
       }
       final state = entry['state'];
-      record.state = state is String && _knownStates.contains(state)
-          ? state
+      if (state == SyncTrouble.stopped) {
+        record
+          ..reset(SyncPeer.error)
+          ..trouble = SyncTrouble.stopped;
+        continue;
+      }
+      record.state = _activeStates.contains(state)
+          ? state as String
           : SyncPeer.connecting;
-      final message = entry['message'];
-      record.message = message is String && message.trim().isNotEmpty
-          ? _clip(message.trim())
-          : null;
-      final retry = entry['retry_secs'];
-      record.retrySecs = retry is int
-          ? (retry < 0 ? null : retry)
-          : retry is num
-          ? (retry < 0 ? null : retry.toInt())
-          : null;
+      record.trouble = entry['trouble'] as String?;
+      record.durable = entry['durable'] as bool?;
+      final aligned = entry['aligned'];
+      if (aligned is Map<String, dynamic>) {
+        record.alignedAt = DateTime.fromMillisecondsSinceEpoch(
+          aligned['at'] as int,
+        );
+        record.behind = aligned['behind'] as int?;
+      }
     }
   }
 
@@ -513,7 +460,7 @@ class SyncPeersController extends SyncPeers {
     try {
       return _prefs ??= await SharedPreferences.getInstance();
     } catch (_) {
-      throw const SyncPeerError('无法访问本机偏好存储');
+      throw const SyncTrouble(SyncTrouble.preferences);
     }
   }
 
@@ -535,7 +482,7 @@ class SyncPeersController extends SyncPeers {
         final String normalized;
         try {
           normalized = normalizeSyncUrl(url);
-        } on SyncPeerError {
+        } on SyncTrouble {
           continue;
         }
         if (!ids.add(id) || !urls.add(normalized)) continue;
@@ -554,8 +501,8 @@ class SyncPeersController extends SyncPeers {
         ..clear()
         ..addAll(loaded);
       _publish();
-    } catch (error) {
-      _loadError = '无法读取同步设置：${_userMessage(error)}';
+    } catch (_) {
+      _loadError = const SyncTrouble(SyncTrouble.preferences);
       _publish();
     }
   }
@@ -571,57 +518,51 @@ class SyncPeersController extends SyncPeers {
           'has_key': record.hasKey,
         },
     ]);
+    var saved = false;
     try {
-      final ok = await prefs.setString(_prefsKey, payload);
-      if (!ok) throw const SyncPeerError('保存同步设置失败');
-    } on SyncPeerError {
-      rethrow;
+      saved = await prefs.setString(_prefsKey, payload);
     } catch (_) {
-      throw const SyncPeerError('保存同步设置失败');
+      // Same answer as a refused write.
     }
+    if (!saved) throw const SyncTrouble(SyncTrouble.preferences);
     _loadError = null;
   }
 
   String _secureKey(String id, String url) =>
       '$_securePrefix${_token(id)}.${_token(url)}';
 
-  Future<void> _writeKey(String id, String url, String value) async {
-    final key = _secureKey(id, url);
-    try {
-      await _storage.write(key: key, value: value);
-      final stored = await _storage.read(key: key);
-      if (stored != value) {
-        throw const SyncPeerError('系统密钥库写入校验失败，请重试');
-      }
-    } on SyncPeerError {
-      rethrow;
-    } catch (_) {
-      throw const SyncPeerError('无法写入系统密钥库中的 API 密钥');
-    }
-  }
+  Future<void> _writeKey(String id, String url, String value) =>
+      _keystore(() async {
+        final key = _secureKey(id, url);
+        await _storage.write(key: key, value: value);
+        return await _storage.read(key: key) == value;
+      });
 
   Future<String?> _readKey(String id, String url) async {
-    try {
-      final value = await _storage.read(key: _secureKey(id, url));
-      return value == null || value.isEmpty ? null : value;
-    } catch (_) {
-      throw const SyncPeerError('无法读取系统密钥库中的 API 密钥');
-    }
+    String? value;
+    await _keystore(() async {
+      value = await _storage.read(key: _secureKey(id, url));
+      return true;
+    });
+    return value == null || value!.isEmpty ? null : value;
   }
 
-  Future<void> _deleteKey(String id, String url) async {
+  Future<void> _deleteKey(String id, String url) => _keystore(() async {
     final key = _secureKey(id, url);
+    await _storage.delete(key: key);
+    final left = await _storage.read(key: key);
+    return left == null || left.isEmpty;
+  });
+
+  /// [work] says whether the key store really did what it was asked to do.
+  static Future<void> _keystore(Future<bool> Function() work) async {
+    var done = false;
     try {
-      await _storage.delete(key: key);
-      final stored = await _storage.read(key: key);
-      if (stored != null && stored.isNotEmpty) {
-        throw const SyncPeerError('系统密钥库删除校验失败，请重试');
-      }
-    } on SyncPeerError {
-      rethrow;
+      done = await work();
     } catch (_) {
-      throw const SyncPeerError('无法删除系统密钥库中的 API 密钥');
+      // The platform's message may name the key; only the fact is passed on.
     }
+    if (!done) throw const SyncTrouble(SyncTrouble.keystore);
   }
 
   Future<void> _deleteKeyQuiet(String id, String url) async {
@@ -634,7 +575,7 @@ class SyncPeersController extends SyncPeers {
     for (final record in _records) {
       if (record.id == id) return record;
     }
-    throw const SyncPeerError('同步对端不存在，请刷新后重试');
+    throw const SyncTrouble(SyncTrouble.missing);
   }
 
   void _publish() {
@@ -646,8 +587,10 @@ class SyncPeersController extends SyncPeers {
           state: record.state,
           enabled: record.enabled,
           hasKey: record.hasKey,
-          message: record.message,
-          retrySecs: record.retrySecs,
+          trouble: record.trouble,
+          durable: record.durable,
+          alignedAt: record.alignedAt,
+          behind: record.behind,
         ),
     ]);
     if (!_disposed) notifyListeners();
@@ -681,42 +624,6 @@ class SyncPeersController extends SyncPeers {
 
   static String _token(String value) =>
       base64Url.encode(utf8.encode(value)).replaceAll('=', '');
-
-  static String _scrub(String message, String? secret) {
-    if (secret == null || secret.isEmpty) return message;
-    return message.replaceAll(secret, '••••••');
-  }
-
-  static String _userMessage(Object error) {
-    var message = error is SyncPeerError
-        ? error.message
-        : error is FormatException
-        ? error.message.toString()
-        : error.toString();
-    if (message.startsWith('Bad state: ')) {
-      message = message.substring('Bad state: '.length);
-    } else if (message.startsWith('Exception: ')) {
-      message = message.substring('Exception: '.length);
-    }
-    try {
-      final decoded = jsonDecode(message);
-      if (decoded is Map) {
-        final inner = decoded['error'];
-        if (inner is Map && inner['message'] is String) {
-          message = inner['message'] as String;
-        }
-      }
-    } catch (_) {
-      // Not a JSON error envelope; keep the plain message.
-    }
-    return _clip(message);
-  }
-
-  static String _clip(String value) {
-    final text = value.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (text.isEmpty) return '同步服务暂不可用，请稍后重试';
-    return text.length <= 240 ? text : '${text.substring(0, 240)}…';
-  }
 }
 
 class _PeerRecord {
@@ -733,6 +640,17 @@ class _PeerRecord {
   bool enabled;
   bool hasKey;
   String state;
-  String? message;
-  int? retrySecs;
+  String? trouble;
+  bool? durable;
+  DateTime? alignedAt;
+  int? behind;
+
+  /// Nothing the native side said before still holds.
+  void reset(String next) {
+    state = next;
+    trouble = null;
+    durable = null;
+    alignedAt = null;
+    behind = null;
+  }
 }

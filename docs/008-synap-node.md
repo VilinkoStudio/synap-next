@@ -73,6 +73,7 @@ flowchart LR
 * **协议与可信节点完全相同。** 设备与中继、设备与设备、设备与可信节点之间，跑的都是 005 的同一个 Sans-IO 状态机。
 * **不再需要租约与确认。** 集合并集是幂等的：块重复推送无害，丢失了下次对账自然补上。邮箱模型里为“恰好送达一次”准备的租约、确认与“最新一格”覆盖语义都可以去掉。
 * **存储换成块存储。** 块集合只增不减、持续增长，不适合放在 Redis 里；盲中继直接复用 `synap-store` 的块表与块集合树（以 `SyncId` 为键、只存密文帧，树的算法来自 `synap-core`，见 005 §3），只是不加载 `synap-runtime`。
+* **现状：** `synap-relay` 的后端是内存或 Redis。对账时它会告诉设备自己的存储重启后还在不在，查不到就说不知道；后端写不进去就断开连接，不确认。内存后端适合试用，重启后由设备重新上传。
 
 旧中继里仍然值得原样搬过来的部分：
 
@@ -103,7 +104,7 @@ flowchart LR
 ## 五、`synap-net`：同步传输
 
 * **职责：** `synap-net` 经 WebSocket 长连接与 `synap-relay` 对账、订阅；本机提交唤醒对账，定时检查兜底。`synap-sync` 比较 main 的块集合树，不理解业务类型。
-* **设备直连：** `synap-pool` 在实验性 iroh/QUIC 会话中验证成员和授权链，复用块集合对账。换代撤销与发布凭据仍在设计中，见 [017](017-trust-pool.md)。
+* **设备直连：** `synap-pool` 在实验性 iroh/QUIC 会话中验证成员和授权链，和中继共用 `synap-sync` 的比较规则。换代撤销与发布凭据仍在设计中，见 [017](017-trust-pool.md)。
 * **运行方式：** 在节点与桌面上作为后台常驻任务；在手机上由宿主按系统保活策略触发增量同步；普通使用不要求手动触发。
 
 ## 六、两套网络接口：App 与 AI
@@ -127,7 +128,7 @@ flowchart LR
 | --- | --- | --- |
 | App HTTP / WS | `catalog` 和定义详情；`read` 在 main 或指定草稿上读同一快照的多个窗口，可续页；`watch` 只订阅 main | 实体构造、挂载 `POST /v1/entities/{id}/attachments`、方法调用、删除；`POST /v1/drafts/{id}/batch` 提交整批，应用时传审核根 |
 | 本地 FFI | `bridge_metadata`、`bridge_read` 与 main 的订阅；桥支持的目标未必都已在 Dart 方法上开放 | 独立 FFI 接口不变，不新增 attach；`bridge_draft` 可接操作列表和审核根；[App 的情景录入](007-synap-app.md) 当前分步暂存 |
-| `synap-node` 在线命令 | `describe`、`get`、`rows`，`rows` 按键前缀和条数读，不持续订阅 | `create`、`call`、`attach <id> --trait <trait> [--schema <schema>] [--args <json>] [--draft <id>]`；`draft batch` 可从 stdin 读计划；`draft apply` 自行读取最新变更集再提交 |
+| `synap-node` 在线命令 | `describe`、`get`、`rows`，`rows` 按键前缀和条数读，不持续订阅 | `create`、`call`、`attach <id> --trait <trait> [--schema <schema>] [--args <json>] [--draft <id>]`；`ingest` 在新草稿里归档；`draft batch` 可从 stdin 读计划；`draft apply` 自行读取最新变更集再提交 |
 | MCP 与内置 AI | `describe`、`get` 单读或批读、`search`；`query` 按前缀读覆盖值或按窗口读有序行 | `construct`、`call`、`attach`、`draft`；`attach` 参数 `{entity, trait, schema?, args?, draft?}`；删除只能放进 `draft.batch`，其中支持 `op: "attach"` 与 `bind`。内置只读模式拒绝写入 |
 
 **仅 MCP 的检索实验。** `recall` 在单个快照上用问题或来源实体寻找相关原文，默认在本地完成。显式请求决策评分时用 main 保存的决策服务，节点启动参数可整组覆盖；不共用聊天配置。普通 `search` 仍是确定性的全词查询。参数、预算与外发边界见 [016](016-search-and-recall.md)。
@@ -145,3 +146,37 @@ HTTP 用 `POST /v1/read/entities`，请求体与批量 `get` 相同。读取草�
 **两次审阅不能互换。** [006 §13.5](006-synap-runtime.md#135-批量写入draftbatch) 的 `batch` 是草稿内的一步。要发布人看过的版本，调用方须保存那次 `changeset` 的 `root`，将其作为 `expected_root` 交给 `apply`。`draft_changed` 要重新审阅，`applied: false` 也不算发布。当前 CLI 自取根只能防止取根后草稿又变，不能确认先前单独审过的版本。需要这项保证的脚本应走可显式传根的 HTTP 接口；CLI 要支持这种用法，也需允许调用者传入原审核根。
 
 默认 `serve` 起两个 listener：`127.0.0.1:8790` 给 App，`127.0.0.1:8791` 给 AI。`--listen` / `--mcp-listen` 分别改它们；暴露到公网时分开授权。
+
+### 导入 Markdown 对话
+
+对已打开的库运行 `python3 -B scripts/import_chats.py <目录或文件>`（Python 3.10+）。默认连接本机 App 端口 `8790`，核对库路径是 `~/.local/share/synap/memory`；其他库用 `--port` 和 `--vault` 指定。目录只读第一层的 `.md` 文件。
+
+默认在草稿中试装 [chat 插件](../evals/plugins/chat.lua)、导入、逐条核对后丢弃。`--stage` 保留有改动的草稿，供 MCP 阅读和确认；`--apply` 核对通过后直接发布。原文件不改。脚本会拒绝一些常见凭据格式，不能代替导入前的隐私检查。导入本身不调用模型。发布后，对话和库里的其他资料一样可以同步，也可能在显式开启[决策评分](016-search-and-recall.md)时送评。
+
+支持以 `# 标题` 开头、以 `## 图标 User`、`## 图标 Assistant` 等二级标题区分角色的导出。标题与正文间空一行，发言间空一行再写 `---`，下一行紧接角色标题。用户发言开头粘贴的 JSON 对话导出单独存会话，`quoted_session` 指向它，后面的追问留在外层。只取可见发言、角色与已有的毫秒时间，不导入推理、调试和请求配置；保留原文件以核对导出格式和未导入的字段。
+
+- 同一标题和开场白再次导入时，已有内容必须逐条吻合，只追加新发言。标题或开场白变化会视为不同会话。没有原始时间的发言不拿入库时间冒充原时间。
+- 用 `chat/sessions` 列会话；MCP `recall` 传 `scope: {"projection":"chat/by_role","key":["user"]}` 只查用户发言。用 `get` 查命中的 `session`，在 `chat/transcript` 用会话引用作 `key` 前缀、消息引用作 `around` 锚点读上下文。`previous` 表示导出顺序，不等同于明确回复。
+- 跨会话的接续由人指定：在新会话上调用 `chat/Session@1.set_continues_from`，传 `{"session":{"$ref":"旧会话 UUID"}}`。用 `chat/continuations` 按旧会话引用查下一段。引用过另一段话不等于接着它聊。
+
+### 归档思源笔记本和 JSON 记录
+
+```bash
+synap-node ingest --data-dir ./data --from 笔记本.sy.zip --source diary --stage
+synap-node ingest --data-dir ./data --from records.json --source catalog --id-field key --stage
+```
+
+`ingest` 给正在运行的本机节点送入外部资料，不是停机恢复明文备份的 `import`。`--data-dir` 只用于核对打开的库，`--url` 默认 `http://127.0.0.1:8790`，只接受回环 IP。命令不改源文件、不调用模型。它拦截一些常见凭据格式，不能代替隐私检查；发布后原件和其他资料一样可以同步。
+
+- 不指定 `--id-field` 时读取思源 Spec 2 笔记本 ZIP，校验路径、文档和块 ID，保留父子关系。只收 `.sy` 文档，原文中的引用照留。图片、PDF、标注、笔记本配置和排序文件不入库，缺附件不影响导入。请保留原包。
+- 指定 `--id-field key` 时读取 JSON 对象数组，例如 `[{"key":"a","score":5}]`。每个对象的 `key` 必须是非空、唯一的字符串，不能拿行号或相同正文猜身份。`raw` 是该对象的原始 JSON，不含外层数组，`path` 是它在数组里的位置。不会推断哪些字段是标题、正文或日期，也不会自动加入全文检索。
+- `--source` 是你给一份来源起的稳定名字。重导沿用同名、同一 ID 规则，不同来源分开命名。[归档](../crates/synap-node/src/ingest/archive.lua)保留只读的 `raw`、字节校验 `sha256` 和结构化的 `tree`。后者受库的开放字段深度和数值范围限制，写入及回读失败不会发布。它不是完整文件备份。
+
+默认在新草稿里安装缺少的插件、写入、回读核对，然后丢弃。`--stage` 保留有变更的草稿，返回 `draft` 和 `root`。用 `synap-node rows --draft <id> --projection archive/by_source --key '["diary"]'` 查看，`synap-node get <实体ID> --draft <id>` 读一版。`synap-node draft apply --id <id> --rebase false` 发布当前草稿，或 `synap-node draft discard --id <id>` 丢弃。导入时直接用 `--apply` 则只发布本次核对过的根，不重放到已变化的主库。
+
+**重导不是同步。** 在同一来源、同一外部 ID 下比对所有已存版本。JSON 对象键序、空白和重新打包不影响判重；思源还忽略节点 `Properties.scroll`、`Properties.updated`，但保留收录时的原值。内容或直接父级改变会新建一版，`previous` 指向上一版，`edition` 是归档顺序，不推断原编辑先后。重导旧包不会回退，缺页不删除。`documents`、`editions`、`unchanged` 分别数首次收录、新版本和已见版本。在 `archive/by_source` 用 `["diary","思源文档ID"]` 作前缀列各版。
+
+**解释可以晚装。** 思源默认附带[阅读与检索](../crates/synap-node/src/ingest/reading.lua)和[目录、日期、块引用](../crates/synap-node/src/ingest/index.lua)两个独立 Lua 插件。`--raw-only` 不自动安装它们，不停用库里已有的规则。之后可用 `plugin` 装上或替换，原件无需重导；再次 `ingest` 不覆盖同名插件。
+
+- `get` 的 `siyuan/Reading@1` 提供 Markdown 阅读稿，`std/Searchable@1` 提供可见文字。MCP `recall` 传 `scope: {"projection":"siyuan/diaries","key":["diary"]}` 只查日期文档，改成 `archive/by_source` 查整本。两者包含历史版本。
+- `siyuan/diaries` 优先取有效日期标题，其次取唯一日期标记。`date_conflict` 提示标记冲突；`siyuan/date_conflicts` 列与年月目录不符的日期，不改原件。`siyuan/children` 按来源和父文档 ID 查子文档。`siyuan/links` 按来源和原件引用查锚点，拿来源和锚点去 `siyuan/blocks` 找包含目标块的各版，找不到也保留引用。

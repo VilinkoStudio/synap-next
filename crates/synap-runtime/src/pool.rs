@@ -1,6 +1,6 @@
 //! 固定大小的工作线程池。
 //!
-//! 每个 worker 在自己的线程里建一套 `Registry`（自己的 Lua 状态），只接收闭包，
+//! 每个 worker 在自己的线程里有一套 `Registry`（用到时才建自己的 Lua 状态），只接收闭包，
 //! 返回结果。主线程负责 store、快照和提交；Lua 指针永远不跨线程。
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -16,7 +16,7 @@ type Job = Box<dyn FnOnce(&Registry) + Send + 'static>;
 /// 线程池错误。
 #[derive(Debug, thiserror::Error)]
 pub enum PoolError {
-    /// worker 初始化失败。
+    /// worker 线程起不来。
     #[error("worker init: {0}")]
     Init(String),
     /// worker 不在了。
@@ -47,40 +47,25 @@ impl std::fmt::Debug for Pool {
 }
 
 impl Pool {
-    /// 每个 worker 用共享的 `Definitions` 建自己的解释器。
+    /// 每个 worker 用共享的 `Definitions` 和自己的解释器。
     pub fn new(defs: Arc<Definitions>, size: usize) -> Result<Self, PoolError> {
         let size = size.max(1);
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let mut senders = Vec::with_capacity(size);
         let mut handles = Vec::with_capacity(size);
         for index in 0..size {
             let (tx, rx) = mpsc::channel::<Job>();
             let defs = defs.clone();
-            let ready = ready_tx.clone();
             let handle = thread::Builder::new()
                 .name(format!("synap-worker-{index}"))
-                .spawn(move || match Registry::from_shared(defs) {
-                    Ok(registry) => {
-                        let _ = ready.send(Ok(()));
-                        while let Ok(job) = rx.recv() {
-                            job(&registry);
-                        }
-                    }
-                    Err(error) => {
-                        let _ = ready.send(Err(error.to_string()));
+                .spawn(move || {
+                    let registry = Registry::from_shared(defs);
+                    while let Ok(job) = rx.recv() {
+                        job(&registry);
                     }
                 })
                 .map_err(|error| PoolError::Init(error.to_string()))?;
             senders.push(tx);
             handles.push(handle);
-        }
-        drop(ready_tx);
-        for _ in 0..size {
-            match ready_rx.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => return Err(PoolError::Init(error)),
-                Err(_) => return Err(PoolError::Init("worker exited during init".to_owned())),
-            }
         }
         Ok(Self {
             senders,
