@@ -21,7 +21,7 @@ const TAG_KEY: &str = "__synap";
 /// 值的最大嵌套深度。自引用的 table 也靠它截住，不会让宿主栈溢出。
 pub(crate) const MAX_DEPTH: usize = 64;
 
-/// LuaJIT 的数字是 double，超出这个范围的整数进出 Lua 会悄悄变值。
+/// VM 的数字是 double，超出这个范围的整数进出 Lua 会悄悄变值。
 pub(crate) const MAX_SAFE_INT: i64 = 1 << 53;
 
 #[allow(clippy::useless_conversion)]
@@ -29,13 +29,25 @@ pub(crate) fn lua_to_i64(value: mlua::Integer) -> i64 {
     i64::from(value)
 }
 
-#[allow(clippy::useless_conversion)]
-fn i64_to_lua(value: i64) -> mlua::Result<mlua::Integer> {
-    mlua::Integer::try_from(value).map_err(|_| {
-        mlua::Error::RuntimeError(format!(
-            "integer {value} exceeds platform Lua integer range"
-        ))
-    })
+/// 值是数字时取出来。
+pub(crate) fn number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Integer(value) => Some(lua_to_i64(*value) as f64),
+        Value::Number(value) => Some(*value),
+        _ => None,
+    }
+}
+
+/// 值是整数时取出来。VM 里只有 double；32 位平台上 `mlua::Integer` 也是 32 位，
+/// 更大的整数会以 `Number` 出现。
+pub(crate) fn integral(value: &Value) -> Option<i64> {
+    match value {
+        Value::Integer(value) => Some(lua_to_i64(*value)),
+        Value::Number(value) if value.fract() == 0.0 && value.abs() < i64::MAX as f64 => {
+            Some(*value as i64)
+        }
+        _ => None,
+    }
 }
 
 fn too_deep(path: &str) -> PluginError {
@@ -64,7 +76,7 @@ fn push_at(lua: &mlua::Lua, value: &CanonicalValue, depth: usize) -> mlua::Resul
                     "integer {value} cannot pass through Lua without losing precision (limit is ±2^53)"
                 )));
             }
-            Value::Integer(i64_to_lua(*value)?)
+            Value::Number(*value as f64)
         }
         CanonicalValue::Float(value) => Value::Number(*value),
         CanonicalValue::String(text) => Value::String(lua.create_string(text)?),
@@ -105,7 +117,7 @@ fn push_at(lua: &mlua::Lua, value: &CanonicalValue, depth: usize) -> mlua::Resul
     })
 }
 
-// LuaJIT 只有一种数值类型，且 nil 会删键。只对开放映射保留容器种类和
+// VM 只有一种数值类型，且 nil 会删键。只对开放映射保留容器种类和
 // 有歧义的标量类型；元表不占用属性名，也不参与 pairs 或规范编码。
 const SHAPE: &str = "__synap_shape";
 const HINTS: &str = "__synap_types";
@@ -192,7 +204,7 @@ fn push_open(lua: &mlua::Lua, value: &CanonicalValue, depth: usize) -> mlua::Res
         }
         CanonicalValue::List(items) => {
             for (i, item) in items.iter().enumerate() {
-                insert(Value::Integer(i64_to_lua((i + 1) as i64)?), item)?;
+                insert(Value::Number((i + 1) as f64), item)?;
             }
         }
         _ => unreachable!(),
@@ -284,7 +296,9 @@ fn take_open(
             None => None,
         };
         match (hint.as_ref().map(|h| h.as_bytes()), &value) {
-            (Some(h), Value::Integer(n)) if &*h == b"float" => Ok(CanonicalValue::Float(*n as f64)),
+            (Some(h), _) if &*h == b"float" && integral(&value).is_some() => {
+                Ok(CanonicalValue::Float(number(&value).unwrap_or_default()))
+            }
             (Some(h), Value::String(s)) if &*h == b"bytes" => {
                 Ok(CanonicalValue::Bytes(s.as_bytes().to_vec()))
             }
@@ -296,10 +310,9 @@ fn take_open(
     };
     if list {
         let mut out = Vec::with_capacity(table.raw_len());
-        for pair in table.pairs::<Value, Value>() {
-            let (key, value) = pair?;
+        for (key, value) in entries(table)? {
             let i = out.len();
-            if !matches!(key, Value::Integer(n) if lua_to_i64(n) == (i + 1) as i64) {
+            if integral(&key) != Some((i + 1) as i64) {
                 return Err(PluginError::manifest(format!(
                     "{path}: expected a dense list"
                 )));
@@ -309,8 +322,7 @@ fn take_open(
         return Ok(CanonicalValue::List(out));
     }
     let mut map = BTreeMap::new();
-    for pair in table.pairs::<Value, Value>() {
-        let (key, value) = pair?;
+    for (key, value) in entries(table)? {
         let Value::String(name) = &key else {
             return Err(PluginError::manifest(format!(
                 "{path}: map keys must be strings"
@@ -365,9 +377,8 @@ fn take_at(
             Value::Boolean(value) => Ok(CanonicalValue::Bool(value)),
             other => mismatch(path, "bool", &other),
         },
-        TypeSpec::Int(kind) => match value {
-            Value::Integer(value) => {
-                let value = lua_to_i64(value);
+        TypeSpec::Int(kind) => match integral(&value) {
+            Some(value) => {
                 let (low, high) = kind.bounds();
                 if value < low || value > high {
                     return Err(PluginError::manifest(format!(
@@ -377,12 +388,11 @@ fn take_at(
                 }
                 Ok(CanonicalValue::Int(value))
             }
-            other => mismatch(path, &spec.describe(), &other),
+            None => mismatch(path, &spec.describe(), &value),
         },
-        TypeSpec::Float => match value {
-            Value::Integer(value) => Ok(CanonicalValue::Float(value as f64)),
-            Value::Number(value) => Ok(CanonicalValue::Float(value)),
-            other => mismatch(path, "float", &other),
+        TypeSpec::Float => match number(&value) {
+            Some(value) => Ok(CanonicalValue::Float(value)),
+            None => mismatch(path, "float", &value),
         },
         TypeSpec::Text => match value {
             Value::String(text) => text
@@ -429,9 +439,9 @@ fn take_at(
         },
         TypeSpec::Hlc => match value {
             Value::Table(table) => Ok(CanonicalValue::Hlc(Hlc {
-                physical_ms: table.raw_get("physical_ms")?,
-                logical: table.raw_get("logical")?,
-                node_id: table.raw_get("node_id")?,
+                physical_ms: hlc_part(&table, "physical_ms", path)?,
+                logical: hlc_part(&table, "logical", path)?,
+                node_id: hlc_part(&table, "node_id", path)?,
             })),
             other => mismatch(path, "hlc", &other),
         },
@@ -468,7 +478,10 @@ fn take_any_at(value: Value, path: &str, depth: usize) -> Result<CanonicalValue,
         ref v if v.is_null() => CanonicalValue::Null,
         Value::Boolean(value) => CanonicalValue::Bool(value),
         Value::Integer(value) => CanonicalValue::Int(lua_to_i64(value)),
-        Value::Number(value) => CanonicalValue::Float(value),
+        Value::Number(number) => match integral(&value) {
+            Some(value) => CanonicalValue::Int(value),
+            None => CanonicalValue::Float(number),
+        },
         Value::String(text) => match text.to_str() {
             Ok(text) => CanonicalValue::String(text.to_owned()),
             Err(_) => CanonicalValue::Bytes(text.as_bytes().to_vec()),
@@ -505,9 +518,7 @@ fn take_table(table: Table, path: &str, depth: usize) -> Result<CanonicalValue, 
         return Ok(CanonicalValue::Blob(BlobHash::from_bytes(hash)));
     }
 
-    let entries = table
-        .pairs::<Value, Value>()
-        .collect::<mlua::Result<Vec<_>>>()?;
+    let entries = entries(&table)?;
     if entries.is_empty() {
         return Ok(CanonicalValue::Map(BTreeMap::new()));
     }
@@ -538,9 +549,7 @@ fn take_table(table: Table, path: &str, depth: usize) -> Result<CanonicalValue, 
 }
 
 fn take_array(table: Table, path: &str) -> Result<Vec<Value>, PluginError> {
-    let entries = table
-        .pairs::<Value, Value>()
-        .collect::<mlua::Result<Vec<_>>>()?;
+    let entries = entries(&table)?;
     if entries.is_empty() {
         return Ok(Vec::new());
     }
@@ -552,13 +561,33 @@ fn take_array(table: Table, path: &str) -> Result<Vec<Value>, PluginError> {
     Ok(entries.into_iter().map(|(_, value)| value).collect())
 }
 
+/// 表的全部条目：整数键升序，其后是其余键。哈希顺序随 VM 和插入历史变化，
+/// 不能让它决定一张表算不算列表，或者先报哪个错。
+fn entries(table: &Table) -> mlua::Result<Vec<(Value, Value)>> {
+    let mut entries = table
+        .pairs::<Value, Value>()
+        .collect::<mlua::Result<Vec<_>>>()?;
+    let rank = |key: &Value| match (integral(key), key) {
+        (Some(index), _) => (0, index, Vec::new()),
+        (None, Value::String(name)) => (1, 0, name.as_bytes().to_vec()),
+        _ => (2, 0, Vec::new()),
+    };
+    entries.sort_by_cached_key(|(key, _)| rank(key));
+    Ok(entries)
+}
+
 fn is_array(entries: &[(Value, Value)]) -> bool {
     entries
         .iter()
         .enumerate()
-        .all(|(index, (key, _))| {
-            matches!(key, Value::Integer(value) if lua_to_i64(*value) == index as i64 + 1)
-        })
+        .all(|(index, (key, _))| integral(key) == Some(index as i64 + 1))
+}
+
+/// Hlc 的分量必须是范围内的整数，不接受数字字符串。
+fn hlc_part<T: TryFrom<i64>>(table: &Table, key: &str, path: &str) -> Result<T, PluginError> {
+    integral(&table.raw_get::<Value>(key)?)
+        .and_then(|value| T::try_from(value).ok())
+        .ok_or_else(|| PluginError::manifest(format!("{path}: `{key}` is not a valid hlc part")))
 }
 
 fn mismatch<T>(path: &str, expected: &str, value: &Value) -> Result<T, PluginError> {

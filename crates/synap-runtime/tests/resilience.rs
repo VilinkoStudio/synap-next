@@ -61,7 +61,10 @@ fn construct_err(body: &str) -> PluginError {
 fn coroutines_are_not_available() {
     let error =
         construct_err("coroutine.resume(coroutine.create(function() while true do end end))");
-    assert!(error.to_string().contains("coroutine"), "{error}");
+    assert!(
+        error.to_string().contains("index nil with 'resume'"),
+        "{error}"
+    );
 }
 
 #[test]

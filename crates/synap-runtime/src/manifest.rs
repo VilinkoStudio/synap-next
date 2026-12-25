@@ -32,16 +32,21 @@
 //! 每条声明都是 `keyword "id" { ... }`，即 `keyword("id")({ ... })` 的柯里化糖；
 //! `impl` 的第二个名义 id（Schema）放在表里的 `schema` 字段。
 //! 声明结果只保存 [`FnId`]；函数句柄留在解释器里，定义可以跨线程共享。
+//!
+//! 字段值来自执行结果，"这段源码属于哪条声明的哪个槽"来自 [`crate::syntax`]：
+//! 执行时每条声明带着自己在语法里的编号，不按行号猜。
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use mlua::{Function, Lua, RegistryKey, Table, Value};
+use mlua::{chunk::ChunkMode, Function, Lua, RegistryKey, Table, Value};
 use synap_core::{CanonicalValue, SchemaId, TraitId};
 
 use crate::error::PluginError;
 use crate::fnid::FnId;
+use crate::revision::DefKey;
+use crate::syntax::{Capture, CaptureKind, Span, Syntax};
 use crate::types::{parse_trait, TypeSpec, VersionedName};
 use crate::view_validate::check_render;
 
@@ -325,7 +330,7 @@ pub struct ViewDef {
 }
 
 /// 一个插件源码里的全部声明。不含 Lua 句柄。
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Declarations {
     /// 插件 id 与宿主 API。
     pub plugin: Option<(String, u32)>,
@@ -349,61 +354,69 @@ pub(crate) struct Parsed {
     pub(crate) functions: BTreeMap<FnId, RegistryKey>,
     /// 每个函数在源码里的原文。修订哈希用它，不哈希整份文件。
     pub(crate) bodies: BTreeMap<FnId, String>,
+    /// 在 `--!strict` 下写成的定义。
+    pub(crate) strict: BTreeSet<DefKey>,
 }
 
+/// 声明关键字，即插件文件顶层能用的 `keyword "id" { ... }`。
+pub(crate) const KEYWORDS: [&str; 7] = [
+    "plugin",
+    "trait",
+    "component",
+    "schema",
+    "impl",
+    "projection",
+    "view",
+];
+
+#[derive(Default)]
 struct Collected {
     declarations: Declarations,
     functions: BTreeMap<FnId, RegistryKey>,
-    lines: Vec<String>,
     bodies: BTreeMap<FnId, String>,
+    strict: BTreeSet<DefKey>,
+    syntax: Syntax,
+    /// 正在求值的关键字在 `syntax.declarations` 里的下标。
+    calling: Option<usize>,
+    /// 正在登记的声明。`None` 表示它不是直接写成 `keyword "id" { ... }`。
+    site: Option<usize>,
+    /// 正在求值的视图，给 `ui.*` 的报错带上身份。`ui` 活得比声明久，所以单独共享。
+    view: Rc<RefCell<Option<String>>>,
 }
 
 type Sink = Rc<RefCell<Collected>>;
 
 /// 在 `env` 里执行源码。函数体此时不执行，只收集声明。
 pub(crate) fn collect(lua: &Lua, env: Table, source: &str) -> Result<Parsed, PluginError> {
+    let syntax = Syntax::parse(source)
+        .map_err(|error| PluginError::manifest(format!("syntax error at {error}")))?;
+    let lowered = syntax.lowered();
     let sink = Rc::new(RefCell::new(Collected {
-        declarations: Declarations {
-            plugin: None,
-            traits: Vec::new(),
-            components: Vec::new(),
-            schemas: Vec::new(),
-            impls: Vec::new(),
-            projections: Vec::new(),
-            views: Vec::new(),
-        },
-        functions: BTreeMap::new(),
-        lines: source.lines().map(str::to_owned).collect(),
-        bodies: BTreeMap::new(),
+        syntax,
+        ..Collected::default()
     }));
     install(lua, &sink)?;
-    lua.load(source)
+    lua.load(lowered)
         .set_name("plugin")
+        .set_mode(ChunkMode::Text)
         .set_environment(env)
         .exec()
         .map_err(PluginError::from)?;
 
-    for name in [
-        "plugin",
-        "trait",
-        "component",
-        "schema",
-        "impl",
-        "extend",
-        "projection",
-        "view",
-    ] {
-        lua.globals().raw_set(name, Value::Nil)?;
+    // 声明关键字只在装载期存在。之后全局表冻结，回调之间不能经由它互相影响。
+    let globals = lua.globals();
+    for name in KEYWORDS.into_iter().chain(["extend", "__synap_at"]) {
+        globals.raw_set(name, Value::Nil)?;
     }
-    lua.gc_collect()?;
+    globals.set_readonly(true);
+    crate::plugin::settle(lua)?;
 
-    let collected = Rc::try_unwrap(sink)
-        .map_err(|_| PluginError::manifest("declaration sink is still borrowed"))?
-        .into_inner();
+    let collected = sink.take();
     Ok(Parsed {
         declarations: collected.declarations,
         functions: collected.functions,
         bodies: collected.bodies,
+        strict: collected.strict,
     })
 }
 
@@ -428,21 +441,19 @@ fn install(lua: &Lua, sink: &Sink) -> mlua::Result<()> {
     install_curried(lua, &globals, sink, "schema", declare_schema)?;
     install_curried(lua, &globals, sink, "projection", declare_projection)?;
     install_curried(lua, &globals, sink, "view", declare_view)?;
-
+    install_curried(lua, &globals, sink, "impl", declare_impl)?;
     {
+        // `keyword "id"` 送进 VM 时写成 `__synap_at(编号, keyword) "id"`。
         let sink = sink.clone();
-        globals.set(
-            "impl",
-            lua.create_function(move |lua, trait_id: String| {
+        globals.raw_set(
+            "__synap_at",
+            lua.create_function(move |lua, (site, keyword): (usize, Function)| {
                 let sink = sink.clone();
-                lua.create_function(move |lua, spec: Table| {
-                    let schema: String =
-                        spec.raw_get::<Option<String>>("schema")?.ok_or_else(|| {
-                            mlua::Error::RuntimeError(
-                                "impl block needs `schema = \"<ns/name@major>\"`".to_owned(),
-                            )
-                        })?;
-                    declare_impl(lua, &sink, &trait_id, &schema, &spec)
+                lua.create_function(move |_, id: Value| {
+                    sink.borrow_mut().calling = Some(site - 1);
+                    let declare = keyword.call::<Value>(id);
+                    sink.borrow_mut().calling = None;
+                    declare
                 })
             })?,
         )?;
@@ -485,12 +496,14 @@ fn install(lua: &Lua, sink: &Sink) -> mlua::Result<()> {
         lua.create_function(crate::search::frequencies)?,
     )?;
     for (name, library) in crate::plugin::libraries(lua)? {
-        synap.set(name, read_only(lua, library, "synap library is read-only")?)?;
+        library.set_readonly(true);
+        synap.set(name, library)?;
     }
     synap.set("api", crate::HOST_API)?;
-    globals.set("synap", read_only(lua, synap, "`synap` is read-only")?)?;
+    synap.set_readonly(true);
+    globals.set("synap", synap)?;
 
-    install_ui(lua, &globals)?;
+    install_ui(lua, &globals, sink)?;
 
     Ok(())
 }
@@ -500,11 +513,12 @@ fn install(lua: &Lua, sink: &Sink) -> mlua::Result<()> {
 /// 每个函数只返回普通表，根键是 `"$node"`；不捕获运行期数据，也不生成闭包。
 /// 未知节点或枚举在构造时就报错，避免拼写错误悄悄变成没人读的字段。
 const UI_CONSTRUCTORS: &str = r#"
+local current_view = ...
 local NODE = "$node"
 local api = {}
 
 local function fail(message)
-  local view = rawget(_G, "__synap_view")
+  local view = current_view()
   if view then
     error("view '" .. view .. "': " .. message, 0)
   end
@@ -947,40 +961,27 @@ setmetatable(api, {
   __index = function(_, name)
     fail("unknown ui component `" .. tostring(name) .. "`")
   end,
+  __metatable = false,
 })
 
 return api
 "#;
 
-fn install_ui(lua: &Lua, globals: &Table) -> mlua::Result<()> {
+fn install_ui(lua: &Lua, globals: &Table, sink: &Sink) -> mlua::Result<()> {
+    let view = sink.borrow().view.clone();
+    let current_view = lua.create_function(move |_, ()| Ok(view.borrow().clone()))?;
     // UI_CONSTRUCTORS 是多语句块，直接加载为函数调用，避免 Chunk::eval 先走
     // to_expression() 触发一次无谓的 Lua 语法错误。
     let api: Table = lua
         .load(UI_CONSTRUCTORS)
         .set_name("ui")
         .into_function()?
-        .call(())?;
-    globals.set(
-        "ui",
-        read_only(lua, api, "`ui` is read-only during declaration")?,
-    )
+        .call(current_view)?;
+    api.set_readonly(true);
+    globals.set("ui", api)
 }
 
-// 代理本身不存键：即使覆盖已有函数也必须经过 __newindex。
-fn read_only(lua: &Lua, api: Table, message: &'static str) -> mlua::Result<Table> {
-    let deny = lua.create_function(move |_, _: (Table, Value, Value)| -> mlua::Result<()> {
-        Err(mlua::Error::runtime(message))
-    })?;
-    let proxy = lua.create_table()?;
-    let metatable = lua.create_table()?;
-    metatable.raw_set("__index", api)?;
-    metatable.raw_set("__newindex", deny)?;
-    metatable.raw_set("__metatable", false)?;
-    proxy.set_metatable(Some(metatable))?;
-    Ok(proxy)
-}
-
-type Curried = fn(&Lua, &Sink, &str, &Table) -> Result<(), PluginError>;
+type Curried = fn(&Lua, &Sink, &str, &Table) -> Result<DefKey, PluginError>;
 
 fn install_curried(
     lua: &Lua,
@@ -994,18 +995,29 @@ fn install_curried(
     globals.set(
         name,
         lua.create_function(move |lua, id: String| {
-            if is_view {
-                // 第二个闭包拿到 spec 前，Lua 会先求值 `render = ui.*(...)`。
-                // 让 `ui.*` 的构造期报错也能带上视图身份。
-                lua.globals().raw_set("__synap_view", id.as_str())?;
-            }
+            let site = {
+                let mut collected = sink.borrow_mut();
+                if is_view {
+                    // 第二个闭包拿到 spec 前，Lua 会先求值 `render = ui.*(...)`。
+                    // 让 `ui.*` 的构造期报错也能带上视图身份。
+                    *collected.view.borrow_mut() = Some(id.clone());
+                }
+                collected.calling.take()
+            };
             let sink = sink.clone();
             lua.create_function(move |lua, spec: Table| {
+                sink.borrow_mut().site = site;
                 let result = declare(lua, &sink, &id, &spec);
+                let mut collected = sink.borrow_mut();
+                collected.site = None;
                 if is_view {
-                    lua.globals().raw_set("__synap_view", Value::Nil)?;
+                    *collected.view.borrow_mut() = None;
                 }
-                result.map_err(PluginError::into_lua)
+                let key = result.map_err(PluginError::into_lua)?;
+                if collected.syntax.is_strict(site) {
+                    collected.strict.insert(key);
+                }
+                Ok(())
             })
         })?,
     )?;
@@ -1041,7 +1053,7 @@ fn declare_plugin(sink: &Sink, name: &str, spec: &Table) -> mlua::Result<()> {
     Ok(())
 }
 
-fn declare_trait(_lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), PluginError> {
+fn declare_trait(_lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<DefKey, PluginError> {
     let id = parse_trait(id)?;
     let read = string_map(spec, "read")?
         .into_iter()
@@ -1072,16 +1084,22 @@ fn declare_trait(_lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), 
             },
         );
     }
+    let key = DefKey::Trait(id.clone());
     sink.borrow_mut().declarations.traits.push(TraitDef {
         id,
         read,
         write,
         doc: doc_of(spec)?,
     });
-    Ok(())
+    Ok(key)
 }
 
-fn declare_component(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), PluginError> {
+fn declare_component(
+    lua: &Lua,
+    sink: &Sink,
+    id: &str,
+    spec: &Table,
+) -> Result<DefKey, PluginError> {
     let id = VersionedName::parse(id)?;
     let index = sink.borrow().declarations.components.len();
     let fields = strings_to_types(&required_table(spec, "fields")?)?;
@@ -1101,6 +1119,7 @@ fn declare_component(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(
         "upgrade",
         FnId::ComponentUpgrade { component: index },
     )?;
+    let key = DefKey::Component(id.clone());
     sink.borrow_mut()
         .declarations
         .components
@@ -1114,7 +1133,7 @@ fn declare_component(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(
             upgrade,
             doc: doc_of(spec)?,
         });
-    Ok(())
+    Ok(key)
 }
 
 type ComponentImpl = (Vec<TraitId>, BTreeMap<TraitId, BTreeMap<String, FnId>>);
@@ -1236,7 +1255,7 @@ fn parse_component_impl(
     Ok((traits, behaviors))
 }
 
-fn declare_schema(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), PluginError> {
+fn declare_schema(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<DefKey, PluginError> {
     let id = VersionedName::parse_decl(id)?;
     let index = sink.borrow().declarations.schemas.len();
     let mut compose = BTreeMap::new();
@@ -1335,6 +1354,7 @@ fn declare_schema(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), 
         }
     }
     let entry = parse_construct_entry(&id, spec, construct_args.as_ref())?;
+    let key = DefKey::Schema(id.clone());
     sink.borrow_mut().declarations.schemas.push(SchemaDef {
         id,
         compose,
@@ -1349,7 +1369,7 @@ fn declare_schema(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), 
         on_delete_conflict,
         doc: doc_of(spec)?,
     });
-    Ok(())
+    Ok(key)
 }
 
 fn parse_construct_entry(
@@ -1469,14 +1489,14 @@ fn declare_impl(
     lua: &Lua,
     sink: &Sink,
     trait_id: &str,
-    schema: &str,
     spec: &Table,
-) -> mlua::Result<()> {
-    let trait_id = parse_trait(trait_id).map_err(PluginError::into_lua)?;
-    let schema = VersionedName::parse(schema).map_err(PluginError::into_lua)?;
+) -> Result<DefKey, PluginError> {
+    let schema = opt_string(spec, "schema")?
+        .ok_or_else(|| PluginError::manifest("impl block needs `schema = \"<ns/name@major>\"`"))?;
+    let trait_id = parse_trait(trait_id)?;
+    let schema = VersionedName::parse(&schema)?;
     let index = sink.borrow().declarations.impls.len();
-    let extract = required_function(lua, sink, spec, "extract", FnId::ImplExtract { imp: index })
-        .map_err(PluginError::into_lua)?;
+    let extract = required_function(lua, sink, spec, "extract", FnId::ImplExtract { imp: index })?;
     let mut methods = BTreeMap::new();
     for pair in spec.clone().pairs::<String, Value>() {
         let (name, value) = pair?;
@@ -1484,7 +1504,7 @@ fn declare_impl(
             continue;
         }
         let Value::Function(function) = value else {
-            return Err(mlua::Error::RuntimeError(format!(
+            return Err(PluginError::manifest(format!(
                 "impl `{trait_id}` for `{schema}`: `{name}` must be a function"
             )));
         };
@@ -1492,21 +1512,26 @@ fn declare_impl(
             imp: index,
             method: name.clone(),
         };
-        register(lua, sink, id.clone(), Value::Function(function))
-            .map_err(PluginError::into_lua)?;
+        register(lua, sink, id.clone(), Value::Function(function))?;
         methods.insert(name, id);
     }
+    let key = DefKey::Impl(trait_id.clone(), schema.clone());
     sink.borrow_mut().declarations.impls.push(ImplDef {
         trait_id,
         schema,
         extract,
         methods,
-        doc: doc_of(spec).map_err(PluginError::into_lua)?,
+        doc: doc_of(spec)?,
     });
-    Ok(())
+    Ok(key)
 }
 
-fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Result<(), PluginError> {
+fn declare_projection(
+    lua: &Lua,
+    sink: &Sink,
+    name: &str,
+    spec: &Table,
+) -> Result<DefKey, PluginError> {
     if name.is_empty() {
         return Err(PluginError::manifest("projection name is empty"));
     }
@@ -1656,7 +1681,7 @@ fn declare_projection(lua: &Lua, sink: &Sink, name: &str, spec: &Table) -> Resul
             map,
             flat_map,
         });
-    Ok(())
+    Ok(DefKey::Projection(name.to_owned()))
 }
 
 fn parse_aggregate(prefix: &str, spec: &Table) -> Result<Option<Aggregate>, PluginError> {
@@ -1817,7 +1842,7 @@ fn projection_position(value: &Value) -> Option<usize> {
     (index > 0).then_some(index as usize)
 }
 
-fn declare_view(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), PluginError> {
+fn declare_view(_lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<DefKey, PluginError> {
     let id = VersionedName::parse(id)?;
     let prefix = format!("view '{id}'");
 
@@ -1907,9 +1932,8 @@ fn declare_view(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), Pl
 
     let label = opt_string(spec, "label")?;
     let doc = opt_string(spec, "doc")?;
-    let source = declaration_source(lua, sink, "view", &id.to_string())?;
-
     let mut collected = sink.borrow_mut();
+    let source = collected.view_text(&id)?;
     if collected
         .declarations
         .views
@@ -1920,6 +1944,7 @@ fn declare_view(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), Pl
             "{prefix}: declared more than once"
         )));
     }
+    let key = DefKey::View(id.clone());
     collected.declarations.views.push(ViewDef {
         id,
         match_spec,
@@ -1930,7 +1955,7 @@ fn declare_view(lua: &Lua, sink: &Sink, id: &str, spec: &Table) -> Result<(), Pl
         doc,
         source,
     });
-    Ok(())
+    Ok(key)
 }
 
 fn with_view(prefix: &str, error: PluginError) -> PluginError {
@@ -1979,130 +2004,152 @@ fn parse_view_match(id: &VersionedName, table: &Table) -> Result<ViewMatch, Plug
     })
 }
 
-/// 切出 `keyword "id" { ... }` 的原文，供修订与 `synthesize` 使用。
-fn declaration_source(
-    lua: &Lua,
-    sink: &Sink,
-    keyword: &str,
-    id: &str,
-) -> Result<String, PluginError> {
-    let collected = sink.borrow();
-    let lines = &collected.lines;
-    let needle = format!("{keyword} \"{id}\"");
-    let anchor = lua
-        .inspect_stack(1, |debug| debug.current_line())
-        .flatten()
-        .map(|line| line.saturating_sub(1))
-        .unwrap_or_else(|| lines.len().saturating_sub(1));
-    let start = (0..=anchor.min(lines.len().saturating_sub(1)))
-        .rev()
-        .find(|index| lines[*index].contains(&needle))
-        .or_else(|| (0..lines.len()).find(|index| lines[*index].contains(&needle)))
-        .ok_or_else(|| PluginError::manifest(format!("{keyword} `{id}`: source span not found")))?;
-    let end = declaration_end(lines, start).ok_or_else(|| {
-        PluginError::manifest(format!(
-            "{keyword} `{id}`: unbalanced braces in declaration"
-        ))
-    })?;
-    Ok(lines[start..=end].join("\n"))
+/// 函数槽在声明表里的字段名，以及隔离保存时的缩进。
+///
+/// 这两样进规范字节：旧 VM 时代的定义就按它们保存，改动会让已有定义平白换修订。
+fn slot(id: &FnId) -> (&str, usize) {
+    match id {
+        FnId::ComponentConstruct { .. } | FnId::SchemaConstruct { .. } => ("construct", 2),
+        FnId::ComponentUpgrade { .. } | FnId::SchemaUpgrade { .. } => ("upgrade", 2),
+        FnId::ComponentBehaviorExtract { .. } => ("extract", 6),
+        FnId::ComponentBehaviorMethod { method, .. } => (method.as_str(), 6),
+        FnId::SchemaAction { action, .. } => (action.as_str(), 4),
+        FnId::ImplExtract { .. } => ("extract", 2),
+        FnId::ImplMethod { method, .. } => (method.as_str(), 2),
+        FnId::ProjectionFilter { .. } => ("filter", 2),
+        FnId::ProjectionMap { .. } => ("map", 2),
+        FnId::ProjectionFlatMap { .. } => ("flat_map", 2),
+    }
 }
 
-/// 从声明起始行找到配对的 `}`，跳过字符串与注释。
-fn declaration_end(lines: &[String], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (line, _, token) in lua_tokens(&lines[start..]) {
-        match token {
-            "{" => depth += 1,
-            "}" => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(start + line);
-                }
+impl Collected {
+    /// 槽位的值在源码里的范围。表里有计算键或重复键时语法说不准，交给行号核对。
+    fn slot_span(&self, id: &FnId) -> Option<Span> {
+        let mut table = &self.syntax.declarations[self.site?].spec;
+        match id {
+            FnId::SchemaAction { .. } => table = table.field(|name| name == "actions")?,
+            FnId::ComponentBehaviorExtract { trait_id, .. }
+            | FnId::ComponentBehaviorMethod { trait_id, .. } => {
+                table = table
+                    .field(|name| name == "impl")?
+                    .field(|name| parse_trait(name).is_ok_and(|id| id == *trait_id))?;
             }
             _ => {}
         }
+        let (field, _) = slot(id);
+        Some(table.field(|name| name == field)?.span.clone())
     }
-    None
-}
 
-/// Lua 已经解析过语法。这里只定位源码里的标识符和分隔符，保留行号与字节位置。
-fn lua_tokens(lines: &[String]) -> impl Iterator<Item = (usize, usize, &str)> {
-    let mut line = 0;
-    let mut column = 0;
-    let mut long = None;
-    let mut quote = None;
-    std::iter::from_fn(move || loop {
-        let text = lines.get(line)?;
-        let bytes = text.as_bytes();
-        let Some(&ch) = bytes.get(column) else {
-            line += 1;
-            column = 0;
-            continue;
+    /// 函数槽的原文。引用了定义以外的局部变量或类型就拒绝：定义要能单独加载。
+    fn function_text(&self, function: &Function, id: &FnId) -> Result<String, PluginError> {
+        let (field, indent) = slot(id);
+        let line = function
+            .info()
+            .line_defined
+            .filter(|line| *line > 0)
+            .ok_or_else(|| {
+                PluginError::manifest(format!(
+                    "`{field}` must be a function written in the plugin"
+                ))
+            })?;
+        let syntax = &self.syntax;
+        let span = match self.slot_span(id) {
+            Some(span) if syntax.function_at(&span, line) => span,
+            _ => syntax.sole_function(line, field).ok_or_else(|| {
+                PluginError::manifest(format!(
+                    "{line}: cannot tell which source belongs to `{field}`; \
+                     write `{field} = function(...) ... end` directly in the declaration"
+                ))
+            })?,
         };
-        let start = column;
-        column += 1;
-        if let Some(level) = long {
-            if ch == b']' && bracket_level(bytes, start, b']') == Some(level) {
-                column += level + 1;
-                long = None;
+        self.reject_captures(&span, "function", "move it inside the function")?;
+        if function.info().num_upvalues > 0 && !syntax.is_function(&span) {
+            return Err(PluginError::manifest(format!(
+                "{line}: `{field}` captures a local created while loading; \
+                 state must not survive between calls"
+            )));
+        }
+
+        // 独占一行的写法保留整行原字节；和别的字段挤在一行时只取这个槽。
+        let whole = syntax.whole_lines(&span);
+        let exact = syntax.normalized(&span);
+        let keep = match syntax.leading_key(&span) {
+            Some(key) if key == field => {
+                let (before, after) = syntax.margins(&span);
+                before.trim().strip_prefix(field) == Some(" =") && matches!(after.trim(), "" | ",")
             }
-            continue;
-        }
-        if let Some(delimiter) = quote {
-            if ch == b'\\' {
-                column += 1;
-            } else if ch == delimiter {
-                quote = None;
-            }
-            continue;
-        }
-        if ch == b'-' && bytes.get(column) == Some(&b'-') {
-            column += 1;
-            long = bracket_level(bytes, column, b'[');
-            column = long.map_or(bytes.len(), |level| column + level + 2);
-            continue;
-        }
-        if ch == b'[' {
-            if let Some(level) = bracket_level(bytes, start, b'[') {
-                long = Some(level);
-                column += level + 1;
-                continue;
-            }
-        }
-        if matches!(ch, b'\'' | b'"') {
-            quote = Some(ch);
-            continue;
-        }
-        if ch.is_ascii_whitespace() {
-            continue;
-        }
-        if ch.is_ascii_alphanumeric() || ch == b'_' || !ch.is_ascii() {
-            while bytes
-                .get(column)
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || !b.is_ascii())
-            {
-                column += 1;
-            }
-        }
-        return Some((line, start, &text[start..column]));
-    })
+            _ => reloads_as(field, &whole, &exact),
+        };
+        Ok(if keep {
+            whole
+        } else {
+            format!("{:indent$}{field} = {exact},", "")
+        })
+    }
+
+    /// 视图声明的原文。和函数一样，整行独占时保留整行。
+    fn view_text(&self, id: &VersionedName) -> Result<String, PluginError> {
+        let site = self.site.ok_or_else(|| {
+            PluginError::manifest(format!(
+                "view `{id}` must be written as `view \"{id}\" {{ ... }}`"
+            ))
+        })?;
+        let span = &self.syntax.declarations[site].span;
+        self.reject_captures(span, "view", "write the value inside the view")?;
+        let whole = self.syntax.whole_lines(span);
+        let alone = Syntax::parse(&whole).is_ok_and(|parsed| {
+            parsed.statements == 1 && matches!(&*parsed.declarations, [item] if item.top_level)
+        });
+        Ok(if alone {
+            whole
+        } else {
+            self.syntax.normalized(span)
+        })
+    }
+
+    fn reject_captures(&self, span: &Span, what: &str, fix: &str) -> Result<(), PluginError> {
+        let Some(capture) = self.syntax.captures(span).next() else {
+            return Ok(());
+        };
+        let (line, column) = self.syntax.position(capture.at);
+        Err(PluginError::manifest(format!(
+            "{line}:{column}: {}",
+            capture_message(capture, what, fix)
+        )))
+    }
 }
 
-fn bracket_level(bytes: &[u8], start: usize, bracket: u8) -> Option<usize> {
-    if bytes.get(start) != Some(&bracket) {
-        return None;
+/// 定义引用了自己以外的名字时的说明，装载与静态检查共用。
+pub(crate) fn capture_message(capture: &Capture, what: &str, fix: &str) -> String {
+    let name = &capture.name;
+    match capture.kind {
+        CaptureKind::Local => {
+            format!("{what} captures a local from outside its definition: `{name}`; {fix}")
+        }
+        CaptureKind::Type => format!(
+            "{what} uses the type `{name}` declared outside its definition; \
+             declare it inside the function, or use a type derived from the library"
+        ),
     }
-    let mut cursor = start + 1;
-    while bytes.get(cursor) == Some(&b'=') {
-        cursor += 1;
-    }
-    (bytes.get(cursor) == Some(&bracket)).then_some(cursor - start - 1)
+}
+
+/// 整行文本装回 `field = ...` 之后，这个字段是否还是同一个表达式。
+fn reloads_as(field: &str, whole: &str, exact: &str) -> bool {
+    let body = crate::revision::body_of(field, whole);
+    let probe = format!("trait \"\" {{\n{field} = {body},\n}}");
+    Syntax::parse(&probe).is_ok_and(|parsed| {
+        parsed
+            .declarations
+            .first()
+            .and_then(|item| item.spec.field(|name| name == field))
+            .is_some_and(|value| parsed.text(&value.span) == exact)
+    })
 }
 
 fn register(lua: &Lua, sink: &Sink, id: FnId, value: Value) -> Result<(), PluginError> {
     let key = match value {
         Value::Function(function) => {
-            let source = function_source(&function, &id, &sink.borrow().lines)?;
+            let source = sink.borrow().function_text(&function, &id)?;
             sink.borrow_mut().bodies.insert(id.clone(), source);
             lua.create_registry_value(function)?
         }
@@ -2118,97 +2165,6 @@ fn register(lua: &Lua, sink: &Sink, id: FnId, value: Value) -> Result<(), Plugin
         return Err(PluginError::manifest("duplicate function id"));
     }
     Ok(())
-}
-
-/// 函数在文件里的原文。捕获了外层局部变量的函数拒绝：定义要能单独加载。
-fn function_source(
-    function: &mlua::Function,
-    id: &FnId,
-    lines: &[String],
-) -> Result<String, PluginError> {
-    let info = function.info();
-    if info.num_upvalues > 0 {
-        return Err(PluginError::manifest(
-            "function captures a local from outside its definition; move the helper inside the function",
-        ));
-    }
-    let start = info
-        .line_defined
-        .filter(|line| *line > 0)
-        .ok_or_else(|| PluginError::manifest("function has no source location"))?;
-    let end = info.last_line_defined.unwrap_or(start);
-    if end < start || end > lines.len() {
-        return Err(PluginError::manifest(
-            "function source span is outside the file",
-        ));
-    }
-    let span = &lines[start - 1..end];
-    // LuaJIT 只给行号。一个声明可以把 from、filter、map、index 全写在同一行。
-    // 只保存这个槽位的函数；已独占行的函数保留原字节，避免已有定义平白换修订。
-    let (field, indent) = match id {
-        FnId::ComponentConstruct { .. } | FnId::SchemaConstruct { .. } => ("construct", 2),
-        FnId::ComponentUpgrade { .. } | FnId::SchemaUpgrade { .. } => ("upgrade", 2),
-        FnId::ComponentBehaviorExtract { .. } => ("extract", 6),
-        FnId::ComponentBehaviorMethod { method, .. } => (method.as_str(), 6),
-        FnId::SchemaAction { action, .. } => (action.as_str(), 4),
-        FnId::ImplExtract { .. } => ("extract", 2),
-        FnId::ImplMethod { method, .. } => (method.as_str(), 2),
-        FnId::ProjectionFilter { .. } => ("filter", 2),
-        FnId::ProjectionMap { .. } => ("map", 2),
-        FnId::ProjectionFlatMap { .. } => ("flat_map", 2),
-    };
-    let mut prev = ["", ""];
-    let mut depth = 0usize;
-    let mut open = None;
-    let mut found = None;
-    for (line, column, token) in lua_tokens(span) {
-        match token {
-            "function" => {
-                if depth == 0 && line == 0 && prev == [field, "="] {
-                    open = Some(column);
-                }
-                depth += 1;
-            }
-            "if" | "do" => depth += 1,
-            "end" if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    if let Some(first) = open.take().filter(|_| line + 1 == span.len()) {
-                        if found.replace((first, column + token.len())).is_some() {
-                            return Err(PluginError::manifest(format!(
-                                "separate `{field}` functions on line {start} onto different lines"
-                            )));
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        prev = [prev[1], token];
-    }
-    let Some((first, last)) = found else {
-        return Ok(span.join("\n"));
-    };
-    let prefix = span[0][..first].trim();
-    let suffix = span[span.len() - 1][last..].trim();
-    if prefix.strip_prefix(field) == Some(" =") && matches!(suffix, "" | ",") {
-        return Ok(span.join("\n"));
-    }
-    let mut isolated = format!("{:indent$}{field} = ", "");
-    for (i, part) in span.iter().enumerate() {
-        if i != 0 {
-            isolated.push('\n');
-        }
-        let begin = if i == 0 { first } else { 0 };
-        let end = if i + 1 == span.len() {
-            last
-        } else {
-            part.len()
-        };
-        isolated.push_str(&part[begin..end]);
-    }
-    isolated.push(',');
-    Ok(isolated)
 }
 
 fn required_registered(
