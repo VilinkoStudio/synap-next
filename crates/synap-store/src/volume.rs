@@ -404,6 +404,13 @@ impl Volume {
         &self.db
     }
 
+    /// 卷文件在磁盘上占用的字节数，含卷头和密封页槽。
+    ///
+    /// 这是打开中的卷自己的长度，不是库目录合计，也不含备份副本。
+    pub fn volume_bytes(&self) -> Result<u64, StoreError> {
+        Ok(self.storage_lengths()?.0)
+    }
+
     /// 卷文件的两个长度：磁盘上实际占用的字节，以及逻辑页字节。
     /// 只给本 crate 的空间报告用；物理长度可能因已丢弃的尾部槽更大。
     pub(crate) fn storage_lengths(&self) -> Result<(u64, u64), StoreError> {
@@ -914,6 +921,23 @@ mod tests {
             reopened.frame_codec().open(&frame).unwrap().plaintext,
             b"pool-key-payload"
         );
+    }
+
+    #[test]
+    fn volume_bytes_matches_the_open_file_and_ignores_siblings() {
+        let file = TempFile::new();
+        let created = Volume::create(&file.path, MasterCustody::Embedded).unwrap();
+        let reported = created.volume.volume_bytes().unwrap();
+        assert_eq!(reported, std::fs::metadata(&file.path).unwrap().len());
+        assert!(reported >= HEADER_REGION as u64);
+
+        let backup = file.path.with_extension("bak");
+        std::fs::write(&backup, vec![0u8; 64 * 1024]).unwrap();
+        assert_eq!(
+            created.volume.volume_bytes().unwrap(),
+            std::fs::metadata(&file.path).unwrap().len()
+        );
+        let _ = std::fs::remove_file(&backup);
     }
 
     #[test]

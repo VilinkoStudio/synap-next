@@ -77,6 +77,7 @@ enum Job {
     },
     Root(mpsc::Sender<Result<Option<String>, String>>),
     Custody(mpsc::Sender<Result<String, String>>),
+    VolumeBytes(mpsc::Sender<Result<u64, String>>),
     Create {
         schema: VersionedName,
         args: CanonicalValue,
@@ -401,6 +402,9 @@ fn engine_thread(
             }
             Job::Custody(reply) => {
                 let _ = reply.send(read_custody(&engine));
+            }
+            Job::VolumeBytes(reply) => {
+                let _ = reply.send(read_volume_bytes(&engine));
             }
             Job::Create {
                 schema,
@@ -1108,6 +1112,13 @@ fn read_custody(engine: &Engine) -> Result<String, String> {
     }
 }
 
+fn read_volume_bytes(engine: &Engine) -> Result<u64, String> {
+    engine
+        .volume()
+        .volume_bytes()
+        .map_err(|err| err.to_string())
+}
+
 fn create_entity(
     engine: &mut Engine,
     schema: &VersionedName,
@@ -1391,6 +1402,17 @@ impl VaultFacts for EngineLibrary {
             .send(Job::Custody(reply))
             .map_err(|_| "library thread stopped".to_owned())?;
         rx.recv().map_err(|_| "library thread stopped".to_owned())?
+    }
+
+    fn volume_bytes(&self) -> Result<Option<u64>, String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(Job::VolumeBytes(reply))
+            .map_err(|_| "library thread stopped".to_owned())?;
+        Ok(Some(
+            rx.recv()
+                .map_err(|_| "library thread stopped".to_owned())??,
+        ))
     }
 }
 
@@ -4282,5 +4304,23 @@ schema "test.context/board" {
         library.delete_entity(&custom).unwrap();
         assert_eq!(library.get_entity(&custom).unwrap()["deleted"], true);
         assert_eq!(library.get_entity(RECENT).unwrap()["deleted"], false);
+    }
+
+    #[test]
+    fn vault_facts_report_open_volume_bytes_without_backups() {
+        let dir = temp_dir();
+        let session = open_session(&dir.0, "size").unwrap();
+        let volume = dir.0.join(vault::VOLUME_FILE);
+        let expected = std::fs::metadata(&volume).unwrap().len();
+        assert_eq!(session.library.volume_bytes().unwrap(), Some(expected));
+
+        std::fs::write(dir.0.join("volume.bak"), vec![0u8; 128 * 1024]).unwrap();
+        std::fs::create_dir_all(dir.0.join("backup")).unwrap();
+        std::fs::write(dir.0.join("backup").join("volume"), vec![1u8; 256 * 1024]).unwrap();
+        assert_eq!(
+            session.library.volume_bytes().unwrap(),
+            Some(std::fs::metadata(&volume).unwrap().len())
+        );
+        session.library.close();
     }
 }
