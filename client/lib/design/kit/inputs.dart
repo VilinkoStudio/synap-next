@@ -17,6 +17,7 @@ class SynapTextField extends StatelessWidget {
     this.autocorrect = true,
     this.enableSuggestions = true,
     this.fillColor,
+    this.bare = false,
     this.textInputAction,
     this.onEditingComplete,
     this.onChanged,
@@ -36,6 +37,9 @@ class SynapTextField extends StatelessWidget {
   final bool autocorrect;
   final bool enableSuggestions;
   final Color? fillColor;
+
+  /// 不画底色和边框，由外面的容器表示焦点。
+  final bool bare;
   final TextInputAction? textInputAction;
   final VoidCallback? onEditingComplete;
   final ValueChanged<String>? onChanged;
@@ -60,10 +64,31 @@ class SynapTextField extends StatelessWidget {
       onChanged: onChanged,
       onSubmitted: onSubmitted,
       style: TextStyle(
-        fontSize: 13.5,
+        fontSize: bare ? 14.5 : 13.5,
+        height: bare ? 1.5 : null,
         color: enabled ? t.textPrimary : t.textMuted,
       ),
-      decoration: InputDecoration(
+      decoration: bare
+          ? InputDecoration(
+              hintText: hintText,
+              hintMaxLines: 1,
+              hintStyle: TextStyle(
+                fontSize: 14.5,
+                height: 1.5,
+                color: t.textMuted,
+              ),
+              isDense: true,
+              filled: false,
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              disabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: 8,
+              ),
+            )
+          : InputDecoration(
         hintText: hintText,
         hintStyle: TextStyle(fontSize: 13.5, color: t.textMuted),
         prefixIcon: prefixIcon == null
@@ -85,7 +110,7 @@ class SynapTextField extends StatelessWidget {
         disabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(t.controlRadius),
           borderSide: BorderSide(
-            color: t.border.withValues(alpha: 0.6),
+            color: t.border.faded(0.6),
             width: t.borderWidth,
           ),
         ),

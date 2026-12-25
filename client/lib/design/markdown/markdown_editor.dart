@@ -945,6 +945,9 @@ class _SynapMarkdownEditorState extends State<SynapMarkdownEditor> {
           hintText: widget.hintText,
           hintStyle: t.textStyle(SynapTextRole.body).copyWith(color: t.textMuted),
           border: InputBorder.none,
+          enabledBorder: InputBorder.none,
+          focusedBorder: InputBorder.none,
+          filled: false,
           isDense: true,
           contentPadding: const EdgeInsets.all(16),
         ),
@@ -1003,7 +1006,7 @@ class _SynapMarkdownEditorState extends State<SynapMarkdownEditor> {
         decoration: BoxDecoration(
           color: isCode
               ? t.surfaceSubtleBg
-              : t.accentSoft.withValues(alpha: 0.22),
+              : t.accent.withValues(alpha: 0.06),
           borderRadius: BorderRadius.circular(5),
           border: Border(
             left: BorderSide(
@@ -1024,6 +1027,9 @@ class _SynapMarkdownEditorState extends State<SynapMarkdownEditor> {
             hintText: showEmptyHint ? widget.hintText : null,
             hintStyle: t.textStyle(SynapTextRole.body).copyWith(color: t.textMuted),
             border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            filled: false,
             isDense: true,
             contentPadding: const EdgeInsets.symmetric(vertical: 2),
           ),

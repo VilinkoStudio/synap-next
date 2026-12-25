@@ -18,6 +18,7 @@ import '../views/generic_trait_view.dart' show shortId;
 import 'connection_sheet.dart';
 import 'desktop_search.dart';
 import 'live_terminal.dart';
+import 'scrolled_title.dart';
 import 'mobile_workspace.dart';
 import 'workspace_directory.dart';
 import 'workspace_switcher.dart';
@@ -123,6 +124,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
   void dispose() {
     _router?.onNavigate = null;
     if (!kIsWeb) _chrome.setMethodCallHandler(null);
+    _pastTitle.dispose();
     super.dispose();
   }
 
@@ -258,6 +260,10 @@ class _SynapAppShellState extends State<SynapAppShell> {
     );
   }
 
+  /// 页内大标题是否已经滚出去。换页时换新的，旧页面迟到的通知改不到它。
+  ValueNotifier<bool> _pastTitle = ValueNotifier(false);
+  (String?, String?)? _titlePage;
+
   bool _seedingDemo = false;
 
   Future<void> _seedDemo() async {
@@ -299,7 +305,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
       viewport: viewport,
       ai: widget.aiController,
       stage: LiveHostStage(
-        showProjectionHeading: false,
+        showProjectionHeading: true,
         onEntityTitle: (title) {
           if (mounted &&
               viewport.currentEntityId == id &&
@@ -384,8 +390,14 @@ class _SynapAppShellState extends State<SynapAppShell> {
   Widget _buildDesktopShell(BuildContext context, {required bool isWide}) {
     final t = SynapTokens.of(context);
     final showPermanentSidebar = isWide && _sidebarExpanded;
+    final viewport = widget.liveSession.workspace.viewport;
+    final page = (viewport.currentPage?.id, viewport.currentEntityId);
+    if (page != _titlePage) {
+      _titlePage = page;
+      _pastTitle = replaceScrolledTitleNotifier(_pastTitle);
+    }
 
-    return Scaffold(
+    final shell = Scaffold(
       key: _scaffoldKey,
       backgroundColor: t.canvasBg,
       drawer: showPermanentSidebar
@@ -432,6 +444,7 @@ class _SynapAppShellState extends State<SynapAppShell> {
                     defaultTargetPlatform == TargetPlatform.windows)
                   _HeaderChrome(
                     nativeCommands: _nativeHeader,
+                    pastTitle: _pastTitle,
                     entityHeading: _pinTitle,
                     liveSession: widget.liveSession,
                     sidebarVisible: showPermanentSidebar,
@@ -457,32 +470,57 @@ class _SynapAppShellState extends State<SynapAppShell> {
                       ),
                     ),
                   ),
-                if (_searchVisible)
-                  ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxHeight: MediaQuery.sizeOf(context).height * .46,
-                    ),
-                    child: SingleChildScrollView(
-                      child: WorkspaceSearch(
-                        items: workspaceDirectory(
-                          widget.liveSession.workspace,
-                          includeHidden: true,
-                        ),
-                        onClose: _openSearch,
-                        onOpen: (id) {
-                          widget.liveSession.workspace.viewport.selectPage(id);
-                          setState(() => _searchVisible = false);
-                        },
-                      ),
-                    ),
-                  ),
                 if (!_nativeHeader && !t.flatHeaderBar) const SynapDivider(),
-                Expanded(child: _liveStage(widget.liveSession)),
+                Expanded(
+                  child: ScrolledPastTitle(
+                    past: _pastTitle,
+                    child: _liveStage(widget.liveSession),
+                  ),
+                ),
               ],
             ),
           ),
         ],
       ),
+    );
+    if (!_searchVisible) return shell;
+    // 搜索浮在页面上，不推动正在读的内容。
+    return Stack(
+      children: [
+        shell,
+        Positioned.fill(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _openSearch,
+            child: ColoredBox(
+              color: Colors.black.withValues(alpha: t.isDark ? 0.36 : 0.12),
+            ),
+          ),
+        ),
+        Align(
+          alignment: const Alignment(0, -0.62),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: 560,
+              maxHeight: MediaQuery.sizeOf(context).height * .6,
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: WorkspaceSearch(
+                items: workspaceDirectory(
+                  widget.liveSession.workspace,
+                  includeHidden: true,
+                ),
+                onClose: _openSearch,
+                onOpen: (id) {
+                  widget.liveSession.workspace.viewport.selectPage(id);
+                  setState(() => _searchVisible = false);
+                },
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -496,8 +534,11 @@ class _HeaderChrome extends StatelessWidget {
     required this.onSearch,
     required this.onBack,
     required this.nativeCommands,
+    required this.pastTitle,
     this.entityHeading,
   });
+
+  final ValueListenable<bool> pastTitle;
 
   final LiveSessionController liveSession;
   final bool sidebarVisible;
@@ -513,6 +554,10 @@ class _HeaderChrome extends StatelessWidget {
     final stack = viewport.entityStack;
     final rootTitle = viewport.currentPage?.title ?? 'Synap';
     final showLens = stack.isEmpty && viewport.currentPage?.projection != null;
+    final separator = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: Icon(Icons.chevron_right_rounded, size: 16, color: t.textMuted),
+    );
 
     return Container(
       height: t.toolbarHeight,
@@ -542,29 +587,46 @@ class _HeaderChrome extends StatelessWidget {
               scrollDirection: Axis.horizontal,
               child: Row(
                 children: [
-                  _BreadcrumbItem(
-                    label: rootTitle,
-                    isCurrent: stack.isEmpty,
-                    onTap: stack.isEmpty ? null : viewport.popToRoot,
-                  ),
-                  for (var i = 0; i < stack.length; i++) ...[
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: Icon(
-                        Icons.chevron_right_rounded,
-                        size: 16,
-                        color: t.textMuted,
+                  // 页内大标题还看得见时，顶栏不再重复一遍。
+                  if (stack.isEmpty)
+                    TitleWhenScrolled(
+                      past: pastTitle,
+                      child: _BreadcrumbItem(
+                        label: rootTitle,
+                        isCurrent: true,
+                        onTap: null,
                       ),
-                    ),
+                    )
+                  else
                     _BreadcrumbItem(
-                      label: i == stack.length - 1 && entityHeading != null
-                          ? entityHeading!
-                          : '记录 ${shortId(stack[i])}…',
-                      isCurrent: i == stack.length - 1,
-                      onTap: i == stack.length - 1
-                          ? null
-                          : () => viewport.popToDepth(i),
+                      label: rootTitle,
+                      isCurrent: false,
+                      onTap: viewport.popToRoot,
                     ),
+                  for (var i = 0; i < stack.length; i++) ...[
+                    if (i < stack.length - 1) separator,
+                    if (i == stack.length - 1)
+                      TitleWhenScrolled(
+                        past: pastTitle,
+                        child: Row(
+                          children: [
+                            separator,
+                            _BreadcrumbItem(
+                              label:
+                                  entityHeading ??
+                                  '记录 ${shortId(stack[i])}…',
+                              isCurrent: true,
+                              onTap: null,
+                            ),
+                          ],
+                        ),
+                      )
+                    else
+                      _BreadcrumbItem(
+                        label: '记录 ${shortId(stack[i])}…',
+                        isCurrent: false,
+                        onTap: () => viewport.popToDepth(i),
+                      ),
                   ],
                 ],
               ),
@@ -629,13 +691,20 @@ class _BreadcrumbItem extends StatelessWidget {
       ),
     );
     if (onTap == null) return text;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-          child: text,
+    return Semantics(
+      button: true,
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: onTap,
+          mouseCursor: SystemMouseCursors.click,
+          borderRadius: BorderRadius.circular(t.controlRadius),
+          hoverColor: t.hoverBg,
+          focusColor: t.hoverBg,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+            child: text,
+          ),
         ),
       ),
     );
@@ -691,11 +760,6 @@ class _PageSidebar extends StatelessWidget {
               icon: Icons.settings_outlined,
               label: '设置',
               selected: false,
-              compact: true,
-              trailing: Text(
-                styleController.effectiveStyle.shortLabel,
-                style: t.textStyle(SynapTextRole.caption),
-              ),
               onTap: () => onOpenSettings(SettingsTab.appearance),
             ),
           ),

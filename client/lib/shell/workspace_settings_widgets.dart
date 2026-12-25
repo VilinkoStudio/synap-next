@@ -184,6 +184,7 @@ class WorkspaceTile extends StatelessWidget {
               key: ValueKey('workspace-menu-${entry.id}'),
               enabled: enabled,
               tooltip: '工作区操作',
+              icon: const Icon(Icons.more_horiz_rounded),
               onSelected: (value) {
                 switch (value) {
                   case 'rename':

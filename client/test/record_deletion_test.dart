@@ -239,6 +239,12 @@ Future<({_Backend backend, WorkspaceController workspace})> _open(
   return (backend: backend, workspace: workspace);
 }
 
+/// 删除和移出收在标题旁的「更多操作」菜单里。
+Future<void> _openMenu(WidgetTester tester) async {
+  await tester.tap(find.byTooltip('更多操作'));
+  await tester.pumpAndSettle();
+}
+
 void main() {
   const sizes = [Size(1280, 800), Size(390, 844)];
 
@@ -247,6 +253,8 @@ void main() {
 
     testWidgets('$label 笔记详情取消删除不写入', (tester) async {
       final env = await _open(tester, size: size);
+      expect(find.text('删除笔记'), findsNothing);
+      await _openMenu(tester);
       expect(find.text('删除笔记'), findsOneWidget);
       expect(find.text('移出情景'), findsNothing);
       await tester.tap(find.text('删除笔记'));
@@ -259,6 +267,7 @@ void main() {
 
     testWidgets('$label 笔记详情确认删除只删记录', (tester) async {
       final env = await _open(tester, size: size);
+      await _openMenu(tester);
       await tester.tap(find.text('删除笔记'));
       await tester.pumpAndSettle();
       await tester.tap(
@@ -277,6 +286,7 @@ void main() {
 
     testWidgets('$label 核实成员后移出与删除分开', (tester) async {
       final env = await _open(tester, size: size, noteIsMember: true);
+      await _openMenu(tester);
       expect(find.text('移出情景'), findsOneWidget);
       expect(find.text('删除笔记'), findsOneWidget);
       await tester.tap(find.text('移出情景'));
@@ -301,13 +311,13 @@ void main() {
 
     testWidgets('$label 无工作区、冲突和只读不暴露删除', (tester) async {
       await _open(tester, size: size, bindWorkspace: false);
-      expect(find.text('删除笔记'), findsNothing);
+      expect(find.byTooltip('更多操作'), findsNothing);
 
       await _open(tester, size: size, heads: 2);
-      expect(find.text('删除笔记'), findsNothing);
+      expect(find.byTooltip('更多操作'), findsNothing);
 
       await _open(tester, size: size, writable: false);
-      expect(find.text('删除笔记'), findsNothing);
+      expect(find.byTooltip('更多操作'), findsNothing);
     });
 
     testWidgets('$label 确认期间切换详情不删除另一条记录', (tester) async {
@@ -332,6 +342,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await _openMenu(tester);
       await tester.tap(find.text('删除笔记'));
       await tester.pumpAndSettle();
       selected.value = _todo;
@@ -343,12 +354,14 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('删除记录'), findsOneWidget);
       expect(env.backend.deleted, isEmpty);
+      await _openMenu(tester);
+      expect(find.text('删除记录'), findsOneWidget);
     });
 
     testWidgets('$label 待办详情使用删除记录', (tester) async {
       await _open(tester, size: size, entityId: _todo);
+      await _openMenu(tester);
       expect(find.text('删除记录'), findsOneWidget);
       expect(find.text('删除笔记'), findsNothing);
     });
@@ -360,6 +373,7 @@ void main() {
         protectedPages: null,
         noteIsMember: true,
       );
+      await _openMenu(tester);
       expect(find.text('删除笔记'), findsNothing);
       expect(find.text('移出情景'), findsOneWidget);
       await tester.tap(find.text('移出情景'));
@@ -377,6 +391,7 @@ void main() {
 
     testWidgets('$label 情景详情使用删除情景', (tester) async {
       await _open(tester, size: size, openNote: false, entityId: _space);
+      await _openMenu(tester);
       expect(find.text('删除情景'), findsOneWidget);
       expect(find.text('删除笔记'), findsNothing);
       expect(find.text('移出情景'), findsNothing);

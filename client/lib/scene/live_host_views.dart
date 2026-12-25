@@ -15,11 +15,20 @@ import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
 import '../shell/delete_confirmation.dart';
 import '../shell/scene_actions.dart';
+import '../shell/scrolled_title.dart';
 import '../store/range_store.dart';
 import '../store/ui_settings.dart';
 import '../views/create_form.dart' show openEntryForm;
 import '../views/generic_trait_view.dart'
-    show fieldLabel, formatTime, isHlc, isTypedRef, prettify, refIdOf, shortId;
+    show
+        fieldLabel,
+        formatTime,
+        formatTimeShort,
+        isHlc,
+        isTypedRef,
+        prettify,
+        refIdOf,
+        shortId;
 import 'declarative_view.dart';
 import 'host_containers.dart';
 import 'view_types.dart';

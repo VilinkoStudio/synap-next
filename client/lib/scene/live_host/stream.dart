@@ -212,46 +212,64 @@ class _SceneStreamState extends State<_SceneStream>
     final t = SynapTokens.of(context);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final hPad = constraints.maxWidth < SynapBreakpoints.padding
-            ? 16.0
-            : 32.0;
+        final hPad = SynapLayout.sidePadding(constraints.maxWidth);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (widget.title case final title?)
-              Padding(
-                padding: EdgeInsets.fromLTRB(hPad, 20, hPad, 8),
-                child: Text(
-                  title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: t.pageTitleStyle,
-                ),
-              ),
-            Row(
-              children: [
-                Expanded(
-                  child: Material(
-                    color: Colors.transparent,
-                    child: TabBar(
-                      controller: _tabs,
-                      isScrollable: true,
-                      tabAlignment: TabAlignment.start,
-                      padding: EdgeInsets.symmetric(horizontal: hPad - 8),
-                      labelColor: t.accent,
-                      unselectedLabelColor: t.textSecondary,
-                      indicatorColor: t.accent,
-                      dividerColor: t.border,
-                      onTap: _selectTab,
-                      tabs: [
-                        for (final tab in widget.tabs) Tab(text: tab.label),
-                      ],
+            // 页头与下面的流、底部的输入框共用一条左边线。
+            Padding(
+              padding: EdgeInsets.symmetric(horizontal: hPad),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (widget.title case final title?)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        SynapLayout.inset,
+                        SynapLayout.pageTop,
+                        SynapLayout.inset,
+                        6,
+                      ),
+                      child: ScrolledTitleAnchor(
+                        child: Text(
+                          title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: t.pageTitleStyle,
+                        ),
+                      ),
                     ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Material(
+                          color: Colors.transparent,
+                          child: TabBar(
+                            controller: _tabs,
+                            isScrollable: true,
+                            tabAlignment: TabAlignment.start,
+                            labelPadding: const EdgeInsets.symmetric(
+                              horizontal: SynapLayout.inset,
+                            ),
+                            onTap: _selectTab,
+                            tabs: [
+                              for (final tab in widget.tabs)
+                                Tab(height: 40, text: tab.label),
+                            ],
+                          ),
+                        ),
+                      ),
+                      ?widget.lens,
+                      if (widget.actions case final actions?) ...[
+                        const SizedBox(width: 4),
+                        actions,
+                      ],
+                      const SizedBox(width: 4),
+                    ],
                   ),
-                ),
-                ?widget.lens,
-                ?widget.actions,
-              ],
+                  const SynapDivider(indent: SynapLayout.inset),
+                ],
+              ),
             ),
             Expanded(child: _body(context, hPad)),
           ],
