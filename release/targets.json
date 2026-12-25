@@ -99,7 +99,7 @@
       "layout": "macos",
       "arch": "universal",
       "channel": "release",
-      "runner": "macos-15-intel",
+      "runner": "macos-15",
       "file": "synap-client-{label}-macos-universal.dmg",
       "who": "Mac，Apple 芯片和 Intel 芯片都用这一个"
     },
