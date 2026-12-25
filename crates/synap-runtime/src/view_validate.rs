@@ -107,10 +107,12 @@ fn check_match(id: &str, spec: &ViewMatch, env: &ViewEnv) -> Result<(), PluginEr
 }
 
 /// 系统投影不随插件装载登记，但任何视图/容器都可以直接引用。
+pub(crate) fn system_projection(projection: &str) -> bool {
+    matches!(projection, crate::SYS_TIMELINE | crate::SYS_BACKLINKS)
+}
+
 fn known_projection(projection: &str, env: &ViewEnv) -> bool {
-    projection == crate::SYS_TIMELINE
-        || projection == crate::SYS_BACKLINKS
-        || env.projections.contains(projection)
+    system_projection(projection) || env.projections.contains(projection)
 }
 
 /// `ui.container` 的 `projection` 直接变成查询目标：安装期就确认它存在，
