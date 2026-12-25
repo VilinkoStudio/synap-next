@@ -12,6 +12,26 @@ const NOTE: &str = "synap.workspace/note@1";
 /// 每份库都自带的插件。一个插件一个解释状态。
 const ALL: usize = 5;
 
+const PLUGIN: &str = r#"
+plugin "me.count" { api = 1 }
+schema "me.count/item" {
+  fields = { score = "i64" },
+  args = { score = "i64" },
+  construct = function(a) return { score = a.score } end,
+  doc = "计数样本",
+}
+trait "me.count/Scored@1" { read = { score = "i64" }, doc = "有分数" }
+impl "me.count/Scored@1" {
+  schema = "me.count/item@1",
+  extract = function(r) return { score = r.score } end,
+}
+projection "me.count/items" {
+  from = "me.count/Scored@1",
+  map = function(t) return { t.Scored.score }, { score = t.Scored.score } end,
+  index = true,
+}
+"#;
+
 struct Steps(LuaStates);
 
 impl Steps {
@@ -85,17 +105,66 @@ fn every_step_has_a_known_interpreter_cost() {
     let ((), after_apply) = steps.after("应用后再写", || note(library, "五", None));
     assert_eq!(titles(library), presets + 6);
 
-    // 主线程和一个 worker 各留一套。
-    let resident = 2 * ALL;
-    assert_eq!(created, (20 * ALL, resident));
-    assert_eq!(reopened, (4 * ALL, resident));
-    assert_eq!(read, (0, resident));
-    assert_eq!(first_write, (0, resident));
-    assert_eq!(next_write, (0, resident));
-    assert_eq!(opened, (0, resident));
-    assert_eq!(draft_write, (3 * ALL, resident));
-    assert_eq!(draft_again, (3 * ALL, resident));
-    assert_eq!(reviewed, (0, resident));
-    assert_eq!(applied, (3 * ALL, resident));
-    assert_eq!(after_apply, (0, resident));
+    let trial = steps
+        .after("试装：开草稿", || {
+            let draft = library.draft(DraftCommand::Open).unwrap();
+            draft["id"].as_str().unwrap().to_owned()
+        })
+        .0;
+    let item = |score: i64| {
+        library
+            .create_in("me.count/item@1", json!({ "score": score }), Some(&trial))
+            .unwrap();
+    };
+    let scores = || {
+        library
+            .rows_in("me.count/items", None, 50, Some(&trial))
+            .unwrap()
+            .len()
+    };
+    let (_, installed) = steps.after("试装：装进草稿", || {
+        library.plugin(PLUGIN, true, Some(&trial)).unwrap()
+    });
+    let ((), trial_write) = steps.after("试装：第一次写", || item(1));
+    let ((), trial_again) = steps.after("试装：再写", || item(2));
+    let (count, trial_read) = steps.after("试装：读", scores);
+    assert_eq!(count, 2);
+    let (_, published) = steps.after("试装：看变更集并应用", || {
+        let review = library
+            .draft(DraftCommand::Changeset {
+                id: trial.clone(),
+                limit: DEFAULT_ROWS_LIMIT,
+            })
+            .unwrap();
+        library
+            .draft(DraftCommand::ApplyIfCurrent {
+                id: trial.clone(),
+                rebase: false,
+                root: review["root"].as_str().unwrap().to_owned(),
+            })
+            .unwrap()
+    });
+    let ((), after_publish) = steps.after("试装：应用后写 main", || {
+        library
+            .create_in("me.count/item@1", json!({ "score": 3 }), None)
+            .unwrap();
+    });
+    // 主线程和一个 worker 各留一套，写不写都一样。
+    assert_eq!(created, (20 * ALL, 2 * ALL));
+    assert_eq!(reopened, (4 * ALL, 2 * ALL));
+    assert_eq!(read, (0, 2 * ALL));
+    assert_eq!(first_write, (0, 2 * ALL));
+    assert_eq!(next_write, (0, 2 * ALL));
+    assert_eq!(opened, (0, 2 * ALL));
+    assert_eq!(draft_write, (3 * ALL, 2 * ALL));
+    assert_eq!(draft_again, (3 * ALL, 2 * ALL));
+    assert_eq!(reviewed, (0, 2 * ALL));
+    assert_eq!(applied, (3 * ALL, 2 * ALL));
+    assert_eq!(after_apply, (0, 2 * ALL));
+    assert_eq!(installed, (19, 2 * ALL));
+    assert_eq!(trial_write, (18, 2 * ALL));
+    assert_eq!(trial_again, (18, 2 * ALL));
+    assert_eq!(trial_read, (36, 2 * ALL));
+    assert_eq!(published, (18, 2 * ALL + 2));
+    assert_eq!(after_publish, (0, 2 * ALL + 2));
 }
