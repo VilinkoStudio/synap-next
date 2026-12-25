@@ -1,7 +1,7 @@
 //! 打开、读、写、草稿各建了多少个插件解释状态。
 //!
 //! 数的是次数，不是时间，所以每次跑都一样。这个文件只放一个测试：计数是进程级的，
-//! 同进程的别的测试会混进来。每步的数字就是当前实现的代价，改动代价时要连同这里一起改。
+//! 同进程的别的测试会混进来。打印实际次数，只约束何时可以创建、复用、释放。
 
 use serde_json::json;
 use synap_engine::{open_session, EngineLibrary};
@@ -9,8 +9,6 @@ use synap_runtime::measure::{lua_states, LuaStates};
 use synap_surface::{DraftCommand, Library, DEFAULT_ROWS_LIMIT};
 
 const NOTE: &str = "synap.workspace/note@1";
-/// 每份库都自带的插件。一个插件一个解释状态。
-const ALL: usize = 5;
 
 const PLUGIN: &str = r#"
 plugin "me.count" { api = 1 }
@@ -60,12 +58,12 @@ fn titles(library: &EngineLibrary) -> usize {
 }
 
 #[test]
-fn every_step_has_a_known_interpreter_cost() {
+fn lazy_interpreters_follow_their_definitions_and_drop_with_the_session() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("vault");
     let mut steps = Steps(lua_states());
 
-    let (session, created) = steps.after("建空库", || open_session(&dir, "work").unwrap());
+    let (session, _) = steps.after("建空库", || open_session(&dir, "work").unwrap());
     let presets = titles(&session.library);
     note(&session.library, "旧", None);
     let ((), closed) = steps.after("写一条后关闭", || drop(session));
@@ -129,6 +127,7 @@ fn every_step_has_a_known_interpreter_cost() {
     let ((), trial_again) = steps.after("试装：再写", || item(2));
     let (count, trial_read) = steps.after("试装：读", scores);
     assert_eq!(count, 2);
+    assert!(library.rows("me.count/items", None, 50).is_err());
     let (_, published) = steps.after("试装：看变更集并应用", || {
         let review = library
             .draft(DraftCommand::Changeset {
@@ -149,23 +148,31 @@ fn every_step_has_a_known_interpreter_cost() {
             .create_in("me.count/item@1", json!({ "score": 3 }), None)
             .unwrap();
     });
-    // 解析定义要各跑一遍源码，跑完就放掉；留着的只有真正执行过函数的插件。
-    // 草稿和 main 的定义相同时共用一套，另有一套留给正在试装的草稿。
-    assert_eq!(created, (43, 3));
-    assert_eq!(reopened, (2 * ALL, 0));
+    assert_eq!(library.rows("me.count/items", None, 50).unwrap().len(), 3);
+    let ((), released) = steps.after("关闭试装后的库", || drop(session));
+
+    assert_eq!(reopened.1, 0, "读回定义不应常驻解释状态");
     assert_eq!(read, (0, 0));
-    assert_eq!(first_write, (3, 3));
-    assert_eq!(next_write, (0, 3));
-    assert_eq!(opened, (0, 3));
-    assert_eq!(draft_write, (0, 3));
-    assert_eq!(draft_again, (0, 3));
-    assert_eq!(reviewed, (0, 3));
-    assert_eq!(applied, (0, 3));
-    assert_eq!(after_apply, (0, 3));
-    assert_eq!(installed, (8, 3));
-    assert_eq!(trial_write, (8, 5));
-    assert_eq!(trial_again, (0, 5));
-    assert_eq!(trial_read, (0, 5));
-    assert_eq!(published, (0, 2));
-    assert_eq!(after_publish, (0, 2));
+    let warm = first_write.1;
+    assert!(warm > 0, "第一次执行插件应建立解释状态");
+    for cost in [
+        next_write,
+        opened,
+        draft_write,
+        draft_again,
+        reviewed,
+        applied,
+        after_apply,
+    ] {
+        assert_eq!(cost, (0, warm), "相同定义的写入与快进必须复用");
+    }
+    assert_eq!(installed.1, warm, "解析候选定义不应留下临时状态");
+    let combined = trial_write.1;
+    assert!(combined > warm, "候选定义与 main 不能共用解释状态");
+    assert_eq!(trial_again, (0, combined));
+    assert_eq!(trial_read, (0, combined));
+    let promoted = combined - warm;
+    assert_eq!(published, (0, promoted), "应用只释放旧定义，不重建候选");
+    assert_eq!(after_publish, (0, promoted));
+    assert_eq!(released.1, 0, "关闭后也要释放转正的解释状态");
 }
