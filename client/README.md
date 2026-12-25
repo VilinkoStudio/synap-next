@@ -63,11 +63,14 @@ client/
 ## 构建
 
 ```bash
-# Web 薄客户端（纯 Dart）
+# Web 薄客户端（纯 Dart），由 synap-node serve --web-dir build/web 托管，默认连托管它的节点
+flutter build web --release --no-web-resources-cdn
+# 网页和节点不在同一个地址时，写明节点
 flutter build web --release --dart-define=SYNAP_NODE_URL=https://node.example.com
 
 # 桌面 / 手机（含后端）
-flutter build linux --release        # / windows / macos / apk / ipa
+flutter build linux --release        # / windows / macos / ipa
+flutter build apk --release --split-per-abi    # 每种架构一个包，和发布一致
 flutter run -d linux --dart-define=SYNAP_NODE_URL=http://127.0.0.1:8790
 
 # FRB 再生（读 app/flutter_rust_bridge.yaml 同源配置）

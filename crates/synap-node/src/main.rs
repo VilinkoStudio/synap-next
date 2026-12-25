@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use synap_engine::{library, vault, MainWatcher};
-use synap_http::build_app_router_with_watch;
+use synap_http::{build_app_router_with_watch, with_web_dir};
 use synap_mcp::build_router as build_mcp_router;
 use synap_surface::{
     draft_target, page_limit, required_draft_id, DraftAction, DraftCommand, NodeState,
@@ -152,6 +152,9 @@ struct ServeArgs {
     /// AI-facing MCP listener. Separate from the App REST listener.
     #[arg(long, env = "SYNAP_NODE_MCP_LISTEN", default_value = "127.0.0.1:8791")]
     mcp_listen: SocketAddr,
+    /// Web 客户端的目录（发布包 `synap-web-*` 解压后的位置）。不给就只提供接口。
+    #[arg(long, env = "SYNAP_NODE_WEB_DIR")]
+    web_dir: Option<PathBuf>,
     /// 覆盖库内的决策服务：完整的 Decisions 推理地址。仅用于显式启用评分的 MCP recall。
     #[arg(long, env = "SYNAP_DECISION_ENDPOINT", requires = "decision_model")]
     decision_endpoint: Option<String>,
@@ -723,6 +726,10 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     let watch_rx = session.library.subscribe_main();
     let state =
         Arc::new(NodeState::new(session.server_name, data_dir).with_library(session.library));
+    let mut app_router = build_app_router_with_watch(state.clone(), Some(watch_rx));
+    if let Some(dir) = &args.web_dir {
+        app_router = with_web_dir(app_router, dir).map_err(|err| format!("--web-dir: {err}"))?;
+    }
     let app_listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .map_err(|err| err.to_string())?;
@@ -769,11 +776,8 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             }
         });
     }
-    let app = axum::serve(
-        app_listener,
-        build_app_router_with_watch(state.clone(), Some(watch_rx)),
-    )
-    .with_graceful_shutdown(wait_stop(stop_rx.clone()));
+    let app =
+        axum::serve(app_listener, app_router).with_graceful_shutdown(wait_stop(stop_rx.clone()));
     let mcp = axum::serve(mcp_listener, build_mcp_router(state, Some(recall)))
         .with_graceful_shutdown(wait_stop(stop_rx));
     tokio::try_join!(app, mcp).map_err(|err| err.to_string())?;
