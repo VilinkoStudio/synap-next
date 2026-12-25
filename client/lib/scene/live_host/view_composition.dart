@@ -7,6 +7,7 @@ class _ViewHost {
     required this.matcher,
     required this.catalog,
     required this.open,
+    required this.isCurrent,
     this.depth = 0,
     this.ancestors = const {},
   });
@@ -15,14 +16,20 @@ class _ViewHost {
   final ViewMatcher matcher;
   final Map<String, dynamic>? catalog;
   final ValueChanged<String> open;
+
+  /// 从这里发出的操作还算不算数，见 [_bindingOf]。
+  final bool Function() isCurrent;
   final int depth;
   final Set<String> ancestors;
+
+  bool publishes(String projection) => _publishes(catalog, projection);
 
   _ViewHost childrenOf(String? id) => _ViewHost(
     backend: backend,
     matcher: matcher,
     catalog: catalog,
     open: open,
+    isCurrent: isCurrent,
     depth: depth + 1,
     ancestors: id == null ? ancestors : {...ancestors, id},
   );
@@ -53,21 +60,31 @@ class _ViewComposition {
   _ViewComposition(
     this.host,
     this.density,
-    ViewTarget target,
-    this.data, {
+    this.target, {
     this.pinned,
-  }) : matches = host.backend == null
+    Future<void> Function(String trait, String method)? beforeCall,
+    Future<void> Function()? afterCall,
+  }) : data = ViewData(
+         entityId: target.id,
+         row: target.projection == null ? null : target.fields,
+         traits: target.traits,
+         isCurrent: host.isCurrent,
+         beforeCall: beforeCall,
+         afterCall: afterCall,
+       ),
+       matches = host.backend == null
            ? const []
            : host.matcher.match(
                density: density,
                schema: target.schema,
                projection: target.projection,
-               traits: target.traits,
+               traits: target.capabilities,
                pinnedViewId: pinned,
              );
 
   final _ViewHost host;
   final Density density;
+  final _Evidence target;
   final ViewData data;
   final String? pinned;
   final List<ViewMatch> matches;
@@ -171,61 +188,79 @@ class _ProjectionRows extends StatelessWidget {
   final ValueChanged<HostLens>? onLensChanged;
   final bool preview;
 
+  /// 成员行只有引用；时间线要按能力匹配视图时，行里也没有足够证据。
+  /// 其他投影自己带出需要的值，不逐行补预览。
+  bool _wantsOwnPreview(Density density) =>
+      projection == _membersProjection ||
+      (projection == 'sys/timeline' &&
+          pinnedViewId != kDefaultFrameLens &&
+          host.matcher.views.any(
+            (v) =>
+                (v.projection == null || v.projection == projection) &&
+                v.supports(density) &&
+                density.allows(v.slot) &&
+                (v.traits.isNotEmpty || v.schema != null),
+          ));
+
+  /// 祖先只画回链，不需要读它。
+  ///
+  /// 没有可订阅的引用时也留着这一层：中途开始或不再需要预览，
+  /// 不能让下面的列表重新挂载、丢掉滚动位置。
+  Widget _windows<T>(
+    _ReferenceSource<T> source,
+    Iterable<String?> refs,
+    Widget Function(Map<String, T>) builder,
+  ) {
+    final backend = host.backend;
+    if (backend == null) return builder(<String, T>{});
+    return _ReferenceWindows(
+      backend: backend,
+      source: source,
+      refs: host.publishes(source.projection)
+          ? (refs.nonNulls.toSet()..removeAll(host.ancestors))
+          : const {},
+      builder: builder,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final shown = preview && rows.length > 12 ? rows.sublist(0, 12) : rows;
-    return _ProjectionRowRenderer(
-      host: host,
-      projection: projection,
-      pinnedViewId: pinnedViewId,
-    ).container(
-      key: storeKey,
-      lens: lens,
-      rows: shown,
-      controller: controller,
-      embedded: embedded,
-      itemDensity: itemDensity,
-      onLoadMore: onLoadMore,
-      onLensChanged: onLensChanged,
+    // 同一实体可以出现多次，按窗口行而不是实体 ID 复用这次构建的证据。
+    final evidence = {
+      for (final row in shown) row: _Evidence.row(projection, row.value),
+    };
+    final own = _wantsOwnPreview(itemDensity ?? lens.density);
+    return _windows(
+      _previews,
+      evidence.values.map((row) => row.missingPreview(own: own)),
+      (previews) => _windows(
+        _attachments,
+        evidence.values.map((row) => row.isStream ? row.id : null),
+        (attached) => HostContainer(
+          key: storeKey,
+          lens: lens,
+          rows: shown,
+          controller: controller,
+          embedded: embedded,
+          itemDensity: itemDensity,
+          onLoadMore: onLoadMore,
+          onLensChanged: onLensChanged,
+          rowAction: (row, field) => _rowAction(host, evidence[row]!, field),
+          buildRow: (row, density) => host.present(
+            evidence[row]!.withPreviews(previews),
+            density,
+            pinned: pinnedViewId,
+            attached: attached,
+          ),
+        ),
+      ),
     );
   }
 }
 
-Map<String, dynamic> _traitValues(Object? raw) => raw is Map
-    ? {
-        for (final entry in raw.entries)
-          if (entry.key is String &&
-              entry.value is Map &&
-              !(entry.value as Map).containsKey('error'))
-            entry.key as String: entry.value,
-      }
-    : const {};
-
-/// These named projections explicitly map successful extracts to flat fields.
-/// A similarly named field in an arbitrary row (including timeline) is not proof.
-Map<String, dynamic> _coveredTraits(String? projection, Map row) {
-  if (row['traits'] != null) return _traitValues(row['traits']);
-  if (projection != 'std/attachments' && projection != workspaceTodos) {
-    return const {};
-  }
-  final title = row['title'];
-  return {
-    if (title is String &&
-        (projection == 'std/attachments' || title.isNotEmpty))
-      'std/Titled@1': {'title': title},
-    if (row['done'] is bool) 'std/Checkable@1': {'done': row['done']},
-    if (refIdOf(row['subject']) != null)
-      'std/AttachedTo@1': {'subject': row['subject']},
-    if (row['tags'] is List) 'std/Tagged@1': {'tags': row['tags']},
-  };
-}
-
-String? _firstLine(Object? value) {
-  if (value is! String) return null;
-  final text = value.trimLeft();
-  if (text.isEmpty) return null;
-  final preview = text.length <= 160
-      ? text
-      : String.fromCharCodes(text.runes.take(160));
-  return LineSplitter.split(preview).first.trimRight();
+bool _publishes(Map<String, dynamic>? catalog, String projection) {
+  final projections = catalog?['projections'];
+  return projections is List &&
+      projections.any((p) => p is Map && p['name'] == projection);
 }

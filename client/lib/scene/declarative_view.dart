@@ -26,6 +26,7 @@ part 'declarative/style.dart';
 class ViewData {
   const ViewData({
     this.entityId,
+    this.isCurrent,
     this.beforeCall,
     this.afterCall,
     this.row,
@@ -34,6 +35,10 @@ class ViewData {
   });
 
   final String? entityId;
+
+  /// 宿主是否还显示着发出操作时的那份库。对话框会比渲染它的视图活得久，
+  /// 提交前要再问一次。
+  final bool Function()? isCurrent;
 
   /// 投影行写入前按当前目标复核，不能从所属页面继承权限。
   final Future<void> Function(String trait, String method)? beforeCall;

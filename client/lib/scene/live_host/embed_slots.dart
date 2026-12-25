@@ -36,17 +36,7 @@ class _LiveEmbeddedEntityState extends State<_LiveEmbeddedEntity> {
           onTap: () => widget.host.open(id),
         );
       }
-      return _ProjectionRowRenderer(host: widget.host, projection: null).build(
-        WindowRow(
-          key: id,
-          value: {
-            'id': {r'$ref': id},
-            'schema': entity['schema'],
-            'traits': entity['traits'],
-          },
-        ),
-        widget.density,
-      );
+      return widget.host.present(_Evidence.entity(id, entity), widget.density);
     },
   );
 }
