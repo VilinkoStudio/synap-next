@@ -11,6 +11,9 @@
 //! `progress` hears how many of how many blocks have moved, and stops the
 //! transfer by returning `false`.
 //!
+//! Both return the root of what was moved. The sender may take it as the
+//! receiver's word once the caller has heard that the copy was installed.
+//!
 //! Neither function finishes the stream or reads past the snapshot boundary, so
 //! the caller can reuse the same stream for later protocol messages. Drafts are
 //! never sent, and the receiver does not install bundled plugin sources or seed
@@ -21,8 +24,9 @@ use std::sync::Arc;
 
 use iroh::endpoint::{RecvStream, SendStream};
 use synap_core::{BlockHash, SyncId};
-use synap_engine::EngineLibrary;
+use synap_engine::{EngineLibrary, PoolSnapshot};
 use synap_runtime::{DefKey, DefinitionRecord};
+use synap_sync::Root;
 
 /// First bytes of the manifest frame. Also distinguishes this protocol version.
 const MAGIC: &[u8; 8] = b"SYNPSNP1";
@@ -47,9 +51,9 @@ pub(crate) async fn send(
     library: &Arc<synap_engine::EngineLibrary>,
     stream: &mut iroh::endpoint::SendStream,
     progress: &(dyn Fn(usize, usize) -> bool + Sync),
-) -> Result<(), String> {
-    let (sync_ids, active_defs) = snapshot(library).await?;
-    let manifest = encode_manifest(&sync_ids, &active_defs)?;
+) -> Result<Root, String> {
+    let PoolSnapshot { root, ids, defs } = snapshot(library).await?;
+    let manifest = encode_manifest(&ids, &defs)?;
     let mut sent_bytes = manifest.len();
     if sent_bytes > MAX_SNAPSHOT_BYTES {
         return Err("pool bootstrap snapshot exceeds limit".to_owned());
@@ -57,7 +61,7 @@ pub(crate) async fn send(
     write_message(stream, &manifest).await?;
 
     let mut done = 0;
-    for chunk in sync_ids.chunks(FETCH_BATCH) {
+    for chunk in ids.chunks(FETCH_BATCH) {
         let frames = fetch_frames(library, chunk.to_vec()).await?;
         let frames = order_frames(chunk, frames)?;
         let mut payload = Vec::new();
@@ -84,18 +88,18 @@ pub(crate) async fn send(
             write_message(stream, &payload).await?;
         }
         done += chunk.len();
-        if !progress(done, sync_ids.len()) {
+        if !progress(done, ids.len()) {
             return Err("pool bootstrap stopped".to_owned());
         }
     }
-    Ok(())
+    Ok(root)
 }
 
 pub(crate) async fn receive(
     volume: synap_store::Volume,
     stream: &mut iroh::endpoint::RecvStream,
     progress: &(dyn Fn(usize, usize) -> bool + Sync),
-) -> Result<(), String> {
+) -> Result<Root, String> {
     let manifest_bytes = read_message(stream).await?;
     let manifest = decode_manifest(&manifest_bytes)?;
     let mut total_bytes = manifest_bytes.len();
@@ -129,7 +133,7 @@ pub(crate) async fn receive(
         .map_err(|err| format!("pool bootstrap worker: {err}"))?
 }
 
-async fn snapshot(library: &Arc<EngineLibrary>) -> Result<(Vec<SyncId>, Vec<BlockHash>), String> {
+async fn snapshot(library: &Arc<EngineLibrary>) -> Result<PoolSnapshot, String> {
     let library = Arc::clone(library);
     tokio::task::spawn_blocking(move || {
         library
@@ -181,7 +185,7 @@ fn verify_and_install(
     volume: synap_store::Volume,
     manifest: Manifest,
     frames: Vec<(SyncId, Vec<u8>)>,
-) -> Result<(), String> {
+) -> Result<Root, String> {
     if volume
         .blockset_root()
         .map_err(|err| format!("pool bootstrap volume: {err}"))?
@@ -244,13 +248,16 @@ fn verify_and_install(
     volume
         .ingest_blocks(blocks, defs)
         .map_err(|err| format!("pool bootstrap commit: {err}"))?;
+    let root = volume
+        .blockset_root()
+        .map_err(|err| format!("pool bootstrap volume: {err}"))?;
 
     // Build projections locally from the ingested main tree. No bundled plugin
     // sources or preset seeding pass through this open.
     let engine = synap_runtime::Engine::open(volume, &[], 0)
         .map_err(|err| format!("pool bootstrap runtime open: {err}"))?;
     drop(engine);
-    Ok(())
+    Ok(root)
 }
 
 fn reserve_bytes(total: usize, add: usize) -> Result<usize, String> {

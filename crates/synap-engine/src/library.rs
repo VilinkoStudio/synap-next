@@ -103,7 +103,14 @@ pub struct MainBehind {
 type NodeBlobs = Vec<(NodeHash, Vec<u8>)>;
 /// 同步身份配密文帧：中继与对端之间交换的最小单位。
 type SyncBlobs = Vec<(SyncId, Vec<u8>)>;
-type PoolSnapshot = (Vec<SyncId>, Vec<synap_core::BlockHash>);
+
+/// main 某一刻的全部内容：交给新成员的就是它。
+pub struct PoolSnapshot {
+    pub root: Option<NodeHash>,
+    pub ids: Vec<SyncId>,
+    /// 当时生效的定义块。
+    pub defs: Vec<synap_core::BlockHash>,
+}
 
 enum Job {
     Maintenance {
@@ -684,19 +691,16 @@ fn engine_thread(
                 }
             }
             Job::PoolSnapshot(reply) => {
-                let result =
-                    (|| -> Result<(Vec<SyncId>, Vec<synap_core::BlockHash>), StoreError> {
-                        let volume = engine.volume();
-                        let ids = volume.blockset_ids()?;
-                        let defs: Vec<synap_core::BlockHash> = volume
-                            .view(synap_store::MAIN_ROOT)?
-                            .defs()?
-                            .into_iter()
-                            .map(|(_, hash)| hash)
-                            .collect();
-                        Ok((ids, defs))
-                    })()
-                    .map_err(store_error);
+                let result = (|| -> Result<PoolSnapshot, StoreError> {
+                    let volume = engine.volume();
+                    let defs = volume.view(synap_store::MAIN_ROOT)?.defs()?;
+                    Ok(PoolSnapshot {
+                        root: volume.blockset_root()?,
+                        ids: volume.blockset_ids()?,
+                        defs: defs.into_iter().map(|(_, hash)| hash).collect(),
+                    })
+                })()
+                .map_err(store_error);
                 let _ = reply.send(result);
             }
             Job::PoolStorageKey(reply) => {
@@ -1602,8 +1606,8 @@ impl EngineLibrary {
         )
     }
 
-    /// main 的同步身份和生效定义块哈希，同一次库线程操作读出。
-    pub fn pool_snapshot(&self) -> Result<(Vec<SyncId>, Vec<synap_core::BlockHash>), LibraryError> {
+    /// 同一次库线程操作读出，各部分说的是同一个 main。
+    pub fn pool_snapshot(&self) -> Result<PoolSnapshot, LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(Job::PoolSnapshot(reply), rx)
     }

@@ -4,7 +4,7 @@
 //! comparing. It exists so that "last confirmed yesterday, three changes since"
 //! is still an answer after the app was closed. Losing the file only loses
 //! that answer.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
@@ -16,8 +16,15 @@ use crate::{
     Trouble,
 };
 
-pub(crate) const FILE: &str = "evidence.bin";
-pub(crate) const PURPOSE: &[u8] = b"synap.pool.evidence.v1";
+pub(crate) fn file<'a>(dir: &'a Path, key: &'a [u8; 32], delivery: [u8; 32]) -> Sealed<'a> {
+    Sealed {
+        dir,
+        file: "evidence.bin",
+        purpose: b"synap.pool.evidence.v1",
+        key,
+        delivery,
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Evidence {
@@ -63,6 +70,16 @@ impl Evidence {
             .flatten()
             .and_then(|bytes| postcard::from_bytes(&bytes).ok())
             .unwrap_or_default()
+    }
+
+    /// What a new copy knows from the start: whoever handed it over holds
+    /// everything in it.
+    pub fn of_copy(from: EndpointId, root: Root, at: u64) -> Self {
+        let mut evidence = Self::default();
+        evidence.met(from, at);
+        let behind = Some(0);
+        evidence.count(root, behind, vec![(from, Confirmed { root, at, behind })]);
+        evidence
     }
 
     pub fn save(&self, file: &Sealed) -> Result<(), Trouble> {
@@ -199,13 +216,7 @@ mod tests {
     #[test]
     fn evidence_survives_a_restart_and_a_damaged_file_is_just_forgotten() {
         let dir = tempfile::tempdir().unwrap();
-        let file = Sealed {
-            dir: dir.path(),
-            file: FILE,
-            purpose: PURPOSE,
-            key: &[3; 32],
-            delivery: [4; 32],
-        };
+        let file = file(dir.path(), &[3; 32], [4; 32]);
         let mut evidence = Evidence {
             port: Some(4242),
             ..Evidence::default()
@@ -213,7 +224,7 @@ mod tests {
         evidence.count(root(1), None, vec![]);
         evidence.save(&file).unwrap();
         assert_eq!(Evidence::load(&file), evidence);
-        std::fs::write(dir.path().join(FILE), b"damaged").unwrap();
+        std::fs::write(dir.path().join(file.file), b"damaged").unwrap();
         assert_eq!(Evidence::load(&file), Evidence::default());
     }
 }

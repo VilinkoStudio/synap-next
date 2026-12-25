@@ -181,7 +181,41 @@ async fn a_copy_that_breaks_off_leaves_an_admitted_device_that_never_came() {
     let dismiss = json!({"action": "dismiss", "id": device["id"]});
     let left = host.ask(dismiss).await.expect("dismiss")["pool"]["devices"].take();
     assert_eq!(left.as_array().unwrap().len(), 1);
-    assert_eq!(left[0]["contact"], "never");
+    assert_eq!(left[0]["contact"], "away");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_copy_counts_as_the_first_confirmation_on_both_sides() {
+    let lab = Lab::new();
+    let host = lab.found("host").await;
+    host.write("something to copy");
+    let guest = lab.vault("guest");
+    let invitation = host.invite(false).await.unwrap();
+    join(&guest, &invitation, &lab, "copy").await.expect("join");
+    confirm(&host, &guest).await;
+    guest.pairing_reaches("complete").await;
+
+    // Nobody has opened the copy yet.
+    let handed_over = host
+        .device_reaches("copy", "confirmed", |d| d["receipt"]["behind"] == 0)
+        .await;
+    assert_eq!(handed_over["receipt"]["exact"], true);
+    assert!(handed_over["last_seen"].is_u64());
+    assert!(handed_over["exchange"].is_null());
+    host.write("written after the handover");
+    host.device_reaches("copy", "one behind", |d| {
+        d["receipt"]["behind"].as_u64() > Some(0)
+    })
+    .await;
+
+    // The copy is opened somewhere the inviter cannot be reached.
+    let copy = lab.reopen("copy").await;
+    let inviter = copy
+        .device_reaches("host", "known", |d| d["receipt"]["behind"] == 0)
+        .await;
+    assert_eq!(inviter["receipt"]["exact"], true);
+    assert_ne!(inviter["contact"], "present");
+    assert_ne!(inviter["contact"], "never");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

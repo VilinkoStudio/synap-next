@@ -16,6 +16,6 @@ pub mod security;
 pub mod vault;
 
 pub use library::{
-    open_session, open_session_with_key, with_engine, EngineLibrary, MainWatcher, Session,
-    SessionError, SyncRefusal,
+    open_session, open_session_with_key, with_engine, EngineLibrary, MainWatcher, PoolSnapshot,
+    Session, SessionError, SyncRefusal,
 };

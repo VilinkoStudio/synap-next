@@ -33,7 +33,7 @@ use crate::{
     bootstrap,
     coordinator::{now, Shared, State},
     directory::{self, addresses, target, Contact},
-    evidence::Granted,
+    evidence::{self, Evidence, Granted},
     identity::{self, Identity, Peer},
     links,
     reach::{Outcome, Step},
@@ -591,19 +591,21 @@ async fn issue(shared: &Shared, conn: &Connection, claim: Claim) -> Result<(), T
     let handover = async {
         let chain = member.to_bytes();
         write(&mut tx, &Grant { chain, sealed }).await?;
-        bootstrap::send(&shared.library, &mut tx, &|done, total| {
+        let root = bootstrap::send(&shared.library, &mut tx, &|done, total| {
             advance(shared, id, Stage::Copying { done, total }).is_ok()
         })
         .await
         .map_err(|_| Trouble::Copy)?;
-        read::<bool>(&mut rx).await
+        let installed = read::<bool>(&mut rx).await?;
+        installed.then_some(root).ok_or(Trouble::Copy)
     };
-    if !handover.await.unwrap_or(false) {
-        return Err(Trouble::Handover);
-    }
+    let root = handover.await.map_err(|_| Trouble::Handover)?;
     let mut s = shared.lock();
     current(&mut s, id)?;
-    s.evidence.settle_grant(device.endpoint);
+    // This was the first meeting, and it ended with the other side's word that
+    // it stored everything it was sent.
+    s.evidence.met(device.endpoint, now());
+    s.confirmed.push((device.endpoint, root, now()));
     let peer = Peer {
         name,
         membership: member,
@@ -725,7 +727,7 @@ async fn install(
         .map_err(|_| Trouble::Identity)?;
     let storage = created.volume.pool_storage_key();
     let inviter = conn.remote_id();
-    bootstrap::receive(created.volume, &mut rx, &|done, total| {
+    let root = bootstrap::receive(created.volume, &mut rx, &|done, total| {
         if shared.reach.at(inviter, Step::Received { frames: done }) == Outcome::Cut {
             conn.close(0u32.into(), b"cut");
         }
@@ -739,6 +741,12 @@ async fn install(
     .await
     .map_err(|_| Trouble::Copy)?;
     identity.save(tmp.path(), &storage)?;
+    // Losing this only loses an answer.
+    let _ = Evidence::of_copy(inviter, root, now()).save(&evidence::file(
+        tmp.path(),
+        &storage,
+        delivery,
+    ));
     VaultConfig::init(tmp.path(), &VaultConfig::new("synap-local".into(), now()))
         .map_err(|_| Trouble::Storage)?;
     {

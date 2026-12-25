@@ -197,13 +197,7 @@ impl Shared {
     }
 
     fn evidence_file(&self) -> Sealed<'_> {
-        Sealed {
-            dir: &self.dir,
-            file: evidence::FILE,
-            purpose: evidence::PURPOSE,
-            key: &self.key,
-            delivery: self.delivery,
-        }
+        evidence::file(&self.dir, &self.key, self.delivery)
     }
 
     pub fn save_evidence(&self, evidence: &Evidence) -> Result<(), Trouble> {
