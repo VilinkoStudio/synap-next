@@ -6,6 +6,7 @@
 //! synap-node describe                          # 库里的定义、实体数与写插件说明
 //! synap-node get    <id>                       # 一条实体
 //! synap-node plugin --file <path> [--install]  # 试插件；--install 时开草稿、装上、应用
+//! synap-node check  --file <path> [--draft <id>] [--json | --types]  # 静态检查插件，不执行也不写库
 //! synap-node create --schema <name@major> --args <json> [--draft <id>]
 //! synap-node attach <id> --trait <name@major> [--schema <provider@major>] [--args <json>] [--draft <id>]
 //! synap-node call   <id> --trait <name@major> --method <name> --args <json> [--draft <id>]
@@ -24,6 +25,7 @@
 //!
 //! `synap-node --version` 仍是本机这个二进制的版本，不访问服务器。
 
+mod check;
 mod client;
 mod ingest;
 
@@ -68,6 +70,10 @@ enum Commands {
     Delete(EntityArgs),
     /// 试一个插件源码。不带 `--install` 只检查不落盘；`--install` 加 `--draft` 暂存进那份草稿，不带 `--draft` 则装上并应用；失败则 main 不变。
     Plugin(PluginArgs),
+    /// 静态检查一个插件源码：按 main 或 `--draft` 的定义核对类型，不执行、不写库。
+    ///
+    /// 退出码：0 没有错误，1 有诊断错误，2 没能检查（缺分析器、节点不可达等）。
+    Check(check::Args),
     /// 让节点新建一条实体。
     Create(CreateArgs),
     /// 让节点挂一条 Trait 到已有实体上。
@@ -367,6 +373,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&body)?);
             Ok(())
         }
+        Commands::Check(args) => std::process::exit(check::run(&args)),
         Commands::Create(args) => {
             let payload = serde_json::json!({
                 "schema": args.schema,

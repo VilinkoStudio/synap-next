@@ -3,12 +3,12 @@
 //! `Plugin` 只保存源码和声明，是 `Send + Sync` 的；Lua 状态在 [`Interpreter`] 里，
 //! 只属于一个线程。任务跨线程只携带 `CanonicalValue`，不携带 Lua 指针。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::cell::Cell;
+use std::rc::Rc;
 
 use mlua::{
-    debug::Debug, HookTriggers, IntoLuaMulti, Lua, LuaOptions, MultiValue, RegistryKey, StdLib,
-    Table, Value, VmState,
+    chunk::Compiler, IntoLuaMulti, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Table, Value,
+    VmState,
 };
 use synap_core::{Block, CanonicalValue};
 
@@ -17,17 +17,14 @@ use crate::manifest::{self, Declarations, Parsed, ViewDef};
 use crate::revision::{self, DefinitionRecord};
 use crate::task::Budget;
 
+mod bit;
 mod date;
 mod text;
 
 /// 只接受 Lua 的数字和字符串本身，避免默认参数转换把数字串当整数或反过来。
 fn integer(value: &Value, name: &str) -> mlua::Result<i64> {
-    let n = match value {
-        Value::Integer(i) => Some(crate::lua_value::lua_to_i64(*i)),
-        Value::Number(n) if n.fract() == 0.0 => Some(*n as i64),
-        _ => None,
-    };
-    n.filter(|i| i.unsigned_abs() < crate::lua_value::MAX_SAFE_INT as u64)
+    crate::lua_value::integral(value)
+        .filter(|i| i.unsigned_abs() < crate::lua_value::MAX_SAFE_INT as u64)
         .ok_or_else(|| mlua::Error::runtime(format!("{name}: expected a safe integer")))
 }
 
@@ -48,12 +45,13 @@ pub const HOST_API: u32 = 1;
 /// 标准库插件的 id，唯一可以声明 `std/` 名字的插件。
 pub const STD_PLUGIN: &str = "std";
 
-/// 沙箱限制。指令数由每次调用的 [`Budget`] 覆盖。
+/// 沙箱限制。工作量由每次调用的 [`Budget`] 覆盖。
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// 默认指令数。
+    /// 装载声明时的工作量上限，单位见 [`Budget`]。
     pub instructions: u64,
-    /// Lua 堆的上限。
+    /// Lua 堆的上限。Luau 的值占 16 字节，旧 VM 占 8 字节，同样的数据最多约占两倍，
+    /// 所以是原来 64 MiB 的两倍。
     pub memory_bytes: usize,
 }
 
@@ -61,154 +59,207 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             instructions: Budget::default().instructions,
-            memory_bytes: 64 * 1024 * 1024,
+            memory_bytes: 128 * 1024 * 1024,
         }
     }
 }
 
-const INSTRUCTION_STEP: u32 = 10_000;
+/// 一次调用的工作量。
+///
+/// Luau 只在安全点（调用、返回、循环回边、模式匹配的每一步）交还控制权，不能按指令数。
+/// 每个安全点记 1；不经过安全点的部分另记：原生函数按处理的数据每 KiB 记 1，
+/// 长的直线代码在语法上分段计入。计数只取决于源码和输入，和墙钟、线程数无关。
+/// 预算的数值和旧 VM 的指令数上限相同；多数写法的安全点比旧指令少，宿主用脚本补齐旧行为的
+/// 地方（`#`、`..`、`^` 和部分标准库函数）每次记两到四个。
+#[derive(Debug, Default)]
+pub(crate) struct Meter {
+    used: Cell<u64>,
+    limit: Cell<u64>,
+    exhausted: Cell<bool>,
+    /// 堆长到这么多字节就整堆回收一次。
+    collect_at: Cell<usize>,
+    /// 取长度时还能检查多少个元素。
+    inspections: Cell<u64>,
+}
+
+impl Meter {
+    fn begin(&self, budget: Budget) {
+        self.used.set(0);
+        self.exhausted.set(false);
+        self.limit.set(budget.instructions);
+        self.inspections.set(FREE_INSPECTIONS);
+    }
+
+    fn spend(&self, units: u64) -> mlua::Result<()> {
+        let used = self.used.get().saturating_add(units);
+        self.used.set(used);
+        if used > self.limit.get() {
+            self.exhausted.set(true);
+            return Err(mlua::Error::runtime("instruction limit exceeded"));
+        }
+        Ok(())
+    }
+
+    /// 回收整堆并定下次的水位。
+    ///
+    /// Luau 自带的回收步调参考墙钟，同样的输入有时撞上堆上限、有时不撞。所以关掉它，
+    /// 只在安全点按已分配的字节数回收，内存是否超限就只取决于输入。
+    fn collect(&self, lua: &Lua) -> mlua::Result<()> {
+        lua.gc_collect()?;
+        lua.gc_stop();
+        let live = lua.used_memory();
+        let room = Limits::default().memory_bytes.saturating_sub(live) / 2;
+        self.collect_at.set(live + (live + GARBAGE_BYTES).min(room));
+        Ok(())
+    }
+
+    fn safepoint(&self, lua: &Lua) -> mlua::Result<()> {
+        self.spend(1)?;
+        if lua.used_memory() >= self.collect_at.get() {
+            self.collect(lua)?;
+        }
+        Ok(())
+    }
+
+    /// 表的正整数键不是恰好 1..n 时，返回第一个空位和它后面最近的键。
+    ///
+    /// 这样的表有不止一个合法长度，取到哪个由 VM 的数组布局决定。远在后面的键（拿年份当键）
+    /// 进不了数组部分，长度仍是唯一的。
+    ///
+    /// 检查要走一遍整张表。对很大的表反复取长度时额度用完，就隔一段查一次，
+    /// 总工作量因此和调用次数成正比，不随表长翻倍。
+    fn gap(&self, table: &Table, length: u64) -> mlua::Result<Option<(u64, u64)>> {
+        let credit = self.inspections.get() + INSPECTIONS_PER_LENGTH;
+        if length > credit {
+            self.inspections.set(credit);
+            return Ok(None);
+        }
+        let (mut visited, mut count, mut last) = (0, 0, 0);
+        table.for_each(|key: Value, _: bool| {
+            visited += 1;
+            if let Some(index) = list_index(&key) {
+                count += 1;
+                last = index.max(last);
+            }
+            Ok(())
+        })?;
+        self.inspections.set(credit.saturating_sub(visited));
+        self.spend(visited >> 6)?;
+        if last == count {
+            return Ok(None);
+        }
+        let mut hole = 1;
+        while table.raw_get::<Option<bool>>(hole)?.is_some() {
+            hole += 1;
+        }
+        let mut next = u64::MAX;
+        table.for_each(|key: Value, _: bool| {
+            if let Some(index) = list_index(&key).filter(|index| *index > hole) {
+                next = index.min(next);
+            }
+            Ok(())
+        })?;
+        Ok((next <= (4 * count).max(256)).then_some((hole, next)))
+    }
+}
+
+fn list_index(key: &Value) -> Option<u64> {
+    match key {
+        Value::Integer(index) => u64::try_from(*index).ok().filter(|index| *index > 0),
+        Value::Number(index) if *index >= 1.0 && index.fract() == 0.0 => Some(*index as u64),
+        _ => None,
+    }
+}
+
+const FREE_INSPECTIONS: u64 = 1 << 20;
+const INSPECTIONS_PER_LENGTH: u64 = 64;
+
+/// 小堆也至少攒这么多垃圾再回收。
+const GARBAGE_BYTES: usize = 1 << 20;
+
+/// 装载结束：丢掉只在声明期用的对象。
+pub(crate) fn settle(lua: &Lua) -> mlua::Result<()> {
+    match lua.app_data_ref::<Rc<Meter>>() {
+        Some(meter) => meter.collect(lua),
+        None => Ok(()),
+    }
+}
+
+/// 宿主函数处理了 `bytes` 字节。它们不经过安全点，只能自己申报。
+pub(crate) fn charge(lua: &Lua, bytes: usize) -> mlua::Result<()> {
+    match lua.app_data_ref::<Rc<Meter>>() {
+        Some(meter) => meter.spend(bytes as u64 >> 10),
+        None => Ok(()),
+    }
+}
+
+/// 插件能看到的全局名。没列出的一律移除：新版本多出来的库不会自己出现在沙箱里。
+const GLOBALS: [&str; 22] = [
+    "assert",
+    "error",
+    "getmetatable",
+    "ipairs",
+    "pairs",
+    "pcall",
+    "rawequal",
+    "rawget",
+    "rawlen",
+    "select",
+    "setmetatable",
+    "tonumber",
+    "tostring",
+    "type",
+    "typeof",
+    "unpack",
+    "xpcall",
+    "bit32",
+    "math",
+    "string",
+    "table",
+    "utf8",
+];
+
+/// 库里不提供的函数：时钟播种的随机数、按哈希顺序的遍历、
+/// 与平台布局有关的打包、字节码。
+const WITHHELD: [(&str, &[&str]); 3] = [
+    ("math", &["random", "randomseed", "noise"]),
+    ("table", &["foreach", "foreachi"]),
+    ("string", &["pack", "packsize", "unpack", "dump"]),
+];
+
+/// 静态分析器要看到的同一份能力：内建全局名，和其中被拿掉的 `库.函数`。
+pub(crate) fn visible_builtins() -> (String, String) {
+    let withheld = WITHHELD
+        .iter()
+        .flat_map(|(library, names)| names.iter().map(move |name| format!("{library}.{name}")))
+        .collect::<Vec<_>>();
+    (GLOBALS.join(" "), withheld.join(" "))
+}
 
 struct Sandbox {
     lua: Lua,
     env: Table,
-    ticks: Arc<AtomicU64>,
-    limit_ticks: Arc<AtomicU64>,
-    preempted: Arc<AtomicBool>,
+    meter: Rc<Meter>,
 }
 
 impl Sandbox {
     fn new(limits: Limits) -> Result<Self, PluginError> {
-        let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::BIT;
+        let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::BIT | StdLib::UTF8;
         let lua = Lua::new_with(libs, LuaOptions::new())?;
-
-        let limit_ticks = Arc::new(AtomicU64::new(ticks_for(limits.instructions)));
-        let ticks = Arc::new(AtomicU64::new(0));
-        let preempted = Arc::new(AtomicBool::new(false));
-        {
-            let ticks = ticks.clone();
-            let limit_ticks = limit_ticks.clone();
-            let preempted = preempted.clone();
-            lua.set_hook(
-                HookTriggers::new().every_nth_instruction(INSTRUCTION_STEP),
-                move |_, _: &Debug| {
-                    let count = ticks.fetch_add(1, Ordering::Relaxed) + 1;
-                    if count > limit_ticks.load(Ordering::Relaxed) {
-                        preempted.store(true, Ordering::Relaxed);
-                        return Err(mlua::Error::RuntimeError(
-                            "instruction limit exceeded".to_owned(),
-                        ));
-                    }
-                    Ok(VmState::Continue)
-                },
-            )?;
-        }
         lua.set_memory_limit(limits.memory_bytes)?;
 
+        let meter = Rc::new(Meter::default());
+        meter.begin(Budget {
+            instructions: limits.instructions,
+        });
+        lua.set_app_data(meter.clone());
         {
-            let globals = lua.globals();
-            for name in [
-                "os",
-                "io",
-                "package",
-                "debug",
-                "jit",
-                "load",
-                "loadstring",
-                "loadfile",
-                "dofile",
-                "require",
-                "module",
-                "print",
-                "collectgarbage",
-                "rawset",
-                "setfenv",
-                "getfenv",
-                // LuaJIT 的基础库自带 coroutine；指令钩子只挂在主线程上，协程里的死循环不受限。
-                "coroutine",
-                "gcinfo",
-                "newproxy",
-            ] {
-                globals.raw_set(name, Value::Nil)?;
-            }
-            if let Ok(math) = globals.get::<mlua::Table>("math") {
-                math.raw_set("random", Value::Nil)?;
-                math.raw_set("randomseed", Value::Nil)?;
-            }
-            if let Ok(table) = globals.get::<mlua::Table>("table") {
-                // 按哈希顺序遍历，跨进程不确定。
-                table.raw_set("foreach", Value::Nil)?;
-                table.raw_set("foreachi", Value::Nil)?;
-            }
-            if let Ok(string) = globals.get::<mlua::Table>("string") {
-                // 字节码可以绕过文本加载的检查。
-                string.raw_set("dump", Value::Nil)?;
-            }
-            // 预算一旦耗尽，pcall / xpcall 不能把它吞掉：返回后立即重新抛出。
-            let exhausted = {
-                let preempted = preempted.clone();
-                lua.create_function(move |_, ()| Ok(preempted.load(Ordering::Relaxed)))?
-            };
-            globals.raw_set("__synap_exhausted", exhausted)?;
-            lua.load(
-                r#"
-local raw_next = next
-local exhausted = __synap_exhausted
-local raw_pcall, raw_xpcall, raw_error, raw_tostring = pcall, xpcall, error, tostring
-local function guard(...)
-  if exhausted() then raw_error("instruction limit exceeded", 0) end
-  return ...
-end
-function pcall(...) return guard(raw_pcall(...)) end
-function xpcall(...) return guard(raw_xpcall(...)) end
-function tostring(value)
-  local kind = type(value)
-  -- table / function 的默认 tostring 带内存地址，结果不确定。
-  if kind == "table" or kind == "function" or kind == "userdata" or kind == "thread" then
-    return kind
-  end
-  return raw_tostring(value)
-end
-local function rank(key)
-  local kind = type(key)
-  if kind == "number" then return 1 end
-  if kind == "string" then return 2 end
-  if kind == "boolean" then return 3 end
-  error("pairs: unsupported key type " .. kind, 3)
-end
-local function less(left, right)
-  local left_rank = rank(left)
-  local right_rank = rank(right)
-  if left_rank ~= right_rank then return left_rank < right_rank end
-  return left < right
-end
-function pairs(t)
-  local keys = {}
-  for key in raw_next, t do
-    keys[#keys + 1] = key
-  end
-  table.sort(keys, less)
-  local index = 0
-  return function()
-    index = index + 1
-    local key = keys[index]
-    if key == nil then return nil end
-    return key, t[key]
-  end
-end
-"#,
-            )
-            .set_name("sandbox")
-            .exec()?;
-            globals.raw_set("next", Value::Nil)?;
-            globals.raw_set("__synap_exhausted", Value::Nil)?;
+            let meter = meter.clone();
+            lua.set_interrupt(move |lua| meter.safepoint(lua).map(|()| VmState::Continue));
         }
 
-        freeze_std(&lua)?;
-
-        // 全文分词是宿主提供的纯函数：没有 IO，结果确定，插件拿它建倒排投影。
-        // 在 `freeze_std` 之后挂上真实全局，只读环境里就能直接用。
-        let tokenize = lua.create_function(|_, text: String| Ok(crate::search::tokenize(&text)))?;
-        lua.globals().raw_set("tokenize", tokenize)?;
+        meter.collect(&lua)?;
+        install_std(&lua, &meter)?;
 
         // 插件 chunk 的环境：读真实全局，写未知全局报错。
         let env = lua.create_table()?;
@@ -235,21 +286,13 @@ end
         )?;
         env.set_metatable(Some(metatable))?;
         env.raw_set("_G", env.clone())?;
+        env.set_readonly(true);
 
-        Ok(Self {
-            lua,
-            env,
-            ticks,
-            limit_ticks,
-            preempted,
-        })
+        Ok(Self { lua, env, meter })
     }
 
     fn begin(&self, budget: Budget) {
-        self.ticks.store(0, Ordering::Relaxed);
-        self.preempted.store(false, Ordering::Relaxed);
-        self.limit_ticks
-            .store(ticks_for(budget.instructions), Ordering::Relaxed);
+        self.meter.begin(budget);
     }
 
     fn lua(&self) -> &Lua {
@@ -261,34 +304,164 @@ end
     }
 
     fn preempted(&self) -> bool {
-        self.preempted.load(Ordering::Relaxed)
+        self.meter.exhausted.get()
     }
 }
 
-fn ticks_for(instructions: u64) -> u64 {
-    instructions / u64::from(INSTRUCTION_STEP) + 1
-}
+/// 装好标准库再冻结。插件执行任何代码之前，它能碰到的宿主表都已经只读。
+fn install_std(lua: &Lua, meter: &Rc<Meter>) -> mlua::Result<()> {
+    let globals = lua.globals();
+    let host = lua.create_table()?;
+    {
+        let meter = meter.clone();
+        host.raw_set(
+            "exhausted",
+            lua.create_function(move |_, ()| Ok(meter.exhausted.get()))?,
+        )?;
+    }
+    host.raw_set(
+        "charge",
+        lua.create_function(|lua, bytes: f64| charge(lua, bytes as usize))?,
+    )?;
+    host.raw_set(
+        "number_text",
+        lua.create_function(|_, value: f64| Ok(crate::number::text(value)))?,
+    )?;
+    host.raw_set("number_parse", lua.create_function(number_parse)?)?;
+    host.raw_set(
+        "number_format",
+        lua.create_function(|lua, (template, args): (mlua::LuaString, MultiValue)| {
+            Ok(match crate::number::format(&template.as_bytes(), &args)? {
+                Ok(text) => (Some(lua.create_string(text)?), None),
+                Err(message) => (None, Some(message)),
+            })
+        })?,
+    )?;
+    host.raw_set(
+        "plain_table",
+        lua.create_function(|_, table: Table| {
+            Ok(match table.metatable() {
+                None => true,
+                Some(meta) => {
+                    meta.raw_get::<Value>("__iter")?.is_nil()
+                        && meta.raw_get::<Value>("__call")?.is_nil()
+                }
+            })
+        })?,
+    )?;
+    {
+        let meter = meter.clone();
+        host.raw_set(
+            "measure",
+            lua.create_function(move |_, table: Table| {
+                let length = table.raw_len() as u64;
+                Ok(match meter.gap(&table, length)? {
+                    None => (Some(length), None, None),
+                    Some((hole, next)) => (None, Some(hole), Some(next)),
+                })
+            })?,
+        )?;
+    }
+    host.raw_set("find", lua.create_function(find_plain)?)?;
+    // 脚本不带行号：原生函数报错时不会错指到沙箱内部的行。
+    lua.load(include_str!("plugin/sandbox.lua"))
+        .set_name("=sandbox")
+        .set_compiler(Compiler::new().set_debug_level(0))
+        .call::<()>(host)?;
 
-/// 标准库表只读。插件之间复制解释器时，不能让某个副本改掉 `string`/`table`。
-fn freeze_std(lua: &Lua) -> mlua::Result<()> {
-    let deny = lua.create_function(|_, _: (Table, Value, Value)| -> mlua::Result<()> {
-        Err(mlua::Error::RuntimeError(
-            "sandbox table is read-only".to_owned(),
-        ))
-    })?;
-    for name in ["table", "string", "math", "bit"] {
-        if let Ok(table) = lua.globals().get::<Table>(name) {
-            let metatable = lua.create_table()?;
-            metatable.raw_set("__newindex", deny.clone())?;
-            metatable.raw_set("__metatable", false)?;
-            table.set_metatable(Some(metatable))?;
+    let kept = lua.create_table()?;
+    for name in GLOBALS.into_iter().chain(crate::syntax::HELPERS) {
+        kept.raw_set(name, globals.raw_get::<Value>(name)?)?;
+    }
+    kept.raw_set("_VERSION", "Luau")?;
+    kept.raw_set("bit", bit::library(lua)?)?;
+    // 全文分词是宿主提供的纯函数：没有 IO，结果确定，插件拿它建倒排投影。
+    kept.raw_set(
+        "tokenize",
+        lua.create_function(|lua, text: String| {
+            charge(lua, text.len())?;
+            Ok(crate::search::tokenize(&text))
+        })?,
+    )?;
+
+    globals.clear()?;
+    for (library, names) in WITHHELD {
+        let table: Table = kept.raw_get(library)?;
+        for name in names {
+            table.raw_set(*name, Value::Nil)?;
         }
     }
-    // 字符串共享同一个元表；锁住它，插件不能替换字符串方法。
-    lua.load(r#"getmetatable("").__metatable = false"#)
-        .set_name("sandbox")
-        .exec()?;
+    for pair in kept.pairs::<String, Value>() {
+        let (name, value) = pair?;
+        if let Value::Table(table) = &value {
+            table.set_readonly(true);
+        }
+        globals.raw_set(name, value)?;
+    }
     Ok(())
+}
+
+/// `tonumber` 的文本部分。返回 `(值, 错误)`。
+fn number_parse(
+    _: &Lua,
+    (value, base): (Value, Option<f64>),
+) -> mlua::Result<(Option<f64>, Option<String>)> {
+    let base = base.map_or(10, |base| base as i64);
+    if !(2..=36).contains(&base) {
+        return Ok((
+            None,
+            Some("bad argument #2 to 'tonumber' (base out of range)".to_owned()),
+        ));
+    }
+    let text = match &value {
+        Value::String(text) => text.as_bytes().to_vec(),
+        Value::Integer(_) | Value::Number(_) => {
+            let number = crate::lua_value::number(&value).unwrap_or_default();
+            if base == 10 {
+                return Ok((Some(number), None));
+            }
+            crate::number::text(number).into_bytes()
+        }
+        _ if base == 10 => return Ok((None, None)),
+        other => {
+            return Ok((
+                None,
+                Some(format!(
+                    "bad argument #1 to 'tonumber' (string expected, got {})",
+                    crate::number::kind(other)
+                )),
+            ));
+        }
+    };
+    Ok((
+        if base == 10 {
+            crate::number::parse(&text)
+        } else {
+            crate::number::parse_radix(&text, base as u32)
+        },
+        None,
+    ))
+}
+
+/// `string.find(s, needle, init, true)`。原生实现在最坏情况下是平方时间，
+/// 而且中途不经过安全点。
+fn find_plain(
+    lua: &Lua,
+    (text, needle, init): (mlua::LuaString, mlua::LuaString, f64),
+) -> mlua::Result<(Option<usize>, Option<usize>)> {
+    let text = text.as_bytes();
+    let needle = needle.as_bytes();
+    let start = if init < 0.0 {
+        text.len().saturating_sub(-init as usize)
+    } else {
+        (init as usize).saturating_sub(1).min(text.len())
+    };
+    let found = memchr::memmem::find(&text[start..], &needle);
+    charge(lua, found.unwrap_or(text.len() - start) + needle.len())?;
+    Ok(match found {
+        Some(at) => (Some(start + at + 1), Some(start + at + needle.len())),
+        None => (None, None),
+    })
 }
 
 /// 解释器调用的结果。
@@ -337,7 +510,8 @@ impl Plugin {
                 host: HOST_API,
             });
         }
-        let records = revision::from_declarations(&id, &parsed.declarations, &parsed.bodies)?;
+        let records =
+            revision::from_declarations(&id, &parsed.declarations, &parsed.bodies, &parsed.strict)?;
         let plugin = Self {
             id,
             api,

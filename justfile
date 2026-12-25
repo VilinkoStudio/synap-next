@@ -37,9 +37,18 @@ bridge-check:
 memory-cutover:
     ./scripts/memory-cutover.sh
 
-# 把 synap-node 装到 ~/.cargo/bin。需要本机 C 编译器（LuaJIT 随源码编）。
+# 把 synap-node 装到 ~/.cargo/bin。需要本机 C++ 编译器（Luau 随源码编）。
 install-node:
     cargo install --path crates/synap-node --locked --force
+
+# `synap-node check` 用的静态分析器。需要 CMake 3.24+；首次会下载锁定版本的 Luau 源码。
+luau-check:
+    cmake -S tools/luau-check -B target/luau-check -DCMAKE_BUILD_TYPE=Release
+    cmake --build target/luau-check --target synap-luau-check --parallel
+
+# 装到 synap-node 旁边，它会先在那里找。
+install-luau-check: luau-check
+    install -m 755 target/luau-check/synap-luau-check ~/.cargo/bin/
 
 # 用 musl 静态编译 synap-node，生成较小的 scratch 镜像。
 # 没有 docker-buildx 时退回旧版 builder。

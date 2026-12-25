@@ -33,7 +33,7 @@ flowchart TB
   DM[决策服务]
 
   subgraph rt [synap-runtime · 语义层]
-    LP[类型系统 · Schema/组件/Trait/Impl · LuaJIT 沙箱]
+    LP[类型系统 · Schema/组件/Trait/Impl · Luau 沙箱]
     CG[投影管道 · 有序索引 · GC]
   end
 
@@ -83,7 +83,7 @@ Rust 内核保持绝对的 **Headless（无头）**，不依赖任何图形框�
 
 ### 3. 语义层：`synap-runtime`
 
-Rust 负责类型系统、调度与状态维护，嵌入 LuaJIT（`mlua`）运行插件逻辑（详见 [006 runtime](006-synap-runtime.md)）：
+Rust 负责类型系统、调度与状态维护，嵌入 Luau（`mlua`）运行插件逻辑（详见 [006 runtime](006-synap-runtime.md)）：
 
 * **纯函数沙箱：** 数据插件源码作为创世约定的 Block（见 004）加载进沙箱，屏蔽时间、随机数、文件 IO 等非确定性接口，仅注入原生编解码加速函数。
 * **类型系统原生化：** Schema 由组件组合，解码、按组件委托的合并、Trait 委托都在 Rust 侧完成；Lua 只写组件与 Impl 自己的那点逻辑（`construct`、`extract`、写方法、`upgrade`、可选的自定义 `merge`）。维护一张 `(TraitId, SchemaId) → Impl` 实现表；版本落在每条定义上而不是插件上，依赖一律锁定大版本，某条 Schema 升级时它的全部实体一起迁移，旧版本代码按引用计数回收。

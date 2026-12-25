@@ -7,7 +7,9 @@ use crate::fnid::FnId;
 /// 一次调用的资源上限。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
-    /// 允许执行的 Lua 指令数。近似值，每 10k 条检查一次。
+    /// 允许的工作量。一个单位是 VM 的一个安全点：一次调用、返回、循环回边或模式匹配步。
+    /// 原生函数每处理 1 KiB 数据也记一个单位。它不是指令数：宿主用脚本补齐旧行为的地方
+    /// （`#`、`..`、`^` 和部分标准库函数）每次记两到四个。
     pub instructions: u64,
 }
 
