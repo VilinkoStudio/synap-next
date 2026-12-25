@@ -4,7 +4,7 @@
 //! 数据块的 `schema_version` 写 Schema 的修订；组件修订写在自己的分区里。
 //! 定义块用修订派生身份，同一份定义在两台设备上是同一块。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use synap_core::{Block, BlockHash, BlockHeader, EntityId, Hlc, SchemaId, TraitId};
 
@@ -20,6 +20,8 @@ use crate::types::{parse_trait, TypeSpec, VersionedName};
 pub const PARTITION_REV: &str = "$rev";
 
 const MAGIC: &str = "synap-def-v1";
+/// 写在种类之前的标记：这条定义在 `--!strict` 下写成。没有它的旧定义字节不变。
+const STRICT: &str = "strict";
 
 /// 一条定义的身份。大版本算在里面：`note@1` 和 `note@2` 是两条定义。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -127,6 +129,7 @@ pub struct DefinitionRecord {
     owner: String,
     shape: Shape,
     functions: BTreeMap<String, String>,
+    strict: bool,
     canonical: Vec<u8>,
     revision: [u8; 32],
 }
@@ -152,6 +155,15 @@ impl DefinitionRecord {
         &self.canonical
     }
 
+    fn has_code(&self) -> bool {
+        !self.functions.is_empty() || matches!(self.shape, Shape::View { .. })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_strict(&self) -> bool {
+        self.strict
+    }
+
     /// Schema 的名义身份。别的种类没有。
     pub fn schema_name(&self) -> Option<&SchemaId> {
         match &self.key {
@@ -162,7 +174,7 @@ impl DefinitionRecord {
 
     /// 从定义块的 payload 还原。
     pub fn decode(bytes: &[u8]) -> Result<Self, PluginError> {
-        let (owner, shape, functions) = parse(bytes)?;
+        let (owner, strict, shape, functions) = parse(bytes)?;
         let key = shape.key();
         let revision = *blake3::hash(bytes).as_bytes();
         Ok(Self {
@@ -170,6 +182,7 @@ impl DefinitionRecord {
             owner,
             shape,
             functions,
+            strict,
             canonical: bytes.to_vec(),
             revision,
         })
@@ -282,11 +295,12 @@ impl DefinitionRecord {
     }
 }
 
-/// 把一个插件的声明收成定义。函数源码按 [`FnId`] 取。
+/// 把一个插件的声明收成定义。函数源码按 [`FnId`] 取，`strict` 是严格模式下写成的定义。
 pub fn from_declarations(
     owner: &str,
     declarations: &Declarations,
     bodies: &BTreeMap<FnId, String>,
+    strict: &BTreeSet<DefKey>,
 ) -> Result<Vec<DefinitionRecord>, PluginError> {
     let mut records = Vec::new();
     for def in &declarations.traits {
@@ -307,6 +321,14 @@ pub fn from_declarations(
     for def in &declarations.views {
         records.push(view_record(owner, def));
     }
+    for record in &mut records {
+        // 只有带代码的定义才有检查模式。给文件加上 `--!strict` 不该让 Trait 换修订。
+        if record.has_code() && strict.contains(&record.key) {
+            record.strict = true;
+            record.canonical = encode(owner, true, &record.shape, &record.functions);
+            record.revision = *blake3::hash(&record.canonical).as_bytes();
+        }
+    }
     Ok(records)
 }
 
@@ -314,9 +336,17 @@ pub fn from_declarations(
 pub fn synthesize(owner: &str, api: u32, records: &[DefinitionRecord]) -> String {
     let mut records = records.to_vec();
     records.sort_by(|left, right| left.key.cmp(&right.key));
-    let mut out = format!("plugin {owner:?} {{ api = {api} }}\n");
+    let strict = records.iter().any(|record| record.strict);
+    let mut out = format!(
+        "{}plugin {owner:?} {{ api = {api} }}\n",
+        if strict { "--!strict\n" } else { "" }
+    );
     for record in records {
         out.push('\n');
+        if strict && record.has_code() && !record.strict {
+            out.push_str(crate::syntax::NONSTRICT);
+            out.push('\n');
+        }
         out.push_str(&emit(&record));
         out.push('\n');
     }
@@ -611,13 +641,14 @@ fn types(fields: &BTreeMap<String, TypeSpec>) -> BTreeMap<String, String> {
 
 fn finish(owner: &str, shape: Shape, functions: BTreeMap<String, String>) -> DefinitionRecord {
     let key = shape.key();
-    let canonical = encode(owner, &shape, &functions);
+    let canonical = encode(owner, false, &shape, &functions);
     let revision = *blake3::hash(&canonical).as_bytes();
     DefinitionRecord {
         key,
         owner: owner.to_owned(),
         shape,
         functions,
+        strict: false,
         canonical,
         revision,
     }
@@ -835,7 +866,7 @@ fn compose_breaks(
 
 // 旧定义可能保存裸函数，也可能保存 `key = function(...) ... end,`。
 // 合成时统一去掉字段名和尾逗号，再由外层写回。
-fn body_of<'a>(key: &str, source: &'a str) -> &'a str {
+pub(crate) fn body_of<'a>(key: &str, source: &'a str) -> &'a str {
     let mut body = source.trim();
     if let Some(stripped) = body.strip_suffix(',') {
         body = stripped.trim_end();
@@ -1132,10 +1163,18 @@ fn lua_string(text: &str) -> String {
     }
 }
 
-fn encode(owner: &str, shape: &Shape, functions: &BTreeMap<String, String>) -> Vec<u8> {
+fn encode(
+    owner: &str,
+    strict: bool,
+    shape: &Shape,
+    functions: &BTreeMap<String, String>,
+) -> Vec<u8> {
     let mut buf = Vec::new();
     put_str(&mut buf, MAGIC);
     put_str(&mut buf, owner);
+    if strict {
+        put_str(&mut buf, STRICT);
+    }
     match shape {
         Shape::Trait {
             id,
@@ -1323,14 +1362,21 @@ fn encode(owner: &str, shape: &Shape, functions: &BTreeMap<String, String>) -> V
     buf
 }
 
-fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), PluginError> {
+/// 所有者、是否严格模式、形状、函数源码。
+type Parsed = (String, bool, Shape, BTreeMap<String, String>);
+
+fn parse(bytes: &[u8]) -> Result<Parsed, PluginError> {
     let mut cur = bytes;
     let magic = take_str(&mut cur)?;
     if magic != MAGIC {
         return Err(PluginError::manifest("definition block has a bad header"));
     }
     let owner = take_str(&mut cur)?;
-    let kind = take_str(&mut cur)?;
+    let mut kind = take_str(&mut cur)?;
+    let strict = kind == STRICT;
+    if strict {
+        kind = take_str(&mut cur)?;
+    }
     let shape = match kind.as_str() {
         "trait" => {
             let id = take_trait(&mut cur)?;
@@ -1457,6 +1503,7 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
                     }
                     return Ok((
                         owner,
+                        strict,
                         Shape::Projection {
                             name,
                             traits,
@@ -1480,6 +1527,7 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
                     })?;
                     return Ok((
                         owner,
+                        strict,
                         Shape::Projection {
                             name,
                             traits,
@@ -1586,7 +1634,7 @@ fn parse(bytes: &[u8]) -> Result<(String, Shape, BTreeMap<String, String>), Plug
         }
     };
     let functions = take_functions(&mut cur)?;
-    Ok((owner, shape, functions))
+    Ok((owner, strict, shape, functions))
 }
 
 /// 当前布局的投影 Trait 列表：长度前缀 + 若干 Trait 引用。
@@ -2108,15 +2156,17 @@ projection "test.compose/joined" {
     }
 
     #[test]
-    fn two_indistinguishable_map_spans_cannot_silently_swap_callbacks() {
+    fn maps_on_one_line_keep_their_own_callbacks() {
         let source = br#"plugin "test.pair" { api = 1 }
 projection "test.pair/a" { from = "std/Titled@1", map = function(t) return {t.id}, 1 end, index = true } projection "test.pair/b" { from = "std/Titled@1", map = function(t) return {t.id}, 2 end, index = true }
 "#;
-        let err = Plugin::load(source).expect_err("both maps have the same line span");
-        assert!(
-            err.to_string().contains("separate `map` functions"),
-            "{err}"
-        );
+        let plugin = Plugin::load(source).expect("each map belongs to its own declaration");
+        for (name, value) in [("test.pair/a", 1), ("test.pair/b", 2)] {
+            assert_eq!(
+                projection(&plugin, name).functions["map"],
+                format!("  map = function(t) return {{t.id}}, {value} end,")
+            );
+        }
     }
 
     #[test]
@@ -2205,7 +2255,7 @@ projection "test.pair/a" { from = "std/Titled@1", map = function(t) return {t.id
             }
             other => panic!("unexpected shape: {other:?}"),
         }
-        let encoded = encode(decoded.owner(), &decoded.shape, &decoded.functions);
+        let encoded = encode(decoded.owner(), false, &decoded.shape, &decoded.functions);
         assert_eq!(encoded, bytes, "original layout must not be re-tagged");
         assert_eq!(decoded.revision(), *blake3::hash(&bytes).as_bytes());
     }
@@ -2243,7 +2293,7 @@ projection "test.pair/a" { from = "std/Titled@1", map = function(t) return {t.id
             }
             other => panic!("unexpected shape: {other:?}"),
         }
-        let encoded = encode(decoded.owner(), &decoded.shape, &decoded.functions);
+        let encoded = encode(decoded.owner(), false, &decoded.shape, &decoded.functions);
         assert_eq!(encoded, bytes, "v2 layout must not grow an aggregate byte");
         assert_eq!(decoded.revision(), *blake3::hash(&bytes).as_bytes());
     }

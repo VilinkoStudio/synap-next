@@ -571,7 +571,7 @@ plugin "coffee" { api = 1 }
 ui.get = function() return 1 end
 "#;
     let text = error(source).to_string();
-    assert!(text.contains("read-only"), "{text}");
+    assert!(text.contains("readonly table"), "{text}");
 
     let reassign = r#"
 plugin "coffee" { api = 1 }

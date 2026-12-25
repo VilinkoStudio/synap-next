@@ -485,8 +485,61 @@ schema "test.os/x" {
         .construct(&name("test.os/x@1"), &map(&[]))
         .expect_err("os is gone");
     assert!(
-        error.to_string().contains("os"),
+        error.to_string().contains("index nil with 'time'"),
         "unexpected error: {error}"
+    );
+}
+
+/// 时钟、随机源、加载器、协程、裸内存一个都不给：装载期和回调里都看不见。
+#[test]
+fn ambient_capabilities_are_absent_in_every_phase() {
+    let source = r#"
+plugin "test.ambient" { api = 1 }
+local function present()
+  local found = {}
+  local names = {
+    "os", "io", "debug", "package", "require", "load", "loadstring", "loadfile", "dofile",
+    "coroutine", "collectgarbage", "gcinfo", "print", "getfenv", "setfenv", "newproxy",
+    "buffer", "vector", "table.foreach", "math.random", "math.randomseed",
+    "math.noise", "string.dump", "string.pack", "string.unpack",
+  }
+  for _, name in ipairs(names) do
+    local value = _G
+    for part in string.gmatch(name, "[^.]+") do
+      value = value and value[part]
+    end
+    if value ~= nil then
+      found[#found + 1] = name
+    end
+  end
+  return table.concat(found, ",")
+end
+assert(present() == "", present())
+schema "test.ambient/x" {
+  fields = { found = "text" },
+  args = {},
+  construct = function(args, ctx)
+    local found = {}
+    if os or io or debug or package or require or load or loadstring or loadfile or dofile then
+      found[1] = "loader"
+    end
+    if coroutine or collectgarbage or gcinfo or getfenv or setfenv or newproxy then
+      found[#found + 1] = "vm"
+    end
+    if buffer or vector or math.random or math.randomseed or math.noise or string.dump then
+      found[#found + 1] = "library"
+    end
+    return { found = table.concat(found, ",") }
+  end,
+}
+"#;
+    let registry = Registry::load([source.as_bytes()]).expect("load");
+    let payload = registry
+        .construct(&name("test.ambient/x@1"), &map(&[]))
+        .expect("construct");
+    assert_eq!(
+        field(partition(&payload, SELF_PARTITION), "found"),
+        &text("")
     );
 }
 
@@ -686,7 +739,7 @@ schema "test.freeze/x" {
         .construct(&name("test.freeze/x@1"), &map(&[]))
         .expect_err("mutation must fail");
     assert!(
-        error.to_string().contains("read-only"),
+        error.to_string().contains("readonly table"),
         "unexpected error: {error}"
     );
 }

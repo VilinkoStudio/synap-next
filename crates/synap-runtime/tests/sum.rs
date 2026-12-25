@@ -380,7 +380,7 @@ projection "test.bad/sum" {
     assert_eq!(engine.volume().root(MAIN_ROOT).unwrap(), before);
     assert!(rows(&engine, "test.bad/sum", json!({})).is_empty());
 
-    // 输入不跨过 LuaJIT 的精确整数边界。先累计 1023 份 2^53，离 i64 溢出只差一份。
+    // 输入不跨过 Lua 数字的精确整数边界。先累计 1023 份 2^53，离 i64 溢出只差一份。
     let wide = r#"
 plugin "test.wide" { api = 1 }
 projection "test.wide/sum" {

@@ -80,7 +80,7 @@ jobs:
           client=false
           design=false
 
-          if echo "$changed" | grep -Eq '^(Cargo\.toml|Cargo\.lock|\.cargo/|crates/|evals/|\.github/workflows/ci\.yml$)'; then
+          if echo "$changed" | grep -Eq '^(Cargo\.toml|Cargo\.lock|\.cargo/|crates/|evals/|tools/|\.github/workflows/ci\.yml$)'; then
             rust=true
           fi
           if echo "$changed" | grep -Eq '^(client/|\.fvmrc$|\.github/workflows/ci\.yml$)'; then
@@ -125,6 +125,13 @@ jobs:
       - name: cargo clippy
         if: hashFiles('Cargo.toml') != ''
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # 静态检查的测试拿它对照；CI 里缺它算失败，不跳过。
+      - name: 构建 Luau 静态分析器
+        if: hashFiles('tools/luau-check/CMakeLists.txt') != ''
+        run: |
+          cmake -S tools/luau-check -B target/luau-check -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/luau-check --target synap-luau-check --parallel
 
       - name: cargo nextest
         if: hashFiles('Cargo.toml') != ''

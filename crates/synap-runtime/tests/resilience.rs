@@ -61,7 +61,10 @@ fn construct_err(body: &str) -> PluginError {
 fn coroutines_are_not_available() {
     let error =
         construct_err("coroutine.resume(coroutine.create(function() while true do end end))");
-    assert!(error.to_string().contains("coroutine"), "{error}");
+    assert!(
+        error.to_string().contains("index nil with 'resume'"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -160,6 +163,45 @@ trait "test.big/Labeled@1" {
         )
         .expect_err("2^53+1 must not be silently rounded");
     assert!(error.to_string().contains("2^53"), "{error}");
+}
+
+#[test]
+fn integer_fields_must_round_trip_through_luau() {
+    let source = r#"
+plugin "test.exact" { api = 1 }
+schema "test.exact/plain" { fields = { n = "i64" } }
+schema "test.exact/item" {
+  fields = { lo = "i64", hi = "u64", nested = "[i64]", large = "float" },
+  args = { field = "text" },
+  construct = function(a)
+    local limit = 2^53
+    local r = { lo = -limit, hi = limit, nested = {limit}, large = limit + 2 }
+    if a.field == "nested" then r.nested[1] += 2
+    elseif a.field == "lo" then r.lo -= 2
+    elseif a.field == "hi" then r.hi += 2 end
+    return r
+  end,
+}
+"#;
+    let registry = Registry::load([source.as_bytes()]).unwrap();
+    let limit = 1_i64 << 53;
+    let plain = name("test.exact/plain@1");
+    for n in [limit + 1, -limit - 1, i64::MIN, i64::MAX] {
+        let error = registry
+            .construct(&plain, &map(&[("n", CanonicalValue::Int(n))]))
+            .unwrap_err();
+        assert!(error.to_string().contains("2^53"), "{n}: {error}");
+    }
+    let schema = name("test.exact/item@1");
+    let make = |field| registry.construct(&schema, &map(&[("field", text(field))]));
+    for field in ["lo", "hi", "nested"] {
+        let error = make(field).unwrap_err().to_string();
+        assert!(error.contains(field) && error.contains("2^53"), "{error}");
+    }
+    let fields = registry.fields(&schema, &make("").unwrap()).unwrap();
+    assert_eq!(fields["lo"], CanonicalValue::Int(-limit));
+    assert_eq!(fields["hi"], CanonicalValue::Int(limit));
+    assert_eq!(fields["large"], CanonicalValue::Float((limit + 2) as f64));
 }
 
 const NOTES: &str = r#"

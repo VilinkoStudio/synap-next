@@ -2225,13 +2225,12 @@ fn normalize_args(args: &CanonicalValue) -> Result<BTreeMap<String, CanonicalVal
 // 在差分抵消之前检查贡献，实体源和派生源共用这个边界。
 fn projection_value(def: &ProjectionDef, value: Value) -> Result<Vec<u8>, PluginError> {
     if def.aggregate.is_some() {
-        let Value::Integer(n) = value else {
+        let Some(n) = lua_value::integral(&value) else {
             return Err(PluginError::manifest(format!(
                 "{}: aggregate sum contribution must be an integer",
                 def.name
             )));
         };
-        let n = lua_value::lua_to_i64(n);
         if !(-lua_value::MAX_SAFE_INT..=lua_value::MAX_SAFE_INT).contains(&n) {
             return Err(PluginError::manifest(format!(
                 "{}: aggregate sum contribution exceeds Lua's exact range",
