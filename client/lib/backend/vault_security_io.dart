@@ -1,17 +1,8 @@
 import 'dart:convert';
 
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-
 import '../bridge_generated/api.dart' as bridge;
+import 'device_storage.dart';
 
-const _storage = FlutterSecureStorage(
-  iOptions: IOSOptions(
-    accessibility: KeychainAccessibility.unlocked_this_device,
-  ),
-  mOptions: MacOsOptions(
-    accessibility: KeychainAccessibility.unlocked_this_device,
-  ),
-);
 String _key(String deviceId) => 'synap.vault.master.$deviceId';
 
 Future<Map<String, dynamic>> vaultProtection(String directory) async =>
@@ -19,11 +10,11 @@ Future<Map<String, dynamic>> vaultProtection(String directory) async =>
         as Map<String, dynamic>;
 
 Future<String?> vaultMaster(String deviceId) =>
-    _storage.read(key: _key(deviceId));
+    deviceStorage.read(key: _key(deviceId));
 
 Future<void> _saveMaster(String deviceId, String master) async {
-  await _storage.write(key: _key(deviceId), value: master);
-  if (await _storage.read(key: _key(deviceId)) != master) {
+  await deviceStorage.write(key: _key(deviceId), value: master);
+  if (await deviceStorage.read(key: _key(deviceId)) != master) {
     throw StateError('系统密钥库读回验证失败，请重试');
   }
 }

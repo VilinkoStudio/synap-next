@@ -6,6 +6,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../bridge_generated/api.dart' as bridge;
+import 'device_storage.dart';
 import 'sync_peers.dart';
 
 /// The generated bridge entry point used by [SyncPeersController].
@@ -20,15 +21,6 @@ typedef SyncBridgeCall =
       String? url,
       String? apiKey,
     });
-
-const FlutterSecureStorage _defaultSecureStorage = FlutterSecureStorage(
-  iOptions: IOSOptions(
-    accessibility: KeychainAccessibility.unlocked_this_device,
-  ),
-  mOptions: MacOsOptions(
-    accessibility: KeychainAccessibility.unlocked_this_device,
-  ),
-);
 
 /// Native implementation of [SyncPeers] for one opened vault.
 ///
@@ -67,7 +59,7 @@ class SyncPeersController extends SyncPeers {
       session: session,
       call: bridgeCall ?? bridge.bridgeSync,
       prefs: preferences,
-      storage: storage ?? _defaultSecureStorage,
+      storage: storage ?? deviceStorage,
     );
     await controller._loadSettings();
     return controller;
