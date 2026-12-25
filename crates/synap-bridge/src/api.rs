@@ -34,12 +34,13 @@ use crate::ai::{AiConfigState, AiRuntime};
 use crate::frb_generated::StreamSink;
 use synap_ai::IntentHint;
 use synap_engine::{EngineLibrary, MainWatcher};
-use synap_net::{SyncConfig, SyncState};
+use synap_net::{FaultKind, RelayStatus, SyncConfig};
+use synap_pool::{Coordinator, Trouble};
 use synap_surface::{
     capabilities, draft_target, page_limit, required_draft_id, DraftAction, DraftCommand, Library,
     LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT, DEFAULT_SEARCH_LIMIT,
 };
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 /// FRB codegen 入口:普通 pub fn 即可被扫到,不需要手写 extern C.
 /// 所有载荷都是 JSON 字符串:进出与 HTTP body 同形,Dart 侧同一个解析器.
@@ -52,7 +53,7 @@ struct Bridge {
     data_dir: String,
     library: Option<std::sync::Arc<EngineLibrary>>,
     sync_session: u64,
-    pool: Option<Result<synap_pool::Coordinator, String>>,
+    pool: Option<Result<Arc<Coordinator>, Trouble>>,
     relay_changes: watch::Sender<()>,
     peers: HashMap<String, SyncPeer>,
     subs: HashMap<u64, WatchSub>,
@@ -61,7 +62,8 @@ struct Bridge {
 struct SyncPeer {
     // Keep the stop channel open for the lifetime of this peer.
     _stop: watch::Sender<()>,
-    status: watch::Receiver<SyncState>,
+    status: watch::Receiver<RelayStatus>,
+    nudge: Arc<Notify>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -226,12 +228,13 @@ fn open_bridge_vault(
     }
     bridge.opened_at = Some(Instant::now());
     bridge.server_name = name.clone();
-    bridge.pool = Some(synap_pool::Coordinator::open(
+    let pool = Coordinator::open(
         session.library.clone(),
         std::path::Path::new(&data_dir),
         session.device_id,
         bridge.rt.handle().clone(),
-    ));
+    );
+    bridge.pool = Some(pool.map(Arc::new));
     bridge.data_dir = data_dir;
     bridge.library = Some(session.library);
     bridge.sync_session += 1;
@@ -402,10 +405,13 @@ pub fn bridge_close_vault() {
             *cfg = AiConfigState::default();
         }
     }
-    bridge.pool = None;
     bridge.peers.clear();
     for (_, sub) in bridge.subs.drain() {
         sub.stop();
+    }
+    // 先和对端道别、停掉收发，再关库线程；否则会话还握着库，重开时文件锁未放。
+    if let Some(Ok(pool)) = bridge.pool.take() {
+        bridge.rt.block_on(pool.close());
     }
     if let Some(library) = bridge.library.take() {
         library.close();
@@ -414,29 +420,36 @@ pub fn bridge_close_vault() {
     bridge.opened_at = None;
 }
 
-fn pool_for<'a>(bridge: &'a Bridge, session: &str) -> Result<&'a synap_pool::Coordinator, String> {
-    if session.parse::<u64>().ok() != Some(bridge.sync_session) {
-        return Err(json_error(
-            "conflict",
-            "本地库连接已变更，请重新打开同步设置",
-        ));
+/// 设置页拿着旧库的连接号时不再受理，重开同一个路径也算换过库。
+fn check_session(bridge: &Bridge, session: &str) -> Result<(), String> {
+    if bridge.library.is_some() && session.parse::<u64>().ok() == Some(bridge.sync_session) {
+        return Ok(());
     }
-    bridge
-        .pool
-        .as_ref()
-        .ok_or_else(|| json_error("not_open", "资料库已关闭"))?
-        .as_ref()
-        .map_err(|err| json_error("pool", err))
+    Err(trouble_error(Trouble::Closed))
+}
+
+/// `error.code` 就是 [`Trouble`] 的代码，措辞由客户端决定。
+fn trouble_error(trouble: Trouble) -> String {
+    json_error(trouble.code(), "device sync")
+}
+
+fn pool_for(bridge: &Bridge, session: &str) -> Result<Arc<Coordinator>, String> {
+    check_session(bridge, session)?;
+    match &bridge.pool {
+        Some(Ok(pool)) => Ok(pool.clone()),
+        Some(Err(trouble)) => Err(trouble_error(*trouble)),
+        None => Err(trouble_error(Trouble::Closed)),
+    }
 }
 
 /// Local administration only. Invitations never enter the database or the status stream.
 pub fn bridge_pool(session: String, request: String) -> Result<String, String> {
-    let bridge = bridge_state()?;
-    let pool = pool_for(&bridge, &session)?;
-    bridge
-        .rt
-        .block_on(pool.command(&request))
-        .map_err(|err| json_error("pool", err))
+    let (pool, rt) = {
+        let bridge = bridge_state()?;
+        (pool_for(&bridge, &session)?, bridge.rt.handle().clone())
+    };
+    // 命令会等对端或磁盘。这时不能占着整个桥，否则读写内容也要跟着等。
+    rt.block_on(pool.command(&request)).map_err(trouble_error)
 }
 
 /// Invalidate the current snapshot; fetch it on the session-scoped command path.
@@ -444,7 +457,7 @@ pub fn bridge_pool_watch(sink: StreamSink<String>, session: String, sub_id: u64)
     let Ok(mut bridge) = bridge_state() else {
         return;
     };
-    if bridge.library.is_none() || session.parse::<u64>().ok() != Some(bridge.sync_session) {
+    if check_session(&bridge, &session).is_err() {
         return;
     }
     let mut changes = pool_for(&bridge, &session)
@@ -484,15 +497,10 @@ pub fn bridge_sync(
     api_key: Option<String>,
 ) -> Result<String, String> {
     let mut bridge = bridge_state()?;
-    if bridge.library.is_none() || session.parse::<u64>().ok() != Some(bridge.sync_session) {
-        return Err(json_error(
-            "conflict",
-            "本地库连接已变更，请重新打开同步设置",
-        ));
-    }
+    check_session(&bridge, &session)?;
     let peer_id = || {
         id.filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| json_error("invalid_query", "缺少同步对端标识"))
+            .ok_or_else(|| trouble_error(Trouble::Request))
     };
     match action.as_str() {
         "start" => {
@@ -504,15 +512,16 @@ pub fn bridge_sync(
             };
             config
                 .validate()
-                .map_err(|err| json_error("invalid_query", err))?;
+                .map_err(|err| json_error(FaultKind::Address.code(), err))?;
             let library = bridge.opened()?;
             let (stop, stop_rx) = watch::channel(());
-            let (tx, status) = watch::channel(SyncState::Connecting);
+            let (tx, status) = watch::channel(RelayStatus::connecting());
+            let nudge = Arc::new(Notify::new());
             bridge.peers.remove(&id);
             let mut updates = status.clone();
             let relay_changes = bridge.relay_changes.clone();
+            let sync = synap_net::run_sync(library, config, stop_rx, nudge.clone(), tx);
             let task = bridge.rt.spawn(async move {
-                let sync = synap_net::run_sync(library, config, stop_rx, tx);
                 tokio::pin!(sync);
                 loop {
                     tokio::select! {
@@ -529,6 +538,7 @@ pub fn bridge_sync(
                 SyncPeer {
                     _stop: stop,
                     status,
+                    nudge,
                     task,
                 },
             );
@@ -536,14 +546,19 @@ pub fn bridge_sync(
         "stop" => {
             bridge.peers.remove(&peer_id()?);
         }
+        // 网络恢复、回到前台或用户点了重试：不等退避，马上再试。
+        "nudge" => bridge
+            .peers
+            .values()
+            .for_each(|peer| peer.nudge.notify_one()),
         "status" => {}
-        _ => return Err(json_error("invalid_query", "未知同步操作")),
+        _ => return Err(trouble_error(Trouble::Request)),
     }
 
     let mut peers = serde_json::Map::with_capacity(bridge.peers.len());
     for (id, peer) in &bridge.peers {
         let state = if peer.task.is_finished() {
-            serde_json::json!({"state": "error", "message": "同步已停止，请重新连接"})
+            serde_json::json!({"state": "stopped"})
         } else {
             serde_json::json!(&*peer.status.borrow())
         };
