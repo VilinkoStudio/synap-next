@@ -1,12 +1,10 @@
-import '../backend/record_actions.dart';
-import '../backend/synap_backend.dart';
 import '../backend/writing_host.dart';
 
 /// 草稿存在哪里、谁读得到。界面照这里说，不各写一套。
 enum WritingHome {
   device('草稿只存在这台设备的资料库里，已加密，不会同步出去'),
   node('草稿存在所连接的节点上，能访问这个节点的人都读得到'),
-  memory('这个节点还不能存草稿，关掉应用就没有了');
+  unsupported('请升级节点后再保存。输入尚未落盘，退出前请复制留存。');
 
   const WritingHome(this.where);
   final String where;
@@ -50,11 +48,8 @@ final class CreateRecord extends WritingWrite {
 }
 
 final class ReplaceBody extends WritingWrite {
-  const ReplaceBody(this.entity, this.base, {this.before, required this.body});
-  final String entity, base, body;
-
-  /// 开始改时的正文。宿主自己按 [base] 核对，只有替补的写法才用得上。
-  final String? before;
+  const ReplaceBody(this.entity, this.base);
+  final String entity, base;
 
   @override
   Map<String, dynamic> toJson() => {
@@ -64,35 +59,17 @@ final class ReplaceBody extends WritingWrite {
   };
 }
 
-/// 工作稿的存取。只管一份草稿怎么落盘、怎么变成正式的一版。
-abstract interface class WritingStore {
-  WritingHome get home;
-  Future<List<StoredWriting>> list();
-
-  /// 返回存好的版本。[expected] 是上次存好的版本，第一次是 0。
-  Future<int> put(
-    String id,
-    int expected,
-    String body,
-    Map<String, dynamic> target,
-  );
-  Future<void> discard(String id);
-  Future<WritingReceipt> publish(String id, int revision, WritingWrite write);
-}
-
-/// 有工作稿能力的宿主。
-class HostedWritings implements WritingStore {
+/// 工作稿必须通过宿主核对版本、落盘和原子发布，不走普通实体写入。
+class HostedWritings {
   const HostedWritings(this._host, this._owner, this.home);
   final WritingHost _host;
   final String _owner;
 
-  @override
   final WritingHome home;
 
   Future<Map<String, dynamic>> _run(String op, Map<String, dynamic> rest) =>
       _host.writing({'op': op, 'owner': _owner, ...rest});
 
-  @override
   Future<List<StoredWriting>> list() async => [
     for (final item in (await _run('list', {}))['writings'] as List)
       StoredWriting(
@@ -104,7 +81,6 @@ class HostedWritings implements WritingStore {
       ),
   ];
 
-  @override
   Future<int> put(
     String id,
     int expected,
@@ -119,10 +95,9 @@ class HostedWritings implements WritingStore {
           }))['revision']
           as int;
 
-  @override
-  Future<void> discard(String id) => _run('discard', {'id': id});
+  Future<void> discard(String id, int expected) =>
+      _run('discard', {'id': id, 'expected': expected});
 
-  @override
   Future<WritingReceipt> publish(
     String id,
     int revision,
@@ -137,51 +112,6 @@ class HostedWritings implements WritingStore {
       receipt['entity'] as String,
       receipt['head'] as String,
     );
-  }
-}
-
-/// 旧节点没有工作稿能力：草稿只留在内存里，保存走原来的写入口。
-/// 没收到回复的重试分不清写没写成，这一点和从前一样。
-class SessionWritings implements WritingStore {
-  const SessionWritings(this._backend);
-  final SynapBackend _backend;
-
-  @override
-  WritingHome get home => WritingHome.memory;
-  @override
-  Future<List<StoredWriting>> list() async => const [];
-  @override
-  Future<int> put(String id, int expected, String body, Map target) async =>
-      expected + 1;
-  @override
-  Future<void> discard(String id) async {}
-
-  @override
-  Future<WritingReceipt> publish(
-    String id,
-    int revision,
-    WritingWrite write,
-  ) async {
-    switch (write) {
-      case CreateRecord(:final schema, :final args, :final context):
-        final entity = await createInScene(_backend, schema, args, context);
-        return WritingReceipt(entity, '');
-      case ReplaceBody(:final entity, :final before, :final body):
-        final current = await _backend.getEntity(entity);
-        if (current['deleted'] == true) {
-          throw const WritingRefused(WritingReason.deleted);
-        }
-        final now = bodyOf(current);
-        if (before != null && now != before) {
-          throw WritingRefused(WritingReason.changed, head: headOf(current));
-        }
-        if (now != body) {
-          await _backend.callEntity(entity, 'std/HasText@1', 'set_body', {
-            'body': body,
-          });
-        }
-        return WritingReceipt(entity, '');
-    }
   }
 }
 

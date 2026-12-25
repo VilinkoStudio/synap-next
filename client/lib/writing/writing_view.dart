@@ -215,39 +215,41 @@ class WritingTrouble extends StatelessWidget {
 
   /// 覆盖只能在看过现在的原文以后选。
   Future<void> _compare(BuildContext context) async {
-    final overwrite = await showDialog<bool>(
+    final original = writing.currentBody();
+    final head = await showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('现在的原文'),
-        content: SizedBox(
-          width: 560,
-          child: FutureBuilder(
-            future: writing.currentBody(),
-            builder: (context, found) => switch (found) {
+      builder: (context) => FutureBuilder(
+        future: original,
+        builder: (context, found) => AlertDialog(
+          title: const Text('现在的原文'),
+          content: SizedBox(
+            width: 560,
+            child: switch (found) {
               AsyncSnapshot(:final error?) => Text('读取失败：$error'),
               AsyncSnapshot(:final data?) => SingleChildScrollView(
-                child: SynapMarkdownView(data: data, selectable: true),
+                child: SynapMarkdownView(data: data.body, selectable: true),
               ),
               AsyncSnapshot(connectionState: ConnectionState.done) =>
-                const Text('已经没有正文了'),
+                const Text('没有可供覆盖的单一正文'),
               _ => const LinearProgressIndicator(),
             },
           ),
+          actions: [
+            TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.pop(context),
+              child: const Text('先不保存'),
+            ),
+            if (found.data case final reviewed?)
+              FilledButton(
+                onPressed: () => Navigator.pop(context, reviewed.head),
+                child: const Text('用我写的覆盖'),
+              ),
+          ],
         ),
-        actions: [
-          TextButton(
-            autofocus: true,
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('先不保存'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('用我写的覆盖'),
-          ),
-        ],
       ),
     );
-    if (overwrite == true) await writing.overwrite();
+    if (head != null) await writing.overwrite(head);
   }
 }
 
@@ -276,7 +278,7 @@ Future<bool> confirmDiscard(BuildContext context, Writing writing) async {
   if (sure != true) return false;
   try {
     await writing.discard();
-    return true;
+    return writing.isOver;
   } catch (error) {
     if (context.mounted) {
       ScaffoldMessenger.of(

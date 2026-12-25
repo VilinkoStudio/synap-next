@@ -73,18 +73,22 @@ void main() {
     expect(vault.bodies, {first.entity: '今天去了海边，风很大'});
   });
 
-  testWidgets('等回复时换成了另一句，就是另一条', (tester) async {
+  testWidgets('等待发布时即使全文重写，也继续编辑同一条；退出前保存后续输入', (tester) async {
     await open(tester);
     final held = vault.held['publish'] = Completer();
     final writing = shelf.at(window, 'today')..text.text = '今天去了海边';
     final saving = writing.submit();
     await tester.pump();
     writing.text.text = '买牛奶';
+    final flushed = shelf.flush();
     vault.held.clear();
     held.complete();
-    await saving;
-    await writing.submit();
-    expect(vault.bodies.values, ['今天去了海边', '买牛奶']);
+    final first = await saving;
+    expect(await flushed, isTrue);
+    expect(vault.drafts.values.single['body'], '买牛奶');
+    final second = await writing.submit();
+    expect(second!.entity, first!.entity);
+    expect(vault.bodies, {first.entity: '买牛奶'});
   });
 
   testWidgets('写成了却没收到回复，再按一次还是那一条', (tester) async {
@@ -200,6 +204,35 @@ void main() {
     expect(vault.drafts.values.single['body'], '重来');
   });
 
+  testWidgets('删除已生效但回复丢失，重新输入同一句仍会真正落盘', (tester) async {
+    await open(tester);
+    final writing = shelf.at(window, 'today')..text.text = '再想想';
+    await tester.pump(_soon);
+    vault.lost.add('discard');
+    writing.text.clear();
+    await tester.pump(_soon);
+    expect(vault.drafts, isEmpty);
+    writing.text.text = '再想想';
+    await tester.pump(const Duration(seconds: 4));
+    expect(writing.state, WritingState.kept);
+    expect(vault.drafts.values.single['body'], '再想想');
+  });
+
+  testWidgets('放弃时继续输入的字不会跟着旧稿消失', (tester) async {
+    await open(tester);
+    final writing = shelf.at(window, 'today')..text.text = '上一句';
+    await tester.pump(_soon);
+    final held = vault.held['discard'] = Completer();
+    final discarding = writing.discard();
+    await tester.pump();
+    writing.text.text = '下一句';
+    held.complete();
+    await discarding;
+    await tester.pump(_soon);
+    expect(vault.drafts.values.single['body'], '下一句');
+    expect(writing.state, WritingState.kept);
+  });
+
   testWidgets('断开时写的字，重新连上接着存', (tester) async {
     await open(tester);
     final writing = shelf.at(window, 'today')..text.text = '在线';
@@ -234,6 +267,52 @@ void main() {
     });
     expect(there.state, WritingState.kept);
     expect(here.state, WritingState.kept);
+  });
+
+  testWidgets('别处已经发布的回执不能收走本窗口的新输入', (tester) async {
+    await open(tester);
+    final here = shelf.at(window, 'today')..text.text = '初稿';
+    await tester.pump(_soon);
+    final other = WritingShelf();
+    await other.connect(vault);
+    final there = other.at(Object(), 'today');
+    await here.submit();
+    there.text.text = '另一个窗口的新文字';
+    await tester.pump(_soon);
+    expect(there.state, WritingState.kept);
+    expect(vault.drafts.values.single['body'], '另一个窗口的新文字');
+    expect(vault.bodies.values, ['初稿']);
+    await there.submit();
+    expect(vault.bodies.values, ['初稿', '另一个窗口的新文字']);
+  });
+
+  testWidgets('清空失败保留原版本，重试成功后旧稿不再恢复', (tester) async {
+    await open(tester);
+    final writing = shelf.at(window, 'today')..text.text = '这句删掉';
+    await tester.pump(_soon);
+    vault.failure = StateError('离线');
+    writing.text.clear();
+    await tester.pump(_soon);
+    expect(writing.state, WritingState.failed);
+    expect(await shelf.flush(), isFalse);
+    vault.failure = null;
+    await tester.pump(const Duration(seconds: 6));
+    expect(vault.drafts, isEmpty);
+    expect(writing.state, WritingState.blank);
+  });
+
+  testWidgets('旧窗口清空时不删除另一个窗口更新后的工作稿', (tester) async {
+    await open(tester);
+    final here = shelf.at(window, 'today')..text.text = '初稿';
+    await tester.pump(_soon);
+    final other = WritingShelf();
+    await other.connect(vault);
+    other.at(Object(), 'today').text.text = '新稿';
+    await tester.pump(_soon);
+    here.text.clear();
+    await tester.pump(_soon);
+    expect(vault.drafts.values.single['body'], '新稿');
+    expect(here.state, WritingState.blank);
   });
 
   group('改已有的正文', () {
@@ -274,8 +353,13 @@ void main() {
       expect(writing.text.text, '我写的');
       expect(vault.bodies['old'], '同步来的');
       expect(vault.drafts.values.single['body'], '我写的');
-      expect(await writing.currentBody(), '同步来的');
-      await writing.overwrite();
+      final reviewed = (await writing.currentBody())!;
+      expect(reviewed.body, '同步来的');
+      vault.bodies['old'] = '对照期间又改了';
+      expect(await writing.overwrite(reviewed.head), isNull);
+      expect(vault.bodies['old'], '对照期间又改了');
+      expect(writing.text.text, '我写的');
+      await writing.overwrite((await writing.currentBody())!.head);
       expect(vault.bodies['old'], '我写的');
       expect(vault.created, isEmpty);
     });
@@ -295,11 +379,15 @@ void main() {
     final old = WritingVault()..failure = UnsupportedError('没有这条路由');
     final shelf = WritingShelf();
     await shelf.connect(old, home: WritingHome.node);
-    expect(shelf.home, WritingHome.memory);
+    expect(shelf.home, WritingHome.unsupported);
     final writing = shelf.at(window, 'today')..text.text = '一句';
     await tester.pump(const Duration(seconds: 5));
-    expect(writing.status, '草稿只留在内存里');
-    expect(old.ops('put'), isEmpty);
+    expect(writing.status, contains('请升级节点'));
+    expect(await writing.submit(), isNull);
+    expect(writing.trouble, contains('请升级节点'));
+    expect(writing.text.text, '一句');
+    expect(await shelf.flush(), isFalse);
+    expect(old.commands.map((command) => command['op']), ['list']);
   });
 
   test('拒绝的原因从两种传输的同一个信封里认出来', () {

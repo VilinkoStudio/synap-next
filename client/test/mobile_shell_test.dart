@@ -13,6 +13,8 @@ import 'package:synap_client/design/synap_tokens.dart';
 import 'package:synap_client/shell/mobile_capture_sheet.dart';
 import 'package:synap_client/shell/mobile_workspace.dart';
 
+import 'support/writing_host_fixture.dart';
+
 const _contextEntity = 'ctx-1';
 
 Map<String, dynamic> _page(
@@ -28,7 +30,7 @@ Map<String, dynamic> _page(
   },
 };
 
-class _Backend extends SynapBackend with DraftWrites {
+class _Backend extends SynapBackend with DraftWrites, WritingHostFixture {
   final reads = <String>[];
   final _windows = <MultiStreamController<WatchFrame>, VoidCallback>{};
   final _pages = [
@@ -433,6 +435,7 @@ void main() {
     await tester.tap(find.byTooltip('记一条').hitTestable());
     await tester.pumpAndSettle();
     expect(_sheet('还没写完'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
   });
 
   testWidgets('换页不带走草稿，下钻记录另存一份', (tester) async {
@@ -518,6 +521,7 @@ void main() {
     await tester.tap(find.byTooltip('记一条').hitTestable());
     await tester.pumpAndSettle();
     expect(_sheet('下钻草稿'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
   });
 
   testWidgets('保存失败保留输入，成功后清空且停在当前页', (tester) async {
@@ -593,6 +597,7 @@ void main() {
     await tester.tap(find.byTooltip('记一条').hitTestable());
     await tester.pumpAndSettle();
     expect(_sheet('不能丢'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
   });
 
   testWidgets('断线重连接着写，换到别的库不带过去，换回来还在', (tester) async {
@@ -646,6 +651,7 @@ void main() {
     await tester.pumpAndSettle();
     await capture();
     expect(_sheet('旧库草稿'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
   });
 
   testWidgets('切走再回到同一情景，旧录入面板保留文字但不能提交', (tester) async {
@@ -671,6 +677,7 @@ void main() {
     expect(find.textContaining('当前页面已变化'), findsOneWidget);
     expect(_sheet('未提交的记录'), findsOneWidget);
     expect(session.fake.writes, isEmpty);
+    await tester.pump(const Duration(seconds: 5));
   });
   testWidgets('录入面板打开后切库，旧面板不能把新输入写到另一个库', (tester) async {
     final session = await _open(tester, size: const Size(390, 844));
@@ -694,6 +701,7 @@ void main() {
     expect(find.textContaining('当前页面已变化'), findsOneWidget);
     expect(original.writes, isEmpty);
     expect(session.fake.writes, isEmpty);
+    await tester.pump(const Duration(seconds: 5));
   });
 
   testWidgets('临时改归属只影响这一次，失败保留选择可重试', (tester) async {

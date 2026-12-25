@@ -10,6 +10,8 @@ import 'package:synap_client/design/platform_style.dart';
 import 'package:synap_client/design/synap_tokens.dart';
 import 'package:synap_client/writing/writing.dart';
 
+import 'support/writing_host_fixture.dart';
+
 const _pageA = 'page-a';
 const _pageB = 'page-b';
 const _spaceA = 'space-a';
@@ -77,7 +79,7 @@ Map<String, dynamic> _page(String id, String title, String entity) => {
   'value': {'id': _ref(id), 'title': title, 'entity': _ref(entity)},
 };
 
-class _Backend extends SynapBackend with DraftWrites {
+class _Backend extends SynapBackend with DraftWrites, WritingHostFixture {
   final writes = <Map<String, dynamic>>[];
   final members = <Map<String, dynamic>>[];
   final searches = <String>[];
@@ -481,6 +483,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(env.backend.writes, isEmpty);
       expect(env.backend.members, isEmpty);
+      await tester.pump(const Duration(seconds: 5));
     });
 
     testWidgets('$label 关联资料按搜索点选，不取第一条命中', (tester) async {
@@ -521,6 +524,7 @@ void main() {
       expect(env.backend.writes, isEmpty);
       expect(env.backend.members, isEmpty);
       expect(find.textContaining('记录位置已变化'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
     });
 
     testWidgets('$label 表单打开后匹配根动作消失则不写入', (tester) async {
@@ -534,6 +538,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(env.backend.writes, isEmpty);
       expect(env.backend.members, isEmpty);
+      await tester.pump(const Duration(seconds: 5));
     });
 
     testWidgets('$label 表单打开后视图换版但同名动作仍在也不写入', (tester) async {
@@ -547,6 +552,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(env.backend.writes, isEmpty);
       expect(env.backend.members, isEmpty);
+      await tester.pump(const Duration(seconds: 5));
     });
 
     testWidgets('$label 行操作接着写挂 previous，待办独立挂到来源', (tester) async {

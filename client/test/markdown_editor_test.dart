@@ -314,7 +314,7 @@ fn main() {}
 
     testWidgets('写长文时每一下只有编辑器自己重排', (tester) async {
       final source = [
-        for (var i = 0; i < 300; i++) '第 $i 段，**重点**和一些普通的话，写得长一点。',
+        for (var i = 0; i < 500; i++) '第 $i 段，**重点**和一些普通的话，写得长一点。',
       ].join('\n\n');
       var around = 0;
       final controller = MarkdownController()..open(source);

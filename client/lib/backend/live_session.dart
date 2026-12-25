@@ -90,8 +90,12 @@ class LiveSessionController extends ChangeNotifier {
       _shelves[_location] ??
       (backend == null ? null : WritingShelf.of(backend!));
 
-  Future<void> flushWritings() =>
-      Future.wait([for (final shelf in _shelves.values) shelf.flush()]);
+  Future<bool> flushWritings() async {
+    final results = await Future.wait([
+      for (final shelf in _shelves.values) shelf.flush(),
+    ]);
+    return results.every((saved) => saved);
+  }
 
   int _catalogRequest = 0;
 
@@ -189,6 +193,10 @@ class LiveSessionController extends ChangeNotifier {
         final generation = _connectGen;
         await _inspectRegisteredLocal(location);
         if (generation != _connectGen) return;
+      }
+      final active = _shelves[_location];
+      if (active != null && !await active.flush()) {
+        throw StateError('还有未保存的草稿，请先保存或放弃后再切换工作区');
       }
       _mode = next;
       if (next == BackendMode.localFfi) {
@@ -514,8 +522,7 @@ class LiveSessionController extends ChangeNotifier {
     final backend = _backend;
     _backend = null;
     if (backend != null) {
-      WritingShelf.release(backend).ignore();
-      backend.close();
+      WritingShelf.release(backend).whenComplete(backend.close).ignore();
     }
     super.dispose();
   }

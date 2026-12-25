@@ -129,8 +129,27 @@ class _SynapClientAppState extends State<SynapClientApp> {
       // 切走以后系统可能随时把应用收掉，还没落盘的字趁现在存好。
       onHide: () => unawaited(_liveSession.flushWritings()),
       onExitRequested: () async {
-        await _liveSession.flushWritings();
-        return AppExitResponse.exit;
+        if (await _liveSession.flushWritings()) return AppExitResponse.exit;
+        final overlay = _router.navigatorKey.currentState?.overlay;
+        if (overlay == null || !overlay.mounted) return AppExitResponse.cancel;
+        final leave = await showDialog<bool>(
+          context: overlay.context,
+          builder: (context) => AlertDialog(
+            title: const Text('有草稿还没有保存'),
+            content: const Text('现在退出，未保存的文字可能丢失。请先检查连接或复制文字。'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('仍然退出'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('返回写作'),
+              ),
+            ],
+          ),
+        );
+        return leave == true ? AppExitResponse.exit : AppExitResponse.cancel;
       },
     );
   }

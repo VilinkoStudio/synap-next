@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 /// 工作稿的传输：自动保存、恢复、放弃和正式保存一份还没写完的正文。
-/// 命令与 `POST /v1/writings`、`bridge_writing` 同形（006 §10.6）。
+/// 命令与 `POST /v1/writings`、`bridge_writing` 同形，见 008 的工作稿接口。
 ///
 /// 拒绝时抛 [WritingRefused]；对端没有这项能力（旧节点）时抛
 /// [UnsupportedError]，绝不假装已经存好。

@@ -87,7 +87,9 @@ void main() {
     expect(edit.text.text, '我改的');
     expect(bodyOf(await backend.getEntity(written.entity)), '别处改的');
 
-    expect(await edit.overwrite(), isNotNull);
+    final reviewed = (await edit.currentBody())!;
+    expect(reviewed.body, '别处改的');
+    expect(await edit.overwrite(reviewed.head), isNotNull);
     expect(bodyOf(await backend.getEntity(written.entity)), '我改的');
   });
 

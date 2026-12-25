@@ -90,7 +90,7 @@ void main() {
       409,
     );
     await expectLater(
-      store.publish('w1', 1, const ReplaceBody('e1', 'h1', body: '一句话')),
+      store.publish('w1', 1, const ReplaceBody('e1', 'h1')),
       throwsA(
         isA<WritingRefused>()
             .having((e) => e.reason, 'reason', WritingReason.changed)
@@ -98,6 +98,12 @@ void main() {
       ),
     );
     expect(commands.last['write'], {'kind': 'edit', 'entity': 'e1', 'base': 'h1'});
+
+    answer = http.Response('{}', 200);
+    await store.discard('w1', 1);
+    expect(commands.last, {
+      'op': 'discard', 'owner': 'phone', 'id': 'w1', 'expected': 1,
+    });
 
     answer = http.Response('', 404);
     await expectLater(store.list(), throwsUnsupportedError);

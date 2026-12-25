@@ -184,8 +184,8 @@ class Writing extends ChangeNotifier {
   WritingState get state {
     if (_ended case final ended?) return ended;
     if (_sending != null) return WritingState.publishing;
-    if (isBlank) return WritingState.blank;
     if (_failure != null) return WritingState.failed;
+    if (isBlank) return WritingState.blank;
     return _kept?.matches(text.text, _target) == true
         ? WritingState.kept
         : WritingState.unsaved;
@@ -194,7 +194,8 @@ class Writing extends ChangeNotifier {
   /// 给人看的状态。草稿存好了和正式保存了是两回事，不共用一句话。
   String get status => switch (state) {
     WritingState.blank || WritingState.discarded => '',
-    WritingState.unsaved => home == WritingHome.memory ? '草稿只留在内存里' : '尚未落盘',
+    WritingState.unsaved =>
+      home == WritingHome.unsupported ? '请升级节点，草稿未保存' : '尚未落盘',
     WritingState.kept => '草稿已保存',
     WritingState.failed => '草稿没存上，正在重试',
     WritingState.publishing => '正在保存…',
@@ -257,7 +258,7 @@ class Writing extends ChangeNotifier {
   }
 
   void _report() {
-    final now = (state, isBlank, _refusal ?? _error, _target);
+    final now = (state, isBlank, _refusal ?? _error ?? home, _target);
     if (_reported == now) return;
     final blank = _reported?.$2;
     _reported = now;
@@ -270,7 +271,8 @@ class Writing extends ChangeNotifier {
   bool get _dirty {
     if (_ended != null) return false;
     if (_sending == null) {
-      if (_paused || home == WritingHome.memory) return false;
+      if ((_paused && _inFlight == null) || home == WritingHome.unsupported)
+        return false;
       if (isBlank) return _stored;
     }
     return _inFlight != null || _kept?.matches(_wanted, _target) != true;
@@ -286,10 +288,8 @@ class Writing extends ChangeNotifier {
     try {
       while (_dirty) {
         final store = _shelf._store ?? (throw const _Offline());
-        if (_sending == null && isBlank) {
-          final id = _id;
-          _restart();
-          await store.discard(id);
+        if (_sending == null && isBlank && _inFlight == null) {
+          await _discardStored(store);
           continue;
         }
         // 上一页没收到回复，先原样再交一次才知道存到哪一版了。
@@ -303,10 +303,15 @@ class Writing extends ChangeNotifier {
           );
           _inFlight = null;
           _kept = page;
+          _sent = null;
         } on WritingRefused catch (refused) {
           _inFlight = null;
-          if (refused.receipt case final receipt?) {
-            _settle(receipt, _sent ?? page.body);
+          if (refused.reason != WritingReason.moved &&
+              refused.reason != WritingReason.settled)
+            rethrow;
+          // 只有本窗口发过这一版的正式保存，回执才是在回答它。
+          if ((refused.receipt, _sent) case (final receipt?, final sent?)) {
+            _settle(receipt, sent);
           } else {
             // 另一个窗口接着写了这份，或者把它放弃了。文字不丢，另起一份。
             _restart();
@@ -328,9 +333,24 @@ class Writing extends ChangeNotifier {
     }
   }
 
+  Future<void> _discardStored(HostedWritings store) async {
+    // 删除的答复也可能丢失。即使下一次输入和旧稿相同，也必须重新确认落盘。
+    _kept = null;
+    try {
+      await store.discard(_id, _revision);
+    } on WritingRefused catch (error) {
+      // 别处已经改过：这里只丢弃本窗口的旧版本，不删对方的工作稿。
+      if (error.reason != WritingReason.moved &&
+          error.reason != WritingReason.settled)
+        rethrow;
+    }
+    _restart();
+  }
+
   void _restart() {
     _id = newWritingId();
     _revision = 0;
+    _sent = null;
     _kept = _inFlight = null;
   }
 
@@ -346,6 +366,11 @@ class Writing extends ChangeNotifier {
     if (_ended != null) return null;
     text.clearComposing();
     final body = text.text;
+    if (home == WritingHome.unsupported) {
+      _error = StateError(home.where);
+      _report();
+      return null;
+    }
     if (isBlank) {
       // 一个字没改就不必写库，也就不会多出一版。
       if (_target case BodyEdit(:final entity, :final base)) {
@@ -374,10 +399,7 @@ class Writing extends ChangeNotifier {
           _settle(receipt, body);
           return receipt;
         } on WritingRefused catch (refused) {
-          if (refused.receipt case final receipt?) {
-            _settle(receipt, body);
-            return receipt;
-          }
+          _sent = null;
           final elsewhere =
               refused.reason == WritingReason.moved ||
               refused.reason == WritingReason.settled;
@@ -407,7 +429,7 @@ class Writing extends ChangeNotifier {
           context,
         );
       case BodyEdit(:final entity, :final base):
-        return ReplaceBody(entity, base, before: _original, body: body);
+        return ReplaceBody(entity, base);
     }
   }
 
@@ -420,24 +442,24 @@ class Writing extends ChangeNotifier {
     _receipt = receipt;
     if (text.text == saved) return _end(WritingState.published);
     final target = _target;
-    _target = target is NewRecord && !_continues(saved, text.text)
-        ? NewRecord(place: target.place)
-        : BodyEdit(
-            receipt.entity,
-            receipt.head,
-            title: target is BodyEdit ? target.title : null,
-          );
-    _original = _target is BodyEdit ? saved : null;
+    _target = BodyEdit(
+      receipt.entity,
+      receipt.head,
+      title: target is BodyEdit ? target.title : null,
+    );
+    _original = saved;
     _restart();
-    _sending = null;
   }
 
   /// 用现在这份覆盖别处改过的原文。只在人看过冲突、明确选了以后调用。
-  Future<WritingReceipt?> overwrite() async {
-    final head = _refusal?.head;
-    if (_target case BodyEdit(:final entity, :final title) when head != null) {
+  Future<WritingReceipt?> overwrite(String reviewedHead) async {
+    if (_target case BodyEdit(:final entity, :final title)
+        when _refusal?.reason == WritingReason.changed &&
+            reviewedHead.isNotEmpty) {
       _original = null;
-      return submit(to: () async => BodyEdit(entity, head, title: title));
+      return submit(
+        to: () async => BodyEdit(entity, reviewedHead, title: title),
+      );
     }
     return null;
   }
@@ -457,32 +479,61 @@ class Writing extends ChangeNotifier {
     );
   }
 
-  /// 原来那条现在的正文，给冲突时对照看。
-  Future<String?> currentBody() async => switch (_target) {
-    BodyEdit(:final entity) => bodyOf(await _shelf._backend!.getEntity(entity)),
-    NewRecord() => null,
-  };
+  /// 对照和覆盖必须使用同一次读取的正文和版本，不能用报冲突时的旧版本。
+  Future<({String body, String head})?> currentBody() async {
+    final target = _target;
+    if (target is! BodyEdit) return null;
+    final backend = _shelf._backend ?? (throw const _Offline());
+    final current = await backend.getEntity(target.entity);
+    final body = bodyOf(current);
+    final head = headOf(current);
+    if (body == null ||
+        head.isEmpty ||
+        current['deleted'] == true ||
+        current['heads'] != 1) {
+      return null;
+    }
+    return (body: body, head: head);
+  }
+
+  Future<void> _flush() async {
+    await _submitting;
+    await _keeping;
+    if (_dirty) await _keep();
+  }
+
+  bool get _needsFlush =>
+      !isOver &&
+      (_submitting != null ||
+          _keeping != null ||
+          _dirty ||
+          (!_paused && !isBlank && state != WritingState.kept));
 
   /// 放弃。晚到的自动保存救不活它；没能放弃成功时抛错，内容还在。
   Future<void> discard() async {
     if (_sending != null) await _submitting;
     if (_ended != null) return;
+    final discarded = text.text;
     _unschedule();
     final paused = _paused;
     _paused = true;
     try {
       await _keeping;
     } catch (_) {
-      // 没存上也一样要放弃。
+      // 如果丢了自动保存的回复，先确认它实际存到了哪一版。
     }
     try {
       if (_ended != null) return;
       if (_stored) {
-        await (_shelf._store ?? (throw const _Offline())).discard(_id);
+        final store = _shelf._store ?? (throw const _Offline());
+        if (_inFlight != null) await _keep();
+        if (_ended != null) return;
+        await _discardStored(store);
       }
-      _end(WritingState.discarded);
+      if (text.text == discarded) _end(WritingState.discarded);
     } finally {
       _paused = paused;
+      if (!isOver) _changed();
     }
   }
 
@@ -492,8 +543,9 @@ class Writing extends ChangeNotifier {
     if (text.text != used) return;
     try {
       await discard();
-    } catch (_) {
-      _end(WritingState.discarded);
+    } catch (error) {
+      _error = StateError('已发送，但未能清理工作稿：${_reason(error)}');
+      _report();
     }
   }
 
@@ -529,22 +581,6 @@ String newWritingId() {
     for (var i = 0; i < 4; i++)
       random.nextInt(1 << 32).toRadixString(16).padLeft(8, '0'),
   ].join();
-}
-
-/// 保存期间改过的文字是不是还在写同一篇：头尾留下的过半就算。
-bool _continues(String saved, String now) {
-  final most = math.min(saved.length, now.length);
-  var head = 0;
-  while (head < most && saved.codeUnitAt(head) == now.codeUnitAt(head)) {
-    head++;
-  }
-  var tail = 0;
-  while (tail < most - head &&
-      saved.codeUnitAt(saved.length - 1 - tail) ==
-          now.codeUnitAt(now.length - 1 - tail)) {
-    tail++;
-  }
-  return (head + tail) * 2 >= saved.length;
 }
 
 String _reason(Object error) => error is StateError ? error.message : '$error';

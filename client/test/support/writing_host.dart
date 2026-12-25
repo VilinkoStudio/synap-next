@@ -119,6 +119,10 @@ class WritingVault extends Fake implements SynapBackend, WritingHost {
         };
         return {'revision': expected + 1};
       case 'discard':
+        if (drafts[id] case final draft?
+            when draft['revision'] != command['expected']) {
+          throw const WritingRefused(WritingReason.moved);
+        }
         drafts.remove(id);
         settled.putIfAbsent(id, () => null);
         return {};

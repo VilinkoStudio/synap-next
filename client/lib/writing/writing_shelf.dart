@@ -18,8 +18,8 @@ class WritingShelf extends ChangeNotifier {
 
   final _open = <Writing>[];
   SynapBackend? _backend;
-  WritingStore? _store;
-  WritingHome _home = WritingHome.memory;
+  HostedWritings? _store;
+  WritingHome _home = WritingHome.device;
   Map<String, dynamic>? _catalog;
   Object? _binding;
 
@@ -44,8 +44,9 @@ class WritingShelf extends ChangeNotifier {
     _backend = backend;
     _catalog = null;
     final binding = _binding = Object();
+    _store = null;
     if (backend is! WritingHost) {
-      _use(SessionWritings(backend));
+      _use(null);
       return;
     }
     final hosted = HostedWritings(backend as WritingHost, owner, home);
@@ -59,7 +60,7 @@ class WritingShelf extends ChangeNotifier {
         }
         return _use(hosted);
       } on UnsupportedError {
-        if (identical(binding, _binding)) _use(SessionWritings(backend));
+        if (identical(binding, _binding)) _use(null);
         return;
       } catch (_) {
         // 取不回来不等于没有。先不存，免得和取不到的那份打架。
@@ -69,9 +70,9 @@ class WritingShelf extends ChangeNotifier {
     }
   }
 
-  void _use(WritingStore store) {
+  void _use(HostedWritings? store) {
     _store = store;
-    _home = store.home;
+    _home = store?.home ?? WritingHome.unsupported;
     for (final writing in _open.toList()) {
       writing
         .._failures = 0
@@ -86,12 +87,20 @@ class WritingShelf extends ChangeNotifier {
     if (target != null) _open.add(Writing._(this, target, stored: stored));
   }
 
-  /// 把还没落盘的都存一遍。切到后台、换库和退出前调用；等不来就先走，
-  /// 文字还在内存里，重新连上会接着存。
-  Future<void> flush() => Future.wait([
-    for (final writing in _open.toList())
-      if (writing._dirty) writing._keep().catchError((Object _) {}),
-  ]).timeout(const Duration(seconds: 3), onTimeout: () => const []);
+  /// 等待正在发布的快照，再保存等待期间的新输入。超时或失败不能视为已落盘。
+  Future<bool> flush() async {
+    final pending = _open.where((w) => w._needsFlush).toList();
+    if (pending.isEmpty) return true;
+    try {
+      await Future.wait(
+        pending.map((w) => w._flush()),
+      ).timeout(const Duration(seconds: 3));
+    } catch (_) {
+      // 每份工作稿自己报告失败并负责重试。退出前由用户决定是否放弃。
+      return false;
+    }
+    return !_open.any((w) => w._needsFlush);
+  }
 
   Future<void> disconnect() async {
     final binding = _binding;

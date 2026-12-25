@@ -48,11 +48,16 @@ class _RowBodyState extends State<_RowBody> {
   @override
   void didUpdateWidget(_RowBody old) {
     super.didUpdateWidget(old);
-    if (old.passage.text == widget.passage.text &&
-        old.passage.isBody == widget.passage.isBody &&
-        identical(old.host.backend, widget.host.backend)) {
+    final sameRow =
+        old.id == widget.id && identical(old.host.backend, widget.host.backend);
+    if (sameRow &&
+        old.passage.text == widget.passage.text &&
+        old.passage.isBody == widget.passage.isBody)
       return;
-    }
+    _request++;
+    _whole = null;
+    _error = null;
+    if (!sameRow) _open = false;
     if (_open) _load();
   }
 

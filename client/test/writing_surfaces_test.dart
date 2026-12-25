@@ -148,6 +148,30 @@ void main() {
     expect(next.drafts, isEmpty);
   });
 
+  testWidgets('切库前未落盘就留在原库，恢复连接后切库也不串稿', (tester) async {
+    final first = WritingVault();
+    final session = await _terminal(tester, first);
+    await tester.enterText(find.byType(TextField), '只在第一本');
+    first.failure = StateError('离线');
+    final second = WritingVault();
+    session.vault = second;
+    Future<void> switchToSecond() => session.switchMode(
+      BackendMode.remoteHttp,
+      nodeUrl: 'http://another.test',
+    );
+    await expectLater(switchToSecond(), throwsStateError);
+    await tester.pump();
+    expect(session.backend, same(first));
+    expect(_field(tester).text, '只在第一本');
+    first.failure = null;
+    await switchToSecond();
+    await tester.pumpAndSettle();
+    expect(first.drafts.values.single['body'], '只在第一本');
+    expect(session.backend, same(second));
+    expect(_field(tester).text, isEmpty);
+    expect(second.drafts, isEmpty);
+  });
+
   testWidgets('命令不是正文，不存成草稿', (tester) async {
     final vault = WritingVault();
     final session = await _terminal(tester, vault);
@@ -254,8 +278,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(vault.bodies['old'], '**同步**来的');
       expect(_field(tester).text, '我写的');
+      vault.bodies.remove('old');
       await tester.tap(find.text('对照现在的原文'));
       await tester.pumpAndSettle();
+      expect(find.text('用我写的覆盖'), findsNothing);
+      await tester.tap(find.text('先不保存'));
+      await tester.pumpAndSettle();
+      vault.bodies['old'] = '又改过一次';
+      await tester.tap(find.text('对照现在的原文'));
+      await tester.pumpAndSettle();
+      expect(find.text('又改过一次'), findsOneWidget);
       await tester.tap(find.text('用我写的覆盖'));
       await tester.pumpAndSettle();
       expect(vault.bodies['old'], '我写的');
