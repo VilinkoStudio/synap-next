@@ -1,6 +1,9 @@
 import 'http_backend.dart';
 import 'synap_backend.dart';
 
+/// 网页没有原生安装包或本机钥匙串。
+Future<void> Function(Future<void> Function(String))? get launchProbe => null;
+
 /// Web 无 FRB：空操作（io 分支调 RustLib.init，见 backend_factory_io）。
 Future<void> initBundledBackend() async {}
 

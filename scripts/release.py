@@ -324,7 +324,15 @@ def check_macos(root):
         ["codesign", "-dv", "--verbose=2", str(root / "Synap.app")], capture_output=True, text=True, check=True
     ).stderr
     # ad-hoc 只能说明文件没被改过，不代表 Apple 认得发布者。
-    return {"signing": "ad-hoc" if "Signature=adhoc" in detail else "certificate"}
+    adhoc = "Signature=adhoc" in detail
+    if adhoc:
+        # codesign 的默认展示格式不是 plist；显式要求 XML，再读实际签入的权限。
+        entitlements = plistlib.loads(run(
+            "codesign", "-d", "--entitlements", "-", "--xml", root / "Synap.app"
+        ).encode())
+        expected = plistlib.loads((ROOT / "client/macos/Runner/Release.entitlements").read_bytes())
+        need(entitlements == expected, f"ad-hoc 包的签名权限与 Release 不符：{sorted(entitlements)}")
+    return {"signing": "ad-hoc" if adhoc else "certificate"}
 
 
 def check_web(root):
@@ -474,6 +482,18 @@ def smoke_bridge(root, files, target, layout, node_archive):
     # 放在子进程里加载：崩溃不带走校验，Windows 上也不会占着文件。
     code = "import ctypes,sys; ctypes.CDLL(sys.argv[1]).frb_get_rust_content_hash; print('loaded')"
     need("loaded" in run(sys.executable, "-c", code, bridge), "本地内核加载失败")
+    if target["layout"] == "macos":
+        # 启动只读挂载的最终程序，不能只看 open 的返回码或签名完整性。
+        try:
+            launch = subprocess.run(
+                [root / "Synap.app/Contents/MacOS/Synap"], env={**os.environ, "SYNAP_LAUNCH_PROBE": "1"},
+                capture_output=True, text=True, errors="replace", timeout=90,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise ReleaseError("Synap 未在 90 秒内完成首帧、本地库和钥匙串验证") from error
+        need(launch.returncode == 0 and "SYNAP_LAUNCH_OK" in launch.stdout.splitlines(),
+             f"Synap 启动验收失败（{launch.returncode}）：{launch.stderr[-1200:]}")
+        return f"在 {host_machine()} 上启动 Synap，首帧、临时库和登录钥匙串读写删除通过"
     return f"在 {host_machine()} 上加载随包的本地内核；没有启动界面"
 
 

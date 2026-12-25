@@ -30,6 +30,32 @@ import 'shell/workspace_history.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
+  final probe = launchProbe;
+  if (probe != null) {
+    await initBundledBackend();
+    await probe((directory) async {
+      final key = GlobalKey<_SynapClientAppState>();
+      runApp(SynapClientApp(key: key, nodeUrl: '', initialVault: directory));
+      await WidgetsBinding.instance.waitUntilFirstFrameRasterized;
+      final session = key.currentState!._liveSession;
+      if (session.connecting) {
+        final ready = Completer<void>();
+        void connected() {
+          if (!session.connecting && !ready.isCompleted) ready.complete();
+        }
+
+        session.addListener(connected);
+        await ready.future;
+        session.removeListener(connected);
+      }
+      if (session.localVaultDir != directory || session.status == null) {
+        throw StateError(session.error ?? '临时库未打开');
+      }
+      await session.backend!.close();
+    });
+    return;
+  }
+
   String? bundledInitError;
   try {
     await initBundledBackend();
@@ -66,6 +92,7 @@ class SynapClientApp extends StatefulWidget {
     required this.nodeUrl,
     this.initialStyle = PlatformStyle.auto,
     this.initialBackendMode,
+    this.initialVault,
     this.settings,
     this.bundledInitError,
   });
@@ -74,6 +101,7 @@ class SynapClientApp extends StatefulWidget {
   final String nodeUrl;
   final PlatformStyle initialStyle;
   final BackendMode? initialBackendMode;
+  final String? initialVault;
   final String? bundledInitError;
 
   @override
@@ -109,6 +137,7 @@ class _SynapClientAppState extends State<SynapClientApp> {
         : preferredMode ?? defaultMode;
     _liveSession = LiveSessionController(
       initialNodeUrl: widget.nodeUrl,
+      initialLocalVaultDir: widget.initialVault,
       settings: settings,
       initialMode: resolvedMode,
       localBackendAvailable: localAvailable,
