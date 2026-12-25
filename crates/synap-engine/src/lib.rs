@@ -14,6 +14,7 @@ pub mod library;
 pub mod maintenance;
 pub mod security;
 pub mod vault;
+mod writing;
 
 pub use library::{
     open_session, open_session_with_key, with_engine, EngineLibrary, MainWatcher, PoolSnapshot,

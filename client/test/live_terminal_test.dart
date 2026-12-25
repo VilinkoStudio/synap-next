@@ -14,7 +14,11 @@ import 'package:synap_client/design/synap_tokens.dart';
 import 'package:synap_client/scene/live_host_views.dart';
 import 'package:synap_client/shell/live_terminal.dart';
 
-class _Backend extends Fake implements SynapBackend, DraftWrites {
+import 'support/writing_host_fixture.dart';
+
+class _Backend extends Fake
+    with WritingHostFixture
+    implements SynapBackend, DraftWrites {
   _Backend({this.staged = false});
   final bool staged;
   bool legacy = false;
@@ -524,6 +528,7 @@ void main() {
       {'body': '买\n咖啡'},
     ]);
     expect(controller.text, '明天买票');
+    await tester.pump(const Duration(seconds: 5));
   });
 
   testWidgets('带参数的命令前缀不触发 AI，完整 /ai 才请求判断', (tester) async {
@@ -888,6 +893,7 @@ void main() {
     );
     await tester.pump();
     expect(tester.widget<TextField>(field).controller!.text, '项目草稿');
+    await tester.pump(const Duration(seconds: 5));
   });
 
   testWidgets('切库不串草稿，重挂终端仍恢复当前页草稿', (tester) async {
@@ -927,6 +933,7 @@ void main() {
       tester.widget<TextField>(find.byType(TextField)).controller!.text,
       '只属于当前库',
     );
+    await tester.pump(const Duration(seconds: 5));
   });
 
   testWidgets('更多创建取消保留输入；记下成功后即使列表为空也显示已记入', (tester) async {
@@ -970,6 +977,7 @@ void main() {
     await tester.tap(find.text('打开'));
     await tester.pumpAndSettle();
     expect(session.nav.currentEntityId, 'new-note');
+    await tester.pump(const Duration(seconds: 5));
   });
   testWidgets('解析情景期间切页不会把记录写到新页面', (tester) async {
     await _mount(tester, ai, session);
@@ -1002,6 +1010,7 @@ void main() {
     );
     await tester.pump();
     expect(tester.widget<TextField>(field).controller!.text, '还在解析');
+    await tester.pump(const Duration(seconds: 5));
   });
 
   testWidgets('根情景记下写入当前 Context，失败后可重试', (tester) async {
@@ -1232,5 +1241,6 @@ void main() {
     final restored = find.byType(TextField);
     expect(tester.widget<TextField>(restored.at(0)).controller!.text, '左视口草稿');
     expect(tester.widget<TextField>(restored.at(1)).controller!.text, '右视口草稿');
+    await tester.pump(const Duration(seconds: 5));
   });
 }

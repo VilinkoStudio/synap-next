@@ -122,6 +122,11 @@ impl EntityState {
         }
     }
 
+    /// 执行开始时的那个根。
+    pub(super) fn view(&self) -> &View {
+        &self.view
+    }
+
     pub(super) fn head(&self, entity: EntityId) -> Result<Head<'_>, EngineError> {
         if let Some(&(hash, index)) = self.latest.get(&entity) {
             return Ok(Head {
@@ -454,10 +459,10 @@ fn call(
 
 /// 按当前定义读到的一条记录：可以直接在 `hash` 之上写。
 pub(super) struct Current {
-    schema: VersionedName,
+    pub(super) schema: VersionedName,
     /// 当前这一版的块：头块自己，或者刚算出来的迁移块。
     pub(super) hash: BlockHash,
-    payload: CanonicalValue,
+    pub(super) payload: CanonicalValue,
     /// 头块落后时要先提交的迁移块。
     pub(super) migration: Option<Block>,
 }

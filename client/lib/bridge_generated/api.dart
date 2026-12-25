@@ -6,7 +6,7 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `ai`, `bridge_error_frame`, `bridge_state`, `ended`, `ends_subscription`, `init_bridge`, `json_error_frame`, `json_error`, `json_library_error_frame`, `lib_error`, `library_server_name`, `open_bridge_vault`, `opened`, `parse_json`, `pool_for`, `read_blocking`, `required_id`, `results_of`, `snapshot_frame`, `start_watch`, `stop`, `target`
+// These functions are ignored because they are not marked as `pub`: `ai`, `bridge_error_frame`, `bridge_state`, `check_session`, `ended`, `ends_subscription`, `init_bridge`, `json_error_frame`, `json_error`, `json_library_error_frame`, `lib_error`, `library_server_name`, `open_bridge_vault`, `opened`, `parse_json`, `pool_for`, `read_blocking`, `required_id`, `results_of`, `snapshot_frame`, `start_watch`, `stop`, `target`, `trouble_error`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Bridge`, `ReadRequest`, `SyncPeer`, `WatchSub`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`, `fmt`
 // These functions are ignored (category: IgnoreBecauseNotAllowedOwner): `emit`
@@ -243,6 +243,10 @@ Future<String> bridgeDraft({
   opsJson: opsJson,
   expectedRoot: expectedRoot,
 );
+
+/// `POST /v1/writings` 的镜像：工作稿的自动保存、恢复、放弃和正式保存。
+Future<String> bridgeWriting({required String commandJson}) =>
+    RustLib.instance.api.crateApiBridgeWriting(commandJson: commandJson);
 
 /// `WS /v1/watch` 的镜像:同一订阅模型的单订阅版.契约与
 /// `crates/synap-http/src/watch.rs` 模块文档逐条一致:

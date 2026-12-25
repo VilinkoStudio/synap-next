@@ -8,7 +8,7 @@ import '../backend/live_session.dart';
 import '../backend/record_actions.dart';
 import '../backend/synap_backend.dart';
 import '../backend/workspace_pages.dart';
-import '../design/markdown/markdown_editor.dart';
+import '../design/markdown/markdown_syntax.dart';
 import '../design/markdown/markdown_view.dart';
 import '../design/synap_kit.dart';
 import '../design/synap_logo.dart';
@@ -19,6 +19,9 @@ import '../shell/scrolled_title.dart';
 import '../store/range_store.dart';
 import '../store/ui_settings.dart';
 import '../views/create_form.dart' show openEntryForm;
+import '../writing/writing.dart';
+import '../writing/writing_store.dart' show bodyOf, headOf;
+import '../writing/writing_view.dart';
 import '../views/generic_trait_view.dart'
     show
         fieldLabel,
@@ -46,6 +49,7 @@ part 'live_host/lens_menu.dart';
 part 'live_host/embed_slots.dart';
 part 'live_host/view_composition.dart';
 part 'live_host/row_evidence.dart';
+part 'live_host/row_body.dart';
 part 'live_host/row_actions.dart';
 part 'live_host/row_chrome.dart';
 part 'live_host/reference_windows.dart';

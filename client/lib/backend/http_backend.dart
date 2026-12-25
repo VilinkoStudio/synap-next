@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'synap_backend.dart';
+import 'writing_host.dart';
 
 /// `SynapBackend` 的远端实现：与 002 窄腰一一对应，只做翻译，不扩展语义。
 ///
@@ -12,7 +13,7 @@ import 'synap_backend.dart';
 /// 一次性整组快照）与 `watch`（`WS /v1/watch`，首帧与后续帧同形）。
 /// Web 端（kIsWeb）与手机连节点模式（007 §一 RemoteBackend）都走这里。
 class HttpBackend extends SynapBackend with DraftWrites
-    implements PluginManagement, AttachmentWriter {
+    implements PluginManagement, AttachmentWriter, WritingHost {
   HttpBackend({required this.baseUrl, http.Client? client})
       : _client = client ?? http.Client();
 
@@ -33,6 +34,28 @@ class HttpBackend extends SynapBackend with DraftWrites
     final res = await _client.get(Uri.parse('$_base/v1/status')).timeout(const Duration(seconds: 15));
     _check(res);
     return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  @override
+  Future<Map<String, dynamic>> writing(Map<String, dynamic> command) async {
+    final res = await _client
+        .post(
+          Uri.parse('$_base/v1/writings'),
+          headers: {'content-type': 'application/json'},
+          body: jsonEncode(command),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (res.statusCode == 409) {
+      if (WritingRefused.parse(utf8.decode(res.bodyBytes)) case final refused?) {
+        throw refused;
+      }
+    }
+    // 旧节点没有这条路由，网关也不会替它编出错误信封。
+    if (res.statusCode == 404 && !res.body.contains('"code"')) {
+      throw UnsupportedError('这个节点还不能存草稿');
+    }
+    _check(res);
+    return jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
   }
 
   /// 一次性整组快照读：`{"queries": {...}}` → `{"snapshot":…, "results":…}`。
