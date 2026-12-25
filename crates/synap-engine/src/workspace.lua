@@ -55,9 +55,7 @@ projection "synap.workspace/previews" {
       if #body <= 160 then
         traits["std/HasText@1"] = t.HasText
       else
-        local n = 161
-        while string.byte(body, n) >= 0x80 and string.byte(body, n) < 0xc0 do n = n - 1 end
-        excerpt = string.sub(body, 1, n - 1)
+        excerpt = synap.text.clip_bytes(body, 160)
       end
     end
     return { t.id }, { id = t.id, schema = t.schema, traits = traits, excerpt = excerpt }
