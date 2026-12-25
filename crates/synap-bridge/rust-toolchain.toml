@@ -6,6 +6,7 @@ channel = "nightly-2026-02-28"
 # FRB native-assets 后端（native_toolchain_rust）会校验目标平台是否列在 targets 里。
 targets = [
   "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
   "x86_64-pc-windows-msvc",
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
