@@ -285,6 +285,38 @@ void main() {
       store.dispose();
     });
 
+    test('翻到底再翻回头，始终只有一条订阅和有限的行', () async {
+      final backend = _RangeBackend(rows: 900);
+      final store = RangeStore(
+        backend: backend,
+        projection: 'p',
+        prefix: const <Object?>['e1'],
+      )..start();
+      int live() => backend.watches.where((watch) => !watch.closed).length;
+      Future<void> settled() async {
+        await _until(
+          () => !store.loadingMore && store.rows.length <= store.maxRows,
+          reason: '翻页后窗口没有收回上限以内',
+        );
+        expect(live(), 1);
+      }
+
+      await _until(() => store.rows.isNotEmpty);
+      while (store.hasMore) {
+        await store.loadMore();
+        await settled();
+      }
+      expect(store.rows.last.key, 'e1-899');
+      while (store.canLoadBefore) {
+        await store.loadBefore();
+        await settled();
+      }
+      expect(store.rows.first.key, 'e1-000');
+
+      store.dispose();
+      expect(live(), 0, reason: '离开页面后不留订阅');
+    });
+
     test('翻页预读的迟到结果绑定会话代次', () async {
       final backend = _RangeBackend(rows: 10);
       final store = RangeStore(
@@ -377,10 +409,13 @@ class _RangeBackend implements SynapBackend {
     String? next;
     if (window['kind'] == 'page') {
       final limit = window['limit'] as int;
+      if (query['direction'] == 'backward') rows = rows.reversed.toList();
+      if (window['after'] case final String after) {
+        rows = rows.sublist(rows.indexWhere((row) => row['key'] == after) + 1);
+      }
+      final more = rows.length > limit;
       rows = rows.take(limit).toList();
-      next = _dataset().length > rows.length
-          ? rows.last['key'] as String
-          : null;
+      next = more ? rows.last['key'] as String : null;
     } else {
       final lower = window['lower'] as String?;
       final upper = window['upper'] as String?;
