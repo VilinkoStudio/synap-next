@@ -105,7 +105,11 @@ class Server:
         return self.call("GET", ROWS + str(limit))["rows"]
 
     def usage(self):
-        """进程到此刻的占用。`private` 是只属于它自己的脏页，不随别的进程变化。"""
+        """进程到此刻的占用。
+
+        `anon` 是堆、栈和改写过的页，比较产物时看它。`rss` 还含可执行文件映射进来的页，
+        同一份文件重新拷一遍就能差几 MB，只供参考。
+        """
         root = Path("/proc") / str(self.child.pid)
         memory = {}
         for line in (root / "smaps_rollup").read_text().splitlines()[1:]:
@@ -121,7 +125,7 @@ class Server:
                 pass
         return {
             "rss_kb": memory["Rss"],
-            "private_kb": memory["Private_Dirty"],
+            "anon_kb": memory["Anonymous"],
             "cpu_ms": (int(fields[11]) + int(fields[12])) * MS / TICKS,
             "threads": threads,
         }
@@ -205,7 +209,7 @@ class Wire:
 
 def memory(server, prefix):
     used = server.usage()
-    return {f"{prefix}_private_kb": used["private_kb"], f"{prefix}_rss_kb": used["rss_kb"]}
+    return {f"{prefix}_anon_kb": used["anon_kb"], f"{prefix}_rss_kb": used["rss_kb"]}
 
 
 def note(index):
