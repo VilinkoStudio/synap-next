@@ -2,6 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../backend/live_session.dart';
 import '../backend/record_actions.dart';
+import '../design/markdown/markdown_editor.dart';
+import '../design/synap_kit.dart';
+import '../design/synap_tokens.dart';
 import '../views/create_form.dart';
 import 'capture_destination.dart';
 import 'scene_actions.dart';
@@ -199,6 +202,56 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
     await _finish(MobileTerminalRequest(contextId));
   }
 
+  Future<void> _openExpandedEditor() async {
+    if (saving || writer == null) return;
+    await _releaseIme();
+    if (!mounted) return;
+    final saveNow = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        fullscreenDialog: true,
+        builder: (ctx) {
+          final t = SynapTokens.of(ctx);
+          return Scaffold(
+            backgroundColor: t.canvasBg,
+            appBar: AppBar(
+              title: Text(_scopeHint, style: t.textStyle(SynapTextRole.title)),
+              leading: IconButton(
+                tooltip: '收起',
+                icon: const Icon(Icons.close_fullscreen_rounded),
+                onPressed: () => Navigator.pop(ctx, false),
+              ),
+              actions: [
+                Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: SynapButton(
+                    label: '保存',
+                    kind: SynapButtonKind.primary,
+                    compact: true,
+                    onPressed: () => Navigator.pop(ctx, true),
+                  ),
+                ),
+              ],
+            ),
+            body: Padding(
+              padding: const EdgeInsets.all(12),
+              child: SynapMarkdownEditor(
+                controller: widget.controller,
+                expand: true,
+                autofocus: true,
+                hintText: '记下此刻的想法，支持 Markdown…',
+                onSubmit: () => Navigator.pop(ctx, true),
+                onCancel: () => Navigator.pop(ctx, false),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    if (saveNow == true && mounted) {
+      await submit();
+    }
+  }
+
   Future<void> _dismiss() async {
     if (saving) return;
     await _finish(null);
@@ -235,6 +288,12 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
                       style: Theme.of(context).textTheme.titleLarge,
                     ),
                   ),
+                  if (writer != null)
+                    IconButton(
+                      tooltip: '展开写作',
+                      onPressed: saving ? null : _openExpandedEditor,
+                      icon: const Icon(Icons.open_in_full_rounded, size: 19),
+                    ),
                   IconButton(
                     tooltip: '关闭',
                     onPressed: saving ? null : _dismiss,

@@ -76,9 +76,10 @@ extension _RendererNodes on _DeclarativeViewRendererState {
       case 'markdown':
         final value = _textOf(_eval(map['value'], scope));
         if (value.isEmpty) return const SizedBox.shrink();
-        return Text(
-          value,
-          style: t.textStyle(SynapTextRole.body).copyWith(height: 1.75),
+        return SynapMarkdownView(
+          data: value,
+          compact: scope.density == Density.card,
+          maxLines: scope.density == Density.card ? 6 : null,
         );
       case 'badge':
         final value = _textOf(_eval(map['value'], scope));

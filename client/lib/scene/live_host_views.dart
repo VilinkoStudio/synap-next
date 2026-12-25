@@ -7,6 +7,8 @@ import '../backend/live_session.dart';
 import '../backend/record_actions.dart';
 import '../backend/synap_backend.dart';
 import '../backend/workspace_pages.dart';
+import '../design/markdown/markdown_editor.dart';
+import '../design/markdown/markdown_view.dart';
 import '../design/synap_kit.dart';
 import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';

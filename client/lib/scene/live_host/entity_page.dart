@@ -38,6 +38,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   String? _error;
   bool _saving = false;
   bool _showHostPanel = false;
+  bool _editingBody = false;
+  String? _bodyEditError;
+  final TextEditingController _bodyEditCtrl = TextEditingController();
   String _selection = '';
   int _loadVersion = 0;
   String? _verifiedContextId;
@@ -77,6 +80,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
 
   @override
   void dispose() {
+    _bodyEditCtrl.dispose();
     _choice.dispose();
     super.dispose();
   }
@@ -97,6 +101,8 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       _traitDefs.clear();
       _saving = false;
       _showHostPanel = false;
+      _editingBody = false;
+      _bodyEditError = null;
       _verifiedContextId = null;
       _load();
     }
@@ -348,6 +354,118 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     return _canWriteRecord(e) && _schema != null;
   }
 
+  void _startBodyEdit(String currentBody) {
+    if (!_writable || _saving) return;
+    setState(() {
+      _bodyEditCtrl.value = TextEditingValue(
+        text: currentBody,
+        selection: TextSelection.collapsed(offset: currentBody.length),
+      );
+      _bodyEditError = null;
+      _editingBody = true;
+    });
+  }
+
+  void _cancelBodyEdit() {
+    if (_saving) return;
+    setState(() {
+      _editingBody = false;
+      _bodyEditError = null;
+    });
+  }
+
+  Future<void> _saveBodyEdit() async {
+    if (!_writable || _saving) return;
+    final source = _entity;
+    final nextBody = _bodyEditCtrl.text;
+    setState(() {
+      _saving = true;
+      _bodyEditError = null;
+    });
+    try {
+      await widget.backend.callEntity(
+        widget.entityId,
+        'std/HasText@1',
+        'set_body',
+        {'body': nextBody},
+      );
+      if (!mounted || source != _entity) return;
+      setState(() {
+        _editingBody = false;
+        _bodyEditError = null;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text('正文已更新'),
+        ),
+      );
+      await _load();
+    } catch (e) {
+      if (!mounted || source != _entity) return;
+      setState(() => _bodyEditError = '写入失败：$e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _openBodyFocusEditor(String titleStr) async {
+    final result = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        fullscreenDialog: true,
+        builder: (ctx) {
+          final t = SynapTokens.of(ctx);
+          return Scaffold(
+            backgroundColor: t.canvasBg,
+            appBar: AppBar(
+              title: Text(
+                titleStr.isEmpty ? '专注编辑正文' : titleStr,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: t.textStyle(SynapTextRole.title),
+              ),
+              leading: IconButton(
+                tooltip: '退出全屏',
+                icon: const Icon(Icons.close_fullscreen_rounded),
+                onPressed: () => Navigator.pop(ctx, false),
+              ),
+              actions: [
+                Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: SynapButton(
+                    label: '保存',
+                    kind: SynapButtonKind.primary,
+                    compact: true,
+                    onPressed: () => Navigator.pop(ctx, true),
+                  ),
+                ),
+              ],
+            ),
+            body: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 860),
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: SynapMarkdownEditor(
+                    controller: _bodyEditCtrl,
+                    expand: true,
+                    autofocus: true,
+                    hintText: '写下正文，支持 Markdown…',
+                    onSubmit: () => Navigator.pop(ctx, true),
+                    onCancel: () => Navigator.pop(ctx, false),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    if (result == true && mounted) {
+      await _saveBodyEdit();
+    }
+  }
+
   Future<void> _editDialog(
     String title,
     String initial, {
@@ -539,22 +657,80 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     );
     final matcher = _matcher;
 
-    final editBody = bodyStr != null && _writable && !_saving
+    final canEditBody = bodyStr != null && _writable && !_saving;
+    final editBody = canEditBody && !_editingBody
         ? SynapButton(
             label: '编辑正文',
             icon: Icons.edit_outlined,
             kind: SynapButtonKind.ghost,
             compact: true,
-            onPressed: () => _editDialog(
-              '编辑正文',
-              bodyStr,
-              onSave: (v) =>
-                  _call('std/HasText@1', 'set_body', {'body': v}, '正文已更新'),
-            ),
+            onPressed: () => _startBodyEdit(bodyStr),
           )
         : null;
     final defaultBody = bodyStr == null
         ? null
+        : _editingBody && _writable
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Text('编辑正文', style: t.sectionLabelStyle),
+                  const Spacer(),
+                  SynapButton(
+                    label: '专注全屏',
+                    icon: Icons.open_in_full_rounded,
+                    kind: SynapButtonKind.ghost,
+                    compact: true,
+                    onPressed: _saving
+                        ? null
+                        : () => _openBodyFocusEditor(titleStr),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              SynapMarkdownEditor(
+                controller: _bodyEditCtrl,
+                autofocus: true,
+                minHeight: 180,
+                hintText: '写下正文，支持 Markdown…',
+                onSubmit: _saveBodyEdit,
+                onCancel: _cancelBodyEdit,
+              ),
+              if (_bodyEditError != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _bodyEditError!,
+                  style: t
+                      .textStyle(SynapTextRole.caption)
+                      .copyWith(color: t.danger),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Text(
+                    'Ctrl+Enter 保存 · Esc 取消',
+                    style: t.textStyle(SynapTextRole.caption),
+                  ),
+                  const Spacer(),
+                  SynapButton(
+                    label: '取消',
+                    kind: SynapButtonKind.ghost,
+                    compact: true,
+                    onPressed: _saving ? null : _cancelBodyEdit,
+                  ),
+                  const SizedBox(width: 8),
+                  SynapButton(
+                    label: _saving ? '保存中…' : '保存',
+                    kind: SynapButtonKind.primary,
+                    compact: true,
+                    onPressed: _saving ? null : _saveBodyEdit,
+                  ),
+                ],
+              ),
+            ],
+          )
         : Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -568,16 +744,20 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
                 ),
                 const SizedBox(height: 8),
               ],
-              SelectableText(
-                bodyStr,
-                onSelectionChanged: (selection, _) {
-                  _selection = selection.isValid && !selection.isCollapsed
-                      ? selection.textInside(bodyStr).trim()
-                      : '';
-                },
-                style: t
-                    .textStyle(SynapTextRole.body)
-                    .copyWith(height: 1.75, fontSize: untitledText ? 17 : null),
+              GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onDoubleTap: canEditBody ? () => _startBodyEdit(bodyStr) : null,
+                child: SynapMarkdownView(
+                  data: bodyStr,
+                  selectable: true,
+                  onSelectionChanged: (text) => _selection = text,
+                  baseStyle: t
+                      .textStyle(SynapTextRole.body)
+                      .copyWith(
+                        height: 1.75,
+                        fontSize: untitledText ? 17 : null,
+                      ),
+                ),
               ),
             ],
           );

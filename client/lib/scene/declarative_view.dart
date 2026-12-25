@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../backend/synap_backend.dart';
+import '../design/markdown/markdown_view.dart';
 import '../design/synap_kit.dart';
 import '../design/synap_tokens.dart';
 import '../views/create_form.dart';

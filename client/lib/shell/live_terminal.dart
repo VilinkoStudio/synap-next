@@ -10,6 +10,8 @@ import '../backend/live_session.dart';
 import '../backend/record_actions.dart';
 import '../backend/synap_backend.dart';
 import '../backend/workspace_pages.dart';
+import '../design/markdown/markdown_editor.dart';
+import '../design/markdown/markdown_view.dart';
 import '../design/synap_kit.dart';
 import '../design/synap_tokens.dart';
 import '../scene/live_host_views.dart';
@@ -61,6 +63,10 @@ Map<String, ({String id, String text, String? into})> _savedOf(Object binding) =
 
 class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
   final focus = FocusNode();
+  final _expandedCtrl = TextEditingController();
+  bool _expandedComposer = false;
+  bool _expandedSending = false;
+  String? _expandedError;
   _Panel? panel;
   String? selectedId, replyTo, completionId;
   ({String id, String text, String? into})? saved;
@@ -153,6 +159,13 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     _slot = slot;
     draft = backend == null ? '' : (_draftsOf(binding)[slot] ?? '');
     saved = backend == null ? null : _savedOf(binding)[slot];
+    _expandedError = null;
+    if (_expandedCtrl.text != draft) {
+      _expandedCtrl.value = TextEditingValue(
+        text: draft,
+        selection: TextSelection.collapsed(offset: draft.length),
+      );
+    }
     _scope++;
     _rootContextId = null;
     _destination = null;
@@ -319,6 +332,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     widget.session.removeListener(sessionChanged);
     widget.ai.removeListener(updated);
     completionTimer?.cancel();
+    _expandedCtrl.dispose();
     focus.dispose();
     super.dispose();
   }
@@ -481,8 +495,186 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     );
   }
 
+  void _openExpandedComposer() {
+    setState(() {
+      _expandedError = null;
+      _expandedCtrl.value = TextEditingValue(
+        text: draft,
+        selection: TextSelection.collapsed(offset: draft.length),
+      );
+      _expandedComposer = true;
+    });
+  }
+
+  void _collapseExpandedComposer() {
+    if (_expandedSending) return;
+    setState(() {
+      _expandedError = null;
+      _expandedComposer = false;
+      _scope++;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) focus.requestFocus();
+    });
+  }
+
+  Future<void> _submitExpanded() async {
+    if (_expandedSending) return;
+    final text = _expandedCtrl.text;
+    if (text.trim().isEmpty) return;
+    final scope = _scope;
+    setState(() {
+      _expandedSending = true;
+      _expandedError = null;
+    });
+    try {
+      final accepted = await submit(null, text);
+      if (!mounted || scope != _scope) return;
+      if (accepted && _expandedCtrl.text == text) {
+        _expandedCtrl.clear();
+        setState(() {
+          _expandedComposer = false;
+          _scope++;
+        });
+      }
+    } catch (e) {
+      if (mounted && scope == _scope) {
+        setState(() => _expandedError = '提交失败 · $e');
+      }
+    } finally {
+      if (mounted) setState(() => _expandedSending = false);
+    }
+  }
+
+  Future<void> _moreCreateExpanded() async {
+    if (_expandedSending) return;
+    final text = _expandedCtrl.text;
+    final scope = _scope;
+    setState(() {
+      _expandedSending = true;
+      _expandedError = null;
+    });
+    try {
+      final id = await moreCreate(text);
+      if (!mounted || scope != _scope) return;
+      if (id != null && _expandedCtrl.text == text) {
+        _expandedCtrl.clear();
+        setState(() {
+          _expandedComposer = false;
+          _scope++;
+        });
+      }
+    } catch (e) {
+      if (mounted && scope == _scope) {
+        setState(() => _expandedError = '提交失败 · $e');
+      }
+    } finally {
+      if (mounted) setState(() => _expandedSending = false);
+    }
+  }
+
+  Widget _buildExpandedComposer(SynapTokens t) {
+    final canSubmit = _expandedCtrl.text.trim().isNotEmpty && !_expandedSending;
+    return Positioned.fill(
+      child: ColoredBox(
+        color: t.canvasBg.withValues(alpha: 0.72),
+        child: Padding(
+          padding: EdgeInsets.all(t.gap(SynapGap.md)),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 860),
+              child: SynapSurface(
+                padding: EdgeInsets.all(t.gap(SynapGap.md)),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        if (widget.session.backend != null)
+                          CaptureDestinationButton(
+                            label: _effectiveContextLabel,
+                            enabled: !_expandedSending,
+                            onPressed: _pickCaptureDestination,
+                          ),
+                        const Spacer(),
+                        SynapButton(
+                          label: '收起',
+                          icon: Icons.close_fullscreen_rounded,
+                          kind: SynapButtonKind.ghost,
+                          compact: true,
+                          onPressed: _expandedSending
+                              ? null
+                              : _collapseExpandedComposer,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Expanded(
+                      child: SynapMarkdownEditor(
+                        controller: _expandedCtrl,
+                        expand: true,
+                        autofocus: true,
+                        hintText: hint,
+                        onChanged: (text) {
+                          rememberDraft(text);
+                          setState(() {});
+                        },
+                        onSubmit: _submitExpanded,
+                        onCancel: _collapseExpandedComposer,
+                      ),
+                    ),
+                    if (_expandedError != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        _expandedError!,
+                        style: t
+                            .textStyle(SynapTextRole.caption)
+                            .copyWith(color: t.danger),
+                      ),
+                    ],
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        SynapButton(
+                          label: '更多创建',
+                          icon: Icons.add,
+                          kind: SynapButtonKind.ghost,
+                          compact: true,
+                          onPressed: _expandedSending
+                              ? null
+                              : _moreCreateExpanded,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Ctrl+Enter 记下 · Esc 收起',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: t.textStyle(SynapTextRole.caption),
+                          ),
+                        ),
+                        SynapButton(
+                          label: _expandedSending ? '提交中…' : '记下',
+                          kind: SynapButtonKind.primary,
+                          compact: true,
+                          onPressed: canSubmit ? _submitExpanded : null,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   bool escape() {
-    if (replyTo != null) {
+    if (_expandedComposer) {
+      _collapseExpandedComposer();
+    } else if (replyTo != null) {
       setState(() => replyTo = null);
     } else if (panel != null) {
       setState(() => panel = null);
@@ -578,7 +770,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
               fit: StackFit.expand,
               children: [
                 widget.stage ?? const SizedBox.shrink(),
-                if (floating != null)
+                if (floating != null && !_expandedComposer)
                   Align(
                     alignment: Alignment.bottomCenter,
                     child: bounded(
@@ -588,6 +780,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
                       ),
                     ),
                   ),
+                if (_expandedComposer) _buildExpandedComposer(t),
               ],
             ),
           ),
@@ -661,34 +854,36 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
                       ),
                     ],
                   ),
-                Padding(
-                  padding: EdgeInsets.symmetric(vertical: t.gap(SynapGap.xs)),
-                  child: _TerminalComposer(
-                    focus: focus,
-                    reply: entry(replyTo),
-                    configured: widget.ai.isConfigured,
-                    supported: widget.ai.supported,
-                    hint: hint,
-                    draft: draft,
-                    scope: _scope,
-                    onDraft: rememberDraft,
-                    onSubmit: submit,
-                    onMoreCreate: moreCreate,
-                    onSettings: widget.onSettings,
-                    onCancelReply: () => setState(() => replyTo = null),
-                    onHistory: entries.isEmpty
-                        ? null
-                        : () => setState(
-                            () => panel = panel == _Panel.history
-                                ? null
-                                : _Panel.history,
-                          ),
-                    captureLabel: _effectiveContextLabel,
-                    onCaptureTarget: widget.session.backend == null
-                        ? null
-                        : _pickCaptureDestination,
+                if (!_expandedComposer)
+                  Padding(
+                    padding: EdgeInsets.symmetric(vertical: t.gap(SynapGap.xs)),
+                    child: _TerminalComposer(
+                      focus: focus,
+                      reply: entry(replyTo),
+                      configured: widget.ai.isConfigured,
+                      supported: widget.ai.supported,
+                      hint: hint,
+                      draft: draft,
+                      scope: _scope,
+                      onDraft: rememberDraft,
+                      onSubmit: submit,
+                      onMoreCreate: moreCreate,
+                      onSettings: widget.onSettings,
+                      onCancelReply: () => setState(() => replyTo = null),
+                      onExpand: _openExpandedComposer,
+                      onHistory: entries.isEmpty
+                          ? null
+                          : () => setState(
+                              () => panel = panel == _Panel.history
+                                  ? null
+                                  : _Panel.history,
+                            ),
+                      captureLabel: _effectiveContextLabel,
+                      onCaptureTarget: widget.session.backend == null
+                          ? null
+                          : _pickCaptureDestination,
+                    ),
                   ),
-                ),
               ],
             ),
           ),
