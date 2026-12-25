@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../backend/live_session.dart';
 import '../backend/workspace_pages.dart';
+import '../design/synap_tokens.dart';
 import '../store/projection_rows.dart';
 
 const captureLibraryLabel = '资料库';
@@ -79,17 +80,34 @@ class CaptureDestinationButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final t = SynapTokens.of(context);
     return Align(
       alignment: Alignment.centerLeft,
       child: Tooltip(
         message: '记入情景',
-        child: TextButton.icon(
-          onPressed: enabled ? onPressed : null,
-          icon: const Icon(Icons.subdirectory_arrow_right, size: 16),
-          label: Text(
-            '记入 $label',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+        child: InkWell(
+          onTap: enabled ? onPressed : null,
+          borderRadius: BorderRadius.circular(t.controlRadius),
+          hoverColor: t.hoverBg,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(8, 6, 6, 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: Text(
+                    '记入 $label',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: t
+                        .textStyle(SynapTextRole.caption)
+                        .copyWith(fontSize: 12.5, color: t.textSecondary),
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Icon(Icons.expand_more_rounded, size: 15, color: t.textMuted),
+              ],
+            ),
           ),
         ),
       ),

@@ -1,5 +1,65 @@
 part of '../synap_kit.dart';
 
+/// 所在行或卡片是否被指着。触屏没有悬停，视为一直指着。
+class SynapHoverScope extends InheritedWidget {
+  const SynapHoverScope({
+    super.key,
+    required this.active,
+    required super.child,
+  });
+
+  final bool active;
+
+  static bool of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<SynapHoverScope>()?.active ??
+      true;
+
+  @override
+  bool updateShouldNotify(SynapHoverScope old) => active != old.active;
+}
+
+/// 行尾的次要操作：平时不画，指到这一行或键盘聚焦到它时才浮出。
+/// 布局、点击和无障碍语义始终都在。
+class SynapReveal extends StatefulWidget {
+  const SynapReveal({super.key, required this.child, this.pinned = false});
+
+  final Widget child;
+
+  /// 菜单打开之类的时候保持可见。
+  final bool pinned;
+
+  static bool get touch => switch (defaultTargetPlatform) {
+    TargetPlatform.iOS || TargetPlatform.android => true,
+    _ => false,
+  };
+
+  @override
+  State<SynapReveal> createState() => _SynapRevealState();
+}
+
+class _SynapRevealState extends State<SynapReveal> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) => Focus(
+    canRequestFocus: false,
+    skipTraversal: true,
+    onFocusChange: (value) => setState(() => _focused = value),
+    child: AnimatedOpacity(
+      duration: const Duration(milliseconds: 110),
+      opacity:
+          widget.pinned ||
+              _focused ||
+              SynapReveal.touch ||
+              SynapHoverScope.of(context)
+          ? 1
+          : 0,
+      alwaysIncludeSemantics: true,
+      child: widget.child,
+    ),
+  );
+}
+
 /// 语义表面容器：卡片、磁贴、内嵌聚合块的唯一底座。
 class SynapSurface extends StatefulWidget {
   const SynapSurface({
@@ -99,7 +159,10 @@ class _SynapSurfaceState extends State<SynapSurface> {
                 splashFactory: t.useSplash
                     ? InkRipple.splashFactory
                     : NoSplash.splashFactory,
-                hoverColor: t.hoverBg.withValues(alpha: 0.55),
+                // 平铺行的悬停底色由外层容器画；这里只给卡片加一层更淡的。
+                hoverColor: widget.embedded
+                    ? Colors.transparent
+                    : t.hoverBg.faded(0.55),
                 onTap: widget.onTap,
                 child: Padding(padding: widget.padding, child: widget.child),
               ),
@@ -111,7 +174,7 @@ class _SynapSurfaceState extends State<SynapSurface> {
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
-      child: box,
+      child: SynapHoverScope(active: _hovered, child: box),
     );
   }
 }
@@ -125,6 +188,8 @@ class SynapNavTile extends StatefulWidget {
     required this.selected,
     required this.onTap,
     this.trailing,
+    this.actions,
+    this.actionsPinned = false,
     this.dotColor,
     this.compact = false,
   });
@@ -134,6 +199,10 @@ class SynapNavTile extends StatefulWidget {
   final bool selected;
   final VoidCallback onTap;
   final Widget? trailing;
+
+  /// 整理这一项的操作。指到时才浮出，平时把宽度让给名称。
+  final Widget? actions;
+  final bool actionsPinned;
   final Color? dotColor;
   final bool compact;
 
@@ -155,6 +224,8 @@ class _SynapNavTileState extends State<SynapNavTile> {
         : _hovered
         ? t.hoverBg
         : Colors.transparent;
+    final showActions =
+        _hovered || _focused || widget.actionsPinned || SynapReveal.touch;
 
     return Semantics(
       button: true,
@@ -204,7 +275,7 @@ class _SynapNavTileState extends State<SynapNavTile> {
                 Padding(
                   padding: EdgeInsets.only(
                     left: t.navIndicator == NavIndicatorStyle.leftBar ? 12 : 10,
-                    right: 10,
+                    right: widget.actions != null && showActions ? 58 : 10,
                   ),
                   child: Row(
                     children: [
@@ -242,6 +313,19 @@ class _SynapNavTileState extends State<SynapNavTile> {
                     ],
                   ),
                 ),
+                if (widget.actions case final actions?)
+                  Positioned(
+                    top: 0,
+                    bottom: 0,
+                    right: 4,
+                    child: SynapHoverScope(
+                      active: _hovered || _focused,
+                      child: SynapReveal(
+                        pinned: widget.actionsPinned,
+                        child: Center(child: actions),
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -327,9 +411,7 @@ class SynapScrollCanvas extends StatelessWidget {
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final hPad = constraints.maxWidth < SynapBreakpoints.padding
-            ? 16.0
-            : 32.0;
+        final hPad = SynapLayout.margin(constraints.maxWidth);
         return SingleChildScrollView(
           padding: EdgeInsets.fromLTRB(hPad, 24, hPad, bottomPadding),
           child: Center(

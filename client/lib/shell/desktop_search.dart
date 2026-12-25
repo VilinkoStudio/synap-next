@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+
+import '../design/synap_kit.dart';
+import '../design/synap_tokens.dart';
 import 'workspace_directory.dart';
 
 class WorkspaceSearch extends StatefulWidget {
@@ -18,7 +21,9 @@ class WorkspaceSearch extends StatefulWidget {
 
 class _WorkspaceSearchState extends State<WorkspaceSearch> {
   String query = '';
+  int _highlighted = 0;
   final _focus = FocusNode();
+  final _input = TextEditingController();
 
   @override
   void initState() {
@@ -31,6 +36,7 @@ class _WorkspaceSearchState extends State<WorkspaceSearch> {
   @override
   void dispose() {
     _focus.dispose();
+    _input.dispose();
     super.dispose();
   }
 
@@ -42,45 +48,94 @@ class _WorkspaceSearchState extends State<WorkspaceSearch> {
             query.trim().toLowerCase(),
           ),
         )
-        .take(6);
+        .take(8)
+        .toList();
+    final t = SynapTokens.of(context);
+    void move(int by) {
+      if (results.isEmpty) return;
+      setState(() => _highlighted = (_highlighted + by) % results.length);
+    }
+
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.escape): widget.onClose,
+        const SingleActivator(LogicalKeyboardKey.arrowDown): () => move(1),
+        const SingleActivator(LogicalKeyboardKey.arrowUp): () => move(-1),
       },
       child: Material(
-        color: Theme.of(context).colorScheme.surface,
+        color: t.surfaceBg,
+        elevation: 12,
+        shadowColor: Colors.black.withValues(alpha: t.isDark ? 0.6 : 0.3),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(t.cardRadius + 2),
+          side: BorderSide(color: t.border, width: t.borderWidth),
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            TextField(
-              focusNode: _focus,
-              onChanged: (s) => setState(() => query = s),
-              onSubmitted: (_) {
-                if (results.isNotEmpty) widget.onOpen(results.first.id);
-              },
-              decoration: InputDecoration(
-                prefixIcon: const Icon(Icons.search),
-                hintText: '搜索页面…',
-                suffixIcon: IconButton(
-                  tooltip: '关闭搜索',
-                  icon: const Icon(Icons.close),
-                  onPressed: widget.onClose,
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 7, 8, 7),
+              child: Row(
+                children: [
+                  Icon(Icons.search_rounded, size: 18, color: t.textMuted),
+                  Expanded(
+                    child: SynapTextField(
+                      controller: _input,
+                      focusNode: _focus,
+                      bare: true,
+                      hintText: '搜索页面…',
+                      onChanged: (s) => setState(() {
+                        query = s;
+                        _highlighted = 0;
+                      }),
+                      onSubmitted: (_) {
+                        if (results.isNotEmpty) {
+                          widget.onOpen(results[_highlighted].id);
+                        }
+                      },
+                    ),
+                  ),
+                  SynapIconButton(
+                    tooltip: '关闭搜索',
+                    icon: Icons.close_rounded,
+                    size: 17,
+                    onPressed: widget.onClose,
+                  ),
+                ],
+              ),
+            ),
+            const SynapDivider(),
+            Flexible(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (results.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Text(
+                          '没有匹配的页面',
+                          style: t.textStyle(SynapTextRole.caption),
+                        ),
+                      ),
+                    for (final (i, e) in results.indexed)
+                      SynapNavTile(
+                        icon: e.icon,
+                        label: e.title,
+                        selected: i == _highlighted,
+                        trailing: e.listed
+                            ? null
+                            : Text(
+                                '未在侧栏列出',
+                                style: t.textStyle(SynapTextRole.caption),
+                              ),
+                        onTap: () => widget.onOpen(e.id),
+                      ),
+                  ],
                 ),
               ),
             ),
-            if (results.isEmpty) const ListTile(title: Text('没有匹配的页面')),
-            for (final e in results)
-              ListTile(
-                dense: true,
-                leading: Icon(e.icon),
-                title: Text(
-                  e.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                subtitle: e.listed ? null : const Text('未在侧栏列出'),
-                onTap: () => widget.onOpen(e.id),
-              ),
           ],
         ),
       ),

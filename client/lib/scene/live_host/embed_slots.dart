@@ -163,7 +163,7 @@ class _LiveContainerSlotState extends State<_LiveContainerSlot> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         header(context, rows.length, _store.hasMore || canLoadEarlier),
-        const SizedBox(height: 8),
+        const SizedBox(height: 4),
         body,
       ],
     );

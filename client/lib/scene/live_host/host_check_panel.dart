@@ -6,9 +6,16 @@ extension _HostCheckPanel on _LiveEntityPageViewState {
     final fields = entity['fields'];
     final history = entity['history'];
 
+    // 收起时只是页尾的一行小字，展开才成为一块面板。
     return SynapSurface(
-      subtle: true,
-      padding: const EdgeInsets.all(14),
+      subtle: _showHostPanel,
+      embedded: !_showHostPanel,
+      padding: EdgeInsets.fromLTRB(
+        SynapLayout.inset - 4,
+        _showHostPanel ? 14 : 8,
+        SynapLayout.inset,
+        _showHostPanel ? 14 : 8,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -22,11 +29,16 @@ extension _HostCheckPanel on _LiveEntityPageViewState {
                     _showHostPanel
                         ? Icons.keyboard_arrow_down_rounded
                         : Icons.keyboard_arrow_right_rounded,
-                    size: 18,
+                    size: 16,
                     color: t.textMuted,
                   ),
-                  const SizedBox(width: 6),
-                  Expanded(child: Text('版本与原始数据', style: t.textStyle(SynapTextRole.subtitle))),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Text(
+                      '版本与原始数据',
+                      style: t.textStyle(SynapTextRole.caption),
+                    ),
+                  ),
                 ],
               ),
             ),

@@ -748,10 +748,16 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     Widget bounded(Widget child) => Center(
       heightFactor: 1,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 780),
-        child: Padding(
-          padding: EdgeInsets.symmetric(horizontal: t.gap(SynapGap.sm)),
-          child: child,
+        constraints: const BoxConstraints(maxWidth: SynapLayout.column + 40),
+        child: LayoutBuilder(
+          builder: (context, constraints) => Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: constraints.maxWidth < SynapBreakpoints.padding
+                  ? 8
+                  : SynapLayout.margin(constraints.maxWidth),
+            ),
+            child: child,
+          ),
         ),
       ),
     );
@@ -770,6 +776,24 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
               fit: StackFit.expand,
               children: [
                 widget.stage ?? const SizedBox.shrink(),
+                // 内容滚到输入框上沿时淡出，不被硬切一刀。
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: 24,
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [t.canvasBg.withValues(alpha: 0), t.canvasBg],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
                 if (floating != null && !_expandedComposer)
                   Align(
                     alignment: Alignment.bottomCenter,
@@ -856,7 +880,7 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
                   ),
                 if (!_expandedComposer)
                   Padding(
-                    padding: EdgeInsets.symmetric(vertical: t.gap(SynapGap.xs)),
+                    padding: const EdgeInsets.only(top: 2, bottom: 14),
                     child: _TerminalComposer(
                       focus: focus,
                       reply: entry(replyTo),

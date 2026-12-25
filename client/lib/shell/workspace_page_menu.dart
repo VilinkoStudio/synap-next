@@ -293,7 +293,8 @@ class _DirectoryRow extends StatelessWidget {
           label: page.title,
           selected: viewport.currentPage?.id == id,
           onTap: onOpen,
-          trailing: Row(
+          actionsPinned: controller.isOpen,
+          actions: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               if (at != null)
