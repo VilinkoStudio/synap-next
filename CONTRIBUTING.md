@@ -115,9 +115,15 @@ git merge origin/main
 
 发布由 annotated tag 定义：tag 打在 `main` 上，推送后 `release` workflow 负责构建和发布。
 
-先定版本。`app/pubspec.yaml` 的 `version` 是应用版本的唯一来源（Flutter 构建读它），改版本号也作为一件事送进 `main`（`chore(app): 版本 0.2.0`）。`0.x` 阶段加功能提 minor、修问题提 patch，不兼容变更也走 minor 并在提交里标 `!`；预发布用 `v0.2.0-rc.1`。
+先定版本。`client/pubspec.yaml` 的 `version` 是应用版本的唯一来源（Flutter 构建读它），改版本号也作为一件事送进 `main`（`chore(app): 版本 0.2.0`）。`0.x` 阶段加功能提 minor、修问题提 patch，不兼容变更也走 minor 并在提交里标 `!`；预发布用 `v0.2.0-rc.1`。
 
-然后在 `main` 上打 tag：
+打 tag 之前，在 `main` 上预演一次完整发布。它走同一套构建和校验，但不会发布任何东西，漏包和架构错误在这里就能看到：
+
+```bash
+gh workflow run release-preview.yml --ref main -f targets=release
+```
+
+预演通过后在 `main` 上打 tag：
 
 ```bash
 git fetch origin
@@ -129,11 +135,13 @@ workflow 先校验三件事，任一不满足直接失败：
 
 - tag 是 annotated（分支 HEAD 会动，发布身份只能是 tag）；
 - tag 指向的提交在 `main` 上；
-- tag 版本与 `app/pubspec.yaml` 一致。
+- tag 版本与 `client/pubspec.yaml` 一致。
 
-校验通过后构建 `synap-node`、`synap-relay` 以及 Linux / Windows / Android 客户端，用 `cliff.toml` 取上一个 tag 到当前 tag 的提交生成发布说明，创建 GitHub Release；带 `-` 的版本（如 `v0.2.0-rc.1`）自动标为 prerelease。
+校验通过后构建 `release/targets.json` 里 `channel` 为 `release` 的全部目标，逐包检查，和清单核对无误才创建 GitHub Release。少一个包就不发布。上传先建成草稿，下载回来按 `SHA256SUMS` 核对后才公开；中途失败只留下草稿，用户看不到缺件的版本。发布说明由下载表和 `cliff.toml` 从上一个 tag 到当前 tag 的提交生成；带 `-` 的版本（如 `v0.2.0-rc.1`）自动标为 prerelease。
 
-打完 tag 后本地预览发布说明：
+清单、预演、每个包检查了什么、怎么加新的平台，见 [019 下载与发布](docs/019-distribution.md)。
+
+打完 tag 后本地预览发布说明的变更部分：
 
 ```bash
 git cliff --latest --strip header

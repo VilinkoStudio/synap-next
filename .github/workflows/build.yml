@@ -1,0 +1,416 @@
+name: build
+
+# 正式发布和预演共用的构建与校验。只产出 Actions artifact，没有写权限，也拿不到发布凭据。
+# 构建哪些目标、叫什么文件名、检查什么，都来自 release/targets.json。
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: "`release.py plan` 的输出"
+        type: string
+        required: true
+      label:
+        description: 文件名里的版本段：正式发布是 tag，预演是版本加提交
+        type: string
+        required: true
+      version:
+        description: client/pubspec.yaml 的版本
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  LABEL: ${{ inputs.label }}
+  VERSION: ${{ inputs.version }}
+  # 与 justfile、crates/synap-bridge/rust-toolchain.toml 保持一致
+  RUST_TOOLCHAIN: nightly-2026-02-28
+  # tag 和 PR 的缓存别的引用用不到，只有长期分支才写。tag 能读到 main 上预演留下的缓存。
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
+  PYTHONUTF8: "1"
+
+jobs:
+  server:
+    if: fromJSON(inputs.plan).server[0] != null
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.plan).server }}
+    runs-on: ${{ matrix.target.runner }}
+    # 在 Debian 12 里编译和试运行：产物只要求 glibc 2.36，较旧的 NAS 和小主机也能用。
+    container: debian:12
+    timeout-minutes: 60
+    env:
+      ID: ${{ matrix.target.id }}
+    steps:
+      - name: 编译依赖
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cmake curl git pkg-config python3 zstd
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Rust 工具链
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key: ${{ matrix.target.id }}
+          cache-save-if: ${{ env.SAVE_CACHE }}
+          cache-on-failure: false
+
+      - name: 构建服务端二进制
+        run: cargo build --release --locked -p synap-node -p synap-relay
+
+      # `synap-node check` 用同目录下的静态分析器，和节点、中继一起发布。
+      - name: 构建 Luau 静态分析器
+        run: |
+          cmake -S tools/luau-check -B target/luau-check -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/luau-check --target synap-luau-check --parallel
+          cp target/luau-check/synap-luau-check target/release/
+
+      - name: 打包并校验
+        run: |
+          file="$(python3 scripts/release.py name --target "$ID")"
+          python3 scripts/release.py stamp --target "$ID" > target/release/synap-build.json
+          mkdir out
+          tar -C target/release -czf "out/$file" \
+            synap-node synap-relay synap-luau-check synap-build.json
+          python3 scripts/release.py check --target "$ID" --file "out/$file"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target.id }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  linux:
+    if: fromJSON(inputs.plan).linux[0] != null
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.plan).linux }}
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 60
+    env:
+      ID: ${{ matrix.target.id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Linux 桌面依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libsecret-1-dev
+
+      - name: Rust 工具链
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          cache-key: ${{ matrix.target.id }}
+          cache-workspaces: |
+            .
+            crates/synap-bridge
+          cache-save-if: ${{ env.SAVE_CACHE }}
+          cache-on-failure: false
+
+      - name: Flutter
+        if: matrix.target.arch == 'x86_64'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version-file: .fvmrc
+          cache: ${{ env.SAVE_CACHE }}
+
+      # 官方没有 Linux ARM64 的 SDK 压缩包，flutter-action 会报找不到版本；
+      # 从同一个 tag 取源码，首次运行会下载 ARM64 的 Dart 和引擎。
+      - name: Flutter（ARM64）
+        if: matrix.target.arch == 'arm64'
+        run: |
+          version="$(jq -r .flutter .fvmrc)"
+          git clone --depth 1 --branch "$version" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: 构建 Linux 客户端
+        working-directory: client
+        run: |
+          flutter --version
+          flutter pub get
+          flutter build linux --release
+
+      - name: 打包并校验
+        run: |
+          file="$(python3 scripts/release.py name --target "$ID")"
+          mkdir out
+          tar -C client/build/linux/*/release/bundle -czf "out/$file" .
+          python3 scripts/release.py check --target "$ID" --file "out/$file"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target.id }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  windows:
+    if: fromJSON(inputs.plan).windows[0] != null
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.plan).windows }}
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 60
+    env:
+      ID: ${{ matrix.target.id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: 配置 MSVC 环境
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: 安装 NASM（aws-lc-sys 需要）
+        shell: pwsh
+        run: |
+          choco install nasm -y
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Rust 工具链
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          target: x86_64-pc-windows-msvc
+          cache-key: ${{ matrix.target.id }}
+          cache-workspaces: |
+            .
+            crates/synap-bridge
+          cache-save-if: ${{ env.SAVE_CACHE }}
+          cache-on-failure: false
+
+      - name: Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version-file: .fvmrc
+          cache: ${{ env.SAVE_CACHE }}
+
+      - name: 构建、打包并校验
+        env:
+          CARGO_BUILD_WARNINGS: warn
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Push-Location client
+          flutter pub get
+          flutter build windows --release
+          Pop-Location
+          $file = python scripts/release.py name --target $env:ID
+          New-Item -ItemType Directory out | Out-Null
+          Compress-Archive -Path client\build\windows\x64\runner\Release\* -DestinationPath "out\$file"
+          python scripts/release.py check --target $env:ID --file "out\$file"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target.id }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  # flutter build macos 默认产出 universal（arm64 + x86_64），一个 runner 就够。
+  macos:
+    if: fromJSON(inputs.plan).macos[0] != null
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.plan).macos }}
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 60
+    env:
+      ID: ${{ matrix.target.id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: 构建信息
+        run: |
+          uname -m
+          sw_vers
+          xcodebuild -version
+
+      - name: Rust 工具链
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          target: aarch64-apple-darwin,x86_64-apple-darwin
+          cache-key: ${{ matrix.target.id }}
+          cache-workspaces: |
+            .
+            crates/synap-bridge
+          cache-save-if: ${{ env.SAVE_CACHE }}
+          cache-on-failure: false
+
+      - name: Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version-file: .fvmrc
+          cache: ${{ env.SAVE_CACHE }}
+
+      - name: 构建 macOS 客户端
+        working-directory: client
+        run: |
+          flutter pub get
+          flutter build macos --release
+
+      - name: 打包 DMG 并校验
+        run: |
+          file="$(python3 scripts/release.py name --target "$ID")"
+          stage="$RUNNER_TEMP/dmg"
+          mkdir -p "$stage" out
+          ditto client/build/macos/Build/Products/Release/Synap.app "$stage/Synap.app"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname Synap -srcfolder "$stage" -ov -format UDZO "out/$file"
+          python3 scripts/release.py check --target "$ID" --file "out/$file"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target.id }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  # 各 ABI 一次构建出来，不按 ABI 开多个 runner。
+  android:
+    if: fromJSON(inputs.plan).android[0] != null
+    runs-on: ${{ fromJSON(inputs.plan).android[0].runner }}
+    timeout-minutes: 60
+    env:
+      TARGETS: ${{ toJSON(fromJSON(inputs.plan).android) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: 安装 32 位宿主编译依赖（LuaJIT armv7 需要）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib
+
+      - name: Android NDK 28.2
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+
+      - name: Rust 工具链
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          target: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          cache-key: client-android
+          cache-workspaces: |
+            .
+            crates/synap-bridge
+          cache-save-if: ${{ env.SAVE_CACHE }}
+          cache-on-failure: false
+
+      - name: Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version-file: .fvmrc
+          cache: ${{ env.SAVE_CACHE }}
+
+      - name: 构建 Android APK
+        working-directory: client
+        env:
+          CARGO_BUILD_WARNINGS: warn
+        run: |
+          flutter pub get
+          flutter build apk --release --split-per-abi \
+            --target-platform "$(jq -r 'map(.flutter_platform) | join(",")' <<< "$TARGETS")"
+
+      - name: 改名并逐包校验
+        run: |
+          mkdir out
+          jq -r '.[] | "\(.id) \(.arch)"' <<< "$TARGETS" | while read -r id abi; do
+            file="$(python3 scripts/release.py name --target "$id")"
+            cp "client/build/app/outputs/flutter-apk/app-$abi-release.apk" "out/$file"
+            python3 scripts/release.py check --target "$id" --file "out/$file" </dev/null
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-android
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  web:
+    # 用同一次构建的节点托管后验证；选中网页时，计划里一定有这个服务端包。
+    needs: server
+    if: fromJSON(inputs.plan).web[0] != null
+    strategy:
+      matrix:
+        target: ${{ fromJSON(inputs.plan).web }}
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 30
+    env:
+      ID: ${{ matrix.target.id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version-file: .fvmrc
+          cache: ${{ env.SAVE_CACHE }}
+
+      # 渲染引擎随包发布，节点在断网的局域网里也能打开网页。
+      - name: 构建网页
+        working-directory: client
+        run: |
+          flutter pub get
+          flutter build web --release --no-web-resources-cdn
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-linux-x86_64
+          path: node
+
+      - name: 打包并校验
+        run: |
+          file="$(python3 scripts/release.py name --target "$ID")"
+          node="node/$(python3 scripts/release.py name --target server-linux-x86_64)"
+          mkdir out
+          tar -C client/build/web --exclude ./.last_build_id -czf "out/$file" .
+          python3 scripts/release.py check --target "$ID" --file "out/$file" --node-archive "$node"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target.id }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
