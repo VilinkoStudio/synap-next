@@ -101,3 +101,147 @@ pub(crate) fn edit_in_txn(txn: &WriteTransaction, edit: &WritingEdit) -> Result<
     };
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::round::{NamespaceWrite, ProjectionDriver, World};
+    use crate::testing::{block, eid, TempDir};
+    use std::collections::BTreeSet;
+
+    struct NoRows;
+
+    impl ProjectionDriver for NoRows {
+        fn namespaces(&self) -> BTreeSet<synap_core::ProjNamespace> {
+            BTreeSet::new()
+        }
+
+        fn plan(&self, _world: &World<'_>) -> Result<Vec<NamespaceWrite>, StoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn contains(bytes: &[u8], needle: &[u8]) -> bool {
+        bytes.windows(needle.len()).any(|window| window == needle)
+    }
+
+    #[test]
+    fn writings_are_local_encrypted_and_survive_reopen() {
+        let dir = TempDir::new("writing-local");
+        let path = dir.path.join("v.redb");
+        let key = b"owner\0id".to_vec();
+        let value = b"local-secret-3f9a".to_vec();
+        {
+            let volume = dir.volume();
+            let before = volume.root(MAIN_ROOT).unwrap();
+            volume
+                .edit_writings(&[WritingEdit {
+                    key: key.clone(),
+                    value: Some(value.clone()),
+                }])
+                .unwrap();
+            assert_eq!(volume.writing(&key).unwrap(), Some(value.clone()));
+            assert_eq!(
+                volume.writings(b"owner\0").unwrap(),
+                vec![(key.clone(), value.clone())]
+            );
+            assert_eq!(volume.root(MAIN_ROOT).unwrap(), before);
+            assert!(volume
+                .view(MAIN_ROOT)
+                .unwrap()
+                .entities()
+                .unwrap()
+                .is_empty());
+        }
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!contains(&raw, &value), "writing page leaked plaintext");
+        let volume = Volume::open(&path, None).unwrap();
+        assert_eq!(volume.writing(&key).unwrap(), Some(value.clone()));
+        volume.collect_garbage(crate::gc::MAIN_HISTORY).unwrap();
+        assert_eq!(volume.writing(&key).unwrap(), Some(value));
+    }
+
+    #[test]
+    fn committing_and_settling_share_one_transaction() {
+        let dir = TempDir::new("writing-atomic");
+        let volume = dir.volume();
+        let driver = NoRows;
+        let key = b"owner\0id".to_vec();
+        volume
+            .edit_writings(&[WritingEdit {
+                key: key.clone(),
+                value: Some(b"open".to_vec()),
+            }])
+            .unwrap();
+        let entity = eid(1);
+        let first = block(entity, vec![], b"a");
+        let first_hash = first.hash().unwrap();
+        let child = block(entity, vec![first_hash], b"b");
+        let child_hash = child.hash().unwrap();
+        let base = volume
+            .commit(MAIN_ROOT, None, CommitBatch::of_blocks(vec![first]))
+            .unwrap();
+
+        let wrong = crate::roots::RootHash::from_bytes([0x55; 32]);
+        assert_ne!(wrong, base.root);
+        let error = volume
+            .commit_settling_writing(
+                Some(wrong),
+                CommitBatch::of_blocks(vec![child.clone()]),
+                &driver,
+                WritingEdit {
+                    key: key.clone(),
+                    value: Some(b"settled".to_vec()),
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::ExpectedRootMismatch { .. }),
+            "{error}"
+        );
+        assert_eq!(volume.root(MAIN_ROOT).unwrap(), Some(base.root));
+        assert_eq!(volume.writing(&key).unwrap(), Some(b"open".to_vec()));
+        assert_eq!(
+            volume.view(MAIN_ROOT).unwrap().heads(&entity).unwrap(),
+            vec![first_hash]
+        );
+
+        let done = volume
+            .commit_settling_writing(
+                Some(base.root),
+                CommitBatch::of_blocks(vec![child.clone()]),
+                &driver,
+                WritingEdit {
+                    key: key.clone(),
+                    value: Some(b"settled".to_vec()),
+                },
+            )
+            .unwrap();
+        assert_eq!(done.accepted, 1);
+        assert_eq!(volume.root(MAIN_ROOT).unwrap(), Some(done.root));
+        assert_eq!(volume.writing(&key).unwrap(), Some(b"settled".to_vec()));
+        assert_eq!(
+            volume.view(MAIN_ROOT).unwrap().heads(&entity).unwrap(),
+            vec![child_hash]
+        );
+
+        // A commit that brings nothing new still settles the writing.
+        let noop = volume
+            .commit_settling_writing(
+                Some(done.root),
+                CommitBatch::of_blocks(vec![child]),
+                &driver,
+                WritingEdit {
+                    key: key.clone(),
+                    value: Some(b"settled-noop".to_vec()),
+                },
+            )
+            .unwrap();
+        assert_eq!(noop.root, done.root);
+        assert_eq!((noop.accepted, noop.skipped), (0, 1));
+        assert_eq!(
+            volume.writing(&key).unwrap(),
+            Some(b"settled-noop".to_vec())
+        );
+    }
+}

@@ -568,17 +568,24 @@ pub trait Library: VaultFacts {
 /// (`POST /v1/writings` and the FFI `bridge_writing`).
 ///
 /// A writing is text a person has not saved yet. It lives in the vault file of
-/// the machine that holds the library, outside every tree: it is never synced
-/// and never reaches main until [`WritingCommand::Publish`]. `owner` keeps the
-/// installations that share one node from listing each other's text; it is not
-/// an access check, whoever may call this surface may name any owner.
+/// the machine that holds the library, outside every tree: its pages are
+/// encrypted, it is never synced or exported, and it never reaches main until
+/// [`WritingCommand::Publish`]. `owner` keeps the installations that share one
+/// node from listing each other's text; it is not an access check, whoever may
+/// call this surface may name any owner.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WritingCommand {
     /// Everything not settled yet, most recent first: `{"writings":[…]}`.
+    /// Stale settled receipts are cleaned up while listing.
     List { owner: String },
     /// Autosave. `expected` is the revision the caller last saw, 0 at first.
-    /// Returns `{"revision"}`.
+    /// Returns `{"revision"}`. Repeating the same body and target at the same
+    /// or the immediately preceding revision returns the stored revision.
+    ///
+    /// After settlement this is a [`ErrorCode::WritingConflict`]: the conflict
+    /// carries a receipt only when `expected` is the settled revision, because
+    /// only the caller that submitted that revision may adopt the receipt.
     Put {
         owner: String,
         id: String,
@@ -588,9 +595,20 @@ pub enum WritingCommand {
         target: serde_json::Value,
     },
     /// Give it up. A late `put` can no longer bring it back.
-    Discard { owner: String, id: String },
+    ///
+    /// `expected` is required: a discard at another revision of an open writing
+    /// is `moved`, so a stale window cannot remove work saved since it last
+    /// looked. Discarding an already settled writing is idempotent. `expected:
+    /// 0` without a stored writing records a tombstone; a non-zero expectation
+    /// without one is `moved` with revision 0.
+    Discard {
+        owner: String,
+        id: String,
+        expected: u64,
+    },
     /// Save revision `revision` to main, once. Returns `{"entity","head"}`;
-    /// repeating the call returns the same receipt.
+    /// repeating the call at the settled revision returns the same receipt. A
+    /// different revision after settlement is `settled` without a receipt.
     Publish {
         owner: String,
         id: String,
@@ -599,7 +617,8 @@ pub enum WritingCommand {
     },
 }
 
-/// What a formal save writes.
+/// What a formal save writes. The body comes from the stored writing; a
+/// receipt never contains the body or the host target, only `entity` and `head`.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WritingWrite {

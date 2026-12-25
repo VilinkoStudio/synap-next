@@ -44,7 +44,7 @@ pub enum WritingPublish {
     Edit { entity: EntityId, base: BlockHash },
 }
 
-/// 一次正式保存的结果。重试得到的是同一份。
+/// 一次正式保存的结果。重试得到的是同一份；不含正文或宿主目标。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WritingReceipt {
     pub entity: String,
@@ -57,6 +57,7 @@ pub struct WritingReceipt {
 pub enum WritingConflict {
     #[error("this writing was saved elsewhere as revision {revision}")]
     Moved { revision: u64 },
+    /// 回执只在请求的版本正好是收尾版本时给出。
     #[error("this writing is already settled")]
     Settled { receipt: Option<WritingReceipt> },
     #[error("the body changed since this writing began")]
@@ -91,6 +92,7 @@ struct Settled {
 }
 
 impl Stored {
+    /// 收尾只保留收尾版本和回执，正文与宿主目标都不留。
     fn settle(mut self, receipt: Option<WritingReceipt>) -> Self {
         self.settled = Some(Settled {
             revision: self.revision,
@@ -102,6 +104,22 @@ impl Stored {
         self
     }
 
+    fn tombstone(now: u64) -> Self {
+        Self {
+            revision: 0,
+            opened_ms: now,
+            updated_ms: now,
+            body: String::new(),
+            target: serde_json::Value::Null,
+            settled: None,
+        }
+    }
+
+    /// 已收尾的回执过期后当作不存在；没收尾的工作稿永不过期。
+    fn is_stale(&self, now: u64) -> bool {
+        self.settled.is_some() && now.saturating_sub(self.updated_ms) > RECEIPT_TTL_MS
+    }
+
     fn edit(&self, key: Vec<u8>) -> Result<WritingEdit, EngineError> {
         let value = serde_json::to_vec(self).map_err(|err| EngineError::Io(err.to_string()))?;
         Ok(WritingEdit {
@@ -109,6 +127,16 @@ impl Stored {
             value: Some(value),
         })
     }
+}
+
+fn remove_writing(key: Vec<u8>) -> WritingEdit {
+    WritingEdit { key, value: None }
+}
+
+fn next_revision(expected: u64) -> Result<u64, EngineError> {
+    expected
+        .checked_add(1)
+        .ok_or_else(|| EngineError::InvalidInput("writing revision is exhausted".to_owned()))
 }
 
 fn decode(bytes: &[u8]) -> Result<Stored, EngineError> {
@@ -133,14 +161,19 @@ fn key_of(owner: &str, id: &str) -> Result<Vec<u8>, EngineError> {
 }
 
 impl Engine {
-    /// 这个归属下还没收尾的工作稿，最近写的在前。
+    /// 这个归属下还没收尾的工作稿，最近写的在前。顺手清掉过期的回执。
     pub fn writings(&self, owner: &str) -> Result<Vec<Writing>, EngineError> {
         checked("owner", owner)?;
         let prefix = [owner.as_bytes(), b"\0"].concat();
+        let now = now_ms();
         let mut open = Vec::new();
+        let mut stale = Vec::new();
         for (key, value) in self.volume.writings(&prefix)? {
             let stored = decode(&value)?;
             if stored.settled.is_some() {
+                if stored.is_stale(now) {
+                    stale.push(remove_writing(key));
+                }
                 continue;
             }
             open.push(Writing {
@@ -152,6 +185,9 @@ impl Engine {
                 target: stored.target,
             });
         }
+        if !stale.is_empty() {
+            self.volume.edit_writings(&stale)?;
+        }
         open.sort_by(|a, b| (b.updated_ms, &b.id).cmp(&(a.updated_ms, &a.id)));
         Ok(open)
     }
@@ -159,6 +195,7 @@ impl Engine {
     /// 自动保存。`expected` 是写入方看到的版本，第一次是 0；返回存好的版本。
     ///
     /// 上一次其实存成了、只是没收到回复时，带着同样内容再来一次会得到同一个版本。
+    /// 收尾后重发不会写回去：`expected` 正好是收尾那一版时才带回执，否则回执为空。
     pub fn put_writing(
         &mut self,
         owner: &str,
@@ -173,23 +210,37 @@ impl Engine {
         let opened_ms = match self.volume.writing(&key)? {
             Some(bytes) => {
                 let stored = decode(&bytes)?;
-                if let Some(settled) = stored.settled {
-                    return Err(WritingConflict::Settled {
-                        receipt: settled.receipt,
+                if let Some(settled) = &stored.settled {
+                    if stored.is_stale(now) {
+                        if expected != 0 {
+                            self.volume.edit_writings(&[remove_writing(key.clone())])?;
+                            return Err(WritingConflict::Settled { receipt: None }.into());
+                        }
+                        edits = self.stale_receipts(owner, now)?;
+                        now
+                    } else {
+                        let receipt = if expected == settled.revision {
+                            settled.receipt.clone()
+                        } else {
+                            None
+                        };
+                        return Err(WritingConflict::Settled { receipt }.into());
                     }
-                    .into());
-                }
-                let same = stored.body == body && stored.target == target;
-                if same && (stored.revision == expected || stored.revision == expected + 1) {
-                    return Ok(stored.revision);
-                }
-                if stored.revision != expected {
-                    return Err(WritingConflict::Moved {
-                        revision: stored.revision,
+                } else {
+                    let same = stored.body == body && stored.target == target;
+                    let replayed = stored.revision == expected
+                        || expected.checked_add(1) == Some(stored.revision);
+                    if same && replayed {
+                        return Ok(stored.revision);
                     }
-                    .into());
+                    if stored.revision != expected {
+                        return Err(WritingConflict::Moved {
+                            revision: stored.revision,
+                        }
+                        .into());
+                    }
+                    stored.opened_ms
                 }
-                stored.opened_ms
             }
             None if expected == 0 => {
                 edits = self.stale_receipts(owner, now)?;
@@ -199,7 +250,7 @@ impl Engine {
             None => return Err(WritingConflict::Settled { receipt: None }.into()),
         };
         let stored = Stored {
-            revision: expected + 1,
+            revision: next_revision(expected)?,
             opened_ms,
             updated_ms: now,
             body,
@@ -211,31 +262,56 @@ impl Engine {
         Ok(stored.revision)
     }
 
-    /// 放弃。之后晚到的自动保存一律被拒绝；已经正式保存的不受影响。
-    pub fn discard_writing(&mut self, owner: &str, id: &str) -> Result<(), EngineError> {
+    /// 放弃 `expected` 那一版。版本不符是 [`WritingConflict::Moved`]，
+    /// 不会删掉别处后来存下的字；已经收尾的丢弃是幂等的。
+    ///
+    /// 还没有记录时只允许 `expected == 0`，留下一份挡住晚到第一次自动保存的墓碑。
+    pub fn discard_writing(
+        &mut self,
+        owner: &str,
+        id: &str,
+        expected: u64,
+    ) -> Result<(), EngineError> {
         let key = key_of(owner, id)?;
+        let now = now_ms();
         let stored = match self.volume.writing(&key)? {
-            Some(bytes) => decode(&bytes)?,
-            // 第一次自动保存可能还在路上，也要留下回执挡住它。
-            None => Stored {
-                revision: 0,
-                opened_ms: now_ms(),
-                updated_ms: 0,
-                body: String::new(),
-                target: serde_json::Value::Null,
-                settled: None,
-            },
+            Some(bytes) => {
+                let stored = decode(&bytes)?;
+                if stored.settled.is_some() {
+                    if !stored.is_stale(now) {
+                        return Ok(());
+                    }
+                    if expected != 0 {
+                        self.volume.edit_writings(&[remove_writing(key.clone())])?;
+                        return Err(WritingConflict::Moved { revision: 0 }.into());
+                    }
+                    None
+                } else {
+                    if stored.revision != expected {
+                        return Err(WritingConflict::Moved {
+                            revision: stored.revision,
+                        }
+                        .into());
+                    }
+                    Some(stored)
+                }
+            }
+            None => None,
         };
-        if stored.settled.is_none() {
-            let edit = stored.settle(None).edit(key)?;
-            self.volume.edit_writings(&[edit])?;
-        }
+        let (mut edits, stored) = match stored {
+            Some(stored) => (Vec::new(), stored),
+            None if expected == 0 => (self.stale_receipts(owner, now)?, Stored::tombstone(now)),
+            None => return Err(WritingConflict::Moved { revision: 0 }.into()),
+        };
+        edits.push(stored.settle(None).edit(key)?);
+        self.volume.edit_writings(&edits)?;
         Ok(())
     }
 
     /// 正式保存工作稿的这一版：核对目标、写一次库、收尾，一个提交完成。
     ///
     /// 目标变了就拒绝，正文和工作稿都不动。正文和现在的一样时不产生新版本。
+    /// 同一版重试返回同一份回执；收尾在别的版本上或已经放弃时回执为空。
     pub fn publish_writing(
         &mut self,
         owner: &str,
@@ -244,14 +320,23 @@ impl Engine {
         publish: WritingPublish,
     ) -> Result<WritingReceipt, EngineError> {
         let key = key_of(owner, id)?;
+        let now = now_ms();
         let Some(bytes) = self.volume.writing(&key)? else {
             return Err(WritingConflict::Settled { receipt: None }.into());
         };
         let stored = decode(&bytes)?;
-        if let Some(settled) = stored.settled {
-            return match settled.receipt {
-                Some(receipt) if settled.revision == revision => Ok(receipt),
-                receipt => Err(WritingConflict::Settled { receipt }.into()),
+        if let Some(settled) = &stored.settled {
+            if stored.is_stale(now) {
+                self.volume.edit_writings(&[remove_writing(key.clone())])?;
+                return Err(WritingConflict::Settled { receipt: None }.into());
+            }
+            return if settled.revision == revision {
+                match &settled.receipt {
+                    Some(receipt) => Ok(receipt.clone()),
+                    None => Err(WritingConflict::Settled { receipt: None }.into()),
+                }
+            } else {
+                Err(WritingConflict::Settled { receipt: None }.into())
             };
         }
         if stored.revision != revision {
@@ -370,8 +455,8 @@ impl Engine {
         let mut stale = Vec::new();
         for (key, value) in self.volume.writings(&prefix)? {
             let stored = decode(&value)?;
-            if stored.settled.is_some() && now.saturating_sub(stored.updated_ms) > RECEIPT_TTL_MS {
-                stale.push(WritingEdit { key, value: None });
+            if stored.is_stale(now) {
+                stale.push(remove_writing(key));
             }
         }
         Ok(stale)
@@ -409,5 +494,16 @@ fn body_of(
             message: "it has no body".to_owned(),
         }
         .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_overflow_is_refused() {
+        let error = next_revision(u64::MAX).unwrap_err();
+        assert!(matches!(error, EngineError::InvalidInput(_)), "{error}");
     }
 }

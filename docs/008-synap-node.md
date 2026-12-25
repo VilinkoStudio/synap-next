@@ -126,8 +126,8 @@ flowchart LR
 
 | 入口 | 发现与读取 | 写入与审阅 |
 | --- | --- | --- |
-| App HTTP / WS | `catalog` 和定义详情；`read` 在 main 或指定草稿上读同一快照的多个窗口，可续页；`watch` 只订阅 main | 实体构造、挂载 `POST /v1/entities/{id}/attachments`、方法调用、删除；`POST /v1/drafts/{id}/batch` 提交整批，应用时传审核根 |
-| 本地 FFI | `bridge_metadata`、`bridge_read` 与 main 的订阅；桥支持的目标未必都已在 Dart 方法上开放 | 独立 FFI 接口不变，不新增 attach；`bridge_draft` 可接操作列表和审核根；[App 的情景录入](007-synap-app.md) 当前分步暂存 |
+| App HTTP / WS | `catalog` 和定义详情；`read` 在 main 或指定草稿上读同一快照的多个窗口，可续页；`watch` 只订阅 main | 实体构造、挂载 `POST /v1/entities/{id}/attachments`、方法调用、删除；`POST /v1/drafts/{id}/batch` 提交整批，应用时传审核根；`POST /v1/writings` 管本机工作稿 |
+| 本地 FFI | `bridge_metadata`、`bridge_read` 与 main 的订阅；桥支持的目标未必都已在 Dart 方法上开放 | 独立 FFI 接口不变，不新增 attach；`bridge_draft` 可接操作列表和审核根；`bridge_writing` 与 HTTP 工作稿同形；[App 的情景录入](007-synap-app.md) 当前分步暂存 |
 | `synap-node` 在线命令 | `describe`、`get`、`rows`，`rows` 按键前缀和条数读，不持续订阅 | `create`、`call`、`attach <id> --trait <trait> [--schema <schema>] [--args <json>] [--draft <id>]`；`ingest` 在新草稿里归档；`draft batch` 可从 stdin 读计划；`draft apply` 自行读取最新变更集再提交 |
 | MCP 与内置 AI | `describe`、`get` 单读或批读、`search`；`query` 按前缀读覆盖值或按窗口读有序行 | `construct`、`call`、`attach`、`draft`；`attach` 参数 `{entity, trait, schema?, args?, draft?}`；删除只能放进 `draft.batch`，其中支持 `op: "attach"` 与 `bind`。内置只读模式拒绝写入 |
 
@@ -144,6 +144,16 @@ HTTP 用 `POST /v1/read/entities`，请求体与批量 `get` 相同。读取草�
 **出错时保留原意。** 省略目标才读 main。空白草稿 ID（`invalid_query`）须改参数，草稿不存在（`draft_missing`）须重新选择。缺少投影、读取失败或接口不支持应各自说明；只有成功读到零行才可把这个窗口显示为空。不要换库、改读 main 或过滤另一页作为替代。
 
 **两次审阅不能互换。** [006 §13.5](006-synap-runtime.md#135-批量写入draftbatch) 的 `batch` 是草稿内的一步。要发布人看过的版本，调用方须保存那次 `changeset` 的 `root`，将其作为 `expected_root` 交给 `apply`。`draft_changed` 要重新审阅，`applied: false` 也不算发布。当前 CLI 自取根只能防止取根后草稿又变，不能确认先前单独审过的版本。需要这项保证的脚本应走可显式传根的 HTTP 接口；CLI 要支持这种用法，也需允许调用者传入原审核根。
+
+### 未保存的工作稿
+
+还没正式保存的正文是**本机工作稿**，存在库卷的 `writings` 表里，按 `owner` 分开。它不产生块、不进任何树，不参加同步、导出、搜索或投影；main 的 `root`、`read`、`watch` 都看不到它。卷页加密，所以工作稿和收尾记录落盘时是密文。`owner` 只是同一个库里的分区名，不是权限检查：能调用这个接口的人可以写任意 `owner`。只有真正持有库的实现提供它：App HTTP（`POST /v1/writings`）与本地 FFI（`bridge_writing`）用同一份 JSON；MCP、内置 AI 和 `synap-node` 在线命令都不提供。失败走统一错误信封，HTTP 状态 409、错误码 `writing_conflict`，`details.reason` 是 `moved`、`settled`、`changed`、`deleted`、`heads`、`refused` 或 `context`。
+
+* `{"op":"list","owner":...}` 返回 `{"writings":[{id,revision,opened_ms,updated_ms,body,target}]}`，只列还没收尾的，最近写的在前；过期的收尾记录会在列表时清掉。
+* `{"op":"put","owner":...,"id":...,"expected":<上次版本，首次 0>,"body":...,"target"?:...}` 自动保存，返回 `{"revision"}`。`expected` 是写入方最后看到的版本；不符是 `moved`，并带实际 `revision`。正文和 `target` 都没变、`expected` 是本版或上一版的重发返回同一版本，不额外加一。收尾后不能再存：`expected` 等于收尾那一版时 `settled` 的 `details.receipt` 带当时回执（只有 `entity`、`head`）；其他版本 `receipt` 为空。客户端只能在自己提交过那一版时采用回执，不能把别版的回执安到这次保存上。
+* `{"op":"discard","owner":...,"id":...,"expected":<版本>}` 放弃，`expected` 必填。还没收尾且版本不符是 `moved`，不会删掉别处后来存下的字；已经收尾的丢弃幂等成功。还没有记录时只允许 `expected: 0`，留下不含正文的墓碑，挡住晚到的第一次 `put`；非零是 `moved`（实际版本 0）。
+* `{"op":"publish","owner":...,"id":...,"revision":<要提交的版本>,"write":...}` 正式保存，`write` 是 `{"kind":"create","schema":...,"args"?:...,"context"?:...}` 或 `{"kind":"edit","entity":...,"base":...}`，成功返回 `{"entity","head"}`。发布在同一个事务里把块写进 main 并把工作稿收尾成不含正文和 `target` 的收尾记录：要么两者都落盘，要么都不动。`revision` 必须等于当前版本，否则 `moved`；同一版重试返回同一份 `{"entity","head"}`，收尾在别的版本上或已经放弃时 `settled` 不回执。正文与记录当前内容相同不新增版本；`edit` 比较 `base` 那一版和现在的正文，别处只改标题、勾选等其他字段不妨碍保存；正文被改、记录删除、多头、记录不接受新正文或情景不能再收下时返回对应原因，工作稿和 main 都不动。
+* 收尾记录保留 30 天后清理；未收尾的工作稿不过期。过期回执视为不存在，同一个 `id` 可以用 `expected: 0` 重新开始。
 
 默认 `serve` 起两个 listener：`127.0.0.1:8790` 给 App，`127.0.0.1:8791` 给 AI。`--listen` / `--mcp-listen` 分别改它们；暴露到公网时分开授权。
 

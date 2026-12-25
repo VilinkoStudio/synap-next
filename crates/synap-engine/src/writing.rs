@@ -30,8 +30,12 @@ pub(crate) fn run(
             .put_writing(&owner, &id, expected, body, target)
             .map(|revision| json!({ "revision": revision }))
             .map_err(engine_error),
-        WritingCommand::Discard { owner, id } => engine
-            .discard_writing(&owner, &id)
+        WritingCommand::Discard {
+            owner,
+            id,
+            expected,
+        } => engine
+            .discard_writing(&owner, &id, expected)
             .map(|()| json!({}))
             .map_err(engine_error),
         WritingCommand::Publish {

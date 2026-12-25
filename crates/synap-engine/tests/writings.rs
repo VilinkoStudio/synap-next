@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use synap_engine::{open_session, with_engine, EngineLibrary, MainWatcher};
-use synap_store::export_blocks;
+use synap_store::{export_blocks, WritingEdit};
 use synap_surface::{ErrorCode, Library, LibraryError, VaultFacts, WritingCommand};
 
 const RECORD: &str = "std/record@1";
@@ -82,10 +82,18 @@ fn records(library: &EngineLibrary) -> usize {
         .count()
 }
 
-fn reason(error: LibraryError) -> String {
+fn details(error: LibraryError) -> Value {
     assert_eq!(error.code, ErrorCode::WritingConflict, "{error:?}");
     assert_eq!(error.status, 409);
-    error.details.unwrap()["reason"].as_str().unwrap().into()
+    error.details.unwrap()
+}
+
+fn reason(error: LibraryError) -> String {
+    details(error)["reason"].as_str().unwrap().into()
+}
+
+fn stored_key(id: &str) -> Vec<u8> {
+    [b"local".as_slice(), b"\0", id.as_bytes()].concat()
 }
 
 /// main 拥有的全部块的明文里有没有这段文字。这正是会被同步出去的那一批。
@@ -237,34 +245,238 @@ fn repeating_a_save_returns_the_same_record() {
 }
 
 #[test]
+fn settled_receipts_match_only_the_submitted_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("vault");
+    let first_revision;
+    let second_revision;
+    let receipt;
+    {
+        let library = open_session(&dir, "writing").unwrap().library;
+        first_revision = put(&library, "w1", 0, "一").unwrap();
+        second_revision = put(&library, "w1", first_revision, "一二").unwrap();
+        receipt = publish(&library, "w1", second_revision, create("一二", None)).unwrap();
+        assert_eq!(
+            publish(&library, "w1", second_revision, create("一二", None)).unwrap(),
+            receipt,
+            "同一版重试必须拿回同一份回执"
+        );
+
+        // 别的版本不能把这份回执当成自己的保存结果。
+        let error = publish(&library, "w1", first_revision, create("一二", None)).unwrap_err();
+        let conflict = details(error);
+        assert_eq!(conflict["reason"], "settled");
+        assert!(conflict["receipt"].is_null(), "{conflict}");
+
+        let error = put(&library, "w1", first_revision, "另一个窗口").unwrap_err();
+        let conflict = details(error);
+        assert_eq!(conflict["reason"], "settled");
+        assert!(conflict["receipt"].is_null(), "{conflict}");
+
+        // 客户端只认自己提交过的那一版；这一版仍带回执，但不含正文。
+        let error = put(&library, "w1", second_revision, "接着写").unwrap_err();
+        let conflict = details(error);
+        assert_eq!(conflict["reason"], "settled");
+        assert_eq!(conflict["receipt"], receipt);
+        let object = conflict["receipt"].as_object().unwrap();
+        assert_eq!(object.len(), 2, "{conflict}");
+        assert!(object.contains_key("entity") && object.contains_key("head"));
+        assert!(!conflict.to_string().contains("一二"), "{conflict}");
+        assert!(open_ids(&library).is_empty());
+        assert_eq!(records(&library), 1);
+    }
+    // 落盘的收尾记录也不留正文或宿主目标。
+    with_engine(&dir, |engine| {
+        let raw = engine
+            .volume()
+            .writing(&stored_key("w1"))
+            .map_err(|err| err.to_string())?
+            .unwrap();
+        let stored: Value = serde_json::from_slice(&raw).map_err(|err| err.to_string())?;
+        assert_eq!(stored["body"], "");
+        assert_eq!(stored["target"], Value::Null);
+        assert_eq!(stored["settled"]["revision"], second_revision);
+        assert_eq!(stored["settled"]["receipt"], receipt);
+        assert!(!String::from_utf8(raw).unwrap().contains("一二"));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_stale_discard_cannot_remove_newer_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let library = open_session(temp.path().join("vault").as_path(), "writing")
+        .unwrap()
+        .library;
+    let discard = |id: &str, expected: u64| {
+        send(
+            &library,
+            json!({"op": "discard", "owner": "local", "id": id, "expected": expected}),
+        )
+    };
+    let first = put(&library, "w1", 0, "一").unwrap();
+    let second = put(&library, "w1", first, "一二").unwrap();
+    let error = discard("w1", first).unwrap_err();
+    let conflict = details(error);
+    assert_eq!(conflict["reason"], "moved");
+    assert_eq!(conflict["revision"], second);
+    assert_eq!(open_ids(&library), [("w1".into(), "一二".into())]);
+    discard("w1", second).unwrap();
+    assert!(open_ids(&library).is_empty());
+}
+
+#[test]
+fn revision_overflow_is_a_conflict_not_a_panic() {
+    let temp = tempfile::tempdir().unwrap();
+    let library = open_session(temp.path().join("vault").as_path(), "writing")
+        .unwrap()
+        .library;
+    let revision = put(&library, "w1", 0, "一").unwrap();
+    // 同样内容带着最大版本重发：旧检查里的 expected + 1 会溢出 panic。
+    let error = put(&library, "w1", u64::MAX, "一").unwrap_err();
+    let conflict = details(error);
+    assert_eq!(conflict["reason"], "moved");
+    assert_eq!(conflict["revision"], revision);
+
+    let error = put(&library, "w1", u64::MAX, "另一").unwrap_err();
+    assert_eq!(reason(error), "moved");
+    let error = publish(&library, "w1", u64::MAX, create("一", None)).unwrap_err();
+    assert_eq!(reason(error), "moved");
+    let error = send(
+        &library,
+        json!({"op": "discard", "owner": "local", "id": "w1", "expected": u64::MAX}),
+    )
+    .unwrap_err();
+    let conflict = details(error);
+    assert_eq!(conflict["reason"], "moved");
+    assert_eq!(conflict["revision"], revision);
+
+    // 还没有记录时非零版本是 moved，不是新的一份。
+    let error = send(
+        &library,
+        json!({"op": "discard", "owner": "local", "id": "w2", "expected": u64::MAX}),
+    )
+    .unwrap_err();
+    let conflict = details(error);
+    assert_eq!(conflict["reason"], "moved");
+    assert_eq!(conflict["revision"], 0);
+    assert_eq!(open_ids(&library), [("w1".into(), "一".into())]);
+}
+
+#[test]
+fn discard_requires_an_expected_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let library = open_session(temp.path().join("vault").as_path(), "writing")
+        .unwrap()
+        .library;
+    let error = send(
+        &library,
+        json!({"op": "discard", "owner": "local", "id": "w1"}),
+    )
+    .unwrap_err();
+    assert_eq!(error.status, 400);
+    assert_eq!(error.code, ErrorCode::InvalidQuery);
+    assert!(error.message.contains("expected"), "{}", error.message);
+}
+
+#[test]
+fn expired_receipts_are_cleaned_and_ids_can_be_reused() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("vault");
+    {
+        let library = open_session(&dir, "writing").unwrap().library;
+        let revision = put(&library, "w1", 0, "旧").unwrap();
+        publish(&library, "w1", revision, create("旧", None)).unwrap();
+        let revision = put(&library, "w2", 0, "另一份").unwrap();
+        send(
+            &library,
+            json!({"op": "discard", "owner": "local", "id": "w2", "expected": revision}),
+        )
+        .unwrap();
+    }
+    // 把两份收尾记录的时间拨到 30 天前。
+    with_engine(&dir, |engine| {
+        for id in ["w1", "w2"] {
+            let key = stored_key(id);
+            let raw = engine
+                .volume()
+                .writing(&key)
+                .map_err(|err| err.to_string())?
+                .unwrap();
+            let mut stored: Value = serde_json::from_slice(&raw).map_err(|err| err.to_string())?;
+            stored["updated_ms"] = json!(0);
+            let encoded = serde_json::to_vec(&stored).map_err(|err| err.to_string())?;
+            engine
+                .volume()
+                .edit_writings(&[WritingEdit {
+                    key,
+                    value: Some(encoded),
+                }])
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    {
+        let library = open_session(&dir, "writing").unwrap().library;
+        assert!(open_ids(&library).is_empty());
+    }
+    with_engine(&dir, |engine| {
+        assert!(engine
+            .volume()
+            .writing(&stored_key("w1"))
+            .map_err(|err| err.to_string())?
+            .is_none());
+        assert!(engine
+            .volume()
+            .writing(&stored_key("w2"))
+            .map_err(|err| err.to_string())?
+            .is_none());
+        Ok(())
+    })
+    .unwrap();
+    let library = open_session(&dir, "writing").unwrap().library;
+    assert_eq!(put(&library, "w1", 0, "新").unwrap(), 1);
+    assert_eq!(put(&library, "w2", 0, "也新").unwrap(), 1);
+}
+
+#[test]
 fn a_discarded_writing_stays_discarded() {
     let temp = tempfile::tempdir().unwrap();
     let library = open_session(temp.path().join("vault").as_path(), "writing")
         .unwrap()
         .library;
-    let discard = |id: &str| {
+    let discard = |id: &str, expected: u64| {
         send(
             &library,
-            json!({"op": "discard", "owner": "local", "id": id}),
+            json!({"op": "discard", "owner": "local", "id": id, "expected": expected}),
         )
     };
     let revision = put(&library, "w1", 0, "不要了").unwrap();
-    discard("w1").unwrap();
-    discard("w1").unwrap();
-    assert_eq!(
-        reason(put(&library, "w1", revision, "晚到的").unwrap_err()),
-        "settled"
-    );
+    discard("w1", 0).unwrap_err();
+    discard("w1", revision).unwrap();
+    discard("w1", revision).unwrap();
+    discard("w1", revision + 99).unwrap();
+    let error = put(&library, "w1", revision, "晚到的").unwrap_err();
+    let conflict = details(error);
+    assert_eq!(conflict["reason"], "settled");
+    assert!(conflict["receipt"].is_null());
     assert_eq!(
         reason(publish(&library, "w1", revision, create("不要了", None)).unwrap_err()),
         "settled"
     );
     // 第一次自动保存还没到，就先放弃了。
-    discard("w2").unwrap();
+    discard("w2", 0).unwrap();
     assert_eq!(
         reason(put(&library, "w2", 0, "晚到的第一次").unwrap_err()),
         "settled"
     );
+    // 没有记录的非零版本不是新的一份。
+    let error = discard("w3", 1).unwrap_err();
+    let conflict = details(error);
+    assert_eq!(conflict["reason"], "moved");
+    assert_eq!(conflict["revision"], 0);
     assert!(open_ids(&library).is_empty());
     assert_eq!(records(&library), 0);
 }
