@@ -110,6 +110,8 @@ projection "me.course/failing" {
 --   compose  ui.embed({ref, density}) ui.container({projection, key_prefix, lens, item_density})
 -- gap: xs|sm|md|lg  align: start|center|end|stretch  role: title|subtitle|body|caption|code
 -- tone: neutral|accent|ok|warn|danger  kind: primary|secondary|ghost|danger
+-- Luau syntax works: type annotations, `if a then b else c`, `x += 1`. With --!strict on line 1,
+-- `synap-node check --file x.lua [--draft id]` finds typos and unchecked optionals without running it.
 -- No os/io/time/random/coroutine; pairs() is sorted. Invalid sums abort the write, not just one row."#;
 
 impl Engine {
