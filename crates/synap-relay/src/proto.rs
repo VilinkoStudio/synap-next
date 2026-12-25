@@ -111,8 +111,12 @@ impl FrameJson {
 pub enum WsMsg {
     /// 你好。`root` 是我的 `blockset` 根，空库不带。
     Hello { root: Option<String> },
-    /// 我的 `blockset` 根。
-    Root { root: Option<String> },
+    /// 我的 `blockset` 根。`durable` 说明中继重启后数据还在不在，不知道就不带。
+    Root {
+        root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        durable: Option<bool>,
+    },
     /// 这些节点给我。
     NodesReq { hashes: Vec<String> },
     /// 要到的节点。
