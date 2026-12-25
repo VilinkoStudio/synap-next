@@ -242,8 +242,8 @@ pub struct WorkerConfig {
     pub base_backoff: Duration,
     /// Maximum backoff delay for a failing item.
     pub max_backoff: Duration,
-    /// Polling interval when idle and no wakeup notification arrives.
-    pub poll_interval: Duration,
+    /// Delay before trying again after the store failed to read the queue or claim an item.
+    pub store_retry: Duration,
     /// Base agent configuration (timeouts, turn/tool budgets, temperature).
     pub agent_config: AgentConfig,
     /// Optional extra host instructions appended to every profile prompt.
@@ -258,7 +258,7 @@ impl Default for WorkerConfig {
             max_attempts: 4,
             base_backoff: Duration::from_secs(5),
             max_backoff: Duration::from_secs(300),
-            poll_interval: Duration::from_secs(2),
+            store_retry: Duration::from_secs(2),
             agent_config: AgentConfig::default(),
             extra_instructions: None,
         }
@@ -305,8 +305,8 @@ impl SceneQueueWorker {
         self
     }
 
-    /// Return a handle that callers can notify whenever a new entry is queued
-    /// or network connectivity returns.
+    /// Return a handle that callers must notify whenever they make an entry pending.
+    /// The worker does not poll: an entry nobody announced waits for the next wakeup.
     #[must_use]
     pub fn wakeup_handle(&self) -> Arc<Notify> {
         Arc::clone(&self.wakeup)
@@ -324,7 +324,7 @@ impl SceneQueueWorker {
     pub async fn tick(&self) -> Result<usize, String> {
         let mut jobs = JoinSet::new();
         let mut processed = 0;
-        for item in self.pending_heads().await? {
+        for item in self.pending_heads().await?.0 {
             if jobs.len() == self.config.max_concurrent_scenes.max(1) {
                 processed += usize::from(matches!(jobs.join_next().await, Some(Ok(true))));
             }
@@ -336,7 +336,8 @@ impl SceneQueueWorker {
         Ok(processed)
     }
 
-    async fn pending_heads(&self) -> Result<Vec<QueueItem>, String> {
+    /// Items that may start now, and when the next one waiting out a backoff may.
+    async fn pending_heads(&self) -> Result<(Vec<QueueItem>, Option<Instant>), String> {
         let pending = self.store.fetch_pending().await?;
         let in_flight = self
             .in_flight_scenes
@@ -345,14 +346,20 @@ impl SceneQueueWorker {
         let backoff = self.backoff_until.lock().expect("backoff lock poisoned");
         let now = Instant::now();
         let mut seen = HashSet::new();
-        Ok(pending
-            .into_iter()
-            .filter(|item| {
-                seen.insert(item.scene_id.clone())
-                    && !in_flight.contains(&item.scene_id)
-                    && backoff.get(&item.id).is_none_or(|until| *until <= now)
-            })
-            .collect())
+        let mut ready = Vec::new();
+        let mut next = None;
+        for item in pending {
+            if !seen.insert(item.scene_id.clone()) || in_flight.contains(&item.scene_id) {
+                continue;
+            }
+            match backoff.get(&item.id) {
+                Some(until) if *until > now => {
+                    next = Some(next.map_or(*until, |due: Instant| due.min(*until)));
+                }
+                _ => ready.push(item),
+            }
+        }
+        Ok((ready, next))
     }
 
     fn spawn(&self, jobs: &mut JoinSet<bool>, item: QueueItem) {
@@ -378,21 +385,27 @@ impl SceneQueueWorker {
 
     /// Refill free scene slots on enqueue or completion, including while another
     /// scene is waiting for its model. Finish already claimed work on shutdown.
+    /// With nothing queued it sleeps until notified; a retry wakes it when due.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
         let limit = self.config.max_concurrent_scenes.max(1);
         let mut jobs = JoinSet::new();
         while !*shutdown.borrow() {
+            let mut due = None;
             if jobs.len() < limit {
-                if let Ok(pending) = self.pending_heads().await {
-                    for item in pending.into_iter().take(limit - jobs.len()) {
-                        self.spawn(&mut jobs, item);
+                match self.pending_heads().await {
+                    Ok((ready, next)) => {
+                        due = next;
+                        for item in ready.into_iter().take(limit - jobs.len()) {
+                            self.spawn(&mut jobs, item);
+                        }
                     }
+                    Err(_) => due = Some(Instant::now() + self.config.store_retry),
                 }
             }
             tokio::select! {
                 _ = jobs.join_next(), if !jobs.is_empty() => {}
                 _ = self.wakeup.notified() => {}
-                _ = tokio::time::sleep(self.config.poll_interval) => {}
+                _ = until(due) => {}
                 changed = shutdown.changed() => {
                     if changed.is_err() { break; }
                 }
@@ -424,12 +437,17 @@ impl JobContext {
     }
 
     async fn process_item_inner(&self, item: &QueueItem) -> bool {
-        let claimed = match self.store.claim(&item.id, &self.config.worker_id).await {
-            Ok(true) => true,
-            Ok(false) | Err(_) => false,
-        };
-        if !claimed {
-            return false;
+        match self.store.claim(&item.id, &self.config.worker_id).await {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(_) => {
+                // Still pending. Without a delay the loop would claim it again at once.
+                self.backoff_until
+                    .lock()
+                    .expect("backoff lock poisoned")
+                    .insert(item.id.clone(), Instant::now() + self.config.store_retry);
+                return false;
+            }
         }
 
         let hint = item.intent_hint.profile();
@@ -693,6 +711,14 @@ impl JobContext {
     }
 }
 
+/// Sleep until `due`, or forever when there is nothing to wait for.
+async fn until(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 fn backoff_delay(base: Duration, cap: Duration, attempt: u16) -> Duration {
     let shift = u32::from(attempt.saturating_sub(1)).min(16);
     let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
@@ -728,6 +754,16 @@ mod tests {
         reviews: Mutex<Vec<(String, String, String)>>,
         retries: Mutex<Vec<(String, String)>>,
         failed: Mutex<Vec<(String, String)>>,
+        fetches: AtomicUsize,
+        claims: AtomicUsize,
+        /// How many of the next fetches / claims report a storage failure.
+        broken_fetches: AtomicUsize,
+        broken_claims: AtomicUsize,
+    }
+
+    fn take_one(left: &AtomicUsize) -> bool {
+        left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
     }
 
     impl MemoryQueueStore {
@@ -742,10 +778,18 @@ mod tests {
     #[async_trait]
     impl QueueStore for MemoryQueueStore {
         async fn fetch_pending(&self) -> Result<Vec<QueueItem>, String> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            if take_one(&self.broken_fetches) {
+                return Err("storage is busy".into());
+            }
             Ok(self.items.lock().expect("lock poisoned").clone())
         }
 
         async fn claim(&self, _item_id: &str, _worker_id: &str) -> Result<bool, String> {
+            self.claims.fetch_add(1, Ordering::SeqCst);
+            if take_one(&self.broken_claims) {
+                return Err("disk full".into());
+            }
             Ok(true)
         }
 
@@ -1252,5 +1296,102 @@ mod tests {
 
         assert_eq!(worker.tick().await.expect("attempt 2"), 1);
         assert_eq!(store.failed.lock().expect("lock poisoned").len(), 1);
+    }
+
+    /// Run the worker loop over `store` while `check` waits for what it expects.
+    async fn while_running<T>(
+        store: &Arc<MemoryQueueStore>,
+        replies: Vec<Result<ModelReply, ModelError>>,
+        config: WorkerConfig,
+        check: impl std::future::Future<Output = T>,
+    ) -> T {
+        let host = Arc::new(StubHost {
+            changeset: json!({}),
+        });
+        let model = Arc::new(ScriptedModel::new(replies));
+        let worker = SceneQueueWorker::new(model, host, store.clone(), config);
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(async move { worker.run(rx).await });
+        let value = tokio::time::timeout(Duration::from_secs(3), check)
+            .await
+            .expect("the worker never got there");
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("shutdown must wake a sleeping worker")
+            .unwrap();
+        value
+    }
+
+    async fn finished(store: &MemoryQueueStore, count: usize) {
+        while store.applied.lock().unwrap().len() < count {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    fn answered() -> Result<ModelReply, ModelError> {
+        Ok(ModelReply {
+            text: Some("answered".into()),
+            ..Default::default()
+        })
+    }
+
+    fn question(id: &str) -> QueueItem {
+        item(id, "scene", "question", IntentHint::Answer)
+    }
+
+    #[tokio::test]
+    async fn an_idle_worker_reads_the_queue_once_and_then_sleeps() {
+        let store = Arc::new(MemoryQueueStore::default());
+        let config = WorkerConfig {
+            store_retry: Duration::from_millis(1),
+            ..WorkerConfig::default()
+        };
+        while_running(&store, vec![], config, async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        })
+        .await;
+        assert_eq!(store.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_retry_runs_when_its_backoff_ends_without_a_notification() {
+        let store = Arc::new(MemoryQueueStore::with_items(vec![question("q")]));
+        let config = WorkerConfig {
+            base_backoff: Duration::from_millis(30),
+            ..WorkerConfig::default()
+        };
+        let replies = vec![Err(ModelError::new("503")), answered()];
+        while_running(&store, replies, config, finished(&store, 1)).await;
+        assert_eq!(store.retries.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn storage_failures_are_retried_later_and_never_spin() {
+        let store = Arc::new(MemoryQueueStore::with_items(vec![question("q")]));
+        store.broken_fetches.store(2, Ordering::SeqCst);
+        store.broken_claims.store(3, Ordering::SeqCst);
+        let config = WorkerConfig {
+            store_retry: Duration::from_millis(5),
+            ..WorkerConfig::default()
+        };
+        while_running(&store, vec![answered()], config, finished(&store, 1)).await;
+        assert_eq!(store.claims.load(Ordering::SeqCst), 4);
+
+        // Storage that stays broken costs one attempt per delay, not a busy core.
+        let stuck = Arc::new(MemoryQueueStore::with_items(vec![question("q")]));
+        stuck.broken_claims.store(usize::MAX, Ordering::SeqCst);
+        let config = WorkerConfig {
+            store_retry: Duration::from_millis(20),
+            ..WorkerConfig::default()
+        };
+        let started = Instant::now();
+        while_running(&stuck, vec![], config, async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        })
+        .await;
+        let allowed = started.elapsed().as_millis() as usize / 20 + 1;
+        let claims = stuck.claims.load(Ordering::SeqCst);
+        assert!((1..=allowed).contains(&claims), "{claims} > {allowed}");
     }
 }
