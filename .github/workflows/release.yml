@@ -72,8 +72,12 @@ jobs:
       - name: 构建服务端二进制
         run: |
           cargo build --release -p synap-node -p synap-relay
+          # `synap-node check` 用的静态分析器，和 synap-node 放在一起它就能找到。
+          cmake -S tools/luau-check -B target/luau-check -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/luau-check --target synap-luau-check --parallel
+          cp target/luau-check/synap-luau-check target/release/
           tar -C target/release -czf "synap-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" \
-            synap-node synap-relay
+            synap-node synap-relay synap-luau-check
 
       - uses: actions/upload-artifact@v4
         with:
@@ -185,11 +189,6 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: 安装 32 位宿主编译依赖（LuaJIT armv7 需要）
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-multilib
-
       - name: Android NDK 28.2
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
@@ -233,6 +232,12 @@ jobs:
             symbols=$(readelf --dyn-syms --wide "$so")
             if grep -Eq '[[:space:]]UND[[:space:]]+__clear_cache(@|$)' <<< "$symbols"; then
               echo "::error::$abi 的 libsynap_bridge.so 仍依赖外部 __clear_cache"
+              exit 1
+            fi
+            # Luau 是 C++，运行库必须静态链进来：APK 里没有 libc++_shared.so。
+            needed=$(readelf --dynamic --wide "$so")
+            if grep -q 'NEEDED.*libc++' <<< "$needed"; then
+              echo "::error::$abi 的 libsynap_bridge.so 依赖外部 C++ 运行库"
               exit 1
             fi
           done
