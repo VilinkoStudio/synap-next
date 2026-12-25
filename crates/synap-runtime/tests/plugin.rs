@@ -616,8 +616,8 @@ fn definitions_are_shareable_and_replicas_agree() {
         Definitions::load([STDLIB.as_bytes(), TODO.as_bytes()]).expect("definitions load"),
     );
     assert_eq!(definitions.plugins().len(), 2);
-    let shared_a = synap_runtime::Registry::from_shared(definitions.clone()).expect("first");
-    let shared_b = synap_runtime::Registry::from_shared(definitions).expect("second");
+    let shared_a = synap_runtime::Registry::from_shared(definitions.clone());
+    let shared_b = synap_runtime::Registry::from_shared(definitions);
     let payload_a = shared_a
         .construct(&name("vilinko.todo/item@1"), &args_for("共享", 5))
         .expect("a");

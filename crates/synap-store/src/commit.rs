@@ -280,6 +280,7 @@ impl Volume {
         // 6. 投影：驱动看新旧两个 heads 树的差异，算出各命名空间的行；
         //    映射里驱动不再维护的命名空间（定义变了、插件停了）在这次提交里摘掉。
         //    行树和映射各只写一次：新树走批量构建，已有树走批量编辑。
+        let rebuild = rebuild || driver.is_some_and(ProjectionDriver::requires_rebuild);
         let mut projections_root = old.projections;
         let mut writes = Vec::new();
         let mut invalidated = rebuild;
@@ -310,7 +311,11 @@ impl Volume {
                     .ok_or(StoreError::CorruptValue)?;
                 open_block(&codec, guard.value())
             };
-            let changed = changed_entities(&sealed, old.heads, heads_root, &fetch)?;
+            let changed = if rebuild {
+                Vec::new()
+            } else {
+                changed_entities(&sealed, old.heads, heads_root, &fetch)?
+            };
             let all = || current_entities(&sealed, heads_root, &fetch);
             let index = projection::IndexSnapshot {
                 nodes: &sealed,
@@ -374,6 +379,10 @@ impl Volume {
                 accepted: 0,
                 skipped,
             });
+        }
+        // 重算写的是整树，监听者只应收到新旧根间的净变化（包括撤销的行）。
+        if rebuild && root_name == MAIN_ROOT {
+            writes = projection::changes_between(&sealed, old.projections, projections_root)?;
         }
         let root = store_root(&txn, root_name, &new)?;
         if root_name == MAIN_ROOT {

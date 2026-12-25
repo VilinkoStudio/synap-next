@@ -14,6 +14,8 @@ mod error;
 mod fnid;
 mod lua_value;
 mod manifest;
+#[cfg(feature = "measure")]
+pub mod measure;
 mod membership;
 mod number;
 mod plugin;

@@ -331,10 +331,7 @@ pub fn registry_from_records(
             continue;
         }
         match Definitions::from_plugins(loaded) {
-            Ok(definitions) => {
-                let registry = Registry::from_definitions(definitions)?;
-                return Ok((registry, resolution));
-            }
+            Ok(definitions) => return Ok((Registry::from_definitions(definitions), resolution)),
             Err(error) => match attribute_failure(&resolution) {
                 Some(owner) => {
                     resolution.reject(owner, RejectKind::InvalidPlugin, error.to_string());
