@@ -274,6 +274,21 @@ impl Definitions {
             .unwrap_or_default()
     }
 
+    /// 这个名义身份当前加载的 Schema。有两个大版本时不选。
+    pub fn sole_schema(&self, id: &synap_core::SchemaId) -> Option<VersionedName> {
+        let mut found = None;
+        for (_, def) in self.schemas() {
+            if def.id.name != *id {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(def.id.clone());
+        }
+        found
+    }
+
     /// 一个 Schema 所属插件的 id。
     pub fn schema_plugin_id(&self, schema: &VersionedName) -> Option<&str> {
         let resolved = self.schemas.get(schema)?;
@@ -1122,17 +1137,7 @@ impl Registry {
 
     /// 这个名义身份当前加载的 Schema。有两个大版本时不选。
     pub fn sole_schema(&self, id: &synap_core::SchemaId) -> Option<VersionedName> {
-        let mut found = None;
-        for (_, def) in self.defs.schemas() {
-            if def.id.name != *id {
-                continue;
-            }
-            if found.is_some() {
-                return None;
-            }
-            found = Some(def.id.clone());
-        }
-        found
+        self.defs.sole_schema(id)
     }
 
     /// 这条 Schema 当前的修订。
