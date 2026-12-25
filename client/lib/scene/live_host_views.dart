@@ -43,15 +43,15 @@ part 'live_host/stream.dart';
 const String kDefaultFrameLens = '__default__';
 
 class _LiveWorkspaceScope extends InheritedWidget {
-  const _LiveWorkspaceScope({required this.workspace, required super.child});
+  const _LiveWorkspaceScope({required this.viewport, required super.child});
 
-  final WorkspaceController? workspace;
+  final WorkspaceViewport? viewport;
 
-  static WorkspaceController? maybeOf(BuildContext context) => context
+  static WorkspaceViewport? maybeOf(BuildContext context) => context
       .dependOnInheritedWidgetOfExactType<_LiveWorkspaceScope>()
-      ?.workspace;
+      ?.viewport;
 
   @override
   bool updateShouldNotify(_LiveWorkspaceScope oldWidget) =>
-      !identical(workspace, oldWidget.workspace);
+      !identical(viewport, oldWidget.viewport);
 }

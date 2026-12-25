@@ -76,22 +76,23 @@ List<DirectoryItem> workspaceDirectory(
 /// 新建情景：只收标题和可选正文，并登记为页面。
 Future<void> createWorkspaceContext(
   BuildContext context,
-  WorkspaceController workspace, {
+  WorkspaceViewport viewport, {
   VoidCallback? onCreated,
 }) async {
-  final generation = workspace.generation;
+  final origin = viewport.origin;
   final drafted = await showDialog<({String title, String body})>(
     context: context,
     builder: (_) => const _CreateContextDialog(),
   );
-  if (drafted == null ||
-      !context.mounted ||
-      workspace.generation != generation) {
+  if (drafted == null || !context.mounted || !origin.isCurrent) {
     return;
   }
   try {
-    await workspace.createContext(title: drafted.title, body: drafted.body);
-    if (context.mounted) onCreated?.call();
+    final active = await viewport.createContext(
+      title: drafted.title,
+      body: drafted.body,
+    );
+    if (active && context.mounted) onCreated?.call();
   } catch (error) {
     if (context.mounted) {
       _report(context, '新建情景失败：$error');
@@ -102,14 +103,14 @@ Future<void> createWorkspaceContext(
 /// 把当前详情栈顶部的实体固定成页面。没有详情时不做任何事。
 Future<void> pinWorkspaceEntity(
   BuildContext context,
-  WorkspaceController workspace, {
+  WorkspaceViewport viewport, {
   String? title,
 }) async {
-  final id = workspace.currentEntityId;
+  final id = viewport.currentEntityId;
   if (id == null) return;
   final name = title?.trim();
   try {
-    await workspace.pinEntity(
+    await viewport.workspace.pinEntity(
       id,
       name == null || name.isEmpty ? '记录 ${shortId(id)}' : name,
     );
@@ -127,12 +128,12 @@ void _report(BuildContext context, String message) {
 class WorkspacePageDirectory extends StatefulWidget {
   const WorkspacePageDirectory({
     super.key,
-    required this.workspace,
+    required this.viewport,
     required this.onOpen,
     this.onCreated,
   });
 
-  final WorkspaceController workspace;
+  final WorkspaceViewport viewport;
   final ValueChanged<String> onOpen;
   final VoidCallback? onCreated;
 
@@ -148,8 +149,8 @@ class _WorkspacePageDirectoryState extends State<WorkspacePageDirectory> {
   @override
   void didUpdateWidget(WorkspacePageDirectory oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.workspace != widget.workspace ||
-        _generation != widget.workspace.generation) {
+    if (oldWidget.viewport != widget.viewport ||
+        _generation != widget.viewport.workspace.generation) {
       _collapsed.clear();
       _revealed = false;
     }
@@ -161,7 +162,7 @@ class _WorkspacePageDirectoryState extends State<WorkspacePageDirectory> {
     VoidCallback? onAdd,
   }) {
     final expanded = !_collapsed.contains(group);
-    final workspace = widget.workspace;
+    final workspace = widget.viewport.workspace;
     final generation = workspace.generation;
     final canDrag = workspace.canReorderPages && pages.length > 1;
     final t = SynapTokens.of(context);
@@ -245,7 +246,7 @@ class _WorkspacePageDirectoryState extends State<WorkspacePageDirectory> {
   Widget _tile(WorkspacePage page, {int? index, List<WorkspacePage>? group}) =>
       _DirectoryRow(
         key: ValueKey(page.id),
-        workspace: widget.workspace,
+        viewport: widget.viewport,
         page: page,
         onOpen: () => widget.onOpen(page.id),
         index: index,
@@ -254,7 +255,15 @@ class _WorkspacePageDirectoryState extends State<WorkspacePageDirectory> {
 
   @override
   Widget build(BuildContext context) {
-    final workspace = widget.workspace;
+    return ListenableBuilder(
+      listenable: widget.viewport,
+      builder: (context, _) => _directory(context),
+    );
+  }
+
+  Widget _directory(BuildContext context) {
+    final viewport = widget.viewport;
+    final workspace = viewport.workspace;
     _generation = workspace.generation;
     final groups = <PageGroup, List<WorkspacePage>>{};
     for (final page in workspace.pages) {
@@ -268,7 +277,7 @@ class _WorkspacePageDirectoryState extends State<WorkspacePageDirectory> {
     final canAddView = available.isNotEmpty;
     void addView() => _addView(context, workspace, available);
     void create() =>
-        createWorkspaceContext(context, workspace, onCreated: widget.onCreated);
+        createWorkspaceContext(context, viewport, onCreated: widget.onCreated);
     final reveal = _revealed;
     final caption = SynapTokens.of(context).textStyle(SynapTextRole.caption);
     return Column(
@@ -326,7 +335,7 @@ class _WorkspacePageDirectoryState extends State<WorkspacePageDirectory> {
           ),
         ],
         for (final page in hidden)
-          if (reveal || page.id == workspace.currentPage?.id) _tile(page),
+          if (reveal || page.id == viewport.currentPage?.id) _tile(page),
       ],
     );
   }

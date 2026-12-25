@@ -28,13 +28,13 @@ class MobileCaptureSheet extends StatefulWidget {
     super.key,
     required this.controller,
     required this.session,
-    required this.workspace,
+    required this.viewport,
     this.initialContext,
     this.initialLabel,
   });
   final TextEditingController controller;
   final LiveSessionController session;
-  final WorkspaceController workspace;
+  final WorkspaceViewport viewport;
   final String? initialContext;
   final String? initialLabel;
   @override
@@ -42,16 +42,9 @@ class MobileCaptureSheet extends StatefulWidget {
 }
 
 class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
-  late final (int, int, String?, String?, String?) _openedAt;
-  (int, int, String?, String?, String?) get _scope => (
-    widget.session.generation,
-    widget.workspace.generation,
-    widget.workspace.currentPage?.id,
-    widget.workspace.currentPage?.entityId,
-    widget.workspace.currentEntityId,
-  );
+  late final WorkspaceOrigin _openedAt;
   bool _stillCurrent() {
-    if (_scope == _openedAt) return true;
+    if (_openedAt.isCurrent) return true;
     setState(() => error = '当前页面已变化，请重新打开录入');
     return false;
   }
@@ -69,7 +62,7 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
   @override
   void initState() {
     super.initState();
-    _openedAt = _scope;
+    _openedAt = widget.viewport.origin;
     final id = widget.initialContext;
     final label = widget.initialLabel;
     if (id != null && id.isNotEmpty) {
@@ -139,7 +132,7 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
           backend,
           widget.session.catalog,
           create: (schema, args) {
-            if (!mounted || _scope != _openedAt) {
+            if (!mounted || !_openedAt.isCurrent) {
               throw StateError('当前页面已变化，请重新保存');
             }
             return createInScene(backend, schema, args, target);
@@ -147,9 +140,16 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
         );
         if (id == null) return;
       } else {
+        if (!_openedAt.isCurrent) {
+          throw StateError('当前页面已变化，请重新保存');
+        }
         id = await writer!.save(backend, raw, contextId: target);
       }
-      if (!mounted || !identical(backend, widget.session.backend)) return;
+      if (!mounted ||
+          !identical(backend, widget.session.backend) ||
+          !_openedAt.isCurrent) {
+        return;
+      }
       if (!form && widget.controller.text == raw) widget.controller.clear();
       await _finish(MobileCaptureSaved(id, into: into));
     } catch (e) {
@@ -175,12 +175,16 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
       final id = await showSceneCreateMenu(
         context,
         backend: backend,
-        workspace: widget.workspace,
+        viewport: widget.viewport,
         destination: (id: target),
         initialText: widget.controller.text,
       );
       if (id == null) return;
-      if (!mounted || !identical(backend, widget.session.backend)) return;
+      if (!mounted ||
+          !identical(backend, widget.session.backend) ||
+          !_openedAt.isCurrent) {
+        return;
+      }
       widget.controller.clear();
       await _finish(MobileCaptureSaved(id, into: into));
     } catch (e) {

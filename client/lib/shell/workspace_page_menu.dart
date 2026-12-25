@@ -147,14 +147,14 @@ Future<String?> _chooseIcon(BuildContext context, WorkspacePage page) =>
 class _DirectoryRow extends StatelessWidget {
   const _DirectoryRow({
     super.key,
-    required this.workspace,
+    required this.viewport,
     required this.page,
     required this.onOpen,
     this.index,
     this.group,
   });
 
-  final WorkspaceController workspace;
+  final WorkspaceViewport viewport;
   final WorkspacePage page;
   final VoidCallback onOpen;
   final int? index;
@@ -162,6 +162,7 @@ class _DirectoryRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final workspace = viewport.workspace;
     final generation = workspace.generation;
     final id = page.id;
     final at = index;
@@ -290,7 +291,7 @@ class _DirectoryRow extends StatelessWidget {
         child: SynapNavTile(
           icon: icon,
           label: page.title,
-          selected: workspace.currentPage?.id == id,
+          selected: viewport.currentPage?.id == id,
           onTap: onOpen,
           trailing: Row(
             mainAxisSize: MainAxisSize.min,

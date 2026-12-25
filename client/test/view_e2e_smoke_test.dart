@@ -314,25 +314,15 @@ class _FakeBackend extends SynapBackend {
   Future<void> close() async {}
 }
 
-class _TestWorkspace extends WorkspaceController {
-  _TestWorkspace({required this.page, required this._store});
+class _TestViewport extends WorkspaceViewport {
+  _TestViewport(super.workspace, {required this.page, required this._store});
 
   final WorkspacePage page;
   final RangeStore _store;
-  String? _entity;
   String _lens = 'row';
 
   @override
-  List<WorkspacePage> get pages => [page];
-
-  @override
-  List<WorkspacePage> get allPages => [page];
-
-  @override
   WorkspacePage? get currentPage => page;
-
-  @override
-  WorkspacePage? pageById(String? id) => id == page.id ? page : null;
 
   @override
   RangeStore? get store => _store;
@@ -341,27 +331,26 @@ class _TestWorkspace extends WorkspaceController {
   String get projectionLens => _lens;
 
   @override
-  String? get currentEntityId => _entity;
-
-  @override
-  void openEntity(String entityId) {
-    if (_entity == entityId) return;
-    _entity = entityId;
-    notifyListeners();
-  }
-
-  @override
-  void popToRoot() {
-    if (_entity == null) return;
-    _entity = null;
-    notifyListeners();
-  }
-
-  @override
   void setProjectionLens(String lens) {
     _lens = lens;
     notifyListeners();
   }
+}
+
+class _TestWorkspace extends WorkspaceController {
+  _TestWorkspace({required this.page, required this._store});
+
+  final WorkspacePage page;
+  final RangeStore _store;
+
+  late final WorkspaceViewport _viewport = _TestViewport(
+    this,
+    page: page,
+    store: _store,
+  )..addListener(notifyListeners);
+
+  @override
+  WorkspaceViewport get viewport => _viewport;
 }
 
 /// 只把宿主真正依赖的会话面替换成夹具；投影窗口仍走真实 `RangeStore`。
@@ -436,6 +425,7 @@ Future<void> _pumpHost(WidgetTester tester, _FakeSession session) async {
           listenable: session,
           builder: (context, _) => LiveHostStage(
             session: session,
+            viewport: session.workspace.viewport,
             onOpenSettings: () {},
             onSeedDemo: () async {},
           ),
@@ -487,9 +477,9 @@ void main() {
     expect(find.byIcon(Icons.star_outline_rounded), findsOneWidget);
 
     // 离开再进入后仍与后端一致。
-    session.workspace.popToRoot();
+    session.workspace.viewport.popToRoot();
     await tester.pumpAndSettle();
-    session.workspace.openEntity(_entityId);
+    session.workspace.viewport.openEntity(_entityId);
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.star_rounded), findsNWidgets(4));
     expect(find.byIcon(Icons.star_outline_rounded), findsOneWidget);
@@ -538,9 +528,9 @@ void main() {
     expect(fake.rating, 5);
 
     // 刷新后评分从后端读回；整页仍是默认卡框，无白屏。
-    session.workspace.popToRoot();
+    session.workspace.viewport.popToRoot();
     await tester.pumpAndSettle();
-    session.workspace.openEntity(_entityId);
+    session.workspace.viewport.openEntity(_entityId);
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.star_rounded), findsNWidgets(5));
     expect(find.text('粉水比'), findsNothing);

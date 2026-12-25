@@ -421,8 +421,8 @@ Future<({WorkspaceController workspace, _Vault vault})> _open(
           builder: (context, _) => ListView(
             children: [
               WorkspacePageDirectory(
-                workspace: workspace,
-                onOpen: workspace.selectPage,
+                viewport: workspace.viewport,
+                onOpen: workspace.viewport.selectPage,
               ),
             ],
           ),
@@ -558,15 +558,18 @@ void main() {
     final workspace = opened.workspace;
     expect(find.text('情景'), findsOneWidget);
     expect(find.text('资料'), findsNothing);
-    expect(await workspace.resolveCaptureContext(), 'ctx-plugin');
+    expect(await workspace.viewport.resolveCaptureContext(), 'ctx-plugin');
     expect(workspace.contextTitle('ctx-plugin'), _pluginContexts.first.title);
-    workspace.selectPage('hidden');
-    expect(workspace.currentPage?.id, 'hidden');
-    expect(await workspace.resolveCaptureContext(), 'ctx-plugin');
-    workspace.selectPage('note');
-    expect(workspace.currentPage?.id, 'note');
-    expect(workspace.groupOf(workspace.currentPage!), PageGroup.pinned);
-    expect(await workspace.resolveCaptureContext(), isNull);
+    workspace.viewport.selectPage('hidden');
+    expect(workspace.viewport.currentPage?.id, 'hidden');
+    expect(await workspace.viewport.resolveCaptureContext(), 'ctx-plugin');
+    workspace.viewport.selectPage('note');
+    expect(workspace.viewport.currentPage?.id, 'note');
+    expect(
+      workspace.groupOf(workspace.viewport.currentPage!),
+      PageGroup.pinned,
+    );
+    expect(await workspace.viewport.resolveCaptureContext(), isNull);
     await tester.pumpAndSettle();
   });
   testWidgets('组内菜单移动保留交错的其他组位置', (tester) async {
@@ -614,7 +617,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('重命名'), findsOneWidget);
     expect(find.text('从侧栏移除'), findsOneWidget);
-    expect(opened.workspace.currentPage?.id, 'ctx-a');
+    expect(opened.workspace.viewport.currentPage?.id, 'ctx-a');
     expect(opened.vault.calls, isEmpty);
   });
 
@@ -851,7 +854,7 @@ void main() {
     expect(find.text('删除视图'), findsNothing);
     await tester.tap(find.byTooltip('整理「预置项目」'));
     await tester.pumpAndSettle();
-    expect(opened.workspace.currentPage?.id, 'custom-view');
+    expect(opened.workspace.viewport.currentPage?.id, 'custom-view');
 
     await _openMenu(tester, '自定义项目');
     expect(find.text('删除视图'), findsOneWidget);
@@ -863,7 +866,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(opened.vault.deleted, isEmpty);
     expect(find.text('自定义项目'), findsOneWidget);
-    expect(opened.workspace.currentPage?.id, 'custom-view');
+    expect(opened.workspace.viewport.currentPage?.id, 'custom-view');
 
     await _openMenu(tester, '自定义项目');
     await tester.tap(find.text('删除视图'));
