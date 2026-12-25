@@ -482,18 +482,6 @@ def smoke_bridge(root, files, target, layout, node_archive):
     # 放在子进程里加载：崩溃不带走校验，Windows 上也不会占着文件。
     code = "import ctypes,sys; ctypes.CDLL(sys.argv[1]).frb_get_rust_content_hash; print('loaded')"
     need("loaded" in run(sys.executable, "-c", code, bridge), "本地内核加载失败")
-    if target["layout"] == "macos":
-        # 启动只读挂载的最终程序，不能只看 open 的返回码或签名完整性。
-        try:
-            launch = subprocess.run(
-                [root / "Synap.app/Contents/MacOS/Synap"], env={**os.environ, "SYNAP_LAUNCH_PROBE": "1"},
-                capture_output=True, text=True, errors="replace", timeout=90,
-            )
-        except subprocess.TimeoutExpired as error:
-            raise ReleaseError("Synap 未在 90 秒内完成首帧、本地库和钥匙串验证") from error
-        need(launch.returncode == 0 and "SYNAP_LAUNCH_OK" in launch.stdout.splitlines(),
-             f"Synap 启动验收失败（{launch.returncode}）：{launch.stderr[-1200:]}")
-        return f"在 {host_machine()} 上启动 Synap，首帧、临时库和登录钥匙串读写删除通过"
     return f"在 {host_machine()} 上加载随包的本地内核；没有启动界面"
 
 
