@@ -106,6 +106,8 @@ class _TerminalComposer extends StatefulWidget {
     required this.onSettings,
     required this.onHistory,
     required this.onCancelReply,
+    required this.captureLabel,
+    this.onCaptureTarget,
   });
   final FocusNode focus;
   final LiveAiEntry? reply;
@@ -117,6 +119,8 @@ class _TerminalComposer extends StatefulWidget {
   final Future<String?> Function(String) onMoreCreate;
   final VoidCallback onSettings, onCancelReply;
   final VoidCallback? onHistory;
+  final String captureLabel;
+  final VoidCallback? onCaptureTarget;
 
   @override
   State<_TerminalComposer> createState() => _TerminalComposerState();
@@ -442,6 +446,20 @@ class _TerminalComposerState extends State<_TerminalComposer> {
                         .textStyle(SynapTextRole.caption)
                         .copyWith(color: t.danger),
                   ),
+                if (reply == null && widget.onCaptureTarget != null)
+                  ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: input,
+                    builder: (_, value, _) {
+                      if (_Command.parse(value.text) != null) {
+                        return const SizedBox.shrink();
+                      }
+                      return CaptureDestinationButton(
+                        label: widget.captureLabel,
+                        enabled: !sending,
+                        onPressed: widget.onCaptureTarget,
+                      );
+                    },
+                  ),
                 ValueListenableBuilder<TextEditingValue>(
                   valueListenable: input,
                   builder: (_, value, _) {
@@ -478,7 +496,11 @@ class _TerminalComposerState extends State<_TerminalComposer> {
                             label: mode?.token ?? '追问中',
                             tone: SynapTone.accent,
                           ),
-                        if (compact) const Spacer() else Expanded(child: field),
+                        if (compact)
+                          const Spacer()
+                        else
+                          // Keep the IME connection when the command badge appears.
+                          Expanded(key: ObjectKey(input), child: field),
                         if (widget.onHistory != null && (!compact || plain))
                           IconButton(
                             icon: const Icon(Icons.history),

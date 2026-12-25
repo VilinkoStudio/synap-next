@@ -70,7 +70,14 @@ class _Backend extends SynapBackend with DraftWrites {
       workspacePages =>
         _pages.where((row) => row['value']['listed'] != false).toList(),
       workspaceAllPages => _pages,
-      workspaceContexts => [_page(_contextEntity, '客户项目', {})],
+      workspaceContextPages => [
+        for (final row in _pages)
+          if (row['value']['entity'] != null) row,
+      ],
+      workspaceContexts => [
+        _page(_contextEntity, '客户项目', {}),
+        _page('ctx-trip', '出差', {}),
+      ],
       _ => const <Object>[],
     };
     return {
@@ -91,7 +98,7 @@ class _Backend extends SynapBackend with DraftWrites {
         }
 
         _windows[sink] = refresh;
-        sink.onCancel = () {
+        sink.onCancel = () async {
           _windows.remove(sink);
         };
         refresh();
@@ -230,6 +237,7 @@ const _catalog = {
     {'name': 'sys/timeline'},
     {'name': workspacePages},
     {'name': workspaceAllPages},
+    {'name': workspaceContextPages},
     {'name': workspaceContexts},
   ],
 };
@@ -275,10 +283,14 @@ Future<_Session> _open(WidgetTester tester, {required Size size}) async {
 }
 
 void main() {
-  testWidgets('手机目录按页面顺序平铺，未列出的页仍可搜到', (tester) async {
+  testWidgets('手机目录按能力分组，未列出的页仍可搜到', (tester) async {
     await _open(tester, size: const Size(390, 844));
 
     expect(find.text('今天'), findsNothing);
+    expect(find.text('同步与设备'), findsNothing);
+    expect(find.byTooltip(RegExp(r'^同步与设备')), findsNothing);
+    expect(find.text('视图'), findsOneWidget);
+    expect(find.text('情景'), findsOneWidget);
     expect(find.text('浏览'), findsNothing);
     expect(find.text('待处理'), findsNothing);
     expect(find.text('隐藏的页面'), findsOneWidget);
@@ -307,6 +319,36 @@ void main() {
     expect(find.text('待处理'), findsOneWidget);
   });
 
+  testWidgets('长按情景只打开入口菜单，旧节点不展示换图标', (tester) async {
+    final session = await _open(tester, size: const Size(390, 844));
+    await tester.longPress(find.text('客户项目').hitTestable());
+    await tester.pumpAndSettle();
+    expect(find.text('重命名'), findsOneWidget);
+    expect(find.text('更换图标'), findsNothing);
+    expect(find.text('从侧栏移除'), findsOneWidget);
+    expect(session.workspace.currentPage?.id, 'recent');
+  });
+
+  testWidgets('手机目录切换远端工作区后选中项和连接一致', (tester) async {
+    final session = await _open(tester, size: const Size(390, 844));
+    final previous = session.currentWorkspace;
+    await session.switchMode(
+      BackendMode.remoteHttp,
+      nodeUrl: 'https://work.example',
+      workspaceName: '学习资料',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('学习资料'), findsOneWidget);
+    await tester.tap(find.byTooltip('切换工作区'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(previous.location));
+    await tester.pumpAndSettle();
+    expect(session.nodeUrl, previous.location);
+    expect(session.currentWorkspace.id, previous.id);
+    expect(find.text(previous.name), findsOneWidget);
+    expect(find.text('学习资料'), findsNothing);
+  });
+
   testWidgets('打开页面后可返回目录', (tester) async {
     final session = await _open(tester, size: const Size(390, 844));
 
@@ -318,13 +360,13 @@ void main() {
     await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
     expect(find.byTooltip('返回'), findsNothing);
-    expect(find.text('新建情景'), findsOneWidget);
+    expect(find.byTooltip('新建情景'), findsOneWidget);
   });
 
   testWidgets('新建情景交给工作区，录入按需读取情景投影', (tester) async {
     final session = await _open(tester, size: const Size(390, 844));
 
-    await tester.tap(find.text('新建情景'));
+    await tester.tap(find.byTooltip('新建情景'));
     await tester.pumpAndSettle();
     final dialog = find.byType(AlertDialog);
     await tester.enterText(
@@ -411,6 +453,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('情景草稿'), findsNothing);
     expect(find.text('将记入「客户项目」'), findsNothing);
+    expect(find.text('将记入资料库'), findsOneWidget);
     await tester.enterText(
       find.descendant(
         of: find.byType(MobileCaptureSheet),
@@ -431,7 +474,8 @@ void main() {
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(session.workspace.currentEntityId, isNull);
-    expect(find.text('已记下'), findsOneWidget);
+    expect(find.text('已记入「客户项目」'), findsOneWidget);
+    expect(session.fake.members[_contextEntity], ['rec-1']);
     await tester.tap(find.text('查看'));
     await tester.pumpAndSettle();
     expect(session.workspace.currentEntityId, 'rec-1');
@@ -496,7 +540,7 @@ void main() {
     expect(session.workspace.currentPage?.id, 'todos');
     expect(session.workspace.currentEntityId, isNull);
     expect(session.fake.writes.single['schema'], 'std/record@1');
-    expect(find.text('已记下'), findsOneWidget);
+    expect(find.text('已记入资料库'), findsOneWidget);
     await tester.tap(find.text('查看'));
     await tester.pumpAndSettle();
     expect(session.workspace.currentEntityId, 'rec-1');
@@ -564,10 +608,7 @@ void main() {
     await tester.pumpAndSettle();
     final oldBackend = session.fake;
     expect(oldBackend._windows, isNotEmpty);
-    // Subscription cancellation may complete outside the widget test clock.
-    await tester.runAsync(
-      () => session.connect().timeout(const Duration(seconds: 5)),
-    );
+    await session.connect();
     await tester.pumpAndSettle();
     expect(oldBackend._windows, isEmpty);
     expect(session.connecting, isFalse);
@@ -577,5 +618,88 @@ void main() {
     await tester.tap(find.byTooltip('记一条').hitTestable());
     await tester.pumpAndSettle();
     expect(find.text('旧库草稿'), findsNothing);
+  });
+
+  testWidgets('录入面板打开后切库，旧面板不能把新输入写到另一个库', (tester) async {
+    final session = await _open(tester, size: const Size(390, 844));
+    await tester.tap(find.text('客户项目').hitTestable());
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('记一条').hitTestable());
+    await tester.pumpAndSettle();
+    final original = session.fake;
+    await session.connect();
+    await tester.pumpAndSettle();
+    expect(session.fake, isNot(same(original)));
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(MobileCaptureSheet),
+        matching: find.byType(TextField),
+      ),
+      '旧面板输入',
+    );
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('当前页面已变化'), findsOneWidget);
+    expect(original.writes, isEmpty);
+    expect(session.fake.writes, isEmpty);
+  });
+
+  testWidgets('临时改归属只影响这一次，失败保留选择可重试', (tester) async {
+    final session = await _open(tester, size: const Size(390, 844));
+    await tester.tap(find.text('客户项目').hitTestable());
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('记一条').hitTestable());
+    await tester.pumpAndSettle();
+    expect(find.text('将记入「客户项目」'), findsOneWidget);
+
+    await tester.tap(find.byType(DropdownButtonFormField<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('不指定情景').last);
+    await tester.pumpAndSettle();
+    expect(find.text('将记入资料库'), findsOneWidget);
+
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(MobileCaptureSheet),
+        matching: find.byType(TextField),
+      ),
+      '先不挂情景',
+    );
+    session.fake.writeError = StateError('连接中断');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('连接中断'), findsOneWidget);
+    expect(find.text('先不挂情景'), findsOneWidget);
+    expect(find.text('将记入资料库'), findsOneWidget);
+    expect(session.fake.members[_contextEntity], isNull);
+
+    session.fake.writeError = null;
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(find.byType(MobileCaptureSheet), findsNothing);
+    expect(session.fake.members[_contextEntity], isNull);
+    expect(session.fake.writes.single['schema'], 'std/record@1');
+    expect(find.text('已记入资料库'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('记一条').hitTestable());
+    await tester.pumpAndSettle();
+    expect(find.text('将记入「客户项目」'), findsOneWidget);
+    await tester.tap(find.byType(DropdownButtonFormField<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('出差').last);
+    await tester.pumpAndSettle();
+    expect(find.text('将记入「出差」'), findsOneWidget);
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(MobileCaptureSheet),
+        matching: find.byType(TextField),
+      ),
+      '改记到出差',
+    );
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(session.fake.members['ctx-trip'], ['rec-2']);
+    expect(session.fake.members[_contextEntity], isNull);
+    expect(find.text('已记入「出差」'), findsOneWidget);
   });
 }

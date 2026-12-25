@@ -231,7 +231,7 @@ class _SavedNotice extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
     final into = record.into?.trim();
-    final status = into == null || into.isEmpty ? '已记入库' : '已记入「$into」';
+    final status = captureSavedLabel(into);
     return Row(
       children: [
         Icon(Icons.check_circle_outline, size: 16, color: t.ok),

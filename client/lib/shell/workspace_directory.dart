@@ -6,6 +6,8 @@ import '../design/synap_kit.dart';
 import '../design/synap_tokens.dart';
 import '../views/generic_trait_view.dart' show shortId;
 
+part 'workspace_page_menu.dart';
+
 typedef DirectoryItem = ({
   String id,
   String title,
@@ -14,35 +16,60 @@ typedef DirectoryItem = ({
   bool entity,
 });
 
-/// Page icons are only these names. Anything else, including a missing icon,
-/// uses the same fallback.
-IconData workspacePageIcon(WorkspacePage page) => switch (page.icon) {
-  'recent' => Icons.history_outlined,
-  'today' => Icons.today_outlined,
-  'todos' => Icons.checklist_outlined,
-  'attention' => Icons.inbox_outlined,
-  'context' => Icons.layers_outlined,
-  _ => Icons.view_stream_outlined,
+// Presentation vocabulary only. An icon never determines membership or the source.
+const _icons = <String, (String, IconData)>{
+  'recent': ('历史', Icons.history_outlined),
+  'today': ('日历', Icons.today_outlined),
+  'todos': ('清单', Icons.checklist_outlined),
+  'attention': ('收件箱', Icons.inbox_outlined),
+  'context': ('图层', Icons.layers_outlined),
+  'bookmark': ('书签', Icons.bookmark_border_rounded),
+  'book': ('书本', Icons.menu_book_outlined),
+  'star': ('星标', Icons.star_border_rounded),
+  'chart': ('图表', Icons.bar_chart_rounded),
+  'folder': ('文件夹', Icons.folder_outlined),
+  'flag': ('旗帜', Icons.flag_outlined),
+  'idea': ('灵感', Icons.lightbulb_outline_rounded),
 };
 
-DirectoryItem _directoryItem(WorkspacePage page) => (
+extension on PageGroup {
+  String get label => switch (this) {
+    PageGroup.views => '视图',
+    PageGroup.contexts => '情景',
+    PageGroup.pinned => '资料',
+  };
+}
+
+IconData workspacePageIcon(WorkspacePage page, PageGroup group) =>
+    _icons[page.icon]?.$2 ??
+    switch (group) {
+      PageGroup.views => Icons.view_stream_outlined,
+      PageGroup.contexts => Icons.layers_outlined,
+      PageGroup.pinned => Icons.bookmark_border_rounded,
+    };
+
+DirectoryItem _directoryItem(
+  WorkspaceController workspace,
+  WorkspacePage page,
+) => (
   id: page.id,
   title: page.title,
-  icon: workspacePageIcon(page),
+  icon: workspacePageIcon(page, workspace.groupOf(page)),
   listed: page.listed,
   entity: page.entityId != null,
 );
 
-/// Listed rows are [WorkspaceController.pages] in database order.
-/// Hidden rows are only unlisted entries in [WorkspaceController.allPages].
+/// Search and the visual directory share the same Page IDs and group order.
 List<DirectoryItem> workspaceDirectory(
   WorkspaceController workspace, {
   bool includeHidden = false,
 }) => [
-  for (final page in workspace.pages) _directoryItem(page),
+  for (final group in PageGroup.values)
+    for (final page in workspace.pages)
+      if (workspace.groupOf(page) == group) _directoryItem(workspace, page),
   if (includeHidden)
     for (final page in workspace.allPages)
-      if (!page.listed) _directoryItem(page),
+      if (!page.listed) _directoryItem(workspace, page),
 ];
 
 /// 新建情景：只收标题和可选正文，并登记为页面。
@@ -51,11 +78,16 @@ Future<void> createWorkspaceContext(
   WorkspaceController workspace, {
   VoidCallback? onCreated,
 }) async {
+  final generation = workspace.generation;
   final drafted = await showDialog<({String title, String body})>(
     context: context,
     builder: (_) => const _CreateContextDialog(),
   );
-  if (drafted == null || !context.mounted) return;
+  if (drafted == null ||
+      !context.mounted ||
+      workspace.generation != generation) {
+    return;
+  }
   try {
     await workspace.createContext(title: drafted.title, body: drafted.body);
     if (context.mounted) onCreated?.call();
@@ -80,9 +112,9 @@ Future<void> pinWorkspaceEntity(
       id,
       name == null || name.isEmpty ? '记录 ${shortId(id)}' : name,
     );
-    if (context.mounted) _report(context, '已固定到侧栏');
+    if (context.mounted) _report(context, '已添加到侧栏');
   } catch (error) {
-    if (context.mounted) _report(context, '固定失败：$error');
+    if (context.mounted) _report(context, '添加到侧栏失败：$error');
   }
 }
 
@@ -90,158 +122,210 @@ void _report(BuildContext context, String message) {
   ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
 }
 
-/// 新建情景，以及在有详情记录时把它固定到侧栏。
-class WorkspaceDirectoryActions extends StatelessWidget {
-  const WorkspaceDirectoryActions({
-    super.key,
-    required this.workspace,
-    this.entityTitle,
-    this.labeled = false,
-    this.onCreated,
-  });
-
-  final WorkspaceController workspace;
-  final String? entityTitle;
-  final bool labeled;
-  final VoidCallback? onCreated;
-
-  @override
-  Widget build(BuildContext context) {
-    final canPin = workspace.currentEntityId != null;
-    if (!labeled) {
-      return Row(
-        children: [
-          SynapIconButton(
-            icon: Icons.add_rounded,
-            tooltip: '新建情景',
-            onPressed: () => createWorkspaceContext(
-              context,
-              workspace,
-              onCreated: onCreated,
-            ),
-          ),
-          if (canPin)
-            SynapIconButton(
-              icon: Icons.push_pin_outlined,
-              tooltip: '固定当前记录',
-              onPressed: () =>
-                  pinWorkspaceEntity(context, workspace, title: entityTitle),
-            ),
-        ],
-      );
-    }
-    return Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      children: [
-        SynapButton(
-          label: '新建情景',
-          icon: Icons.add_rounded,
-          kind: SynapButtonKind.secondary,
-          compact: true,
-          onPressed: () =>
-              createWorkspaceContext(context, workspace, onCreated: onCreated),
-        ),
-        if (canPin)
-          SynapButton(
-            label: '固定当前记录',
-            icon: Icons.push_pin_outlined,
-            kind: SynapButtonKind.secondary,
-            compact: true,
-            onPressed: () =>
-                pinWorkspaceEntity(context, workspace, title: entityTitle),
-          ),
-      ],
-    );
-  }
-}
-
-/// 平铺页面目录。隐藏页默认折起；全部隐藏时留下说明和打开入口。
+/// Desktop and mobile present the same page directory.
 class WorkspacePageDirectory extends StatefulWidget {
   const WorkspacePageDirectory({
     super.key,
     required this.workspace,
     required this.onOpen,
+    this.onCreated,
   });
 
   final WorkspaceController workspace;
   final ValueChanged<String> onOpen;
+  final VoidCallback? onCreated;
 
   @override
   State<WorkspacePageDirectory> createState() => _WorkspacePageDirectoryState();
 }
 
 class _WorkspacePageDirectoryState extends State<WorkspacePageDirectory> {
+  final _collapsed = <PageGroup>{};
   bool _revealed = false;
-
-  Widget _tile(DirectoryItem item, bool selected, {bool markHidden = false}) {
-    final t = SynapTokens.of(context);
-    return SynapNavTile(
-      icon: item.icon,
-      label: item.title,
-      selected: selected,
-      trailing: markHidden
-          ? Text('未列出', style: t.textStyle(SynapTextRole.caption))
-          : null,
-      onTap: () => widget.onOpen(item.id),
-    );
-  }
+  int? _generation;
 
   @override
-  Widget build(BuildContext context) {
-    final t = SynapTokens.of(context);
-    final listed = workspaceDirectory(widget.workspace);
-    final hidden = [
-      for (final page in widget.workspace.allPages)
-        if (!page.listed) _directoryItem(page),
-    ];
-    final selected = widget.workspace.currentPage?.id;
-    final currentHidden = hidden
-        .where((item) => item.id == selected)
-        .firstOrNull;
-    final caption = t.textStyle(SynapTextRole.caption).copyWith(height: 1.5);
+  void didUpdateWidget(WorkspacePageDirectory oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.workspace != widget.workspace ||
+        _generation != widget.workspace.generation) {
+      _collapsed.clear();
+      _revealed = false;
+    }
+  }
 
+  Widget _group(
+    PageGroup group,
+    List<WorkspacePage> pages, {
+    VoidCallback? onAdd,
+  }) {
+    final expanded = !_collapsed.contains(group);
+    final workspace = widget.workspace;
+    final generation = workspace.generation;
+    final canDrag = workspace.canReorderPages && pages.length > 1;
+    final t = SynapTokens.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        for (final item in listed) _tile(item, item.id == selected),
-        if (!_revealed && currentHidden != null)
-          _tile(currentHidden, true, markHidden: true),
-        if (listed.isEmpty && hidden.isNotEmpty && !_revealed)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 12, 10, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('侧栏里的页面都已隐藏。\n可以打开隐藏页面，或到设置里重新列出。', style: caption),
-                const SizedBox(height: 8),
-                SynapButton(
-                  label: '显示隐藏页面',
-                  icon: Icons.visibility_outlined,
-                  kind: SynapButtonKind.secondary,
-                  compact: true,
-                  onPressed: () => setState(() => _revealed = true),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: Semantics(
+                expanded: expanded,
+                button: true,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(t.navRadius),
+                  onTap: () => setState(() {
+                    if (!_collapsed.remove(group)) _collapsed.add(group);
+                  }),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          expanded
+                              ? Icons.keyboard_arrow_down_rounded
+                              : Icons.chevron_right_rounded,
+                          size: 16,
+                          color: t.textMuted,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(group.label, style: t.sectionLabelStyle),
+                        const Spacer(),
+                        if (!expanded)
+                          Text(
+                            '${pages.length}',
+                            style: t.textStyle(SynapTextRole.caption),
+                          ),
+                      ],
+                    ),
+                  ),
                 ),
-              ],
+              ),
             ),
+            if (onAdd != null)
+              SynapIconButton(
+                tooltip: group == PageGroup.views ? '添加视图' : '新建情景',
+                icon: Icons.add_rounded,
+                size: 16,
+                onPressed: onAdd,
+              ),
+          ],
+        ),
+        if (expanded && !canDrag)
+          for (final page in pages) _tile(page)
+        else if (expanded)
+          ReorderableListView.builder(
+            key: ValueKey((generation, group)),
+            primary: false,
+            shrinkWrap: true,
+            padding: EdgeInsets.zero,
+            physics: const NeverScrollableScrollPhysics(),
+            buildDefaultDragHandles: false,
+            itemCount: pages.length,
+            itemBuilder: (_, index) =>
+                _tile(pages[index], index: index, group: pages),
+            onReorderItem: (from, to) {
+              if (generation != workspace.generation || from == to) return;
+              _change(
+                context,
+                () => workspace.moveWithinGroup(pages[from].id, pages[to].id),
+              );
+            },
           ),
-        if (listed.isEmpty && hidden.isEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 12, 10, 8),
-            child: Text('当前库还没有页面。\n可以新建情景，或在设置里切换库。', style: caption),
-          ),
-        if (hidden.isNotEmpty && (listed.isNotEmpty || _revealed))
+      ],
+    );
+  }
+
+  Widget _tile(WorkspacePage page, {int? index, List<WorkspacePage>? group}) =>
+      _DirectoryRow(
+        key: ValueKey(page.id),
+        workspace: widget.workspace,
+        page: page,
+        onOpen: () => widget.onOpen(page.id),
+        index: index,
+        group: group,
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final workspace = widget.workspace;
+    _generation = workspace.generation;
+    final groups = <PageGroup, List<WorkspacePage>>{};
+    for (final page in workspace.pages) {
+      (groups[workspace.groupOf(page)] ??= []).add(page);
+    }
+    final hidden = [
+      for (final page in workspace.allPages)
+        if (!page.listed) page,
+    ];
+    final available = hidden.where((page) => page.projection != null);
+    final canAddView = available.isNotEmpty;
+    void addView() => _addView(context, workspace, available);
+    void create() =>
+        createWorkspaceContext(context, workspace, onCreated: widget.onCreated);
+    final reveal = _revealed;
+    final caption = SynapTokens.of(context).textStyle(SynapTextRole.caption);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (groups[PageGroup.views] case final views?)
+          _group(PageGroup.views, views, onAdd: canAddView ? addView : null)
+        else if (canAddView)
           SynapNavTile(
-            icon: _revealed
+            icon: Icons.add_rounded,
+            label: '添加视图',
+            selected: false,
+            compact: true,
+            onTap: addView,
+          ),
+        if (groups[PageGroup.contexts] case final contexts?)
+          _group(PageGroup.contexts, contexts, onAdd: create)
+        else
+          SynapNavTile(
+            icon: Icons.add_rounded,
+            label: '新建情景',
+            selected: false,
+            compact: true,
+            onTap: create,
+          ),
+        if (groups[PageGroup.pinned] case final records?)
+          _group(PageGroup.pinned, records),
+        if (groups.isEmpty && hidden.isEmpty)
+          Padding(
+            padding: const EdgeInsets.all(10),
+            child: Text('当前库还没有页面。新建情景后会出现在这里。', style: caption),
+          ),
+        if (groups.isEmpty && hidden.isNotEmpty && !reveal) ...[
+          Padding(
+            padding: const EdgeInsets.all(10),
+            child: Text('侧栏里的页面都已隐藏。可以打开或恢复它们。', style: caption),
+          ),
+          SynapButton(
+            label: '显示隐藏页面',
+            icon: Icons.visibility_outlined,
+            compact: true,
+            onPressed: () => setState(() => _revealed = true),
+          ),
+        ],
+        if (hidden.isNotEmpty && (groups.isNotEmpty || reveal)) ...[
+          const SizedBox(height: 12),
+          SynapNavTile(
+            icon: reveal
                 ? Icons.visibility_outlined
                 : Icons.visibility_off_outlined,
-            label: _revealed ? '收起隐藏页面' : '隐藏的页面',
+            label: reveal ? '收起隐藏页面' : '隐藏的页面',
             selected: false,
             compact: true,
             onTap: () => setState(() => _revealed = !_revealed),
           ),
-        if (_revealed)
-          for (final item in hidden) _tile(item, item.id == selected),
+        ],
+        for (final page in hidden)
+          if (reveal || page.id == workspace.currentPage?.id) _tile(page),
       ],
     );
   }

@@ -3,6 +3,7 @@ import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 
+import '../store/projection_rows.dart';
 import '../store/range_store.dart';
 import '../store/ui_settings.dart';
 import 'synap_backend.dart';
@@ -15,7 +16,32 @@ class WorkspaceController extends ChangeNotifier {
   }
 
   SynapBackend? _backend;
-  final _subscriptions = <StreamSubscription<List<WorkspacePage>>>[];
+  final _subscriptions = <StreamSubscription<Object?>>[];
+  Map<String, String> _contextNames = const {};
+  String? contextTitle(String id) {
+    final title = _contextNames[id];
+    return title == null || title.isEmpty ? null : title;
+  }
+
+  Future<bool>? _iconSupport;
+  Future<bool> supportsPageIcons() => _iconSupport ??= _readIconSupport();
+  Future<bool> _readIconSupport() async {
+    final info = await _connection.traitInfo(workspacePageTrait);
+    final methods = info['write'];
+    return methods is Map && methods.containsKey('set_icon');
+  }
+
+  bool get canReorderPages => _backend is DraftWrites;
+  int _generation = 0;
+  int get generation => _generation;
+
+  PageGroup groupOf(WorkspacePage page) {
+    if (page.projection != null) return PageGroup.views;
+    return _contextNames.containsKey(page.entityId)
+        ? PageGroup.contexts
+        : PageGroup.pinned;
+  }
+
   final _lens = SavedViewChoice();
   final _stack = <String>[];
   List<WorkspacePage> _pages = const [], _all = const [];
@@ -41,11 +67,13 @@ class WorkspaceController extends ChangeNotifier {
   /// The Page scopes the terminal. A projection or a Page ID is never a
   /// membership target; only a root entity with an actual Context qualifies.
   Future<String?> resolveCaptureContext() async {
+    final pageId = currentPage?.id;
     final target = currentPage?.entityId;
     if (target == null || currentEntityId != null) return null;
     final backend = _connection;
     final entity = await backend.getEntity(target);
     if (!identical(backend, _backend) ||
+        currentPage?.id != pageId ||
         currentPage?.entityId != target ||
         currentEntityId != null) {
       throw StateError('当前页面已变化，请重新保存');
@@ -66,17 +94,55 @@ class WorkspaceController extends ChangeNotifier {
     required VoidCallback onDirectoryChanged,
     required ValueChanged<Object> onError,
   }) async {
+    _generation++;
     _backend = backend;
     _remember = remember;
     _saveLens = projections.contains('synap.settings/view_preferences');
-    if (!projections.contains(workspacePages)) return;
-    final initial = await Future.wait([
+    if (!projections.contains(workspacePages)) {
+      notifyListeners();
+      return;
+    }
+    // Older nodes expose the same capability through the full Context list.
+    final contextSource = projections.contains(workspaceContextPages)
+        ? workspaceContextPages
+        : projections.contains(workspaceContexts)
+        ? workspaceContexts
+        : null;
+    final (listedPages, directory, contexts) = await (
       readWorkspacePages(backend),
       readWorkspacePages(backend, projection: workspaceAllPages),
-    ]);
+      contextSource != null
+          ? readProjectionRows(
+              backend,
+              projection: contextSource,
+              fromRow: contextNameFromRow,
+            )
+          : Future.value(const <MapEntry<String, String>>[]),
+    ).wait;
     if (!identical(_backend, backend)) return;
-    _pages = initial.first;
-    _all = initial.last;
+    _pages = listedPages;
+    _all = directory;
+    _contextNames = Map.fromEntries(contexts);
+    if (contextSource != null) {
+      _subscriptions.add(
+        watchProjectionRows(
+          backend,
+          projection: contextSource,
+          fromRow: contextNameFromRow,
+        ).listen(
+          (entries) {
+            if (!identical(_backend, backend)) return;
+            final updated = Map.fromEntries(entries);
+            if (mapEquals(_contextNames, updated)) return;
+            _contextNames = updated;
+            notifyListeners();
+          },
+          onError: (Object error) {
+            if (identical(_backend, backend)) onError(error);
+          },
+        ),
+      );
+    }
     _activate(pageById(initialPage) ?? pages.firstOrNull);
 
     void subscribe(String projection) {
@@ -112,6 +178,8 @@ class WorkspaceController extends ChangeNotifier {
 
     subscribe(workspacePages);
     subscribe(workspaceAllPages);
+    // The first watch frame can equal the snapshot, even after switching vaults.
+    notifyListeners();
   }
 
   void _activate(WorkspacePage? next) {
@@ -168,12 +236,44 @@ class WorkspaceController extends ChangeNotifier {
     {'listed': listed},
   );
 
-  Future<void> movePage(String id, int delta) async {
-    final index = pages.indexWhere((page) => page.id == id);
-    final dest = index + delta;
-    if (index < 0 || dest < 0 || dest >= pages.length || index == dest) return;
+  Future<void> renamePage(String id, String title) {
+    final name = title.trim();
+    if (name.isEmpty) throw ArgumentError('请输入入口名称');
+    return _connection.callEntity(id, 'std/Titled@1', 'set_title', {
+      'title': name,
+    });
+  }
+
+  Future<void> setPageIcon(String id, String icon) => _connection.callEntity(
+    id,
+    workspacePageTrait,
+    'set_icon',
+    {'icon': icon},
+  );
+
+  // Keep the slots of other groups intact, even for interleaved positions.
+  // Drag callbacks carry identities: resolve their indices against the latest frame.
+  Future<void> moveWithinGroup(String id, String destination) async {
+    final source = pages.where((p) => p.id == id).firstOrNull;
+    if (source == null || id == destination) return;
+    final group = groupOf(source);
+    final slots = [
+      for (var i = 0; i < pages.length; i++)
+        if (groupOf(pages[i]) == group) i,
+    ];
+    final from = slots.indexWhere((i) => pages[i].id == id);
+    final to = slots.indexWhere((i) => pages[i].id == destination);
+    if (to < 0) return;
     final ordered = [...pages];
-    ordered.insert(dest, ordered.removeAt(index));
+    final step = to > from ? 1 : -1;
+    for (var i = from; i != to; i += step) {
+      ordered[slots[i]] = pages[slots[i + step]];
+    }
+    ordered[slots[to]] = source;
+    await _writeOrder(ordered);
+  }
+
+  Future<void> _writeOrder(List<WorkspacePage> ordered) async {
     final backend = _connection;
     if (backend is! DraftWrites) throw StateError('当前连接不支持原子调整顺序');
     // Positions need not be unique. Reuse existing slots when possible and
@@ -234,6 +334,9 @@ class WorkspaceController extends ChangeNotifier {
     _store?.dispose();
     _store = null;
     _pages = _all = const [];
+    _contextNames = const {};
+    _iconSupport = null;
+    _generation++;
     _lens.bind(null, '');
     final cancelled = [for (final sub in _subscriptions) sub.cancel()];
     _subscriptions.clear();

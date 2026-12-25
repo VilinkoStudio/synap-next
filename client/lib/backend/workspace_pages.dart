@@ -7,10 +7,21 @@ import 'synap_backend.dart';
 const workspacePages = 'synap.workspace/pages';
 const workspaceAllPages = 'synap.workspace/all_pages';
 const workspaceContexts = 'synap.workspace/contexts';
+const workspaceContextPages = 'synap.workspace/context_pages';
 const workspaceTodos = 'synap.workspace/todos';
 const workspaceContextSchema = 'std/context@1';
 const workspacePageSchema = 'synap.workspace/page@2';
 const workspacePageTrait = 'synap.workspace/Page@2';
+
+enum PageGroup { views, contexts, pinned }
+
+/// Context@1 targets have their own names; Page titles are only aliases.
+MapEntry<String, String> contextNameFromRow(Map<String, dynamic> row) {
+  final ref = row['entity'] ?? row['id'];
+  final id = (ref is Map ? ref[r'$ref'] : ref) as String;
+  final title = row['entity'] == null ? row['title'] : row['context_title'];
+  return MapEntry(id, (title as String?)?.trim() ?? '');
+}
 
 /// An entry has its own identity. Neither the target nor its tags own navigation.
 @immutable

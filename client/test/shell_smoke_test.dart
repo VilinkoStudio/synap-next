@@ -181,7 +181,7 @@ class _FakeShellBackend extends SynapBackend {
       controller: controller,
     );
     _watchers.add(watch);
-    controller.onCancel = () {
+    controller.onCancel = () async {
       _watchers.remove(watch);
     };
     controller.add(_frame(query.key, query.projection));
@@ -304,7 +304,7 @@ void main() {
     );
   });
 
-  testWidgets('桌面端侧栏按真实页面目录平铺，Lens 与平台规范渲染均不报错', (tester) async {
+  testWidgets('桌面端侧栏按真实页面目录分组，Lens 与平台规范渲染均不报错', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     tester.view.physicalSize = const Size(1440, 900);
@@ -337,7 +337,10 @@ void main() {
       expect(find.text('时间线'), findsWidgets);
       expect(find.text('今日'), findsWidgets);
       expect(find.text('待处理'), findsWidgets);
+      expect(find.text('视图'), findsOneWidget);
       expect(find.text('日常'), findsNothing);
+      expect(find.byTooltip('添加到侧栏'), findsNothing);
+      expect(find.text('新建情景'), findsOneWidget);
     }
   });
 
@@ -380,14 +383,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('演示随手记'), findsOneWidget);
 
-    expect(find.byTooltip('固定当前记录'), findsNothing);
+    expect(find.byTooltip('将当前资料添加到侧栏'), findsNothing);
 
     // 点进行详情：真实 Trait 渲染，详情和目录都能固定这条记录。
     await tester.tap(find.text('演示随手记'));
     await tester.pumpAndSettle();
     expect(find.text('零插件默认详情验证'), findsWidgets);
     expect(find.text('这是通过纯 Flutter 宿主默认卡框渲染的正文。'), findsOneWidget);
-    expect(find.byTooltip('固定当前记录'), findsWidgets);
+    expect(find.byTooltip('将当前资料添加到侧栏'), findsWidgets);
 
     // 面包屑返回。
     await tester.tap(find.byTooltip('返回'));
@@ -395,6 +398,44 @@ void main() {
     expect(find.text('演示随手记'), findsOneWidget);
   });
 
+  testWidgets('桌面快速切换使用本机工作区，连接指向所选节点', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final session = _FakeShellSession(_FakeShellBackend());
+    addTearDown(session.dispose);
+    await _pumpShell(tester, session);
+    await session.switchMode(
+      BackendMode.remoteHttp,
+      nodeUrl: 'https://a.example',
+      workspaceName: '读书笔记',
+    );
+    await session.switchMode(
+      BackendMode.remoteHttp,
+      nodeUrl: 'https://b.example',
+      workspaceName: '另一个库',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('另一个库'), findsOneWidget);
+    await tester.tap(find.byTooltip('切换工作区'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('读书笔记'));
+    await tester.pumpAndSettle();
+    expect(session.nodeUrl, 'https://a.example');
+    expect(session.currentWorkspace.location, session.nodeUrl);
+    expect(find.text('读书笔记'), findsOneWidget);
+    expect(find.text('另一个库'), findsNothing);
+    expect(find.text('同步与设备'), findsNothing);
+    expect(find.byTooltip(RegExp(r'^同步与设备')), findsNothing);
+    await tester.tap(find.text('设置').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('同步'));
+    await tester.pumpAndSettle();
+    expect(find.text('同步由远端节点管理'), findsOneWidget);
+  });
   testWidgets('桌面端设置框分页切换', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
@@ -410,18 +451,22 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('明暗模式'), findsOneWidget);
 
-    await tester.tap(find.text('连接与库'));
+    await tester.tap(find.text('工作区'));
     await tester.pumpAndSettle();
-    expect(find.text('数据源模式'), findsOneWidget);
+    expect(find.text('添加远端节点'), findsOneWidget);
 
     await tester.tap(find.text('关于与调试'));
     await tester.pumpAndSettle();
     expect(find.text('协议检查器 (Lab)'), findsOneWidget);
 
-    await tester.tap(find.text('侧栏'));
+    expect(find.text('侧栏'), findsNothing);
+    await tester.tap(find.byTooltip('关闭设置'));
     await tester.pumpAndSettle();
-    expect(find.text('列出的页面按顺序出现在侧栏。隐藏后仍可从这里打开。'), findsOneWidget);
-    expect(find.text('新建情景'), findsOneWidget);
+    await tester.tap(find.byTooltip('切换工作区'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('管理工作区'));
+    await tester.pumpAndSettle();
+    expect(find.text('添加远端节点'), findsOneWidget);
   });
 
   testWidgets('全部页面隐藏后仍能打开隐藏页并进入设置', (tester) async {
@@ -440,6 +485,8 @@ void main() {
     }
     await tester.pumpAndSettle();
     expect(find.textContaining('侧栏里的页面都已隐藏'), findsOneWidget);
+    expect(find.text('添加视图'), findsOneWidget);
+    expect(find.text('新建情景'), findsOneWidget);
     expect(find.text('设置'), findsWidgets);
     expect(find.text('待处理'), findsNothing);
 

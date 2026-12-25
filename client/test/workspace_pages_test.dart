@@ -86,8 +86,28 @@ void main() {
     await until(
       () => workspace.pages.last.id == page.id && workspace.currentPage!.listed,
     );
-    await workspace.movePage(page.id, -1);
-    await until(() => workspace.pages[original.length - 1].id == page.id);
+    await until(() => workspace.groupOf(page) == PageGroup.contexts);
+    await workspace.pinEntity(other, '另一个入口');
+    await until(
+      () => workspace.pages.any(
+        (p) =>
+            p.entityId == other && workspace.groupOf(p) == PageGroup.contexts,
+      ),
+    );
+    final peer = workspace.pages.singleWhere((p) => p.entityId == other);
+    await workspace.moveWithinGroup(page.id, peer.id);
+    await until(() => workspace.pages.last.id == page.id);
+    await workspace.renamePage(page.id, '入口别名');
+    await until(() => workspace.currentPage?.title == '入口别名');
+    expect(await workspace.supportsPageIcons(), isTrue);
+    await workspace.setPageIcon(page.id, 'star');
+    await until(() => workspace.currentPage?.icon == 'star');
+    final target = await main.getEntity(context);
+    expect(target['traits']['std/Titled@1']['title'], '雨天');
+    expect(workspace.contextTitle(context), '雨天');
+    expect(target['traits']['std/Context@1']['members'], [
+      {r'$ref': member},
+    ]);
     expect(workspace.currentEntityId, member);
     final filtered = await main.createEntity(workspacePageSchema, {
       'title': '雨天的成员',
@@ -98,6 +118,7 @@ void main() {
     });
     await until(() => workspace.pageById(filtered) != null);
     workspace.selectPage(filtered);
+    expect(workspace.groupOf(workspace.pageById(filtered)!), PageGroup.views);
     expect(workspace.currentEntityId, isNull);
     expect(await workspace.resolveCaptureContext(), isNull);
     await until(() => workspace.store?.loading == false);
@@ -107,6 +128,11 @@ void main() {
     workspace.selectPage(
       workspace.allPages.singleWhere((p) => p.entityId == member).id,
     );
+    expect(await workspace.resolveCaptureContext(), isNull);
+    final pinned = workspace.currentPage!;
+    await workspace.setPageIcon(pinned.id, 'context');
+    await until(() => workspace.currentPage?.icon == 'context');
+    expect(workspace.groupOf(workspace.currentPage!), PageGroup.pinned);
     expect(await workspace.resolveCaptureContext(), isNull);
     await DemoPreset.seed(main);
     await DemoPreset.seed(main);
