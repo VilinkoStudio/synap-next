@@ -78,6 +78,87 @@ class UiSettings {
       );
     }
   }
+
+  static const decisionQuery = {
+    'decision': {
+      'projection': 'synap.settings/decision_services',
+      'direction': 'forward',
+      'window': {'kind': 'page', 'limit': 1},
+    },
+  };
+
+  static String? _decisionId(Map<String, dynamic> frame) {
+    if (frame['type'] == 'error') throw StateError('${frame['error']}');
+    final rows = frame['results']['decision']['rows'] as List;
+    return rows.isEmpty ? null : rows.first['value']['id'][r'$ref'] as String;
+  }
+
+  static Stream<void> decisionChanges(SynapBackend backend) =>
+      backend.watch(decisionQuery).map((frame) {
+        _decisionId(frame);
+      });
+
+  static Future<DecisionService> readDecision(SynapBackend backend) async {
+    final id = _decisionId(await backend.read(decisionQuery));
+    if (id == null) return const DecisionService();
+    final fields = (await backend.getEntity(id))['fields'] as Map;
+    return DecisionService(
+      endpoint: fields['endpoint'] as String,
+      model: fields['model'] as String,
+      key: fields['api_key'] as String,
+    );
+  }
+
+  static Future<void> saveDecision(
+    SynapBackend backend,
+    String endpoint,
+    String model,
+    String key,
+  ) async {
+    final id = _decisionId(await backend.read(decisionQuery));
+    final args = {
+      'endpoint': endpoint,
+      'model': model,
+      if (key.isNotEmpty) 'api_key': key,
+    };
+    if (id == null) {
+      await backend.createEntity('synap.settings/decision_service@1', args);
+    } else {
+      await backend.callEntity(
+        id,
+        'synap.settings/DecisionService@1',
+        'configure',
+        args,
+      );
+    }
+  }
+
+  /// 当前传输是否声明可在 main 上 create/call。未声明能力的测试替身保持可写。
+  static Future<bool> canWriteMain(
+    SynapBackend backend, {
+    required bool remoteHttp,
+  }) async {
+    try {
+      final caps = await backend.capabilities();
+      final ops = caps['operations'];
+      if (ops is! List) return false;
+      final host = remoteHttp ? 'http' : 'ffi';
+      bool allows(String name) => ops.any(
+        (row) =>
+            row is Map &&
+            row['operation'] == name &&
+            row['targets'] is List &&
+            (row['targets'] as List).contains('main') &&
+            row['hosts'] is List &&
+            (row['hosts'] as List).contains(host),
+      );
+      return allows('create') && allows('call');
+    } on UnsupportedError {
+      return true;
+    } on NoSuchMethodError {
+      return true;
+    }
+  }
 }
 
 /// A saved display choice scoped to a projection or entity in the current vault.
@@ -184,6 +265,14 @@ class ModelService {
     this.key = '',
   });
   final String url;
+  final String model;
+  final String key;
+}
+
+/// 库内 Recall 决策评分服务。未配置时保持空值，不借用聊天默认端点。
+class DecisionService {
+  const DecisionService({this.endpoint = '', this.model = '', this.key = ''});
+  final String endpoint;
   final String model;
   final String key;
 }

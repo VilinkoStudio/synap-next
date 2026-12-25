@@ -31,7 +31,7 @@ enum SettingsTab {
 /// - 外观：平台设计规范、明暗模式；
 /// - 工作区：本机维护的资料库和远端节点；
 /// - 同步：本地内核的 synap-relay 对端；远端节点由 `--relay` 启动参数管理；
-/// - AI 终端：场景终端整理助手的 OpenAI-compatible 端点配置（配好即自动整理）；
+/// - AI 模型：分开配置终端与 Recall 决策评分；
 /// - 插件与定义：实时目录元数据；
 /// - 关于与调试：Synap 标志、协议检查器入口。
 Future<void> showWorkspaceSettingsDialog(
@@ -186,7 +186,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                                   ),
                                   SynapNavTile(
                                     icon: Icons.auto_awesome_outlined,
-                                    label: 'AI 终端',
+                                    label: 'AI 模型',
                                     selected: _tab == SettingsTab.ai,
                                     trailing: widget.aiController.isConfigured
                                         ? const SynapBadge(
@@ -264,7 +264,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
       SettingsTab.sync => '同步',
       SettingsTab.security => '安全与恢复',
       SettingsTab.data => '数据与备份',
-      SettingsTab.ai => 'AI 终端',
+      SettingsTab.ai => 'AI 模型',
       SettingsTab.catalog => '插件与定义',
       SettingsTab.about => '关于与调试',
     };
@@ -353,6 +353,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
           session: widget.liveSession,
         ),
         SettingsTab.ai => AiPane(
+          key: ValueKey(widget.liveSession.generation),
           aiController: widget.aiController,
           baseUrlController: _aiBaseUrlCtrl,
           apiKeyController: _aiKeyCtrl,
