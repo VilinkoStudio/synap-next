@@ -1,36 +1,46 @@
-//! One coordinator per open volume. Closing the host invalidates both the
-//! network generation and the outstanding pairing before releasing the vault.
+//! One coordinator per open library: takes requests, owns the state, and starts
+//! and stops everything else. Replacing or closing the network invalidates its
+//! generation first, so nothing that is still finishing can write into the next.
 use std::{
-    collections::{BTreeMap, HashSet},
-    net::SocketAddr,
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use iroh::{
-    endpoint::{presets, Connection},
-    Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr,
-};
-use iroh_mdns_address_lookup::MdnsAddressLookup;
-use serde::{Deserialize, Serialize};
+use iroh::{Endpoint, EndpointId};
+use serde::Deserialize;
 use serde_json::json;
-use synap_engine::EngineLibrary;
+use synap_engine::{EngineLibrary, MainWatcher};
 use synap_store::DeviceId;
+use synap_sync::Root;
 use tokio::{
     runtime::Handle,
-    sync::watch,
-    task::{JoinHandle, JoinSet},
+    sync::{watch, Notify},
+    task::JoinHandle,
     time::{timeout, Instant},
 };
 use zeroize::Zeroizing;
 
 use crate::{
-    authenticate,
+    directory::{self, Contact},
+    evidence::{self, Confirmed, Evidence},
     identity::{self, Identity, Peer},
+    links::{self, Link},
+    meter::{Meter, Reading},
     pairing::{self, Pairing},
-    replicate, Membership, Role, ALPN,
+    reach::Reach,
+    sealed::Sealed,
+    status, Trouble,
 };
+
+/// Evidence is written at most this often, and once more on close.
+const SAVE_EVERY: Duration = Duration::from_secs(2);
+/// How long an invitation may wait for the network to come up.
+const READY: Duration = Duration::from_secs(8);
+/// Long enough to put a goodbye on the wire. Waiting for it to be acknowledged
+/// goes on in the background, so an absent peer cannot hold up closing.
+const FAREWELL: Duration = Duration::from_millis(300);
 
 pub(crate) fn now() -> u64 {
     SystemTime::now()
@@ -52,9 +62,12 @@ enum Command {
     Pause {
         paused: bool,
     },
+    /// Look for absent members now. Live sessions are left alone.
     Reconnect,
+    /// Turns device sync on first when `name` is given and it is still off.
     Invite {
         allow_invite: bool,
+        name: Option<String>,
     },
     Join {
         invitation: String,
@@ -65,6 +78,10 @@ enum Command {
         code: String,
     },
     Cancel,
+    /// Stop listing a device that was admitted but never showed up.
+    Dismiss {
+        id: String,
+    },
 }
 
 pub struct Coordinator {
@@ -74,99 +91,117 @@ pub struct Coordinator {
 
 pub(crate) struct Shared {
     pub library: Arc<EngineLibrary>,
+    pub reach: Reach,
+    pub meter: Meter,
+    /// The links should be looked at again right now.
+    pub nudge: Notify,
+    /// Evidence changed: count and save.
+    tally: Notify,
     dir: PathBuf,
     delivery: [u8; 32],
     key: Zeroizing<[u8; 32]>,
     state: Mutex<State>,
     changes: watch::Sender<u64>,
+    directory: watch::Sender<Arc<[Contact]>>,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     pub local: Option<Identity>,
+    pub evidence: Evidence,
     pub pairing: Option<Pairing>,
-    pub endpoint: Option<Endpoint>,
-    worker: Option<JoinHandle<()>>,
+    /// `None` while sync is off or paused.
+    pub network: Option<Network>,
     pub generation: u64,
-    links: BTreeMap<EndpointId, Link>,
-    error: Option<&'static str>,
+    pub links: BTreeMap<EndpointId, Link>,
+    /// Trouble with this device rather than with a peer.
+    pub trouble: Option<Trouble>,
+    /// Receipts that have not been counted yet.
+    pub confirmed: Vec<(EndpointId, Root, u64)>,
     closed: bool,
 }
 
-struct Link {
-    state: &'static str,
-    connection: Option<Connection>,
-    last_sync: Option<u64>,
-    retry: Instant,
-    failures: u8,
-}
-
-impl Default for Link {
-    fn default() -> Self {
-        Self {
-            state: "offline",
-            connection: None,
-            last_sync: None,
-            retry: Instant::now(),
-            failures: 0,
-        }
-    }
+pub(crate) struct Network {
+    pub endpoint: Option<Endpoint>,
+    worker: JoinHandle<()>,
 }
 
 impl Shared {
     pub fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("pool state")
     }
-    pub fn notify(&self) {
-        self.changes.send_modify(|v| *v = v.wrapping_add(1));
-    }
-    fn save(&self, id: &Identity) -> Result<(), String> {
-        id.save(&self.dir, &self.key)
+
+    /// The only way a network task touches state: `None` once it is outdated.
+    pub fn with<R>(&self, generation: u64, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+        let mut state = self.lock();
+        (state.generation == generation).then(|| f(&mut state))
     }
 
-    // Only a verified member can supply hints. Forwarded records may introduce a
-    // new peer, never overwrite an existing peer's own address or display name.
-    pub fn remember(
+    /// [`with`](Self::with), and let everyone see the result.
+    pub fn change<R>(&self, generation: u64, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+        let changed = self.with(generation, f);
+        if changed.is_some() {
+            self.notify();
+        }
+        changed
+    }
+
+    pub fn notify(&self) {
+        self.changes.send_modify(|v| *v = v.wrapping_add(1));
+        self.tally.notify_one();
+    }
+
+    /// The member list to tell peers, from now on.
+    pub fn directory(&self) -> watch::Receiver<Arc<[Contact]>> {
+        let mut directory = self.directory.subscribe();
+        directory.borrow_and_update();
+        directory
+    }
+
+    pub fn publish_directory(&self, state: &State) {
+        let endpoint = state.network.as_ref().and_then(|n| n.endpoint.as_ref());
+        if let (Some(local), Some(ep)) = (&state.local, endpoint) {
+            let contacts = directory::contacts(local, ep);
+            self.directory.send_if_modified(|current| {
+                let changed = **current != *contacts;
+                if changed {
+                    *current = contacts.into();
+                }
+                changed
+            });
+        }
+    }
+
+    fn save(&self, state: &mut State, next: Identity) -> Result<(), Trouble> {
+        next.save(&self.dir, &self.key)?;
+        state.local = Some(next);
+        self.publish_directory(state);
+        Ok(())
+    }
+
+    /// Remember what an authenticated member said about itself and others.
+    pub fn learn(
         &self,
         state: &mut State,
-        direct: Peer,
-        hints: Vec<Peer>,
-    ) -> Result<(), String> {
-        let local = state.local.as_ref().ok_or("未启用直连")?;
-        let me = local.endpoint.public();
-        let remote = direct.membership.device().endpoint;
-        if remote == me {
-            return Err("设备身份重复".into());
-        }
-        let changed = local.peers.get(&remote).is_none_or(|p| {
-            p.name != direct.name
-                || p.addresses != direct.addresses
-                || p.membership.device() != direct.membership.device()
-                || p.membership.role() != direct.membership.role()
-        });
-        if !changed
-            && hints.iter().all(|p| {
-                p.membership.device().endpoint == me
-                    || local.peers.contains_key(&p.membership.device().endpoint)
-            })
-        {
+        speaker: Peer,
+        others: Vec<Peer>,
+    ) -> Result<(), Trouble> {
+        let local = state.local.as_ref().ok_or(Trouble::Disabled)?;
+        let Some(next) = local.learn(speaker, others)? else {
             return Ok(());
-        }
-        let mut next = local.clone();
-        next.peers.insert(remote, direct);
-        for peer in hints {
-            let id = peer.membership.device().endpoint;
-            if id != me && next.peers.len() < MAX_PEERS {
-                next.peers.entry(id).or_insert(peer);
-            }
-        }
-        if next.peers.len() > MAX_PEERS {
-            return Err("实验设备数量已达上限".into());
-        }
-        self.save(&next)?;
-        state.local = Some(next);
+        };
+        self.save(state, next)?;
+        self.nudge.notify_one();
         self.notify();
         Ok(())
+    }
+
+    fn evidence_file(&self) -> Sealed<'_> {
+        evidence::file(&self.dir, &self.key, self.delivery)
+    }
+
+    pub fn save_evidence(&self, evidence: &Evidence) -> Result<(), Trouble> {
+        evidence.save(&self.evidence_file())
     }
 }
 
@@ -176,23 +211,40 @@ impl Coordinator {
         dir: &Path,
         device: DeviceId,
         rt: Handle,
-    ) -> Result<Self, String> {
-        let key = library.pool_storage_key().map_err(|_| "无法读取设备密钥")?;
+    ) -> Result<Self, Trouble> {
+        Self::open_with(library, dir, device, rt, Reach::default())
+    }
+
+    /// Open with an explicit contact policy.
+    pub fn open_with(
+        library: Arc<EngineLibrary>,
+        dir: &Path,
+        device: DeviceId,
+        rt: Handle,
+        reach: Reach,
+    ) -> Result<Self, Trouble> {
+        let key = library.pool_storage_key().map_err(|_| Trouble::Storage)?;
         let delivery = *device.as_bytes();
-        let local = Identity::load(dir, &key, delivery)?;
         let shared = Arc::new(Shared {
-            library,
-            dir: dir.into(),
-            key,
-            delivery,
             state: Mutex::new(State {
-                local,
+                local: Identity::load(dir, &key, delivery)?,
                 ..State::default()
             }),
+            library,
+            reach,
+            meter: Meter::default(),
+            nudge: Notify::new(),
+            tally: Notify::new(),
+            dir: dir.into(),
+            delivery,
+            key,
             changes: watch::channel(0).0,
+            directory: watch::channel(Arc::from([])).0,
         });
+        shared.lock().evidence = Evidence::load(&shared.evidence_file());
+        rt.spawn(keep_evidence(shared.clone()));
         let this = Self { shared, rt };
-        this.restart(&mut this.shared.lock());
+        this.start(&mut this.shared.lock());
         Ok(this)
     }
 
@@ -200,457 +252,252 @@ impl Coordinator {
         self.shared.changes.subscribe()
     }
 
-    fn restart(&self, state: &mut State) {
-        state.stop_network(&self.rt);
-        if let Some(id) = &state.local {
-            if !id.paused && !state.closed {
-                state.worker = Some(self.rt.spawn(network(
-                    self.shared.clone(),
-                    state.generation,
-                    id.endpoint.clone(),
-                )));
-            }
+    /// Totals of the replication work done since the library was opened.
+    pub fn meter(&self) -> Reading {
+        self.shared.meter.read()
+    }
+
+    /// Say goodbye and write down what was learned. Later requests are turned
+    /// away. Dropping the coordinator does the same without waiting for peers.
+    pub async fn close(&self) {
+        let farewell = self.stop(&mut self.shared.lock(), true);
+        if let Some(farewell) = farewell {
+            let _ = timeout(FAREWELL, farewell).await;
         }
     }
 
-    pub async fn command(&self, request: &str) -> Result<String, String> {
-        let command: Command = serde_json::from_str(request).map_err(|_| "同步操作无效")?;
-        if matches!(command, Command::Invite { .. }) {
-            let mut changes = self.subscribe();
-            timeout(Duration::from_secs(8), async {
-                loop {
-                    {
-                        let s = self.shared.lock();
-                        if s.closed
-                            || s.endpoint.is_some()
-                            || s.worker.is_none()
-                            || s.error.is_some()
-                        {
-                            break;
-                        }
-                    }
-                    if changes.changed().await.is_err() {
-                        break;
-                    }
-                }
-            })
-            .await
-            .map_err(|_| "直连尚未就绪，请重试")?;
+    fn start(&self, state: &mut State) {
+        drop(self.stop(state, false));
+        let Some(local) = state.local.as_ref().filter(|local| !local.paused) else {
+            return;
+        };
+        if state.closed {
+            return;
+        }
+        let (shared, generation) = (self.shared.clone(), state.generation);
+        let secret = local.endpoint.clone();
+        let worker = self.rt.spawn(links::run(shared, generation, secret));
+        state.network = Some(Network {
+            endpoint: None,
+            worker,
+        });
+    }
+
+    fn stop(&self, state: &mut State, for_good: bool) -> Option<JoinHandle<()>> {
+        state.generation += 1;
+        state.trouble = None;
+        let at = now();
+        for (id, link) in std::mem::take(&mut state.links) {
+            if let Some(conn) = link.conn {
+                conn.close(0u32.into(), b"stopped");
+                state.evidence.met(id, at);
+            }
+        }
+        if for_good && !state.closed {
+            state.closed = true;
+            state.pairing.take();
+            if state.local.is_some() {
+                let _ = self.shared.save_evidence(&state.evidence);
+            }
+            self.shared.notify();
+        }
+        let network = state.network.take()?;
+        network.worker.abort();
+        // Aborting the worker alone can drop the socket before the farewell is
+        // on the wire. Drain it independently of the worker and the library.
+        let endpoint = network.endpoint?;
+        Some(self.rt.spawn(async move { endpoint.close().await }))
+    }
+
+    pub async fn command(&self, request: &str) -> Result<String, Trouble> {
+        let command: Command = serde_json::from_str(request).map_err(|_| Trouble::Request)?;
+        if let Command::Invite { name, .. } = &command {
+            if let Some(name) = name {
+                self.enable(&mut self.shared.lock(), name, false)?;
+            }
+            self.wait_until_reachable().await?;
         }
         let mut s = self.shared.lock();
         if s.closed {
-            return Err("资料库已关闭".into());
+            return Err(Trouble::Closed);
         }
         let mut invitation = None;
         match command {
-            Command::Status => return Ok(s.response(None)),
-            Command::Enable { name } => {
-                if s.local.is_some() {
-                    return Err("本机已启用设备直连".into());
-                }
-                let local = Identity::new(name, self.shared.delivery)?;
-                self.shared.save(&local)?;
-                s.local = Some(local);
-                self.restart(&mut s);
+            Command::Status => return Ok(json!({"pool": status::describe(&s)}).to_string()),
+            Command::Enable { name } => self.enable(&mut s, &name, true)?,
+            Command::Rename { name } => {
+                let mut next = s.local.clone().ok_or(Trouble::Disabled)?;
+                next.name = identity::name(&name)?;
+                self.shared.save(&mut s, next)?;
             }
-            Command::Pause { .. } | Command::Rename { .. } | Command::Reconnect => {
+            Command::Pause { paused } => {
                 if s.pairing.as_ref().is_some_and(Pairing::active) {
-                    return Err("请先完成或取消配对".into());
+                    return Err(Trouble::Busy);
                 }
-                let mut next = s.local.clone().ok_or("未启用直连")?;
-                match command {
-                    Command::Pause { paused } => next.paused = paused,
-                    Command::Rename { ref name } => next.name = identity::name(name)?,
-                    _ => (),
+                let mut next = s.local.clone().ok_or(Trouble::Disabled)?;
+                if next.paused != paused {
+                    next.paused = paused;
+                    self.shared.save(&mut s, next)?;
+                    self.start(&mut s);
                 }
-                if !matches!(command, Command::Reconnect) {
-                    self.shared.save(&next)?;
-                }
-                s.local = Some(next);
-                self.restart(&mut s);
             }
-            Command::Cancel => {
-                s.pairing.take();
+            Command::Reconnect => {
+                let local = s.local.as_ref().ok_or(Trouble::Disabled)?;
+                if local.paused {
+                    return Err(Trouble::Paused);
+                }
+                match s.network.as_ref().and_then(|n| n.endpoint.clone()) {
+                    Some(endpoint) if !endpoint.is_closed() => {
+                        s.hurry();
+                        self.shared.nudge.notify_one();
+                        self.rt
+                            .spawn(async move { endpoint.network_change().await });
+                    }
+                    _ => self.start(&mut s),
+                }
             }
-            Command::Confirm { code } => s.pairing.as_mut().ok_or("配对已结束")?.confirm(&code)?,
-            Command::Invite { allow_invite } => {
-                s.check_pairing()?;
-                invitation = Some(pairing::invite(
-                    &self.shared,
-                    &mut s,
-                    &self.rt,
-                    allow_invite,
-                )?);
+            Command::Cancel => drop(s.pairing.take()),
+            Command::Confirm { code } => {
+                let pairing = s.pairing.as_mut().ok_or(Trouble::Cancelled)?;
+                pairing.confirm(&code)?;
+            }
+            Command::Invite { allow_invite, .. } => {
+                s.ready_to_pair()?;
+                let ticket = pairing::invite(&self.shared, &mut s, &self.rt, allow_invite)?;
+                invitation = Some(ticket);
             }
             Command::Join {
                 invitation: ticket,
                 name,
                 directory,
             } => {
-                s.check_pairing()?;
-                pairing::join(&self.shared, &mut s, &self.rt, &ticket, name, directory)?;
+                s.ready_to_pair()?;
+                pairing::join(&self.shared, &mut s, &self.rt, &ticket, &name, directory)?;
+            }
+            Command::Dismiss { id } => {
+                let id = id.parse().map_err(|_| Trouble::Request)?;
+                if !s.evidence.settle_grant(id) {
+                    return Err(Trouble::Request);
+                }
             }
         }
         self.shared.notify();
-        Ok(s.response(invitation))
+        let mut reply = json!({"pool": status::describe(&s)});
+        if let Some(ticket) = invitation {
+            reply["invitation"] = ticket.into();
+        }
+        Ok(reply.to_string())
+    }
+
+    fn enable(&self, state: &mut State, name: &str, fresh: bool) -> Result<(), Trouble> {
+        if state.closed {
+            return Err(Trouble::Closed);
+        }
+        if state.local.is_some() {
+            return if fresh { Err(Trouble::Request) } else { Ok(()) };
+        }
+        let local = Identity::new(name, self.shared.delivery)?;
+        self.shared.save(state, local)?;
+        self.start(state);
+        Ok(())
+    }
+
+    async fn wait_until_reachable(&self) -> Result<(), Trouble> {
+        let mut changes = self.subscribe();
+        timeout(READY, async {
+            loop {
+                changes.borrow_and_update();
+                {
+                    let s = self.shared.lock();
+                    match &s.network {
+                        _ if s.closed => return Err(Trouble::Closed),
+                        None if s.local.is_none() => return Err(Trouble::Disabled),
+                        None => return Err(Trouble::Paused),
+                        Some(network) if network.endpoint.is_some() => return Ok(()),
+                        Some(_) => {}
+                    }
+                    if let Some(trouble) = s.trouble {
+                        return Err(trouble);
+                    }
+                }
+                changes.changed().await.map_err(|_| Trouble::Closed)?;
+            }
+        })
+        .await
+        .map_err(|_| Trouble::NotReady)?
     }
 }
 
 impl Drop for Coordinator {
     fn drop(&mut self) {
-        let mut s = self.shared.lock();
-        s.closed = true;
-        s.pairing.take();
-        s.stop_network(&self.rt);
-        self.shared.notify();
+        self.stop(&mut self.shared.lock(), true);
     }
 }
 
 impl State {
-    fn check_pairing(&self) -> Result<(), String> {
+    fn ready_to_pair(&self) -> Result<(), Trouble> {
         if self.pairing.as_ref().is_some_and(Pairing::active) {
-            return Err("已有正在进行的配对".into());
+            return Err(Trouble::Busy);
         }
-        if self.local.as_ref().is_some_and(|id| id.paused) {
-            return Err("请先恢复设备直连".into());
+        if self.local.as_ref().is_some_and(|local| local.paused) {
+            return Err(Trouble::Paused);
         }
         Ok(())
     }
-    fn stop_network(&mut self, rt: &Handle) {
-        self.generation += 1;
-        self.error = None;
-        if let Some(worker) = self.worker.take() {
-            worker.abort();
-        }
-        for link in self.links.values_mut() {
-            if let Some(conn) = link.connection.take() {
-                conn.close(0u32.into(), b"paused");
-            }
-            *link = Link {
-                last_sync: link.last_sync,
-                ..Link::default()
-            };
-        }
-        // Aborting the worker alone can drop the socket before QUIC delivers
-        // CONNECTION_CLOSE. Drain independently of the worker and the vault.
-        if let Some(endpoint) = self.endpoint.take() {
-            rt.spawn(async move { endpoint.close().await });
-        }
-    }
-    fn response(&self, invitation: Option<String>) -> String {
-        let local = self.local.as_ref();
-        let devices: Vec<_> = local.into_iter().flat_map(|id| &id.peers).map(|(key, peer)| {
-            let link = self.links.get(key);
-            json!({"id":key.to_string(),"name":peer.name,"state":link.map_or("offline",|l| l.state),"last_sync":link.and_then(|l| l.last_sync),"can_invite":peer.membership.role()==Role::Introducer})
-        }).collect();
-        let mut result = json!({"pool":{
-            "enabled":local.is_some(), "paused":local.is_some_and(|l| l.paused),
-            "can_invite":local.is_some_and(|l| l.membership.role()==Role::Introducer),
-            "name":local.map(|l| &l.name),"device_id":local.map(|l| l.endpoint.public().to_string()),
-            "id":local.map(|l| blake3::hash(l.membership.pool().root().as_bytes()).to_hex().to_string()),
-            "devices":devices,"error":self.error,"pairing":self.pairing.as_ref().map(Pairing::status)
-        }});
-        if let Some(ticket) = invitation {
-            result["invitation"] = ticket.into();
-        }
-        result.to_string()
-    }
 }
 
-const MAX_PEERS: usize = 64;
-const CONNECT: Duration = Duration::from_secs(10);
-
-pub(crate) fn addresses(ep: &Endpoint) -> Vec<SocketAddr> {
-    let mut addresses: Vec<_> = ep.addr().ip_addrs().copied().take(16).collect();
-    if addresses.is_empty() {
-        for mut addr in ep.bound_sockets() {
-            if addr.ip().is_unspecified() {
-                addr.set_ip(if addr.is_ipv4() {
-                    std::net::Ipv4Addr::LOCALHOST.into()
-                } else {
-                    std::net::Ipv6Addr::LOCALHOST.into()
-                });
-            }
-            addresses.push(addr);
-        }
-    }
-    addresses
-}
-
-pub(crate) fn target(id: EndpointId, addresses: &[SocketAddr]) -> EndpointAddr {
-    EndpointAddr::from_parts(id, addresses.iter().copied().map(TransportAddr::Ip))
-}
-
-async fn network(shared: Arc<Shared>, generation: u64, secret: SecretKey) {
-    let endpoint = Endpoint::builder(presets::Minimal)
-        .secret_key(secret)
-        .alpns(vec![ALPN.to_vec(), pairing::ALPN.to_vec()])
-        .bind()
-        .await;
-    let ep = match endpoint {
-        Ok(ep) => ep,
-        Err(_) => {
-            let mut s = shared.lock();
-            if s.generation == generation {
-                s.error = Some("无法启动局域网直连，请检查网络后重连");
-                shared.notify();
-            }
-            return;
-        }
-    };
-    if let (Ok(lookup), Ok(mdns)) = (
-        ep.address_lookup(),
-        MdnsAddressLookup::builder()
-            .service_name("synap-pool-v1")
-            .build(ep.id()),
-    ) {
-        lookup.add(mdns);
-    }
-    {
-        let mut s = shared.lock();
-        if s.generation != generation {
-            return;
-        }
-        s.endpoint = Some(ep.clone());
-        shared.notify();
-    }
-    let mut tasks = JoinSet::new();
-    let mut dialing = HashSet::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+/// Count how far main has moved past each receipt, whether or not anyone is
+/// around, and keep the result on disk. Ends when the coordinator closes.
+async fn keep_evidence(shared: Arc<Shared>) {
+    let mut main = shared.library.subscribe_main();
+    let mut saved = shared.lock().evidence.clone();
+    let mut save_at = None;
     loop {
-        tokio::select! {
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                if let Ok(Some(id)) = result { dialing.remove(&id); }
+        main.borrow_and_update();
+        let (seen, confirmed) = {
+            let mut s = shared.lock();
+            if s.closed {
+                return;
             }
-            incoming = ep.accept() => {
-                let Some(incoming) = incoming else { break };
-                if tasks.len() >= MAX_PEERS*2 { incoming.refuse(); continue }
-                let shared = shared.clone();
-                tasks.spawn(async move {
-                    if let Ok(Ok(conn)) = timeout(CONNECT,async { incoming.await }).await {
-                        if conn.alpn()==pairing::ALPN { pairing::accept(&shared,generation,conn).await; }
-                        else { session(&shared,generation,conn,false).await; }
-                    }
-                    None
-                });
-            }
-            _ = tick.tick() => {
-                let mut s = shared.lock();
-                if s.generation != generation { return }
-                let State {local,links,..} = &mut *s;
-                let Some(local) = local else { return };
-                for (&id,peer) in &local.peers {
-                    let link = links.entry(id).or_default();
-                    if link.connection.is_some() || link.retry > Instant::now() || !dialing.insert(id) { continue }
-                    if link.failures == 0 { link.state = "connecting"; shared.notify(); }
-                    let addr = target(id,&peer.addresses);
-                    let shared = shared.clone();
-                    let ep = ep.clone();
-                    tasks.spawn(async move {
-                        if let Ok(Ok(conn)) = timeout(CONNECT,ep.connect(addr,ALPN)).await {
-                            session(&shared,generation,conn,true).await;
-                        }
-                        let mut s = shared.lock();
-                        if s.generation == generation {
-                            let link = s.links.entry(id).or_default();
-                            if link.connection.is_none() {
-                                link.failures = link.failures.saturating_add(1);
-                                link.retry = Instant::now()+Duration::from_secs(1 << link.failures.min(5));
-                                if link.state == "connecting" { link.state = "offline"; shared.notify(); }
-                            }
-                        }
-                        Some(id)
-                    });
-                }
-            }
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Contact {
-    pub name: String,
-    pub addresses: Vec<SocketAddr>,
-    pub chain: Vec<u8>,
-}
-
-impl Contact {
-    pub fn verified(self, pool: crate::Pool) -> Result<Peer, String> {
-        if self.addresses.len() > 16 {
-            return Err("设备地址过多".into());
-        }
-        Ok(Peer {
-            name: identity::name(&self.name)?,
-            addresses: self.addresses,
-            membership: pool.verify(&self.chain).map_err(|_| "设备凭据无效")?,
-        })
-    }
-}
-
-pub(crate) fn contacts(local: &Identity, ep: &Endpoint) -> Vec<Contact> {
-    std::iter::once(Contact {
-        name: local.name.clone(),
-        addresses: addresses(ep),
-        chain: local.membership.to_bytes(),
-    })
-    .chain(local.peers.values().map(|p| Contact {
-        name: p.name.clone(),
-        addresses: p.addresses.clone(),
-        chain: p.membership.to_bytes(),
-    }))
-    .collect()
-}
-
-pub(crate) fn verify_directory(
-    directory: Vec<Contact>,
-    member: &Membership,
-) -> Result<(Peer, Vec<Peer>), String> {
-    if directory.is_empty() || directory.len() > MAX_PEERS + 1 {
-        return Err("设备清单无效".into());
-    }
-    let mut peers = directory.into_iter().map(|c| c.verified(member.pool()));
-    let first = peers.next().unwrap()?;
-    if first.membership.to_bytes() != member.to_bytes() {
-        return Err("对方身份不符".into());
-    }
-    Ok((first, peers.collect::<Result<_, _>>()?))
-}
-
-async fn greet(
-    shared: &Shared,
-    generation: u64,
-    conn: &Connection,
-) -> Result<(Peer, Vec<Peer>), String> {
-    let (membership, signer) = {
-        let s = shared.lock();
-        if s.generation != generation {
-            return Err("已断开".into());
-        }
-        let id = s.local.as_ref().ok_or("未启用")?;
-        (id.membership.clone(), id.signer.clone())
-    };
-    let remote = authenticate(conn, &membership, &signer)
-        .await
-        .map_err(|_| "身份核验失败")?;
-    let directory = {
-        let s = shared.lock();
-        if s.generation != generation {
-            return Err("已断开".into());
-        }
-        contacts(
-            s.local.as_ref().ok_or("未启用")?,
-            s.endpoint.as_ref().ok_or("已断开")?,
-        )
-    };
-    let write = async {
-        let mut tx = conn.open_uni().await.map_err(|_| "无法发送清单")?;
-        pairing::write(&mut tx, &directory).await?;
-        tx.finish().map_err(|_| String::from("无法发送清单"))
-    };
-    let read = async {
-        let mut rx = conn.accept_uni().await.map_err(|_| "无法读取清单")?;
-        verify_directory(pairing::read(&mut rx).await?, &remote)
-    };
-    let (_, peers) = tokio::try_join!(write, read)?;
-    Ok(peers)
-}
-
-// Use the endpoint-id tie-break only for competing dials to the same listener.
-// A restarted peer can authenticate from a new port before the old QUIC link
-// times out. Empty address lists don't establish that the listener changed.
-fn same_listener(previous: &[SocketAddr], current: &[SocketAddr]) -> bool {
-    previous.is_empty() || current.is_empty() || previous.iter().any(|addr| current.contains(addr))
-}
-
-async fn session(shared: &Shared, generation: u64, conn: Connection, outgoing: bool) {
-    let id = conn.remote_id();
-    let greeting = timeout(CONNECT, greet(shared, generation, &conn)).await;
-    {
-        let mut s = shared.lock();
-        if s.generation != generation {
-            return;
-        }
-        let Ok(Ok((peer, hints))) = greeting else {
-            if let Some(link) = s.links.get_mut(&id).filter(|l| l.connection.is_none()) {
-                link.state = "error";
-                shared.notify();
-            }
-            return;
+            (s.evidence.seen(), std::mem::take(&mut s.confirmed))
         };
-        let preferred = s
-            .endpoint
-            .as_ref()
-            .is_some_and(|ep| (ep.id() < id) == outgoing);
-        if !preferred
-            && s.links
-                .get(&id)
-                .and_then(|link| link.connection.as_ref())
-                .is_some_and(|old| old.close_reason().is_none())
-            && s.local
-                .as_ref()
-                .and_then(|local| local.peers.get(&id))
-                .is_some_and(|old| same_listener(&old.addresses, &peer.addresses))
-        {
-            return;
-        }
-        if shared.remember(&mut s, peer, hints).is_err() {
-            s.error = Some("无法保存设备清单");
-            shared.notify();
-            return;
-        }
-        let link = s.links.entry(id).or_default();
-        if let Some(old) = link.connection.replace(conn.clone()) {
-            old.close(0u32.into(), b"duplicate");
-        }
-        link.state = "syncing";
-        link.failures = 0;
-        shared.notify();
-    }
-    let update = |state: &'static str| {
-        let mut s = shared.lock();
-        if s.generation != generation {
-            return;
-        }
-        if let Some(link) = s.links.get_mut(&id).filter(|l| {
-            l.connection
-                .as_ref()
-                .is_some_and(|c| c.stable_id() == conn.stable_id())
-        }) {
-            link.state = state;
-            if state == "live" {
-                link.last_sync = Some(now());
+        if seen.is_some() || !confirmed.is_empty() {
+            let mut bases = vec![seen.flatten()];
+            bases.extend(confirmed.iter().map(|(_, root, _)| *root));
+            let library = shared.library.clone();
+            let counted = tokio::task::spawn_blocking(move || library.sync_behind(bases)).await;
+            let Ok(Ok(mut counted)) = counted else {
+                return;
+            };
+            let receipts = confirmed.into_iter().zip(counted.behind.split_off(1));
+            let receipts =
+                receipts.map(|((peer, root, at), behind)| (peer, Confirmed { root, at, behind }));
+            let mut s = shared.lock();
+            let before = s.evidence.clone();
+            let added = counted.behind[0].filter(|_| seen.is_some());
+            s.evidence.count(counted.main, added, receipts.collect());
+            let changed = s.evidence != before;
+            drop(s);
+            if changed {
+                shared.changes.send_modify(|v| *v = v.wrapping_add(1));
             }
-            if matches!(state, "offline" | "error") {
-                link.connection = None;
-            }
-            shared.notify();
         }
-    };
-    let result = replicate::run(&conn, &shared.library, |ready| {
-        update(if ready { "live" } else { "syncing" })
-    })
-    .await;
-    update(if result.is_err() && conn.close_reason().is_none() {
-        "error"
-    } else {
-        "offline"
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::same_listener;
-    use std::net::SocketAddr;
-
-    #[test]
-    fn restart_on_new_port_is_not_a_simultaneous_dial() {
-        let old = SocketAddr::from(([127, 0, 0, 1], 41000));
-        let other = SocketAddr::from(([10, 0, 0, 1], 41000));
-        let reopened = SocketAddr::from(([127, 0, 0, 1], 41001));
-        assert!(!same_listener(&[old, other], &[reopened]));
-        assert!(same_listener(&[old, other], &[other, old]));
-        assert!(same_listener(&[old, other], &[other]));
-        assert!(same_listener(&[old], &[]));
+        let evidence = shared.lock().evidence.clone();
+        if evidence == saved {
+            save_at = None;
+        } else if save_at.is_some_and(|at| at <= Instant::now()) {
+            // Losing this only loses an answer. The next change tries again.
+            let (shared, latest) = (shared.clone(), evidence.clone());
+            let _ = tokio::task::spawn_blocking(move || shared.save_evidence(&latest)).await;
+            saved = evidence;
+            save_at = None;
+        } else {
+            save_at.get_or_insert_with(|| Instant::now() + SAVE_EVERY);
+        }
+        tokio::select! {
+            changed = main.changed() => if changed.is_err() { return },
+            () = shared.tally.notified() => {}
+            () = async { tokio::time::sleep_until(save_at.unwrap()).await }, if save_at.is_some() => {}
+        }
     }
 }

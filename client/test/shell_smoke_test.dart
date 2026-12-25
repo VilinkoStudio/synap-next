@@ -434,7 +434,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('同步'));
     await tester.pumpAndSettle();
-    expect(find.text('同步由远端节点管理'), findsOneWidget);
+    expect(find.text('这份资料库在远端节点上'), findsOneWidget);
   });
   testWidgets('桌面端设置框分页切换', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;

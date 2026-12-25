@@ -29,7 +29,7 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds:50));
       } while(DateTime.now().isBefore(end));
       final peer=db.syncPeers.peers.single;
-      fail('expected $state, got ${peer.state}: ${peer.message}');
+      fail('expected $state, got ${peer.state}: ${peer.trouble}');
     }
     Future<String> create(String name)=>db.createEntity('synap.settings/view_preference@1',{'scope':'layout/$name','choice':'card'});
     await db.status();

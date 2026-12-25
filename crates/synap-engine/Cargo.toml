@@ -12,6 +12,7 @@ blake3.workspace = true
 synap-runtime.workspace = true
 synap-store.workspace = true
 synap-surface = { path = "../synap-surface" }
+synap-sync = { path = "../synap-sync" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

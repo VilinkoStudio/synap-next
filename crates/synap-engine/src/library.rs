@@ -15,6 +15,7 @@ use synap_surface::{
     draft_target as shared_draft_target, page_limit, DraftAction, DraftCommand, ErrorCode, Library,
     LibraryError, MetadataQuery, VaultFacts, DEFAULT_ROWS_LIMIT, MAX_BATCH_ENTITIES,
 };
+use synap_sync::{Comparison, Progress, SyncError};
 
 use crate::vault::{self, VaultError};
 
@@ -59,11 +60,57 @@ impl std::fmt::Debug for DecisionService {
     }
 }
 
+/// 库线程为什么没有做成一件同步的事。直连和中继都按它归类，错误码只在这里解释。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncRefusal {
+    /// 本机读写失败，和对端给的东西无关。
+    Storage,
+    /// 差异超过一次比较能装下的量。
+    TooLarge,
+    /// 对端给的东西没有通过检查。
+    Rejected,
+}
+
+impl From<&LibraryError> for SyncRefusal {
+    fn from(err: &LibraryError) -> Self {
+        match err.status {
+            413 => Self::TooLarge,
+            400..500 => Self::Rejected,
+            _ => Self::Storage,
+        }
+    }
+}
+
+/// main 相对某个旧 `blockset` 根的样子，同一次库线程操作读出。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainSince {
+    /// 现在的 `blockset` 根。
+    pub root: Option<NodeHash>,
+    /// 旧根之后多出的身份。旧根的节点已经被回收时是 `None`。
+    pub added: Option<Vec<SyncId>>,
+}
+
+/// main 比几个旧 `blockset` 根各多出多少身份，同一次库线程操作读出。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainBehind {
+    /// 现在的 `blockset` 根。
+    pub main: Option<NodeHash>,
+    /// 与传入的旧根逐个对应。旧根的节点已经被回收时是 `None`。
+    pub behind: Vec<Option<usize>>,
+}
+
 /// 节点哈希配密文帧：同步对账里搬运的最小单位。
 type NodeBlobs = Vec<(NodeHash, Vec<u8>)>;
 /// 同步身份配密文帧：中继与对端之间交换的最小单位。
 type SyncBlobs = Vec<(SyncId, Vec<u8>)>;
-type PoolSnapshot = (Vec<SyncId>, Vec<synap_core::BlockHash>);
+
+/// main 某一刻的全部内容：交给新成员的就是它。
+pub struct PoolSnapshot {
+    pub root: Option<NodeHash>,
+    pub ids: Vec<SyncId>,
+    /// 当时生效的定义块。
+    pub defs: Vec<synap_core::BlockHash>,
+}
 
 enum Job {
     Maintenance {
@@ -167,6 +214,27 @@ enum Job {
         reply: mpsc::Sender<Result<NodeBlobs, LibraryError>>,
     },
     SyncLeaves(mpsc::Sender<Result<Vec<SyncId>, LibraryError>>),
+    SyncCompare {
+        remote: Option<NodeHash>,
+        reply: mpsc::Sender<Result<Progress, LibraryError>>,
+    },
+    SyncSupply {
+        comparison: Comparison,
+        nodes: NodeBlobs,
+        reply: mpsc::Sender<Result<Progress, LibraryError>>,
+    },
+    SyncSince {
+        base: Option<NodeHash>,
+        reply: mpsc::Sender<Result<MainSince, LibraryError>>,
+    },
+    SyncBehind {
+        bases: Vec<Option<NodeHash>>,
+        reply: mpsc::Sender<Result<MainBehind, LibraryError>>,
+    },
+    SyncLacks {
+        ids: Vec<SyncId>,
+        reply: mpsc::Sender<Result<Vec<SyncId>, LibraryError>>,
+    },
     SyncFrames {
         ids: Vec<SyncId>,
         reply: mpsc::Sender<Result<SyncBlobs, LibraryError>>,
@@ -623,19 +691,16 @@ fn engine_thread(
                 }
             }
             Job::PoolSnapshot(reply) => {
-                let result =
-                    (|| -> Result<(Vec<SyncId>, Vec<synap_core::BlockHash>), StoreError> {
-                        let volume = engine.volume();
-                        let ids = volume.blockset_ids()?;
-                        let defs: Vec<synap_core::BlockHash> = volume
-                            .view(synap_store::MAIN_ROOT)?
-                            .defs()?
-                            .into_iter()
-                            .map(|(_, hash)| hash)
-                            .collect();
-                        Ok((ids, defs))
-                    })()
-                    .map_err(store_error);
+                let result = (|| -> Result<PoolSnapshot, StoreError> {
+                    let volume = engine.volume();
+                    let defs = volume.view(synap_store::MAIN_ROOT)?.defs()?;
+                    Ok(PoolSnapshot {
+                        root: volume.blockset_root()?,
+                        ids: volume.blockset_ids()?,
+                        defs: defs.into_iter().map(|(_, hash)| hash).collect(),
+                    })
+                })()
+                .map_err(store_error);
                 let _ = reply.send(result);
             }
             Job::PoolStorageKey(reply) => {
@@ -670,12 +735,51 @@ fn engine_thread(
             Job::SyncLeaves(reply) => {
                 let _ = reply.send(engine.volume().blockset_ids().map_err(store_error));
             }
+            Job::SyncCompare { remote, reply } => {
+                let _ =
+                    reply.send(Comparison::start(engine.volume(), remote).map_err(compare_error));
+            }
+            Job::SyncSupply {
+                comparison,
+                nodes,
+                reply,
+            } => {
+                let result = comparison.supply(engine.volume(), nodes);
+                let _ = reply.send(result.map_err(compare_error));
+            }
+            Job::SyncSince { base, reply } => {
+                let result = (|| {
+                    let volume = engine.volume();
+                    Ok(MainSince {
+                        added: volume.blockset_since(base)?,
+                        root: volume.blockset_root()?,
+                    })
+                })();
+                let _ = reply.send(result.map_err(store_error));
+            }
+            Job::SyncBehind { bases, reply } => {
+                let result = (|| {
+                    let volume = engine.volume();
+                    let mut behind = Vec::with_capacity(bases.len());
+                    for base in bases {
+                        behind.push(volume.blockset_since(base)?.map(|added| added.len()));
+                    }
+                    Ok(MainBehind {
+                        main: volume.blockset_root()?,
+                        behind,
+                    })
+                })();
+                let _ = reply.send(result.map_err(store_error));
+            }
+            Job::SyncLacks { ids, reply } => {
+                let _ = reply.send(engine.volume().blockset_lacks(&ids).map_err(store_error));
+            }
             Job::SyncFrames { ids, reply } => {
                 let _ = reply.send(engine.volume().sync_frames(&ids).map_err(store_error));
             }
             Job::IngestFrames { frames, reply } => {
                 // 走运行时的安装同款校验：帧里的定义块先过兼容性检查，整批通过才落盘。
-                let _ = reply.send(engine.ingest_sync_frames(&frames).map_err(engine_error));
+                let _ = reply.send(engine.ingest_sync_frames(&frames).map_err(ingest_error));
                 // 同步入库直接写 main；根没变（失败写）则 `send_if_modified` 不唤醒。
                 broadcast_main(&engine, &watch_tx);
             }
@@ -1438,6 +1542,47 @@ impl EngineLibrary {
         self.ask(Job::SyncLeaves(reply), rx)
     }
 
+    /// 开始和对端的 `blockset` 树比较。
+    pub fn compare(&self, remote: Option<NodeHash>) -> Result<Progress, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::SyncCompare { remote, reply }, rx)
+    }
+
+    /// 把对端送来的节点交给进行中的比较。
+    pub fn supply(
+        &self,
+        comparison: Comparison,
+        nodes: NodeBlobs,
+    ) -> Result<Progress, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(
+            Job::SyncSupply {
+                comparison,
+                nodes,
+                reply,
+            },
+            rx,
+        )
+    }
+
+    /// main 现在的 `blockset` 根，以及比 `base` 多出的身份。
+    pub fn sync_since(&self, base: Option<NodeHash>) -> Result<MainSince, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::SyncSince { base, reply }, rx)
+    }
+
+    /// main 比每个 `bases` 各多出多少身份。
+    pub fn sync_behind(&self, bases: Vec<Option<NodeHash>>) -> Result<MainBehind, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::SyncBehind { bases, reply }, rx)
+    }
+
+    /// 这些身份里 main 还没有的。
+    pub fn sync_lacks(&self, ids: Vec<SyncId>) -> Result<Vec<SyncId>, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::SyncLacks { ids, reply }, rx)
+    }
+
     /// 本库设备的池存储密钥，由设备种子派生。
     pub fn pool_storage_key(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, LibraryError> {
         let (reply, rx) = mpsc::channel();
@@ -1461,8 +1606,8 @@ impl EngineLibrary {
         )
     }
 
-    /// main 的同步身份和生效定义块哈希，同一次库线程操作读出。
-    pub fn pool_snapshot(&self) -> Result<(Vec<SyncId>, Vec<synap_core::BlockHash>), LibraryError> {
+    /// 同一次库线程操作读出，各部分说的是同一个 main。
+    pub fn pool_snapshot(&self) -> Result<PoolSnapshot, LibraryError> {
         let (reply, rx) = mpsc::channel();
         self.ask(Job::PoolSnapshot(reply), rx)
     }
@@ -1537,6 +1682,14 @@ impl EngineLibrary {
 impl MainWatcher for EngineLibrary {
     fn subscribe_main(&self) -> tokio::sync::watch::Receiver<Option<String>> {
         self.watch_tx.subscribe()
+    }
+}
+
+fn compare_error(err: SyncError) -> LibraryError {
+    match err {
+        SyncError::Protocol(_) => LibraryError::new(400, err.to_string()),
+        SyncError::TooLarge => LibraryError::new(413, err.to_string()),
+        SyncError::Store(err) => store_error(err),
     }
 }
 
@@ -1932,6 +2085,18 @@ fn object_args(value: serde_json::Value) -> Result<CanonicalValue, LibraryError>
 
 /// The one place an engine failure becomes a typed surface error. The reason
 /// comes from the variant, never from a status code chosen afterwards.
+/// 存储层说「这批帧不对」的那几种错是对端内容的问题，不能报成本机读写故障。
+fn ingest_error(err: synap_runtime::EngineError) -> LibraryError {
+    use StoreError::*;
+    match &err {
+        synap_runtime::EngineError::Store(
+            Crypto(_) | Core(_) | BadFrame | SyncMismatch | MissingParent | ParentEntity
+            | SchemaMismatch | MissingBlock,
+        ) => LibraryError::new(422, err.to_string()),
+        _ => engine_error(err),
+    }
+}
+
 fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
     let message = err.to_string();
     match &err {

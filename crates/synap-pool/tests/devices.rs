@@ -93,7 +93,8 @@ async fn join(
         "directory": dir,
     });
     // Do not decorate errors with the request: it carries the one-time invitation.
-    let raw = coord.command(&request.to_string()).await?;
+    let raw = coord.command(&request.to_string()).await;
+    let raw = raw.map_err(|trouble| trouble.to_string())?;
     serde_json::from_str(&raw).map_err(|err| format!("join returned invalid JSON: {err}"))
 }
 
@@ -193,6 +194,16 @@ fn device_field<'a>(state: &'a Value, id: &str, field: &str) -> Option<&'a str> 
         .find(|device| device.get("id").and_then(Value::as_str) == Some(id))?
         .get(field)?
         .as_str()
+}
+
+/// In contact right now, and both sides said they hold the same facts.
+fn settled(state: &Value, id: &str) -> bool {
+    device_field(state, id, "contact") == Some("present")
+        && state["pool"]["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|device| device["id"] == id && device["exchange"]["stage"] == "settled")
 }
 
 fn body_of(library: &EngineLibrary, entity: &str) -> Option<String> {
@@ -501,7 +512,7 @@ async fn paired_devices_join_sync_pause_reopen_and_catch_up_offline() {
                 && state["pool"]["can_invite"] == json!(false)
                 && state["pool"]["id"].as_str() == Some(pool_id.as_str())
                 && state["pool"]["device_id"].as_str() == Some(c_device.as_str())
-                && device_field(state, &a_device, "state") == Some("live")
+                && settled(state, &a_device)
         },
     )
     .await;
@@ -509,7 +520,7 @@ async fn paired_devices_join_sync_pause_reopen_and_catch_up_offline() {
 
     let introducer_sees_child =
         wait_pool(a.coord(), "introducer sees joined child live", |state| {
-            device_field(state, &c_device, "state") == Some("live")
+            settled(state, &c_device)
         })
         .await;
     assert_eq!(
@@ -696,13 +707,12 @@ async fn paired_devices_join_sync_pause_reopen_and_catch_up_offline() {
     wait_blockset_equal(&a, &c, "after offline catch-up").await;
 
     let child_live = wait_pool(c.coord(), "resumed child sees introducer live", |state| {
-        state["pool"]["paused"] == json!(false)
-            && device_field(state, &a_device, "state") == Some("live")
+        state["pool"]["paused"] == json!(false) && settled(state, &a_device)
     })
     .await;
     assert_eq!(device_field(&child_live, &a_device, "name"), Some("A"));
     let introducer_live = wait_pool(a.coord(), "introducer sees resumed child live", |state| {
-        device_field(state, &c_device, "state") == Some("live")
+        settled(state, &c_device)
     })
     .await;
     assert_eq!(device_field(&introducer_live, &c_device, "name"), Some("B"));
