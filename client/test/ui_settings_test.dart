@@ -1,11 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:synap_client/backend/ai_controller.dart';
 import 'package:synap_client/backend/live_session.dart';
 import 'package:synap_client/backend/synap_backend.dart';
-import 'package:synap_client/store/ui_settings.dart';
 
 class _RemoteSession extends LiveSessionController {
   _RemoteSession(this.storeBackend)
@@ -71,22 +69,6 @@ class _ModelBackend implements SynapBackend {
 }
 
 void main() {
-  test('host preferences restore connection', () async {
-    SharedPreferences.setMockInitialValues({});
-    final settings = await UiSettings.open();
-    await settings.saveConnection(
-      'remoteHttp',
-      'https://node.example',
-      'vault-one',
-    );
-    final restored = await UiSettings.open();
-    expect(restored.connection, (
-      mode: 'remoteHttp',
-      url: 'https://node.example',
-      vault: 'vault-one',
-    ));
-  });
-
   testWidgets(
     'remote settings load, save, preserve key and reset on vault switch',
     (tester) async {

@@ -9,7 +9,6 @@ import '../backend/demo_preset.dart';
 import '../backend/live_session.dart';
 import '../design/platform_style.dart';
 import '../design/synap_kit.dart';
-import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
 import '../scene/live_host_views.dart';
 import '../scene/host_containers.dart';
@@ -20,8 +19,8 @@ import 'connection_sheet.dart';
 import 'desktop_search.dart';
 import 'live_terminal.dart';
 import 'mobile_workspace.dart';
-import 'sync_presence.dart';
 import 'workspace_directory.dart';
+import 'workspace_switcher.dart';
 import 'workspace_history.dart';
 
 /// 桌面窗口放得下常驻侧栏的最小宽度。
@@ -355,7 +354,8 @@ class _SynapAppShellState extends State<SynapAppShell> {
                         PlatformStyle.apple,
                     onSettings: _openSettings,
                     onAiSettings: () => _openSettings(SettingsTab.ai),
-                    onSyncSettings: () => _openSettings(SettingsTab.sync),
+                    onWorkspaceSettings: () =>
+                        _openSettings(SettingsTab.connection),
                   );
                 }
                 WidgetsBinding.instance.addPostFrameCallback(
@@ -388,7 +388,6 @@ class _SynapAppShellState extends State<SynapAppShell> {
                 child: _PageSidebar(
                   liveSession: widget.liveSession,
                   styleController: widget.styleController,
-                  entityTitle: _pinTitle,
                   onSelectPage: (id) {
                     widget.liveSession.workspace.selectPage(id);
                     Navigator.of(context).pop();
@@ -409,7 +408,6 @@ class _SynapAppShellState extends State<SynapAppShell> {
               child: _PageSidebar(
                 liveSession: widget.liveSession,
                 styleController: widget.styleController,
-                entityTitle: _pinTitle,
                 onSelectPage: widget.liveSession.workspace.selectPage,
                 onOpenSettings: _openSettings,
               ),
@@ -424,17 +422,25 @@ class _SynapAppShellState extends State<SynapAppShell> {
                     defaultTargetPlatform == TargetPlatform.windows)
                   _HeaderChrome(
                     nativeCommands: _nativeHeader,
-                    entityHeading:
-                        _entityHeading?.$2 ==
-                            widget.liveSession.workspace.currentEntityId
-                        ? _entityHeading?.$3
-                        : null,
+                    entityHeading: _pinTitle,
                     liveSession: widget.liveSession,
                     sidebarVisible: showPermanentSidebar,
                     onToggleSidebar: _toggleSidebar,
                     onSearch: _openSearch,
                     onBack: _back,
-                    onOpenSync: () => _openSettings(SettingsTab.sync),
+                  )
+                else if (widget.liveSession.workspace.currentEntityId != null)
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: SynapIconButton(
+                      icon: Icons.push_pin_outlined,
+                      tooltip: '将当前资料添加到侧栏',
+                      onPressed: () => pinWorkspaceEntity(
+                        context,
+                        widget.liveSession.workspace,
+                        title: _pinTitle,
+                      ),
+                    ),
                   ),
                 if (_searchVisible)
                   ConstrainedBox(
@@ -474,7 +480,6 @@ class _HeaderChrome extends StatelessWidget {
     required this.onToggleSidebar,
     required this.onSearch,
     required this.onBack,
-    required this.onOpenSync,
     required this.nativeCommands,
     this.entityHeading,
   });
@@ -482,7 +487,7 @@ class _HeaderChrome extends StatelessWidget {
   final LiveSessionController liveSession;
   final bool sidebarVisible;
   final VoidCallback onToggleSidebar;
-  final VoidCallback onSearch, onBack, onOpenSync;
+  final VoidCallback onSearch, onBack;
   final bool nativeCommands;
   final String? entityHeading;
 
@@ -554,7 +559,7 @@ class _HeaderChrome extends StatelessWidget {
           if (workspace.currentEntityId != null)
             SynapIconButton(
               icon: Icons.push_pin_outlined,
-              tooltip: '固定当前记录',
+              tooltip: '将当前资料添加到侧栏',
               onPressed: () =>
                   pinWorkspaceEntity(context, workspace, title: entityHeading),
             ),
@@ -568,11 +573,6 @@ class _HeaderChrome extends StatelessWidget {
                   : '搜索 (Ctrl+K)',
               onPressed: onSearch,
             ),
-          const SizedBox(width: 2),
-          SyncPresenceEntry.button(
-            session: liveSession,
-            onOpenSync: onOpenSync,
-          ),
           if (showLens) ...[
             const SizedBox(width: 6),
             HostLensMenu(
@@ -627,30 +627,24 @@ class _BreadcrumbItem extends StatelessWidget {
   }
 }
 
-/// 左侧页面目录：平铺已列出的页面，隐藏页可展开，底部保留设置。
+/// 桌面与抽屉共用同一份工作区目录。
 class _PageSidebar extends StatelessWidget {
   const _PageSidebar({
     required this.liveSession,
     required this.styleController,
     required this.onSelectPage,
     required this.onOpenSettings,
-    this.entityTitle,
   });
 
   final LiveSessionController liveSession;
   final StyleController styleController;
   final ValueChanged<String> onSelectPage;
   final void Function([SettingsTab tab]) onOpenSettings;
-  final String? entityTitle;
 
   @override
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
     final workspace = liveSession.workspace;
-    final modeBadge = switch (liveSession.mode) {
-      BackendMode.localFfi => 'FFI 本地',
-      BackendMode.remoteHttp => 'HTTP 节点',
-    };
 
     return Container(
       color: t.sidebarBg,
@@ -659,36 +653,9 @@ class _PageSidebar extends StatelessWidget {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    const SynapLogoMark(size: 24),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Synap',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.2,
-                        color: t.textPrimary,
-                      ),
-                    ),
-                    const Spacer(),
-                    SynapBadge(
-                      label: modeBadge,
-                      tone: SynapTone.ok,
-                      onTap: () => onOpenSettings(SettingsTab.connection),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                WorkspaceDirectoryActions(
-                  workspace: workspace,
-                  entityTitle: entityTitle,
-                ),
-              ],
+            child: WorkspaceSwitcher(
+              session: liveSession,
+              onManage: () => onOpenSettings(SettingsTab.connection),
             ),
           ),
           Expanded(
@@ -705,26 +672,16 @@ class _PageSidebar extends StatelessWidget {
           const SynapDivider(),
           Padding(
             padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                SyncPresenceEntry.sidebar(
-                  session: liveSession,
-                  onOpenSync: () => onOpenSettings(SettingsTab.sync),
-                ),
-                const SizedBox(height: 2),
-                SynapNavTile(
-                  icon: Icons.settings_outlined,
-                  label: '设置',
-                  selected: false,
-                  compact: true,
-                  trailing: Text(
-                    styleController.effectiveStyle.shortLabel,
-                    style: t.textStyle(SynapTextRole.caption),
-                  ),
-                  onTap: () => onOpenSettings(SettingsTab.appearance),
-                ),
-              ],
+            child: SynapNavTile(
+              icon: Icons.settings_outlined,
+              label: '设置',
+              selected: false,
+              compact: true,
+              trailing: Text(
+                styleController.effectiveStyle.shortLabel,
+                style: t.textStyle(SynapTextRole.caption),
+              ),
+              onTap: () => onOpenSettings(SettingsTab.appearance),
             ),
           ),
         ],

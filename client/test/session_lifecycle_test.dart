@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:synap_client/backend/ai_controller.dart';
 import 'package:synap_client/backend/live_session.dart';
 import 'package:synap_client/backend/synap_backend.dart';
+import 'package:synap_client/store/ui_settings.dart';
 
 Future<void> _until(bool Function() ready, {String? reason}) async {
   for (var attempt = 0; attempt < 600; attempt++) {
@@ -20,6 +21,7 @@ class _TestSession extends LiveSessionController {
     List<SynapBackend> backends, {
     BackendMode initialMode = BackendMode.remoteHttp,
     String? localVaultDir,
+    super.settings,
   }) : _queue = [...backends],
        super(
          initialNodeUrl: 'http://127.0.0.1:1',
@@ -37,6 +39,9 @@ class _TestSession extends LiveSessionController {
     created.add(next);
     return next;
   }
+
+  @override
+  Future<void> inspectLocalVault(String directory) async {}
 }
 
 class _FakeBackend implements SynapBackend {
@@ -176,6 +181,36 @@ void main() {
     expect(session.serverName, 'back', reason: '回滚连接必须重新建立');
     expect(session.error, isNull);
     expect(bad.closeCount, 1);
+    expect(
+      session.workspaces.any((item) => item.location == 'http://127.0.0.1:9'),
+      isFalse,
+    );
+    session.dispose();
+  });
+
+  test('含凭据或失败的切换不会写入工作区列表', () async {
+    SharedPreferences.setMockInitialValues({});
+    final settings = await UiSettings.open();
+    final base = _FakeBackend('base');
+    final session = _TestSession(
+      [base],
+      initialMode: BackendMode.localFfi,
+      localVaultDir: '/tmp/synap-t17-workspace',
+      settings: settings,
+    );
+    await session.connect();
+    await expectLater(
+      session.switchMode(
+        BackendMode.remoteHttp,
+        nodeUrl: 'http://user:secret@127.0.0.1:9',
+      ),
+      throwsStateError,
+    );
+    expect(session.mode, BackendMode.localFfi);
+    expect(
+      session.workspaces.any((item) => item.location.contains('secret')),
+      isFalse,
+    );
     session.dispose();
   });
 

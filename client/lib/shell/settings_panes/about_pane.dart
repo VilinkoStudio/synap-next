@@ -13,12 +13,10 @@ class AboutPane extends StatelessWidget {
     super.key,
     required this.session,
     required this.bundledBackendAvailable,
-    required this.urlController,
   });
 
   final LiveSessionController session;
   final bool bundledBackendAvailable;
-  final TextEditingController urlController;
 
   @override
   Widget build(BuildContext context) {
@@ -93,7 +91,7 @@ class AboutPane extends StatelessWidget {
                   Navigator.of(context).push(
                     MaterialPageRoute(
                       builder: (_) => LiveNodePage(
-                        nodeUrl: urlController.text.trim(),
+                        nodeUrl: session.nodeUrl,
                         initialRemote: true,
                       ),
                     ),

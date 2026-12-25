@@ -43,7 +43,7 @@ Future<void> main() async {
   runApp(
     SynapClientApp(
       settings: settings,
-      nodeUrl: settings.connection?.url ?? nodeUrl,
+      nodeUrl: nodeUrl,
       initialStyle:
           settings.choice('style', PlatformStyle.values) ??
           parsePreviewStyle(preview),
@@ -89,13 +89,11 @@ class _SynapClientAppState extends State<SynapClientApp> {
           ThemeAppearance.system,
     );
     _styleController.addListener(_saveAppearance);
-    final preferredMode =
-        widget.initialBackendMode ??
-        BackendMode.values.asNameMap()[settings?.connection?.mode];
     final localAvailable = kBundledBackend && widget.bundledInitError == null;
     final defaultMode = localAvailable
         ? BackendMode.localFfi
         : BackendMode.remoteHttp;
+    final preferredMode = widget.initialBackendMode;
     final resolvedMode =
         preferredMode == BackendMode.localFfi && !localAvailable
         ? BackendMode.remoteHttp
@@ -103,8 +101,8 @@ class _SynapClientAppState extends State<SynapClientApp> {
     _liveSession = LiveSessionController(
       initialNodeUrl: widget.nodeUrl,
       settings: settings,
-      initialLocalVaultDir: settings?.connection?.vault,
       initialMode: resolvedMode,
+      localBackendAvailable: localAvailable,
     );
     _aiController = AiController();
     _router = WorkspaceRouter(

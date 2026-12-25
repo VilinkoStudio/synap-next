@@ -10,7 +10,7 @@ import 'settings_panes/about_pane.dart';
 import 'settings_panes/ai_pane.dart';
 import 'settings_panes/appearance_pane.dart';
 import 'settings_panes/connection_pane.dart';
-import 'settings_panes/sidebar_pane.dart';
+
 import 'settings_panes/sync_pane.dart';
 import 'vault_data_pane.dart';
 import 'vault_security_pane.dart';
@@ -18,7 +18,6 @@ import 'vault_security_pane.dart';
 /// 设置页签索引。
 enum SettingsTab {
   appearance,
-  sidebar,
   connection,
   sync,
   data,
@@ -30,7 +29,7 @@ enum SettingsTab {
 
 /// 规范的桌面端多页分页设置框（左分类栏 + 右侧设置面板）：
 /// - 外观：平台设计规范、明暗模式；
-/// - 连接与库：本地 FFI / 远端 HTTP、库路径与节点 URL；
+/// - 工作区：本机维护的资料库和远端节点；
 /// - 同步：本地内核的 synap-relay 对端；远端节点由 `--relay` 启动参数管理；
 /// - AI 终端：场景终端整理助手的 OpenAI-compatible 端点配置（配好即自动整理）；
 /// - 插件与定义：实时目录元数据；
@@ -82,9 +81,6 @@ class _WorkspaceSettingsDialog extends StatefulWidget {
 
 class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
   late SettingsTab _tab;
-  late TextEditingController _urlCtrl;
-  late TextEditingController _vaultCtrl;
-  late BackendMode _selectedMode;
 
   late TextEditingController _aiBaseUrlCtrl;
   late TextEditingController _aiKeyCtrl;
@@ -94,9 +90,6 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
   void initState() {
     super.initState();
     _tab = widget.initialTab;
-    _urlCtrl = TextEditingController(text: widget.liveSession.nodeUrl);
-    _vaultCtrl = TextEditingController(text: widget.liveSession.localVaultDir);
-    _selectedMode = widget.liveSession.mode;
     _aiBaseUrlCtrl = TextEditingController(text: widget.aiController.baseUrl);
     _aiKeyCtrl = TextEditingController();
     _aiModelCtrl = TextEditingController(text: widget.aiController.model);
@@ -104,29 +97,10 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
 
   @override
   void dispose() {
-    _urlCtrl.dispose();
-    _vaultCtrl.dispose();
     _aiBaseUrlCtrl.dispose();
     _aiKeyCtrl.dispose();
     _aiModelCtrl.dispose();
     super.dispose();
-  }
-
-  Future<void> _applyConnection() async {
-    try {
-      await widget.liveSession.switchMode(
-        _selectedMode,
-        nodeUrl: _urlCtrl.text.trim(),
-        localVaultDir: _vaultCtrl.text.trim(),
-      );
-      if (mounted) Navigator.of(context).pop();
-    } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('$error')));
-      }
-    }
   }
 
   @override
@@ -196,16 +170,8 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                                     ),
                                   ),
                                   SynapNavTile(
-                                    icon: Icons.view_sidebar_outlined,
-                                    label: '侧栏',
-                                    selected: _tab == SettingsTab.sidebar,
-                                    onTap: () => setState(
-                                      () => _tab = SettingsTab.sidebar,
-                                    ),
-                                  ),
-                                  SynapNavTile(
                                     icon: Icons.storage_outlined,
-                                    label: '连接与库',
+                                    label: '工作区',
                                     selected: _tab == SettingsTab.connection,
                                     onTap: () => setState(
                                       () => _tab = SettingsTab.connection,
@@ -294,8 +260,7 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
   Widget _buildTopBar(SynapTokens t, {required bool showTabs}) {
     final title = switch (_tab) {
       SettingsTab.appearance => '外观',
-      SettingsTab.sidebar => '侧栏',
-      SettingsTab.connection => '连接与库',
+      SettingsTab.connection => '工作区',
       SettingsTab.sync => '同步',
       SettingsTab.security => '安全与恢复',
       SettingsTab.data => '数据与备份',
@@ -340,10 +305,9 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
                           label: '外观',
                           icon: null,
                         ),
-                        (value: SettingsTab.sidebar, label: '侧栏', icon: null),
                         (
                           value: SettingsTab.connection,
-                          label: '连接',
+                          label: '工作区',
                           icon: null,
                         ),
                         (value: SettingsTab.sync, label: '同步', icon: null),
@@ -372,15 +336,10 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
         SettingsTab.appearance => AppearancePane(
           styleController: widget.styleController,
         ),
-        SettingsTab.sidebar => SidebarPane(session: widget.liveSession),
         SettingsTab.connection => ConnectionPane(
           session: widget.liveSession,
           bundledBackendAvailable: widget.bundledBackendAvailable,
           bundledInitError: widget.bundledInitError,
-          selectedMode: _selectedMode,
-          onModeChanged: (v) => setState(() => _selectedMode = v),
-          urlController: _urlCtrl,
-          onApply: _applyConnection,
         ),
         SettingsTab.sync => SyncPane(session: widget.liveSession),
         SettingsTab.data => VaultDataPane(
@@ -406,7 +365,6 @@ class _WorkspaceSettingsDialogState extends State<_WorkspaceSettingsDialog> {
         SettingsTab.about => AboutPane(
           session: widget.liveSession,
           bundledBackendAvailable: widget.bundledBackendAvailable,
-          urlController: _urlCtrl,
         ),
       },
     );

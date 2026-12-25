@@ -2,21 +2,16 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../store/device_workspaces.dart';
 import '../store/ui_settings.dart';
 import 'backend_factory.dart';
 import 'http_backend.dart';
 import 'synap_backend.dart';
+import 'vault_maintenance.dart';
 import 'workspace_controller.dart';
 
+export '../store/device_workspaces.dart' show BackendMode, DeviceWorkspace;
 export 'workspace_controller.dart' show WorkspaceController;
-
-/// 客户端数据源模式：
-/// - `localFfi`：原生端内置 Rust 内核（`synap-bridge`）；
-/// - `remoteHttp`：远端 `synap-node`（Web 端默认；原生端可随时切换）。
-///
-/// 演示不再是独立模式：空库引导页提供「载入演示工作区」，
-/// 把预设包（`DemoPreset`）写进当前真实库，之后全走同一链路。
-enum BackendMode { localFfi, remoteHttp }
 
 /// Owns the connection and metadata; navigation belongs to [workspace].
 class LiveSessionController extends ChangeNotifier {
@@ -26,11 +21,21 @@ class LiveSessionController extends ChangeNotifier {
     BackendMode? initialMode,
     this.autoConnect = true,
     this.settings,
-  }) : _nodeUrl = initialNodeUrl,
+    bool? localBackendAvailable,
+  }) : localBackendAvailable = localBackendAvailable ?? kBundledBackend,
+       _nodeUrl = initialNodeUrl,
        _localVaultDir = initialLocalVaultDir ?? defaultBundledVaultDir,
        _mode =
            initialMode ??
            (kBundledBackend ? BackendMode.localFfi : BackendMode.remoteHttp) {
+    if (!this.localBackendAvailable && _mode == BackendMode.localFfi) {
+      _mode = BackendMode.remoteHttp;
+    }
+    _bootstrapWorkspaces(
+      fallbackMode: _mode,
+      fallbackNodeUrl: _nodeUrl,
+      fallbackVaultDir: _localVaultDir,
+    );
     if (autoConnect) {
       connect();
     }
@@ -39,10 +44,17 @@ class LiveSessionController extends ChangeNotifier {
   final String initialNodeUrl;
   final bool autoConnect;
   final UiSettings? settings;
+  final bool localBackendAvailable;
 
   BackendMode _mode;
   String _nodeUrl;
   String _localVaultDir;
+
+  List<DeviceWorkspace> _workspaces = const [];
+  String _selectedWorkspaceId = '';
+  bool _loadedExistingTable = false;
+  bool _hasSavedSelection = false;
+  bool _switching = false;
 
   SynapBackend? _backend;
   late final WorkspaceController workspace = WorkspaceController()
@@ -71,6 +83,10 @@ class LiveSessionController extends ChangeNotifier {
   String get localVaultDir => _localVaultDir;
   SynapBackend? get backend => _backend;
   bool get connecting => _connecting;
+
+  List<DeviceWorkspace> get workspaces => _workspaces;
+
+  DeviceWorkspace get currentWorkspace => _workspaceById(_selectedWorkspaceId)!;
 
   /// 工作区目录订阅已断开：数据还在，但推送停了。
   /// 重连由会话层 `connect()` 负责，不靠传输自动重试。
@@ -123,41 +139,101 @@ class LiveSessionController extends ChangeNotifier {
     BackendMode next, {
     String? nodeUrl,
     String? localVaultDir,
+    String? workspaceName,
   }) async {
-    if (next == BackendMode.localFfi && !kBundledBackend) {
-      next = BackendMode.remoteHttp;
+    if (_connecting || _switching) throw StateError('正在连接，请稍后再试');
+    if (next == BackendMode.localFfi && !localBackendAvailable) {
+      throw StateError('此环境无法打开本地库');
     }
-    final url = nodeUrl?.trim() ?? '';
-    final dir = localVaultDir?.trim() ?? '';
-    final nextUrl = url.isEmpty ? _nodeUrl : url;
-    final nextDir = dir.isEmpty ? _localVaultDir : dir;
-    if (_connecting) throw StateError('正在连接，请稍后再试');
+    final location = normalizeWorkspaceLocation(
+      next,
+      next == BackendMode.localFfi
+          ? localVaultDir ?? _localVaultDir
+          : nodeUrl ?? _nodeUrl,
+    );
+    if (location == null) {
+      throw StateError(
+        next == BackendMode.localFfi ? '请填写本地库目录' : '请填写不含凭据的 HTTP 节点地址',
+      );
+    }
     final previous = (mode: _mode, url: _nodeUrl, directory: _localVaultDir);
-    _mode = next;
-    _nodeUrl = nextUrl;
-    _localVaultDir = nextDir;
-    await connect();
-    if (_error != null) {
-      final failure = _error!;
+    _switching = true;
+    try {
+      if (next == BackendMode.localFfi && _isRegistered(next, location)) {
+        final generation = _connectGen;
+        await _inspectRegisteredLocal(location);
+        if (generation != _connectGen) return;
+      }
+      _mode = next;
+      if (next == BackendMode.localFfi) {
+        _localVaultDir = location;
+      } else {
+        _nodeUrl = location;
+      }
+      await _connect(workspaceName: workspaceName, inspected: true);
+      final failure = _error;
+      if (failure == null) return;
       _mode = previous.mode;
       _nodeUrl = previous.url;
       _localVaultDir = previous.directory;
-      await _teardownBackend();
-      await connect();
-      notifyListeners();
+      await _connect();
       throw StateError(
         _error == null
             ? '切换失败，已返回原连接。$failure'
             : '切换失败。$failure\n原连接重试也失败了。$_error',
       );
-    }
-    await settings?.saveConnection(next.name, nextUrl, nextDir);
-    if (_mode == BackendMode.localFfi) {
-      await settings?.rememberVault(_localVaultDir);
+    } finally {
+      _switching = false;
     }
   }
 
+  Future<void> switchWorkspace(DeviceWorkspace entry) async {
+    final current = _workspaceById(entry.id);
+    if (current == null) {
+      throw StateError('工作区不存在或已移除');
+    }
+    if (current.mode == BackendMode.localFfi) {
+      await switchMode(BackendMode.localFfi, localVaultDir: current.location);
+      return;
+    }
+    await switchMode(BackendMode.remoteHttp, nodeUrl: current.location);
+  }
+
+  Future<void> renameWorkspace(DeviceWorkspace entry, String name) async {
+    final current = _workspaceById(entry.id);
+    if (current == null) {
+      throw StateError('工作区不存在或已移除');
+    }
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) throw StateError('请填写工作区名称');
+    if (current.name == trimmed) return;
+    await _saveWorkspaces([
+      for (final item in _workspaces)
+        item.id == current.id ? current.copyWith(name: trimmed) : item,
+    ], _selectedWorkspaceId);
+    notifyListeners();
+  }
+
+  Future<void> removeWorkspace(DeviceWorkspace entry) async {
+    final current = _workspaceById(entry.id);
+    if (current == null) {
+      throw StateError('工作区不存在或已移除');
+    }
+    if (current.id == currentWorkspace.id) {
+      throw StateError('不能移除当前工作区');
+    }
+    await _saveWorkspaces([
+      for (final item in _workspaces)
+        if (item.id != current.id) item,
+    ], _selectedWorkspaceId);
+    notifyListeners();
+  }
+
   Future<void> connect() async {
+    if (!_switching) await _connect();
+  }
+
+  Future<void> _connect({String? workspaceName, bool inspected = false}) async {
     final gen = ++_connectGen;
     _connecting = true;
     _error = null;
@@ -167,10 +243,13 @@ class LiveSessionController extends ChangeNotifier {
     await _teardownBackend();
     if (gen != _connectGen) return;
 
-    final backend = createBackend(_nodeUrl, _localVaultDir);
-    _backend = backend;
-
     try {
+      if (!inspected && _mode == BackendMode.localFfi && _loadedExistingTable) {
+        await inspectLocalVault(_localVaultDir);
+        if (gen != _connectGen) return;
+      }
+      final backend = createBackend(_nodeUrl, _localVaultDir);
+      _backend = backend;
       final status = await backend.status();
       final catalog = await backend.catalog();
       if (gen != _connectGen) {
@@ -204,6 +283,9 @@ class LiveSessionController extends ChangeNotifier {
         onError: failed,
       );
       if (gen != _connectGen) return;
+      await _registerCurrentWorkspace(workspaceName);
+      if (gen != _connectGen) return;
+      _loadedExistingTable = true;
       _connecting = false;
       notifyListeners();
     } catch (e) {
@@ -225,9 +307,15 @@ class LiveSessionController extends ChangeNotifier {
   /// 它来固定异步次序（流逝/迟到的 Future），不引入第二套连接逻辑。
   @protected
   SynapBackend createBackend(String nodeUrl, String vaultDir) =>
-      (_mode == BackendMode.remoteHttp || !kBundledBackend)
+      (_mode == BackendMode.remoteHttp || !localBackendAvailable)
       ? HttpBackend(baseUrl: nodeUrl)
       : createDefaultBackend(nodeUrl, dataDir: vaultDir);
+
+  /// 重开已登记本地库前检查目录，避免缺目录被当成新库建出来。
+  /// 测试替身可覆盖，避免打到真实维护接口。
+  @protected
+  Future<void> inspectLocalVault(String directory) =>
+      maintainVault(directory, 'inspect');
 
   Future<void> refreshCatalog() async {
     final backend = _backend;
@@ -256,6 +344,92 @@ class LiveSessionController extends ChangeNotifier {
         await prev.close();
       } catch (_) {}
     }
+  }
+
+  void _bootstrapWorkspaces({
+    required BackendMode fallbackMode,
+    required String fallbackNodeUrl,
+    required String fallbackVaultDir,
+  }) {
+    final snapshot = bootstrapDeviceWorkspaces(
+      settings: settings,
+      localAvailable: localBackendAvailable,
+      defaultNodeUrl: initialNodeUrl,
+      defaultVaultDir: defaultBundledVaultDir,
+      fallbackMode: fallbackMode,
+      fallbackNodeUrl: fallbackNodeUrl,
+      fallbackVaultDir: fallbackVaultDir,
+    );
+    _workspaces = snapshot.items;
+    _selectedWorkspaceId = snapshot.selectedId;
+    _loadedExistingTable = snapshot.loadedExistingTable;
+    _applyWorkspace(snapshot.selected);
+  }
+
+  void _applyWorkspace(DeviceWorkspace entry) {
+    _mode = entry.mode;
+    if (entry.mode == BackendMode.localFfi) {
+      _localVaultDir = entry.location;
+    } else {
+      _nodeUrl = entry.location;
+    }
+    if (!localBackendAvailable && _mode == BackendMode.localFfi) {
+      _mode = BackendMode.remoteHttp;
+    }
+  }
+
+  bool _isRegistered(BackendMode mode, String location) {
+    final id = workspaceId(mode, location);
+    return _workspaces.any((item) => item.id == id);
+  }
+
+  DeviceWorkspace? _workspaceById(String id) {
+    for (final item in _workspaces) {
+      if (item.id == id) return item;
+    }
+    return null;
+  }
+
+  Future<void> _inspectRegisteredLocal(String directory) async {
+    try {
+      await inspectLocalVault(directory);
+    } catch (e) {
+      throw StateError('无法打开已登记的本地库。$e');
+    }
+  }
+
+  Future<void> _registerCurrentWorkspace(String? workspaceName) async {
+    final location = _mode == BackendMode.localFfi ? _localVaultDir : _nodeUrl;
+    final existing = _workspaceById(workspaceId(_mode, location));
+    final created = makeWorkspace(
+      mode: _mode,
+      location: location,
+      name: workspaceName ?? existing?.name,
+    )!;
+    if (_hasSavedSelection &&
+        created == _workspaces.first &&
+        created.id == _selectedWorkspaceId) {
+      return;
+    }
+    await _saveWorkspaces([
+      created,
+      for (final item in _workspaces)
+        if (item.id != created.id) item,
+    ], created.id);
+  }
+
+  Future<void> _saveWorkspaces(
+    List<DeviceWorkspace> next,
+    String selectedId,
+  ) async {
+    final prefs = settings;
+    if (prefs != null) {
+      await saveDeviceWorkspaces(prefs, next, selectedId);
+      if (!_hasSavedSelection) await clearLegacyConnectionKeys(prefs);
+    }
+    _hasSavedSelection = true;
+    _workspaces = List.unmodifiable(next);
+    _selectedWorkspaceId = selectedId;
   }
 
   @override

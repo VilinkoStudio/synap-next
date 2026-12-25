@@ -160,6 +160,7 @@ trait "synap.workspace/Page@2" {
   write = {
     set_listed = { args = { listed = "bool" } },
     set_position = { args = { position = "i64" } },
+    set_icon = { args = { icon = "text" } },
   },
 }
 
@@ -247,6 +248,11 @@ impl "synap.workspace/Page@2" {
   end,
   set_listed = function(r, a) r.listed = a.listed return r end,
   set_position = function(r, a) r.position = a.position return r end,
+  -- 空字符串清掉入口图标，回到缺省。只改页面自己，不动目标实体。
+  set_icon = function(r, a)
+    if a.icon == "" then r.icon = nil else r.icon = a.icon end
+    return r
+  end,
 }
 
 -- 保护边界：页面是导航用的系统对象，不是检索语料。空 `Searchable` 就是作者显式
@@ -282,6 +288,44 @@ projection "synap.workspace/pages" {
   from = { projection = "synap.workspace/all_pages" },
   filter = function(row) return row.value.listed end,
   map = function(row) return { row.value.position, row.value.id }, row.value end,
+  index = true,
+}
+
+-- 指向实体的页面，按目标引用建键。投影页没有 entity，不进这条流。
+projection "synap.workspace/entity_pages" {
+  from = { projection = "synap.workspace/all_pages" },
+  filter = function(row) return row.value.entity ~= nil end,
+  map = function(row)
+    return { row.value.entity }, {
+      id = row.value.id,
+      entity = row.value.entity,
+      title = row.value.title,
+      position = row.value.position,
+    }
+  end,
+  index = false,
+}
+
+-- 按类型化引用连接，只带情景原名；入口可另取别名。
+projection "synap.workspace/context_ids" {
+  from = { projection = "synap.workspace/contexts" },
+  map = function(row) return { row.value.id }, { id = row.value.id, title = row.value.title } end,
+  index = false,
+}
+
+-- 指向具备 std/Context@1 的实体页，含隐藏。普通投影页和指向非情景的页不在此列。
+projection "synap.workspace/context_pages" {
+  from = { projection = "synap.workspace/entity_pages" },
+  join = { projection = "synap.workspace/context_ids", on = 1 },
+  map = function(pair)
+    local page = pair.left.value
+    return { page.position, page.id }, {
+      id = page.id,
+      entity = page.entity,
+      title = page.title,
+      context_title = pair.right.value.title,
+    }
+  end,
   index = true,
 }
 

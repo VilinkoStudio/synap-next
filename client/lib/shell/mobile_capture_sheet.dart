@@ -2,15 +2,21 @@ import 'package:flutter/material.dart';
 
 import '../backend/live_session.dart';
 import '../backend/record_actions.dart';
-import '../backend/workspace_pages.dart';
-import '../store/projection_rows.dart';
 import '../views/create_form.dart';
+import 'capture_destination.dart';
 import 'scene_actions.dart';
 
 /// 记一条之后要露出当前页面的场景终端，可选先打开某个情景页。
 class MobileTerminalRequest {
   const MobileTerminalRequest(this.contextId);
   final String? contextId;
+}
+
+/// 录入成功后带回写入的实体和当时的归属，供保存提示展示。
+class MobileCaptureSaved {
+  const MobileCaptureSaved(this.id, {this.into});
+  final String id;
+  final String? into;
 }
 
 /// 移动端统一录入：直写当前真实库。
@@ -36,6 +42,20 @@ class MobileCaptureSheet extends StatefulWidget {
 }
 
 class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
+  late final (int, int, String?, String?, String?) _openedAt;
+  (int, int, String?, String?, String?) get _scope => (
+    widget.session.generation,
+    widget.workspace.generation,
+    widget.workspace.currentPage?.id,
+    widget.workspace.currentPage?.entityId,
+    widget.workspace.currentEntityId,
+  );
+  bool _stillCurrent() {
+    if (_scope == _openedAt) return true;
+    setState(() => error = '当前页面已变化，请重新打开录入');
+    return false;
+  }
+
   late String target = widget.initialContext ?? '';
   final contexts = <String, String>{};
   final focus = FocusNode();
@@ -49,6 +69,7 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
   @override
   void initState() {
     super.initState();
+    _openedAt = _scope;
     final id = widget.initialContext;
     final label = widget.initialLabel;
     if (id != null && id.isNotEmpty) {
@@ -68,34 +89,14 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
   Future<void> _loadContexts() async {
     final session = widget.session;
     final backend = session.backend;
-    if (backend == null || !session.projections.contains(workspaceContexts)) {
+    if (backend == null) {
       return;
     }
     setState(() => loading = true);
     try {
-      final rows = await readProjectionRows<({String id, String title})>(
-        backend,
-        projection: workspaceContexts,
-        fromRow: (row) {
-          final raw = row['id'];
-          final id = raw is Map
-              ? raw[r'$ref'] as String?
-              : raw is String
-              ? raw
-              : null;
-          final title = row['title'];
-          final label = title is String && title.trim().isNotEmpty
-              ? title.trim()
-              : (id ?? '');
-          return (id: id ?? '', title: label);
-        },
-      );
+      final loaded = await loadCaptureContexts(session);
       if (!mounted || !identical(backend, widget.session.backend)) return;
-      setState(() {
-        for (final row in rows) {
-          if (row.id.isNotEmpty) contexts[row.id] = row.title;
-        }
-      });
+      setState(() => contexts.addAll(loaded));
     } catch (e) {
       if (mounted) setState(() => error = '$e');
     } finally {
@@ -116,12 +117,16 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
   }
 
   Future<void> submit({bool form = false}) async {
-    if (_composing) return;
+    if (_composing || !_stillCurrent()) return;
     final raw = widget.controller.text;
     final backend = widget.session.backend;
     if (saving || (!form && raw.trim().isEmpty) || backend == null) {
       return;
     }
+    final target = contextId;
+    final into = target == null
+        ? null
+        : captureDestinationLabel(target, contexts);
     setState(() {
       saving = true;
       error = null;
@@ -133,16 +138,20 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
           context,
           backend,
           widget.session.catalog,
-          create: (schema, args) =>
-              createInScene(backend, schema, args, contextId),
+          create: (schema, args) {
+            if (!mounted || _scope != _openedAt) {
+              throw StateError('当前页面已变化，请重新保存');
+            }
+            return createInScene(backend, schema, args, target);
+          },
         );
         if (id == null) return;
       } else {
-        id = await writer!.save(backend, raw, contextId: contextId);
+        id = await writer!.save(backend, raw, contextId: target);
       }
       if (!mounted || !identical(backend, widget.session.backend)) return;
       if (!form && widget.controller.text == raw) widget.controller.clear();
-      await _finish(id);
+      await _finish(MobileCaptureSaved(id, into: into));
     } catch (e) {
       if (mounted) setState(() => error = '$e');
     } finally {
@@ -151,9 +160,13 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
   }
 
   Future<void> _moreCreate() async {
-    if (_composing) return;
+    if (_composing || !_stillCurrent()) return;
     final backend = widget.session.backend;
     if (saving || backend == null) return;
+    final target = contextId;
+    final into = target == null
+        ? null
+        : captureDestinationLabel(target, contexts);
     setState(() {
       saving = true;
       error = null;
@@ -163,13 +176,13 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
         context,
         backend: backend,
         workspace: widget.workspace,
-        destination: (id: contextId),
+        destination: (id: target),
         initialText: widget.controller.text,
       );
       if (id == null) return;
       if (!mounted || !identical(backend, widget.session.backend)) return;
       widget.controller.clear();
-      await _finish(id);
+      await _finish(MobileCaptureSaved(id, into: into));
     } catch (e) {
       if (mounted) setState(() => error = '$e');
     } finally {
@@ -187,18 +200,15 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
     await _finish(null);
   }
 
-  String? get _scopeHint {
+  String get _scopeHint {
     final id = contextId;
-    if (id == null) return null;
-    final label = contexts[id];
-    final name = (label == null || label.trim().isEmpty) ? id : label.trim();
-    return '将记入「$name」';
+    if (id == null) return '将记入$captureLibraryLabel';
+    return '将记入「${captureDestinationLabel(id, contexts)}」';
   }
 
   @override
   Widget build(BuildContext context) {
     final choices = contexts.entries.toList();
-    final hint = _scopeHint;
     return PopScope(
       canPop: !saving,
       child: SafeArea(
@@ -228,10 +238,8 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
                   ),
                 ],
               ),
-              if (hint != null) ...[
-                Text(hint, style: Theme.of(context).textTheme.bodyMedium),
-                const SizedBox(height: 8),
-              ],
+              Text(_scopeHint, style: Theme.of(context).textTheme.bodyMedium),
+              const SizedBox(height: 8),
               if (loading) const LinearProgressIndicator(),
               if (choices.isNotEmpty)
                 DropdownButtonFormField<String>(

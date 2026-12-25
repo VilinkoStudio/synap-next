@@ -24,31 +24,6 @@ class UiSettings {
     }
   }
 
-  ({String mode, String url, String vault})? get connection {
-    final saved = preferences.getStringList('ui.connection');
-    if (saved == null || saved.length != 3) return null;
-    return (mode: saved[0], url: saved[1], vault: saved[2]);
-  }
-
-  Future<void> saveConnection(String mode, String url, String vault) async {
-    if (!await preferences.setStringList('ui.connection', [mode, url, vault])) {
-      throw StateError('保存本机连接配置失败');
-    }
-  }
-
-  List<String> get recentVaults =>
-      preferences.getStringList('ui.recentVaults') ?? const [];
-
-  Future<void> rememberVault(String directory) async {
-    final recent = [
-      directory,
-      ...recentVaults.where((path) => path != directory),
-    ].take(10).toList();
-    if (!await preferences.setStringList('ui.recentVaults', recent)) {
-      throw StateError('保存最近使用的库失败');
-    }
-  }
-
   static const serviceQuery = {
     'service': {
       'projection': 'synap.settings/model_services',
