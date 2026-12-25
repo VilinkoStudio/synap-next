@@ -19,6 +19,51 @@ enum NavIndicatorStyle {
   pillTonal,
 }
 
+extension SynapFadedColor on Color {
+  /// 在原有透明度上再淡一档。
+  ///
+  /// 边框、悬停这些 token 本身就是半透明的，直接 `withValues(alpha: 0.6)`
+  /// 会把它们盖成六成黑。
+  Color faded(double factor) => withValues(alpha: a * factor);
+}
+
+/// 所有页面共用的内容列：标题、列表、正文和输入框对齐同一条左边线。
+///
+/// 列宽包含两侧各 [inset] 的行内边距。行的悬停底色铺满整列，行里的文字
+/// 与标题左缘落在同一条线上。
+abstract final class SynapLayout {
+  const SynapLayout._();
+
+  /// 阅读列（列表、详情、流、输入框）的最大宽度。
+  static const double column = 784;
+
+  /// 卡片墙和看板的最大宽度。
+  static const double wall = 1144;
+
+  /// 列内文字到列边的距离。
+  static const double inset = 12;
+
+  /// 页面大标题与画布顶部的距离。
+  static const double pageTop = 24;
+
+  /// 行首控件（勾选/圆点）的占位宽度。
+  static const double lead = 32;
+
+  /// 行首控件与正文的距离。
+  static const double leadGap = 6;
+
+  /// 内容列到画布边的最小距离。
+  static double margin(double width) =>
+      width < SynapBreakpoints.padding ? 4 : 20;
+
+  /// 把 [column] 居中后两侧应留的空白。滚动区保持全宽，鼠标在空白处也能滚。
+  static double sidePadding(double width, [double column = SynapLayout.column]) {
+    final side = (width - column) / 2;
+    final least = margin(width);
+    return side > least ? side : least;
+  }
+}
+
 /// 012 语义间距档位：插件与场景严禁硬编码散落像素。
 enum SynapGap { xs, sm, md, lg }
 
@@ -140,6 +185,9 @@ class SynapTokens extends ThemeExtension<SynapTokens> {
   final double toolbarHeight;
 
   bool get isDark => brightness == Brightness.dark;
+
+  /// 行首圆点、行尾箭头这类只作提示、不承载信息的记号。
+  Color get faint => textMuted.faded(0.5);
 
   static SynapTokens of(BuildContext context) {
     final ext = Theme.of(context).extension<SynapTokens>();
@@ -371,7 +419,7 @@ SynapTokens _appleTokens(bool dark) {
       onAccent: Color(0xFFFFFFFF),
       textPrimary: Color(0xFF1D1D1F),
       textSecondary: Color(0xFF48484A),
-      textMuted: Color(0xFF8E8E93),
+      textMuted: Color(0xFF69696E),
       ok: Color(0xFF248A3D),
       okSoft: Color(0x1A34C759),
       warn: Color(0xFFB25000),
@@ -409,7 +457,7 @@ SynapTokens _appleTokens(bool dark) {
     onAccent: Color(0xFFFFFFFF),
     textPrimary: Color(0xFFF2F2F7),
     textSecondary: Color(0xFFC7C7CC),
-    textMuted: Color(0xFF8E8E93),
+    textMuted: Color(0xFFA1A1A6),
     ok: Color(0xFF30D158),
     okSoft: Color(0x2630D158),
     warn: Color(0xFFFF9F0A),
@@ -450,7 +498,7 @@ SynapTokens _windowsTokens(bool dark) {
       onAccent: Color(0xFFFFFFFF),
       textPrimary: Color(0xFF1B1B1B),
       textSecondary: Color(0xFF5D5D5D),
-      textMuted: Color(0xFF767676),
+      textMuted: Color(0xFF666666),
       ok: Color(0xFF0F7B0F),
       okSoft: Color(0x1A0F7B0F),
       warn: Color(0xFF9D5D00),
@@ -488,7 +536,7 @@ SynapTokens _windowsTokens(bool dark) {
     onAccent: Color(0xFF001E2E),
     textPrimary: Color(0xFFF3F3F3),
     textSecondary: Color(0xFFC8C8C8),
-    textMuted: Color(0xFF969696),
+    textMuted: Color(0xFFA6A6A6),
     ok: Color(0xFF6CCB5F),
     okSoft: Color(0x246CCB5F),
     warn: Color(0xFFFCE100),
@@ -532,7 +580,7 @@ SynapTokens _materialTokens(bool dark) {
     onAccent: scheme.onPrimary,
     textPrimary: scheme.onSurface,
     textSecondary: scheme.onSurfaceVariant,
-    textMuted: scheme.onSurfaceVariant.withValues(alpha: 0.75),
+    textMuted: Color.lerp(scheme.onSurfaceVariant, scheme.surface, 0.15)!,
     ok: dark ? const Color(0xFF81C995) : const Color(0xFF137333),
     okSoft: (dark ? const Color(0xFF81C995) : const Color(0xFF137333))
         .withValues(alpha: 0.16),
@@ -580,8 +628,10 @@ SynapTokens _linuxTokens(bool dark) {
     accentSoft: adw.AdwColors.colorMixTransparent(c.accentColor, dark ? 0.24 : 0.14),
     onAccent: c.accentForeground,
     textPrimary: c.windowForeground,
-    textSecondary: c.secondaryForeground,
-    textMuted: adw.AdwColors.colorMixTransparent(c.windowForeground, 0.55),
+    textSecondary: dark
+        ? const Color(0xFFC6C6C8)
+        : const Color(0xFF5E5E62),
+    textMuted: dark ? const Color(0xFFB0B0B3) : const Color(0xFF6B6B6F),
     ok: c.successColor,
     okSoft: adw.AdwColors.colorMixTransparent(c.successColor, dark ? 0.22 : 0.14),
     warn: c.warningColor,
@@ -623,7 +673,7 @@ SynapTokens _webTokens(bool dark) {
       onAccent: Color(0xFFFFFFFF),
       textPrimary: Color(0xFF111827),
       textSecondary: Color(0xFF4B5563),
-      textMuted: Color(0xFF6B7280),
+      textMuted: Color(0xFF57606A),
       ok: Color(0xFF059669),
       okSoft: Color(0x18059669),
       warn: Color(0xFFD97706),
@@ -661,7 +711,7 @@ SynapTokens _webTokens(bool dark) {
     onAccent: Color(0xFF042F2E),
     textPrimary: Color(0xFFF3F4F6),
     textSecondary: Color(0xFFD1D5DB),
-    textMuted: Color(0xFF9CA3AF),
+    textMuted: Color(0xFFA3ACB9),
     ok: Color(0xFF34D399),
     okSoft: Color(0x2234D399),
     warn: Color(0xFFFBBF24),
@@ -678,6 +728,25 @@ SynapTokens _webTokens(bool dark) {
     toolbarHeight: 48,
   );
 }
+
+const _unspaced = TextStyle(letterSpacing: 0);
+const _unspacedText = TextTheme(
+  displayLarge: _unspaced,
+  displayMedium: _unspaced,
+  displaySmall: _unspaced,
+  headlineLarge: _unspaced,
+  headlineMedium: _unspaced,
+  headlineSmall: _unspaced,
+  titleLarge: _unspaced,
+  titleMedium: _unspaced,
+  titleSmall: _unspaced,
+  bodyLarge: _unspaced,
+  bodyMedium: _unspaced,
+  bodySmall: _unspaced,
+  labelLarge: _unspaced,
+  labelMedium: _unspaced,
+  labelSmall: _unspaced,
+);
 
 /// 构造挂载了 `SynapTokens` 的标准 Material `ThemeData`。
 ThemeData buildSynapThemeData(PlatformStyle style, Brightness brightness) {
@@ -698,8 +767,30 @@ ThemeData buildSynapThemeData(PlatformStyle style, Brightness brightness) {
       brightness: brightness,
     ),
   );
+  final controlShape = RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(tokens.controlRadius),
+  );
+  final menuShape = RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(tokens.controlRadius + 3),
+    side: BorderSide(color: tokens.border, width: tokens.borderWidth),
+  );
+  // 控件字号跟 SynapButton 一致；直接用 Material 按钮的对话框不再另成一套。
+  const controlText = TextStyle(
+    fontSize: 13.5,
+    fontWeight: FontWeight.w500,
+    letterSpacing: 0,
+  );
+  const controlPadding = EdgeInsets.symmetric(horizontal: 14);
+  final menuShadow = Colors.black.withValues(alpha: tokens.isDark ? 0.5 : 0.22);
+  OutlineInputBorder inputBorder(Color color, double width) =>
+      OutlineInputBorder(
+        borderRadius: BorderRadius.circular(tokens.controlRadius),
+        borderSide: BorderSide(color: color, width: width),
+      );
 
   return base.copyWith(
+    // Material 默认给正文加字距，中文会显得松散。
+    textTheme: base.textTheme.merge(_unspacedText),
     platform: targetPlatform,
     scaffoldBackgroundColor: tokens.canvasBg,
     splashFactory: tokens.useSplash ? InkRipple.splashFactory : NoSplash.splashFactory,
@@ -720,6 +811,11 @@ ThemeData buildSynapThemeData(PlatformStyle style, Brightness brightness) {
       elevation: 0,
       scrolledUnderElevation: 0,
       toolbarHeight: tokens.toolbarHeight,
+      titleTextStyle: TextStyle(
+        fontSize: 16.5,
+        fontWeight: FontWeight.w600,
+        color: tokens.textPrimary,
+      ),
     ),
     cardTheme: CardThemeData(
       color: tokens.surfaceBg,
@@ -736,6 +832,16 @@ ThemeData buildSynapThemeData(PlatformStyle style, Brightness brightness) {
         borderRadius: BorderRadius.circular(tokens.cardRadius + 2),
         side: BorderSide(color: tokens.border, width: tokens.borderWidth),
       ),
+      titleTextStyle: TextStyle(
+        fontSize: 17,
+        fontWeight: FontWeight.w600,
+        color: tokens.textPrimary,
+      ),
+      contentTextStyle: TextStyle(
+        fontSize: 14,
+        height: 1.55,
+        color: tokens.textSecondary,
+      ),
     ),
     tooltipTheme: TooltipThemeData(
       waitDuration: const Duration(milliseconds: 450),
@@ -744,6 +850,119 @@ ThemeData buildSynapThemeData(PlatformStyle style, Brightness brightness) {
         borderRadius: BorderRadius.circular(tokens.controlRadius),
       ),
       textStyle: const TextStyle(color: Colors.white, fontSize: 12),
+    ),
+    iconButtonTheme: IconButtonThemeData(
+      style: IconButton.styleFrom(
+        iconSize: 19,
+        foregroundColor: tokens.textSecondary,
+        hoverColor: tokens.hoverBg,
+        shape: controlShape,
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        foregroundColor: tokens.textSecondary,
+        textStyle: controlText,
+        padding: controlPadding,
+        shape: controlShape,
+      ),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        textStyle: controlText,
+        padding: controlPadding,
+        shape: controlShape,
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: tokens.textPrimary,
+        textStyle: controlText,
+        padding: controlPadding,
+        shape: controlShape,
+        side: BorderSide(color: tokens.borderStrong, width: tokens.borderWidth),
+      ),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: tokens.surfaceBg,
+      surfaceTintColor: Colors.transparent,
+      shadowColor: menuShadow,
+      elevation: 6,
+      shape: menuShape,
+      menuPadding: const EdgeInsets.symmetric(vertical: 5),
+      textStyle: TextStyle(fontSize: 13.5, color: tokens.textPrimary),
+      labelTextStyle: WidgetStatePropertyAll(
+        TextStyle(fontSize: 13.5, color: tokens.textPrimary),
+      ),
+    ),
+    menuTheme: MenuThemeData(
+      style: MenuStyle(
+        backgroundColor: WidgetStatePropertyAll(tokens.surfaceBg),
+        surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
+        shadowColor: WidgetStatePropertyAll(menuShadow),
+        elevation: const WidgetStatePropertyAll(6),
+        padding: const WidgetStatePropertyAll(
+          EdgeInsets.symmetric(horizontal: 5, vertical: 5),
+        ),
+        shape: WidgetStatePropertyAll(menuShape),
+      ),
+    ),
+    menuButtonTheme: MenuButtonThemeData(
+      style: MenuItemButton.styleFrom(
+        foregroundColor: tokens.textPrimary,
+        iconColor: tokens.textSecondary,
+        iconSize: 17,
+        textStyle: controlText.copyWith(fontWeight: FontWeight.w400),
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        shape: controlShape,
+      ),
+    ),
+    listTileTheme: ListTileThemeData(
+      iconColor: tokens.textSecondary,
+      textColor: tokens.textPrimary,
+      titleTextStyle: TextStyle(fontSize: 14, color: tokens.textPrimary),
+      subtitleTextStyle: tokens.textStyle(SynapTextRole.caption),
+      shape: controlShape,
+      horizontalTitleGap: 12,
+    ),
+    inputDecorationTheme: InputDecorationTheme(
+      isDense: true,
+      filled: true,
+      fillColor: tokens.surfaceSubtleBg,
+      hintStyle: TextStyle(fontSize: 13.5, color: tokens.textMuted),
+      helperStyle: tokens.textStyle(SynapTextRole.caption),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+      enabledBorder: inputBorder(tokens.border, tokens.borderWidth),
+      focusedBorder: inputBorder(tokens.accent, 1.4),
+      errorBorder: inputBorder(tokens.danger, tokens.borderWidth),
+      focusedErrorBorder: inputBorder(tokens.danger, 1.4),
+    ),
+    tabBarTheme: TabBarThemeData(
+      labelStyle: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+      unselectedLabelStyle: const TextStyle(
+        fontSize: 13.5,
+        fontWeight: FontWeight.w500,
+      ),
+      labelColor: tokens.textPrimary,
+      unselectedLabelColor: tokens.textMuted,
+      indicatorColor: tokens.accent,
+      dividerColor: Colors.transparent,
+      overlayColor: WidgetStatePropertyAll(tokens.hoverBg),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: tokens.isDark
+          ? const Color(0xFF3A3A3D)
+          : const Color(0xFF2A2C30),
+      contentTextStyle: const TextStyle(fontSize: 13.5, color: Colors.white),
+      elevation: 3,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(tokens.controlRadius + 3),
+      ),
+    ),
+    dividerTheme: DividerThemeData(
+      color: tokens.border,
+      thickness: tokens.borderWidth,
     ),
     extensions: [tokens],
   );

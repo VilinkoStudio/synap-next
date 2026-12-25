@@ -138,7 +138,7 @@ class MarkdownInlineEditingController extends TextEditingController {
           _withComposing(
             prefix,
             lineStart,
-            hStyle.copyWith(color: t.textMuted.withValues(alpha: 0.7), fontWeight: FontWeight.w400),
+            hStyle.copyWith(color: t.textMuted, fontWeight: FontWeight.w400),
             composing,
           ),
         );
@@ -240,7 +240,7 @@ class MarkdownInlineEditingController extends TextEditingController {
     if (segment.isEmpty) return const [];
     final spans = <InlineSpan>[];
     final markerStyle = base.copyWith(
-      color: t.textMuted.withValues(alpha: 0.72),
+      color: t.textMuted,
       fontWeight: FontWeight.w400,
     );
     var pos = 0;

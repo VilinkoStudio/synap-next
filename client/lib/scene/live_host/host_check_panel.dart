@@ -6,28 +6,51 @@ extension _HostCheckPanel on _LiveEntityPageViewState {
     final fields = entity['fields'];
     final history = entity['history'];
 
+    // 收起时只是页尾的一行小字，展开才成为一块面板。
     return SynapSurface(
-      subtle: true,
-      padding: const EdgeInsets.all(14),
+      subtle: _showHostPanel,
+      embedded: !_showHostPanel,
+      padding: EdgeInsets.fromLTRB(
+        SynapLayout.inset - 4,
+        _showHostPanel ? 14 : 8,
+        SynapLayout.inset,
+        _showHostPanel ? 14 : 8,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          MouseRegion(
-            cursor: SystemMouseCursors.click,
-            child: GestureDetector(
-              onTap: () => _update(() => _showHostPanel = !_showHostPanel),
-              child: Row(
-                children: [
-                  Icon(
-                    _showHostPanel
-                        ? Icons.keyboard_arrow_down_rounded
-                        : Icons.keyboard_arrow_right_rounded,
-                    size: 18,
-                    color: t.textMuted,
+          Semantics(
+            button: true,
+            expanded: _showHostPanel,
+            child: Material(
+              type: MaterialType.transparency,
+              child: InkWell(
+                onTap: () => _update(() => _showHostPanel = !_showHostPanel),
+                mouseCursor: SystemMouseCursors.click,
+                borderRadius: BorderRadius.circular(t.controlRadius),
+                hoverColor: t.hoverBg,
+                focusColor: t.hoverBg,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Row(
+                    children: [
+                      Icon(
+                        _showHostPanel
+                            ? Icons.keyboard_arrow_down_rounded
+                            : Icons.keyboard_arrow_right_rounded,
+                        size: 16,
+                        color: t.textMuted,
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          '版本与原始数据',
+                          style: t.textStyle(SynapTextRole.caption),
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 6),
-                  Expanded(child: Text('版本与原始数据', style: t.textStyle(SynapTextRole.subtitle))),
-                ],
+                ),
               ),
             ),
           ),

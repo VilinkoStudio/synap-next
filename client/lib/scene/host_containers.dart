@@ -38,11 +38,15 @@ class HostLensMenu extends StatelessWidget {
     return PopupMenuButton<String>(
       tooltip: '切换视角',
       initialValue: current.name,
+      iconSize: 18,
+      padding: EdgeInsets.zero,
+      position: PopupMenuPosition.under,
       icon: Icon(current.icon, color: SynapTokens.of(context).textSecondary),
       onSelected: onChanged,
       itemBuilder: (_) => [
         for (final lens in HostLens.values)
           CheckedPopupMenuItem(
+            height: 38,
             value: lens.name,
             checked: lens == current,
             child: Text(lens.label),
@@ -87,8 +91,11 @@ class HostContainer extends StatelessWidget {
     this.onLoadMore,
     this.onLensChanged,
     this.rowAction,
+    this.header,
   });
 
+  /// 跟着内容一起滚走的页头。看板各列自己滚，页头留在上面。
+  final Widget? header;
   final HostLens lens;
   final List<WindowRow> rows;
   final Widget Function(WindowRow, Density) buildRow;
@@ -108,12 +115,29 @@ class HostContainer extends StatelessWidget {
   );
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => embedded
+      ? _layout(context, EdgeInsets.zero)
+      : LayoutBuilder(
+          builder: (context, constraints) {
+            final side = SynapLayout.sidePadding(
+              constraints.maxWidth,
+              lens.density == Density.card
+                  ? SynapLayout.wall
+                  : SynapLayout.column,
+            );
+            return _layout(
+              context,
+              EdgeInsets.fromLTRB(side, header == null ? 8 : 0, side, 28),
+            );
+          },
+        );
+
+  Widget _layout(BuildContext context, EdgeInsets padding) {
     final t = SynapTokens.of(context);
     final gap = t.gap(SynapGap.sm);
-    final padding = embedded
-        ? EdgeInsets.zero
-        : EdgeInsets.symmetric(horizontal: t.gap(SynapGap.md), vertical: gap);
+    final lead = header == null ? 0 : 1;
+    // 平铺的行靠细线分开；卡片之间留空。
+    final ruled = (itemDensity ?? lens.density) == Density.row;
     final more = onLoadMore == null
         ? null
         : Center(
@@ -137,19 +161,31 @@ class HostContainer extends StatelessWidget {
           shrinkWrap: embedded,
           physics: embedded ? const NeverScrollableScrollPhysics() : null,
           padding: padding,
-          itemCount: rows.length + (more == null ? 0 : 1),
+          itemCount: lead + rows.length + (more == null ? 0 : 1),
           findChildIndexCallback: (key) {
             if (key is! ValueKey<String>) return null;
             final i = rows.indexWhere((row) => row.key == key.value);
-            return i < 0 ? null : i;
+            return i < 0 ? null : i + lead;
           },
-          itemBuilder: (_, i) => i == rows.length
-              ? more!
-              : Padding(
-                  key: ValueKey(rows[i].key),
-                  padding: EdgeInsets.only(bottom: gap),
-                  child: _item(rows[i]),
-                ),
+          itemBuilder: (_, index) {
+            final i = index - lead;
+            if (i < 0) return header!;
+            if (i == rows.length) return more!;
+            return Column(
+              key: ValueKey(rows[i].key),
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (i > 0)
+                  ruled
+                      ? const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 1),
+                          child: SynapDivider(indent: SynapLayout.inset),
+                        )
+                      : SizedBox(height: gap),
+                _item(rows[i]),
+              ],
+            );
+          },
         );
       case HostLens.timeline:
         return _Timeline(
@@ -158,6 +194,7 @@ class HostContainer extends StatelessWidget {
           controller: controller,
           embedded: embedded,
           padding: padding,
+          header: header,
           footer: more,
         );
       case HostLens.card:
@@ -169,7 +206,9 @@ class HostContainer extends StatelessWidget {
                 ? 2
                 : 1;
             final wall = Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                ?header,
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   spacing: gap,
@@ -218,13 +257,18 @@ class HostContainer extends StatelessWidget {
           onLoadMore: onLoadMore,
         );
         return Padding(
-          padding: padding,
+          padding: embedded ? padding : padding.copyWith(bottom: 8),
           child: embedded
               ? ConstrainedBox(
                   constraints: const BoxConstraints(maxHeight: 360),
                   child: board,
                 )
-              : board,
+              : header == null
+              ? board
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [header!, Expanded(child: board)],
+                ),
         );
     }
   }
@@ -275,7 +319,9 @@ class _Timeline extends StatefulWidget {
     required this.embedded,
     required this.padding,
     required this.footer,
+    this.header,
   });
+  final Widget? header;
   final List<WindowRow> rows;
   final Widget Function(WindowRow) item;
   final ScrollController? controller;
@@ -294,6 +340,12 @@ class _TimelineState extends State<_Timeline> {
   Widget build(BuildContext context) {
     final t = SynapTokens.of(context);
     final gap = t.gap(SynapGap.sm);
+    // 行首槽位中心：行内边距 + 占位宽度的一半，再减去半条轴线。
+    final axis =
+        SynapLayout.inset -
+        SynapLayout.leadGap +
+        SynapLayout.lead / 2 -
+        t.borderWidth / 2;
     final rows = widget.rows;
     final today = DateUtils.dateOnly(DateTime.now());
     final periods = [for (final row in rows) _period(row, today)];
@@ -305,17 +357,22 @@ class _TimelineState extends State<_Timeline> {
       }
       entries.add(
         Padding(
-          padding: EdgeInsets.symmetric(vertical: gap),
+          padding: EdgeInsets.fromLTRB(
+            SynapLayout.inset,
+            start == 0 ? 4 : 22,
+            SynapLayout.inset,
+            6,
+          ),
           child: Row(
             spacing: gap,
             children: [
               Flexible(
                 child: Text(
                   periods[start],
-                  style: t.textStyle(SynapTextRole.subtitle),
+                  style: t.textStyle(SynapTextRole.title),
                 ),
               ),
-              SynapBadge(label: '${end - start}'),
+              Text('${end - start}', style: t.textStyle(SynapTextRole.caption)),
             ],
           ),
         ),
@@ -334,33 +391,48 @@ class _TimelineState extends State<_Timeline> {
         final visibleEnd = count >= 3 && !expanded ? i + 2 : next;
         for (final row in rows.getRange(i, visibleEnd)) {
           entries.add(
-            Container(
+            // 轴线穿过每行行首的圆点或勾选，一段时间里的记录连成一串。
+            Stack(
               key: ValueKey(row.key),
-              decoration: BoxDecoration(
-                border: Border(
-                  left: BorderSide(color: t.borderStrong, width: t.borderWidth),
+              children: [
+                Positioned(
+                  left: axis,
+                  top: 0,
+                  bottom: 0,
+                  child: SynapDivider(vertical: true, color: t.border),
                 ),
-              ),
-              padding: EdgeInsets.only(left: gap, bottom: gap),
-              child: Builder(builder: (_) => widget.item(row)),
+                Builder(builder: (_) => widget.item(row)),
+              ],
             ),
           );
         }
         if (count >= 3) {
           entries.add(
-            Align(
-              alignment: Alignment.centerLeft,
-              child: SynapBadge(
-                tone: SynapTone.accent,
-                label: expanded ? '收起同类记录' : '+${count - 2} 条同类记录 · 展开',
-                onTap: () => setState(() {
-                  if (expanded) {
-                    _expanded.remove(key);
-                  } else {
-                    _expanded.add(key);
-                  }
-                }),
-              ),
+            Stack(
+              children: [
+                Positioned(
+                  left: axis,
+                  top: 0,
+                  bottom: 0,
+                  child: SynapDivider(vertical: true, color: t.border),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(44, 2, 0, 6),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: SynapBadge(
+                      label: expanded ? '收起同类记录' : '+${count - 2} 条同类记录 · 展开',
+                      onTap: () => setState(() {
+                        if (expanded) {
+                          _expanded.remove(key);
+                        } else {
+                          _expanded.add(key);
+                        }
+                      }),
+                    ),
+                  ),
+                ),
+              ],
             ),
           );
         }
@@ -374,7 +446,7 @@ class _TimelineState extends State<_Timeline> {
       padding: widget.padding,
       shrinkWrap: widget.embedded,
       physics: widget.embedded ? const NeverScrollableScrollPhysics() : null,
-      children: [...entries, ?widget.footer],
+      children: [?widget.header, ...entries, ?widget.footer],
     );
   }
 }
@@ -530,7 +602,10 @@ class _KanbanState extends State<_Kanban> {
                     style: t.textStyle(SynapTextRole.subtitle),
                   ),
                 ),
-                SynapBadge(label: '${group.value.length}'),
+                Text(
+                  '${group.value.length}',
+                  style: t.textStyle(SynapTextRole.caption),
+                ),
               ],
             ),
             Expanded(
@@ -598,7 +673,7 @@ class _KanbanState extends State<_Kanban> {
         Row(
           spacing: gap,
           children: [
-            Expanded(
+            Flexible(
               child: PopupMenuButton<String>(
                 tooltip: '按字段分列',
                 initialValue: field,
@@ -617,11 +692,13 @@ class _KanbanState extends State<_Kanban> {
                 ],
                 child: SynapSurface(
                   subtle: true,
-                  padding: EdgeInsets.all(gap),
+                  radius: t.controlRadius,
+                  padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
                   child: Row(
-                    spacing: gap,
+                    mainAxisSize: MainAxisSize.min,
+                    spacing: 4,
                     children: [
-                      Expanded(
+                      Flexible(
                         child: Text(
                           '按字段分列 · $field',
                           style: t.textStyle(SynapTextRole.subtitle),
@@ -629,7 +706,7 @@ class _KanbanState extends State<_Kanban> {
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      Icon(Icons.expand_more, color: t.textSecondary),
+                      Icon(Icons.expand_more, size: 17, color: t.textMuted),
                     ],
                   ),
                 ),

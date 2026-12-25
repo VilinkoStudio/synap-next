@@ -8,6 +8,7 @@ library;
 import 'package:adwaitter/adwaitter.dart' as adw;
 import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 import 'platform_style.dart';

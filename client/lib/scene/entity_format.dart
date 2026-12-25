@@ -31,6 +31,27 @@ String formatTime(int ms) {
   return '$date（$rel）';
 }
 
+/// 列表用的短时间：今天只写钟点，昨天写「昨天」，更早写日期。
+/// 完整时间由 [formatTime] 给出，放在悬停提示里。
+String formatTimeShort(int ms, {bool clock = false, DateTime? now}) {
+  final at = DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
+  final today = now ?? DateTime.now();
+  final time =
+      '${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}';
+  final days = DateTime.utc(
+    today.year,
+    today.month,
+    today.day,
+  ).difference(DateTime.utc(at.year, at.month, at.day)).inDays;
+  if (days == 0) return clock ? '今天 $time' : time;
+  final day = days == 1
+      ? '昨天'
+      : at.year == today.year
+      ? '${at.month}月${at.day}日'
+      : '${at.year}年${at.month}月${at.day}日';
+  return clock ? '$day $time' : day;
+}
+
 String shortId(String id) => id.length <= 8 ? id : id.substring(0, 8);
 
 String prettify(String name) => name.replaceAll('_', ' ');

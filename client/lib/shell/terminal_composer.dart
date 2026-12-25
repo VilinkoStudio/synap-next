@@ -80,7 +80,8 @@ class _SubmitField extends StatelessWidget {
       focusNode: focus,
       enabled: enabled,
       minLines: 1,
-      maxLines: 4,
+      maxLines: 6,
+      bare: true,
       hintText: hint,
       textInputAction: TextInputAction.send,
       onEditingComplete: () {},
@@ -415,53 +416,84 @@ class _TerminalComposerState extends State<_TerminalComposer> {
         overlayChildBuilder: (_) => commandMenu(bounds.maxWidth),
         child: CompositedTransformTarget(
           link: link,
-          child: SynapSurface(
-            subtle: true,
-            padding: EdgeInsets.all(t.gap(SynapGap.xs)),
+          child: ListenableBuilder(
+            listenable: widget.focus,
+            // 焦点由整块输入区表示，里面的文字框不再画第二层边框。
+            builder: (_, child) => AnimatedContainer(
+              duration: const Duration(milliseconds: 120),
+              // 左边让出边框和文字框内边距后，文字落在正文的左边线上。
+              padding: const EdgeInsets.fromLTRB(
+                SynapLayout.inset - 11,
+                4,
+                4,
+                4,
+              ),
+              decoration: BoxDecoration(
+                color: t.surfaceBg,
+                borderRadius: BorderRadius.circular(t.cardRadius),
+                border: Border.all(
+                  color: widget.focus.hasFocus
+                      ? t.accent.withValues(alpha: 0.7)
+                      : t.border,
+                  width: t.borderWidth,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(
+                      alpha: t.isDark ? 0.28 : 0.06,
+                    ),
+                    blurRadius: 14,
+                    offset: const Offset(0, 3),
+                  ),
+                ],
+              ),
+              child: child,
+            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (reply != null)
-                  Row(
-                    children: [
-                      Icon(Icons.reply, size: 15, color: t.accent),
-                      Expanded(
-                        child: Text(
-                          reply.text,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: t.textStyle(SynapTextRole.caption),
+                  Padding(
+                    padding: const EdgeInsets.only(left: 10),
+                    child: Row(
+                      children: [
+                        Icon(Icons.reply, size: 15, color: t.accent),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            reply.text,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: t.textStyle(SynapTextRole.caption),
+                          ),
                         ),
-                      ),
-                      SynapIconButton(
-                        icon: Icons.close,
-                        tooltip: '结束追问',
-                        onPressed: widget.onCancelReply,
-                      ),
-                    ],
+                        SynapIconButton(
+                          icon: Icons.close,
+                          size: 16,
+                          tooltip: '结束追问',
+                          onPressed: widget.onCancelReply,
+                        ),
+                      ],
+                    ),
                   ),
                 if (error != null)
-                  Text(
-                    error!,
-                    style: t
-                        .textStyle(SynapTextRole.caption)
-                        .copyWith(color: t.danger),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 4, 10, 0),
+                    child: Text(
+                      error!,
+                      style: t
+                          .textStyle(SynapTextRole.caption)
+                          .copyWith(color: t.danger),
+                    ),
                   ),
-                if (reply == null && widget.onCaptureTarget != null)
-                  ValueListenableBuilder<TextEditingValue>(
-                    valueListenable: input,
-                    builder: (_, value, _) {
-                      if (_Command.parse(value.text) != null) {
-                        return const SizedBox.shrink();
-                      }
-                      return CaptureDestinationButton(
-                        label: widget.captureLabel,
-                        enabled: !sending,
-                        onPressed: widget.onCaptureTarget,
-                      );
-                    },
-                  ),
+                _SubmitField(
+                  input: input,
+                  focus: widget.focus,
+                  hint: reply != null ? '继续追问…' : widget.hint,
+                  onSubmit: sendOrChoose,
+                  onMenuKey: menuKey,
+                ),
                 ValueListenableBuilder<TextEditingValue>(
                   valueListenable: input,
                   builder: (_, value, _) {
@@ -474,95 +506,90 @@ class _TerminalComposerState extends State<_TerminalComposer> {
                     final compact =
                         bounds.maxWidth < 540 ||
                         MediaQuery.textScalerOf(context).scale(14) > 18;
-                    final field = _SubmitField(
-                      input: input,
-                      focus: widget.focus,
-                      hint: reply != null ? '继续追问…' : widget.hint,
-                      onSubmit: sendOrChoose,
-                      onMenuKey: menuKey,
-                    );
                     final label = mode == _Command.createRecord
                         ? '新建'
                         : plain
                         ? '记下'
                         : '发送';
-                    final actions = Row(
+                    return Row(
                       children: [
-                        IconButton(
+                        SynapIconButton(
                           tooltip: '更多创建',
-                          icon: const Icon(Icons.add),
+                          icon: Icons.add_rounded,
+                          size: 19,
                           onPressed: sending ? null : moreCreate,
                         ),
+                        const SizedBox(width: 2),
                         if (mode != null || reply != null)
                           SynapBadge(
                             label: mode?.token ?? '追问中',
                             tone: SynapTone.accent,
                           ),
-                        if (compact)
-                          const Spacer()
-                        else
-                          // Keep the IME connection when the command badge appears.
-                          Expanded(key: ObjectKey(input), child: field),
+                        Expanded(
+                          child: plain && widget.onCaptureTarget != null
+                              ? CaptureDestinationButton(
+                                  label: widget.captureLabel,
+                                  enabled: !sending,
+                                  onPressed: widget.onCaptureTarget,
+                                )
+                              : const SizedBox.shrink(),
+                        ),
                         if (widget.onHistory != null && (!compact || plain))
-                          IconButton(
-                            icon: const Icon(Icons.history),
+                          SynapIconButton(
+                            icon: Icons.history_rounded,
                             tooltip: 'AI 对话记录',
                             onPressed: widget.onHistory,
-                          ),
-                        if (plain && widget.configured)
-                          TextButton(
-                            onPressed: sending || value.composing.isValid
-                                ? null
-                                : handToAi,
-                            child: const Text('交给 AI'),
                           ),
                         if (!widget.configured &&
                             widget.supported &&
                             (plain || !compact))
-                          IconButton(
-                            icon: const Icon(Icons.tune),
+                          SynapIconButton(
+                            icon: Icons.tune_rounded,
                             tooltip: '设置 AI',
                             onPressed: widget.onSettings,
                           ),
                         if (plain && widget.onExpand != null)
-                          IconButton(
-                            icon: const Icon(Icons.open_in_full_rounded, size: 17),
+                          SynapIconButton(
+                            icon: Icons.open_in_full_rounded,
+                            size: 15,
                             tooltip: '展开写作',
                             onPressed: sending ? null : widget.onExpand,
                           ),
+                        if (plain && widget.configured)
+                          SynapButton(
+                            label: '交给 AI',
+                            kind: SynapButtonKind.ghost,
+                            compact: true,
+                            onPressed: sending || value.composing.isValid
+                                ? null
+                                : handToAi,
+                          ),
                         if (mode != null)
-                          IconButton(
+                          SynapIconButton(
                             tooltip: '取消命令',
+                            icon: Icons.close_rounded,
+                            size: 17,
                             onPressed: sending
                                 ? null
                                 : () => cancelCommand(mode),
-                            icon: const Icon(Icons.close, size: 18),
                           ),
-                        SizedBox(width: t.gap(SynapGap.xs)),
+                        const SizedBox(width: 6),
                         Tooltip(
                           message: plain ? '回车记下，Shift + 回车换行' : label,
                           child: FilledButton(
                             style: FilledButton.styleFrom(
-                              minimumSize: const Size(64, 40),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                              ),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(
-                                  t.controlRadius,
-                                ),
-                              ),
+                              minimumSize: const Size(60, 32),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              backgroundColor: t.accent,
+                              foregroundColor: t.onAccent,
+                              disabledBackgroundColor: t.surfaceSubtleBg,
+                              disabledForegroundColor: t.textMuted,
                             ),
                             onPressed: canSubmit ? sendOrChoose : null,
                             child: Text(sending ? '提交中' : label),
                           ),
                         ),
                       ],
-                    );
-                    if (!compact) return actions;
-                    return Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [field, actions],
                     );
                   },
                 ),

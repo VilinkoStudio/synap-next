@@ -275,11 +275,11 @@ class _DirectoryRow extends StatelessWidget {
             onPressed: remove,
             leadingIcon: Icon(
               Icons.delete_outline,
-              color: Theme.of(context).colorScheme.error,
+              color: SynapTokens.of(context).danger,
             ),
             child: Text(
               deletion.target.label,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
+              style: TextStyle(color: SynapTokens.of(context).danger),
             ),
           ),
       ],
@@ -293,7 +293,8 @@ class _DirectoryRow extends StatelessWidget {
           label: page.title,
           selected: viewport.currentPage?.id == id,
           onTap: onOpen,
-          trailing: Row(
+          actionsPinned: controller.isOpen,
+          actions: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               if (at != null)

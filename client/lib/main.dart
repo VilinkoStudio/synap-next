@@ -173,12 +173,25 @@ class _SynapClientAppState extends State<SynapClientApp> {
             FluentLocalizations.delegate,
           ],
           builder: (context, child) {
-            final brightness = Theme.of(context).brightness;
+            final theme = Theme.of(context);
+            final brightness = theme.brightness;
+            // 宽窗口里的提示条不横贯整个画布。
+            final wide =
+                MediaQuery.sizeOf(context).width >= SynapBreakpoints.padding;
             return adw.AdwTheme(
               data: buildSynapAdwTheme(brightness),
               child: fluent.FluentTheme(
                 data: buildSynapFluentTheme(brightness),
-                child: child ?? const SizedBox.shrink(),
+                child: Theme(
+                  data: wide
+                      ? theme.copyWith(
+                          snackBarTheme: theme.snackBarTheme.copyWith(
+                            width: 420,
+                          ),
+                        )
+                      : theme,
+                  child: child ?? const SizedBox.shrink(),
+                ),
               ),
             );
           },

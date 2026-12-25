@@ -563,9 +563,13 @@ void main() {
     expect(find.text('成员甲'), findsOneWidget);
     expect(find.byTooltip('编辑标题'), findsOneWidget);
     expect(find.text('编辑正文'), findsOneWidget);
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
     expect(find.text('编辑标签'), findsOneWidget);
     expect(find.text('删除情景'), findsNothing);
     expect(find.text('移出情景'), findsNothing);
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
 
     await tester.tap(find.byTooltip('编辑标题'));
     await tester.pumpAndSettle();
