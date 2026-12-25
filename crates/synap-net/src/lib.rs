@@ -14,9 +14,13 @@
 //! 一个 `select!` 统一负责：`stop` 到就丢掉整轮会话（连接、读写、对账），
 //! 不必等超时；`spawn_blocking` 里的库调用按设计不可中断。
 
+mod fault;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub use fault::{Fault, FaultKind};
 
 use futures_util::{SinkExt, StreamExt};
 use http::{HeaderValue, Request, Uri};
@@ -24,8 +28,9 @@ use serde::Serialize;
 use synap_core::{NodeHash, SyncId};
 use synap_engine::{EngineLibrary, MainWatcher};
 use synap_sync::Progress;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message;
 
 /// 连 relay 的全部参数。
@@ -85,19 +90,99 @@ impl SyncConfig {
     }
 }
 
-/// 常驻任务的可见状态。序列化成 UI 用的扁平 JSON：`{"state":"live"}`、
-/// `{"state":"retrying","message":"…","retry_secs":8}`。
+/// 常驻任务现在在做什么。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum SyncState {
     /// 正在连 relay（含 TLS 与 WS 握手）。
     Connecting,
-    /// 已连上，正在对账。
+    /// 已连上，正在比较或搬运。
     Syncing,
     /// 对账完成并订阅，长连接保持中。
     Live,
-    /// 这一轮失败；退避后自动重连。`message` 不含地址与凭据。
-    Retrying { message: String, retry_secs: u64 },
+    /// 这一轮失败；到 `retry_at`（Unix 毫秒）自动重连。
+    Retrying { trouble: Fault, retry_at: u64 },
+}
+
+/// 最近一次与中继内容完全一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Aligned {
+    /// Unix 毫秒，本机时钟。
+    pub at: u64,
+    /// 那之后本机又多了多少处还没交给中继。数不出来时没有。
+    pub behind: Option<usize>,
+    #[serde(skip)]
+    root: Option<NodeHash>,
+}
+
+/// 一个中继的可见状态。序列化成扁平 JSON：
+/// `{"state":"live","durable":true,"aligned":{"at":…,"behind":0}}`。
+///
+/// 中继不是设备：`aligned` 只说明密文到了中继，不说明别的设备已经读到。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RelayStatus {
+    #[serde(flatten)]
+    pub state: SyncState,
+    /// 中继自报：重启后数据还在不在。没说就是 `None`。
+    pub durable: Option<bool>,
+    pub aligned: Option<Aligned>,
+}
+
+impl RelayStatus {
+    pub fn connecting() -> Self {
+        Self {
+            state: SyncState::Connecting,
+            durable: None,
+            aligned: None,
+        }
+    }
+}
+
+/// 状态的唯一写入口。没有变化就不惊动接收者。
+struct Board(watch::Sender<RelayStatus>);
+
+impl Board {
+    fn change(&self, change: impl FnOnce(&mut RelayStatus)) {
+        self.0.send_if_modified(|status| {
+            let before = status.clone();
+            change(status);
+            *status != before
+        });
+    }
+
+    fn state(&self, state: SyncState) {
+        self.change(|status| status.state = state);
+    }
+
+    fn aligned(&self, root: Option<NodeHash>) {
+        self.change(|status| {
+            status.aligned = Some(Aligned {
+                at: unix_ms(),
+                behind: Some(0),
+                root,
+            })
+        });
+    }
+
+    /// 连不上的时候本机还在写。数一数上次一致之后又多了多少。
+    async fn count_behind(&self, library: &Arc<EngineLibrary>) {
+        let Some(aligned) = self.0.borrow().aligned.clone() else {
+            return;
+        };
+        let base = vec![aligned.root];
+        let counted = blocking(library, move |lib| lib.sync_behind(base)).await;
+        let behind = counted.ok().and_then(|counted| counted.behind[0]);
+        self.change(|status| {
+            if let Some(aligned) = &mut status.aligned {
+                aligned.behind = behind;
+            }
+        });
+    }
+}
+
+fn unix_ms() -> u64 {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
+    elapsed.unwrap_or_default().as_millis() as u64
 }
 
 /// 一次入库/推送的分片。relay 侧同样建议 ≤200 帧一批。
@@ -106,6 +191,8 @@ const BATCH_LIMIT: usize = 200;
 const PING_SECS: u64 = 30;
 /// 重连退避上限（秒）。
 const MAX_BACKOFF_SECS: u64 = 30;
+/// 中继里是别的资料库时，多久再看一次（秒）。
+const FOREIGN_REST_SECS: u64 = 300;
 /// 连接 + 握手超时（秒）。
 const CONNECT_TIMEOUT_SECS: u64 = 15;
 /// 静默连接的超时（秒）。要大于心跳间隔，半开连接才会被判死。
@@ -118,7 +205,8 @@ type WsStream =
 type WriteHalf = futures_util::stream::SplitSink<WsStream, Message>;
 type ReadHalf = futures_util::stream::SplitStream<WsStream>;
 
-/// 常驻任务：连上 relay 就一直跑，`stop` 到就退出。断线/对端挂了自动退避重连。
+/// 常驻任务：连上 relay 就一直跑，`stop` 到就退出。断线/对端挂了自动退避重连，
+/// `nudge` 让它不等退避、马上再试（网络恢复、应用回到前台、用户点了重试）。
 ///
 /// `status` 每次状态变化都会推送；没有接收者时照常工作。`cfg` 先过
 /// [`SyncConfig::validate`]，调用方最好提前校验并把错误交给用户。
@@ -126,39 +214,62 @@ pub async fn run_sync(
     library: Arc<EngineLibrary>,
     cfg: SyncConfig,
     mut stop: watch::Receiver<()>,
-    status: watch::Sender<SyncState>,
+    nudge: Arc<Notify>,
+    status: watch::Sender<RelayStatus>,
 ) {
     if cfg.validate().is_err() {
         return;
     }
+    let board = Board(status);
+    // 一个外层 select 管住整个任务：取消时直接丢掉会话 future，
+    // 连接/读写/对账/退避里所有 await 一起结束。
+    tokio::select! {
+        _ = stop.changed() => {}
+        _ = keep_syncing(&library, &cfg, &nudge, &board) => {}
+    }
+}
+
+async fn keep_syncing(
+    library: &Arc<EngineLibrary>,
+    cfg: &SyncConfig,
+    nudge: &Notify,
+    board: &Board,
+) {
     let mut failures: u32 = 0;
     loop {
-        if is_stopped(&stop) {
-            return;
-        }
-        status.send_replace(SyncState::Connecting);
+        board.state(SyncState::Connecting);
         let mut reached_live = false;
-        // 一个外层 select 管住整轮：取消时直接丢掉会话 future，
-        // 连接/读写/对账里所有 await 一起结束。
-        let result = tokio::select! {
-            _ = stop.changed() => return,
-            result = sync_session(&library, &cfg, &status, &mut reached_live) => result,
-        };
-        let Err(message) = result else {
-            return;
-        };
+        let Err(trouble) = sync_session(library, cfg, board, &mut reached_live).await;
         // 跑通过一轮后再断线，不算连续失败：从头开始退避。
         if reached_live {
             failures = 0;
         }
-        let retry_secs = backoff_secs(failures);
+        let rest = rest_secs(trouble.kind, failures);
         failures = failures.saturating_add(1);
-        status.send_replace(SyncState::Retrying {
-            message,
-            retry_secs,
+        board.state(SyncState::Retrying {
+            trouble,
+            retry_at: unix_ms() + rest * 1000,
         });
-        if sleep_or_stop(retry_secs, &stop).await {
-            return;
+        rest_until(library, Duration::from_secs(rest), nudge, board).await;
+    }
+}
+
+/// 退避，同时让「还有多少没交给中继」跟着本机的写入走。
+async fn rest_until(library: &Arc<EngineLibrary>, rest: Duration, nudge: &Notify, board: &Board) {
+    let mut changes = library.subscribe_main();
+    let wake = tokio::time::sleep(rest);
+    tokio::pin!(wake);
+    board.count_behind(library).await;
+    loop {
+        tokio::select! {
+            _ = &mut wake => return,
+            _ = nudge.notified() => return,
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return wake.await;
+                }
+                board.count_behind(library).await;
+            }
         }
     }
 }
@@ -170,20 +281,20 @@ pub async fn run_sync(
 async fn sync_session(
     library: &Arc<EngineLibrary>,
     cfg: &SyncConfig,
-    status: &watch::Sender<SyncState>,
+    board: &Board,
     reached_live: &mut bool,
-) -> Result<(), String> {
+) -> Result<std::convert::Infallible, Fault> {
     let mut changes = library.subscribe_main();
     let ws = connect(cfg).await?;
     let (mut write, mut read) = ws.split();
-    status.send_replace(SyncState::Syncing);
-    let mut last = reconcile(library, &mut write, &mut read).await?;
+    board.state(SyncState::Syncing);
+    let mut last = align(library, &mut write, &mut read, board).await?;
     send(&mut write, serde_json::json!({"t": "subscribe"})).await?;
     let mut incoming = Vec::new();
     expect(&mut write, &mut read, &mut incoming, "subscribed").await?;
     ingest_frames(library, incoming).await?;
     *reached_live = true;
-    status.send_replace(SyncState::Live);
+    board.state(SyncState::Live);
 
     let mut poll = tokio::time::interval(Duration::from_secs(cfg.poll_secs.max(1)));
     let mut ping = tokio::time::interval(Duration::from_secs(PING_SECS));
@@ -195,46 +306,30 @@ async fn sync_session(
     loop {
         tokio::select! {
             next = read.next() => {
-                read_deadline = Instant::now() + Duration::from_secs(READ_TIMEOUT_SECS);
-                let Some(msg) = next else {
-                    return Err("relay closed connection".to_owned());
-                };
-                let msg = msg.map_err(|err| format!("relay read: {err}"))?;
-                if msg.is_close() {
-                    return Err("relay closed connection".to_owned());
-                }
-                if !msg.is_text() {
-                    continue;
-                }
-                let text = msg.into_text().map_err(|err| err.to_string())?;
-                let value: serde_json::Value =
-                    serde_json::from_str(&text).map_err(|err| format!("bad frame: {err}"))?;
-                match value["t"].as_str() {
-                    Some("batch") => {
-                        ingest_frames(library, parse_frames(&value)).await?;
+                if let Some(value) = message(next)? {
+                    match value["t"].as_str() {
+                        Some("batch") => {
+                            ingest_frames(library, parse_frames(&value)).await?;
+                        }
+                        Some("stale") => {
+                            last = align(library, &mut write, &mut read, board).await?;
+                            board.state(SyncState::Live);
+                        }
+                        Some("ping") => {
+                            send(&mut write, serde_json::json!({"t": "pong"})).await?;
+                        }
+                        _ => {}
                     }
-                    Some("stale") => {
-                        status.send_replace(SyncState::Syncing);
-                        last = reconcile(library, &mut write, &mut read).await?;
-                        status.send_replace(SyncState::Live);
-                    }
-                    Some("ping") => {
-                        send(&mut write, serde_json::json!({"t": "pong"})).await?;
-                    }
-                    _ => {}
                 }
                 // 处理期间（尤其入库/对账）可能很久，静默计时从活干完再算。
                 read_deadline = Instant::now() + Duration::from_secs(READ_TIMEOUT_SECS);
             }
-            _ = tokio::time::sleep_until(read_deadline) => {
-                return Err(format!("relay read timed out after {READ_TIMEOUT_SECS}s"));
-            }
+            _ = tokio::time::sleep_until(read_deadline) => return Err(silent()),
             // 唤醒只说明 main 变了。投影重建不改变 blockset，不能因此上行。
             _ = async { tokio::select! { _ = poll.tick() => (), _ = changes.changed() => () } } => {
                 if root_of(library).await? != last {
-                    status.send_replace(SyncState::Syncing);
-                    last = reconcile(library, &mut write, &mut read).await?;
-                    status.send_replace(SyncState::Live);
+                    last = align(library, &mut write, &mut read, board).await?;
+                    board.state(SyncState::Live);
                     read_deadline = Instant::now() + Duration::from_secs(READ_TIMEOUT_SECS);
                 }
             }
@@ -245,20 +340,43 @@ async fn sync_session(
     }
 }
 
-/// 整轮对账：先拉齐远端，再推本地多的。返回轮次开始时看到的根；
-/// 之后的本地写入需要再次对账，而不能当成已推出。
+/// 对账到中继和本机某个根一致为止，返回那个根。之后的本地写入要再对一次。
+async fn align(
+    library: &Arc<EngineLibrary>,
+    write: &mut WriteHalf,
+    read: &mut ReadHalf,
+    board: &Board,
+) -> Result<Option<NodeHash>, Fault> {
+    loop {
+        let round = reconcile(library, write, read, board).await?;
+        // 拉到过东西，本机的根就变了，中继是否也停在新根上要再问一次。
+        if !round.pulled {
+            board.aligned(round.root);
+            return Ok(round.root);
+        }
+    }
+}
+
+struct Round {
+    /// 轮次开始时本机的根。
+    root: Option<NodeHash>,
+    pulled: bool,
+}
+
+/// 整轮对账：先拉齐远端，再推本地多的。
 async fn reconcile(
     library: &Arc<EngineLibrary>,
     write: &mut WriteHalf,
     read: &mut ReadHalf,
-) -> Result<Option<NodeHash>, String> {
-    let local_root = root_of(library).await?;
+    board: &Board,
+) -> Result<Round, Fault> {
+    let root = root_of(library).await?;
     let mut incoming = Vec::new();
     send(
         write,
         serde_json::json!({
             "t": "hello",
-            "root": local_root.map(|hash| hex_encode(hash.as_bytes())),
+            "root": root.map(|hash| hex_encode(hash.as_bytes())),
         }),
     )
     .await?;
@@ -267,14 +385,16 @@ async fn reconcile(
     let remote = match root_msg.get("root") {
         Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(text)) => Some(NodeHash::from_bytes(hex_decode32(text)?)),
-        _ => return Err("relay sent a root frame without a root field".to_owned()),
+        _ => return Err(bad("relay sent a root frame without a root field")),
     };
+    board.change(|status| status.durable = root_msg["durable"].as_bool());
     let mut progress = blocking(library, move |lib| lib.compare(remote)).await?;
     let difference = loop {
         let comparison = match progress {
             Progress::Settled(difference) => break difference,
             Progress::Asking(comparison) => comparison,
         };
+        board.state(SyncState::Syncing);
         let hashes: Vec<_> = comparison
             .wants()
             .iter()
@@ -293,12 +413,15 @@ async fn reconcile(
                 &base64::engine::general_purpose::STANDARD,
                 item["body"].as_str().unwrap_or_default(),
             )
-            .map_err(|err| format!("bad node: {err}"))?;
+            .map_err(|err| bad(format!("bad node: {err}")))?;
             nodes.push((NodeHash::from_bytes(hash), body));
         }
         progress = blocking(library, move |lib| lib.supply(comparison, nodes)).await?;
     };
     let (push, pull) = (difference.surplus, difference.missing);
+    if !(push.is_empty() && pull.is_empty()) {
+        board.state(SyncState::Syncing);
+    }
 
     // 先拉：远端帧全部取回，连同对账期间收到的实时批次一起过入库自证。
     // 内容密钥不同的 relay 会在这里整批拒绝，后面的推送一步都不会走。
@@ -312,12 +435,13 @@ async fn reconcile(
         let frames = parse_frames(&response);
         let received: BTreeSet<_> = frames.iter().map(|(id, _)| *id).collect();
         if frames.len() != chunk.len() || !chunk.iter().all(|id| received.contains(id)) {
-            return Err("relay did not return all requested frames".to_owned());
+            return Err(bad("relay did not return all requested frames"));
         }
         incoming.extend(frames);
     }
     // Frames on the wire are ordered by SyncId, not by ancestry. Validate and
     // commit the complete pull together so the store can order parents first.
+    let mut pulled = !incoming.is_empty();
     ingest_frames(library, std::mem::take(&mut incoming)).await?;
 
     for chunk in push.chunks(BATCH_LIMIT) {
@@ -329,12 +453,13 @@ async fn reconcile(
         send(write, batch_json(&frames)).await?;
         let ack = expect(write, read, &mut incoming, "ack").await?;
         if ack["accepted"].as_u64() != Some(frames.len() as u64) {
-            return Err("relay did not accept all frames".to_owned());
+            return Err(bad("relay did not accept all frames"));
         }
     }
     // 实时批次只可能在订阅后到达，推完再收一遍，下一轮 poll 前不丢。
+    pulled |= !incoming.is_empty();
     ingest_frames(library, incoming).await?;
-    Ok(local_root)
+    Ok(Round { root, pulled })
 }
 
 /// 读到 `want` 之前的实时帧先合并进本轮，等父块一起到齐。
@@ -343,7 +468,7 @@ async fn expect(
     read: &mut ReadHalf,
     incoming: &mut Vec<(SyncId, Vec<u8>)>,
     want: &str,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, Fault> {
     loop {
         let msg = next_msg(read).await?;
         if msg["t"] == want {
@@ -351,55 +476,77 @@ async fn expect(
         }
         match msg["t"].as_str() {
             Some("batch") => incoming.extend(parse_frames(&msg)),
-            Some("stale") => return Err("relay lost buffered frames during reconcile".to_owned()),
+            Some("stale") => {
+                let detail = "relay lost buffered frames during reconcile";
+                return Err(Fault::new(FaultKind::Interrupted, detail));
+            }
             Some("ping") => send(write, serde_json::json!({"t": "pong"})).await?,
             _ => {}
         }
     }
 }
 
-async fn next_msg(read: &mut ReadHalf) -> Result<serde_json::Value, String> {
-    let received = tokio::time::timeout(Duration::from_secs(READ_TIMEOUT_SECS), read.next())
+async fn next_msg(read: &mut ReadHalf) -> Result<serde_json::Value, Fault> {
+    let next = tokio::time::timeout(Duration::from_secs(READ_TIMEOUT_SECS), read.next())
         .await
-        .map_err(|_| format!("relay read timed out after {READ_TIMEOUT_SECS}s"))?;
+        .map_err(|_| silent())?;
+    Ok(message(next)?.unwrap_or_default())
+}
+
+type Received = Option<Result<Message, tokio_tungstenite::tungstenite::Error>>;
+
+/// 收到的一帧。不是文本就没有内容；关闭和断线在这里分出原因。
+fn message(received: Received) -> Result<Option<serde_json::Value>, Fault> {
+    let lost = |detail: String| Fault::new(FaultKind::Interrupted, detail);
     match received {
-        None => Err("relay closed connection".to_owned()),
-        Some(Err(err)) => Err(format!("relay read: {err}")),
-        Some(Ok(msg)) => {
-            if msg.is_close() {
-                return Err("relay closed connection".to_owned());
-            }
-            if !msg.is_text() {
-                return Ok(serde_json::Value::Null);
-            }
-            let text = msg.into_text().map_err(|err| err.to_string())?;
-            serde_json::from_str(&text).map_err(|err| format!("bad frame: {err}"))
-        }
+        None => Err(lost("relay closed connection".into())),
+        Some(Err(err)) => Err(lost(format!("relay read: {err}"))),
+        // 1011：中继读写不了自己的存储，见 `synap-relay` 的 `answer`。
+        Some(Ok(Message::Close(Some(frame)))) if frame.code == CloseCode::Error => Err(Fault::new(
+            FaultKind::RelayStorage,
+            "the relay cannot use its storage",
+        )),
+        Some(Ok(Message::Close(_))) => Err(lost("relay closed connection".into())),
+        Some(Ok(Message::Text(text))) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|err| bad(format!("bad frame: {err}"))),
+        Some(Ok(_)) => Ok(None),
     }
 }
 
-async fn send(write: &mut WriteHalf, value: serde_json::Value) -> Result<(), String> {
+fn silent() -> Fault {
+    let detail = format!("relay read timed out after {READ_TIMEOUT_SECS}s");
+    Fault::new(FaultKind::Interrupted, detail)
+}
+
+fn bad(detail: impl std::fmt::Display) -> Fault {
+    Fault::new(FaultKind::Protocol, detail)
+}
+
+async fn send(write: &mut WriteHalf, value: serde_json::Value) -> Result<(), Fault> {
+    let lost = |detail: String| Fault::new(FaultKind::Interrupted, detail);
     let text = value.to_string();
     tokio::time::timeout(
         Duration::from_secs(WRITE_TIMEOUT_SECS),
         write.send(Message::Text(text.into())),
     )
     .await
-    .map_err(|_| format!("relay write timed out after {WRITE_TIMEOUT_SECS}s"))?
-    .map_err(|err| format!("relay write: {err}"))
+    .map_err(|_| lost(format!("relay write timed out after {WRITE_TIMEOUT_SECS}s")))?
+    .map_err(|err| lost(format!("relay write: {err}")))
 }
 
-async fn connect(cfg: &SyncConfig) -> Result<WsStream, String> {
+async fn connect(cfg: &SyncConfig) -> Result<WsStream, Fault> {
     ensure_crypto_provider();
-    cfg.validate()?;
+    let address = |detail: String| Fault::new(FaultKind::Address, detail);
+    cfg.validate().map_err(address)?;
     let uri: Uri = cfg
         .relay_url
         .parse()
-        .map_err(|_| "relay url is not a valid URL".to_owned())?;
+        .map_err(|_| address("relay url is not a valid URL".into()))?;
     let host = uri
         .authority()
         .map(|authority| authority.as_str().to_owned())
-        .ok_or_else(|| "relay url needs a host".to_owned())?;
+        .ok_or_else(|| address("relay url needs a host".into()))?;
     let mut builder = Request::builder()
         .method("GET")
         .uri(uri)
@@ -412,24 +559,18 @@ async fn connect(cfg: &SyncConfig) -> Result<WsStream, String> {
             tokio_tungstenite::tungstenite::handshake::client::generate_key(),
         );
     if let Some(key) = &cfg.api_key {
-        let key = HeaderValue::from_str(key)
-            .map_err(|_| "relay api key is not a valid header value".to_owned())?;
-        builder = builder.header("x-api-key", key);
+        builder = builder.header("x-api-key", key.as_str());
     }
     let request = builder
         .body(())
-        .map_err(|_| "relay url cannot form a valid request".to_owned())?;
-    match tokio::time::timeout(
-        Duration::from_secs(CONNECT_TIMEOUT_SECS),
-        tokio_tungstenite::connect_async(request),
-    )
-    .await
-    {
-        Err(_) => Err(format!(
-            "relay connect timed out after {CONNECT_TIMEOUT_SECS}s"
+        .map_err(|_| address("relay url cannot form a valid request".into()))?;
+    let limit = Duration::from_secs(CONNECT_TIMEOUT_SECS);
+    match tokio::time::timeout(limit, tokio_tungstenite::connect_async(request)).await {
+        Err(_) => Err(Fault::new(
+            FaultKind::Unreachable,
+            format!("relay connect timed out after {CONNECT_TIMEOUT_SECS}s"),
         )),
-        Ok(Err(err)) => Err(format!("relay connect: {err}")),
-        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(connected) => Ok(connected.map_err(Fault::connect)?.0),
     }
 }
 
@@ -443,49 +584,52 @@ fn ensure_crypto_provider() {
     });
 }
 
-async fn root_of(library: &Arc<EngineLibrary>) -> Result<Option<NodeHash>, String> {
+async fn root_of(library: &Arc<EngineLibrary>) -> Result<Option<NodeHash>, Fault> {
     blocking(library, |lib| lib.sync_root()).await
 }
 
+/// 整批自证后一次入库。被拒说明中继里的内容不是这份资料库的。
 async fn ingest_frames(
     library: &Arc<EngineLibrary>,
     frames: Vec<(SyncId, Vec<u8>)>,
-) -> Result<usize, String> {
+) -> Result<usize, Fault> {
     if frames.is_empty() {
         return Ok(0);
     }
-    blocking(library, move |lib| lib.ingest_frames(&frames))
-        .await
-        .map_err(|message| format!("relay frames rejected: {message}"))
+    ask(library, FaultKind::Foreign, move |lib| {
+        lib.ingest_frames(&frames)
+    })
+    .await
+}
+
+async fn blocking<F, T>(library: &Arc<EngineLibrary>, run: F) -> Result<T, Fault>
+where
+    F: FnOnce(&EngineLibrary) -> Result<T, synap_surface::LibraryError> + Send + 'static,
+    T: Send + 'static,
+{
+    ask(library, FaultKind::Protocol, run).await
 }
 
 /// 库线程是阻塞的（`std::mpsc`），包进 `spawn_blocking` 再用。
-async fn blocking<F, T>(library: &Arc<EngineLibrary>, run: F) -> Result<T, String>
+async fn ask<F, T>(library: &Arc<EngineLibrary>, rejected: FaultKind, run: F) -> Result<T, Fault>
 where
     F: FnOnce(&EngineLibrary) -> Result<T, synap_surface::LibraryError> + Send + 'static,
     T: Send + 'static,
 {
     let library = library.clone();
-    tokio::task::spawn_blocking(move || run(&library).map_err(|err| err.message))
+    tokio::task::spawn_blocking(move || run(&library))
         .await
-        .map_err(|err| format!("sync task stopped: {err}"))?
+        .map_err(|err| Fault::new(FaultKind::Storage, format!("sync task stopped: {err}")))?
+        .map_err(|err| Fault::refused(&err, rejected))
 }
 
-async fn sleep_or_stop(secs: u64, stop: &watch::Receiver<()>) -> bool {
-    let mut stop = stop.clone();
-    tokio::select! {
-        _ = tokio::time::sleep(Duration::from_secs(secs.max(1))) => false,
-        _ = stop.changed() => true,
+/// 失败之后歇多久。内容不属于这份库时重试一次就要重新拉完整个中继，
+/// 而且不会自己变好，直接歇最久；换了配置或 `nudge` 会马上再试。
+fn rest_secs(kind: FaultKind, failures: u32) -> u64 {
+    match kind {
+        FaultKind::Foreign => FOREIGN_REST_SECS,
+        _ => 2u64.saturating_pow(failures).min(MAX_BACKOFF_SECS),
     }
-}
-
-fn is_stopped(stop: &watch::Receiver<()>) -> bool {
-    stop.has_changed().unwrap_or(true)
-}
-
-fn backoff_secs(failures: u32) -> u64 {
-    1u64.saturating_mul(2u64.saturating_pow(failures.min(5)))
-        .min(MAX_BACKOFF_SECS)
 }
 
 fn batch_json(frames: &[(SyncId, Vec<u8>)]) -> serde_json::Value {
@@ -536,9 +680,9 @@ fn hex_encode(bytes: &[u8]) -> String {
     text
 }
 
-fn hex_decode32(text: &str) -> Result<[u8; 32], String> {
+fn hex_decode32(text: &str) -> Result<[u8; 32], Fault> {
     if text.len() != 64 {
-        return Err(format!("bad id length: {}", text.len()));
+        return Err(bad(format!("bad id length: {}", text.len())));
     }
     let mut raw = [0u8; 32];
     for (index, pair) in text.as_bytes().chunks(2).enumerate() {
@@ -547,36 +691,18 @@ fn hex_decode32(text: &str) -> Result<[u8; 32], String> {
     Ok(raw)
 }
 
-fn nibble(byte: u8) -> Result<u8, String> {
+fn nibble(byte: u8) -> Result<u8, Fault> {
     match byte {
         b'0'..=b'9' => Ok(byte - b'0'),
         b'a'..=b'f' => Ok(byte - b'a' + 10),
         b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(format!("bad hex: {byte}")),
+        _ => Err(bad(format!("bad hex: {byte}"))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// 坏身份跳过不整轮失败：relay 是盲的，里面可能有任何人写的东西。
-    fn parse_ids(msg: &serde_json::Value) -> Result<Vec<SyncId>, String> {
-        parse_id_list(msg, "ids")
-    }
-
-    /// `Ids` 的列表在 `ids` 下，`Want` 的在 `want` 下。
-    fn parse_id_list(msg: &serde_json::Value, key: &str) -> Result<Vec<SyncId>, String> {
-        let mut ids = Vec::new();
-        for item in msg[key].as_array().cloned().unwrap_or_default() {
-            let text = item.as_str().unwrap_or_default();
-            if let Ok(raw) = hex_decode32(text) {
-                ids.push(SyncId::from_bytes(raw));
-            }
-            // 坏身份跳过：relay 是盲的，不整轮失败。
-        }
-        Ok(ids)
-    }
-
     fn sync_id(first: u8) -> SyncId {
         let mut raw = [0u8; 32];
         raw[0] = first;
@@ -594,22 +720,16 @@ mod tests {
 
     #[test]
     fn backoff_caps_at_thirty() {
-        assert_eq!(backoff_secs(0), 1);
-        assert_eq!(backoff_secs(3), 8);
-        assert_eq!(backoff_secs(5), 30);
-        assert_eq!(backoff_secs(100), 30);
+        let rest = |failures| rest_secs(FaultKind::Unreachable, failures);
+        assert_eq!([rest(0), rest(3), rest(5), rest(100)], [1, 8, 30, 30]);
+        assert_eq!(rest_secs(FaultKind::Foreign, 0), FOREIGN_REST_SECS);
     }
 
     #[test]
-    fn bad_ids_are_skipped_not_fatal() {
-        let msg = serde_json::json!({"ids": [hex_encode(sync_id(4).as_bytes()), "nope"]});
-        assert_eq!(parse_ids(&msg).unwrap(), vec![sync_id(4)]);
-        // `Want` 的列表键是 `want`，别和 `ids` 搞混（搞混则推出去的帧永远为 0）。
-        let want = serde_json::json!({"t": "want", "want": [hex_encode(sync_id(4).as_bytes())]});
-        assert_eq!(parse_id_list(&want, "want").unwrap(), vec![sync_id(4)]);
-        assert!(parse_id_list(&want, "ids").unwrap().is_empty());
-        let batch = serde_json::json!({"frames": [{"id": "nope", "frame": "!!!"}]});
-        assert!(parse_frames(&batch).is_empty());
+    fn bad_frames_are_skipped_not_fatal() {
+        let good = serde_json::json!({"id": hex_encode(sync_id(4).as_bytes()), "frame": "YQ=="});
+        let batch = serde_json::json!({"frames": [{"id": "nope", "frame": "!!!"}, good]});
+        assert_eq!(parse_frames(&batch), [(sync_id(4), b"a".to_vec())]);
     }
 
     #[test]
@@ -688,29 +808,30 @@ mod tests {
     }
 
     #[test]
-    fn state_serializes_as_a_flat_tag() {
+    fn status_serializes_flat_and_names_the_trouble() {
+        let mut status = RelayStatus::connecting();
         assert_eq!(
-            serde_json::to_value(SyncState::Connecting).unwrap(),
-            serde_json::json!({"state": "connecting"})
+            serde_json::to_value(&status).unwrap(),
+            serde_json::json!({"state": "connecting", "durable": null, "aligned": null})
         );
+        status.durable = Some(false);
+        status.aligned = Some(Aligned {
+            at: 5,
+            behind: Some(2),
+            root: Some(NodeHash::from_bytes([7; 32])),
+        });
+        status.state = SyncState::Retrying {
+            trouble: Fault::new(FaultKind::Interrupted, "relay closed connection"),
+            retry_at: 9,
+        };
         assert_eq!(
-            serde_json::to_value(SyncState::Syncing).unwrap(),
-            serde_json::json!({"state": "syncing"})
-        );
-        assert_eq!(
-            serde_json::to_value(SyncState::Live).unwrap(),
-            serde_json::json!({"state": "live"})
-        );
-        assert_eq!(
-            serde_json::to_value(SyncState::Retrying {
-                message: "relay closed connection".to_owned(),
-                retry_secs: 8,
-            })
-            .unwrap(),
+            serde_json::to_value(&status).unwrap(),
             serde_json::json!({
                 "state": "retrying",
-                "message": "relay closed connection",
-                "retry_secs": 8,
+                "trouble": "interrupted",
+                "retry_at": 9,
+                "durable": false,
+                "aligned": {"at": 5, "behind": 2},
             })
         );
     }
@@ -885,7 +1006,12 @@ mod live_tests {
         let (mut write, mut read) = connect(&config).await.unwrap().split();
         tokio::time::timeout(
             Duration::from_secs(10),
-            reconcile(&receiver.library, &mut write, &mut read),
+            align(
+                &receiver.library,
+                &mut write,
+                &mut read,
+                &Board(watch::channel(RelayStatus::connecting()).0),
+            ),
         )
         .await
         .unwrap()
@@ -914,11 +1040,12 @@ mod live_tests {
         };
 
         let (stop_tx, stop_rx) = watch::channel(());
-        let (status_tx, _status_rx) = watch::channel(SyncState::Connecting);
+        let (status_tx, _status_rx) = watch::channel(RelayStatus::connecting());
         let handle = tokio::spawn(run_sync(
             session.library.clone(),
             config,
             stop_rx,
+            Arc::default(),
             status_tx,
         ));
 
@@ -1008,28 +1135,27 @@ mod live_tests {
         config.api_key = Some("sekret-value".to_owned());
 
         let (stop_tx, stop_rx) = watch::channel(());
-        let (status_tx, mut status_rx) = watch::channel(SyncState::Connecting);
+        let (status_tx, mut status_rx) = watch::channel(RelayStatus::connecting());
         let handle = tokio::spawn(run_sync(
             receiver.library.clone(),
             config,
             stop_rx,
+            Arc::default(),
             status_tx,
         ));
-        let state = tokio::time::timeout(Duration::from_secs(10), async {
+        let trouble = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 status_rx.changed().await.expect("status channel");
-                let state = status_rx.borrow_and_update().clone();
-                if matches!(state, SyncState::Retrying { .. }) {
-                    break state;
+                let state = status_rx.borrow_and_update().state.clone();
+                if let SyncState::Retrying { trouble, .. } = state {
+                    break trouble;
                 }
             }
         })
         .await
         .expect("foreign relay fails the round");
-        let SyncState::Retrying { message, .. } = &state else {
-            unreachable!()
-        };
-        assert!(message.contains("rejected"), "{message}");
+        assert_eq!(trouble.kind, FaultKind::Foreign);
+        let message = trouble.to_string();
         assert!(!message.contains("sekret-value"), "{message}");
         assert!(!message.contains(&base), "{message}");
 
@@ -1046,7 +1172,10 @@ mod live_tests {
             .await
             .expect("sync task exits on stop")
             .expect("no panic");
-        assert!(matches!(*status_rx.borrow(), SyncState::Retrying { .. }));
+        assert!(matches!(
+            status_rx.borrow().state,
+            SyncState::Retrying { .. }
+        ));
     }
 
     /// 握手永远不答时，`stop` 仍能立刻收走任务，不用等连接超时。
@@ -1070,18 +1199,14 @@ mod live_tests {
                 .expect("spawn")
                 .expect("open");
         let (stop_tx, stop_rx) = watch::channel(());
-        let (status_tx, mut status_rx) = watch::channel(SyncState::Connecting);
+        let (status_tx, status_rx) = watch::channel(RelayStatus::connecting());
         let handle = tokio::spawn(run_sync(
             session.library.clone(),
             config(format!("ws://{addr}/v1/sync/ws")),
             stop_rx,
+            Arc::default(),
             status_tx,
         ));
-        tokio::time::timeout(Duration::from_secs(5), status_rx.changed())
-            .await
-            .expect("task starts connecting")
-            .expect("status channel");
-        assert_eq!(*status_rx.borrow_and_update(), SyncState::Connecting);
         // 给它一点时间真正进入握手，再从外面关掉。
         tokio::time::sleep(Duration::from_millis(100)).await;
         let _ = stop_tx.send(());
@@ -1089,6 +1214,7 @@ mod live_tests {
             .await
             .expect("stop must cancel the pending handshake")
             .expect("no panic");
+        assert_eq!(status_rx.borrow().state, SyncState::Connecting);
         idle.abort();
     }
 }
