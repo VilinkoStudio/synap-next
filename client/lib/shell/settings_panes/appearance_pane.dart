@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../design/platform_style.dart';
 import '../../design/synap_kit.dart';
 import '../../design/synap_tokens.dart';
+import 'settings_group.dart';
 
 /// 分页 1：外观（明暗模式 + 平台设计规范）
 class AppearancePane extends StatelessWidget {
@@ -44,48 +45,27 @@ class AppearancePane extends StatelessWidget {
           style: t.textStyle(SynapTextRole.caption),
         ),
         const SizedBox(height: 12),
-        for (final style in PlatformStyle.values) ...[
-          SynapSurface(
-            selected: styleCtrl.style == style,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            onTap: () => styleCtrl.setStyle(style),
-            child: Row(
-              children: [
-                Icon(
+        SettingsGroupCard(
+          children: [
+            for (final style in PlatformStyle.values)
+              SettingsTileRow(
+                leading: Icon(
                   style.icon,
                   size: 18,
                   color: styleCtrl.style == style ? t.accent : t.textSecondary,
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        style.label,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: styleCtrl.style == style
-                              ? FontWeight.w600
-                              : FontWeight.w500,
-                          color: t.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        style.description,
-                        style: t.textStyle(SynapTextRole.caption),
-                      ),
-                    ],
-                  ),
+                title: style.label,
+                subtitle: style.description,
+                onTap: () => styleCtrl.setStyle(style),
+                trailing: SizedBox(
+                  width: 18,
+                  child: styleCtrl.style == style
+                      ? Icon(Icons.check_rounded, size: 18, color: t.accent)
+                      : null,
                 ),
-                if (styleCtrl.style == style)
-                  Icon(Icons.check_rounded, size: 17, color: t.accent),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-        ],
+              ),
+          ],
+        ),
       ],
     );
   }

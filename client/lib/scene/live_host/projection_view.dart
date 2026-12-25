@@ -114,155 +114,165 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
       projection: projection,
     );
 
-    return _LiveWorkspaceScope(
-      viewport: widget.preview ? null : widget.viewport,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final hPad = constraints.maxWidth < SynapBreakpoints.padding
-              ? 16.0
-              : 32.0;
-          final maxWidth = lensDensity == Density.card ? 1120.0 : 820.0;
-
-          return Column(
+    // 页头和行在同一个滚动区里；没有行可滚时单独放在上面。
+    Widget heading() => Padding(
+      padding: EdgeInsets.fromLTRB(
+        SynapLayout.inset,
+        widget.showHeading ? 24 : 12,
+        SynapLayout.inset - 8,
+        10,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
             children: [
-              // 顶部投影状态与刷新条
-              Padding(
-                padding: EdgeInsets.fromLTRB(hPad, 20, hPad, 10),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: maxWidth),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  if (widget.showHeading)
-                                    Text(
-                                      widget.page?.title ?? projection,
-                                      style: t.pageTitleStyle,
-                                    ),
-                                  const SizedBox(height: 4),
-                                  if (rows.isNotEmpty)
-                                    Text(
-                                      '${rows.length} 条',
-                                      style: t.textStyle(SynapTextRole.caption),
-                                    ),
-                                ],
-                              ),
-                            ),
-                            if (store.disconnected == true) ...[
-                              SynapButton(
-                                label: '重连',
-                                icon: Icons.sync_problem_rounded,
-                                kind: SynapButtonKind.danger,
-                                compact: true,
-                                onPressed: store.reconnect,
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            SynapIconButton(
-                              icon: Icons.refresh_rounded,
-                              tooltip: '刷新窗口',
-                              onPressed: store.refresh,
-                            ),
-                            if (lensMatches.isNotEmpty) ...[
-                              const SizedBox(width: 6),
-                              _LensMenu(
-                                matches: lensMatches,
-                                pinnedViewId: _pinnedViewId,
-                                onPick: _choice.select,
-                              ),
-                            ],
-                          ],
-                        ),
-                        if (store.error != null) ...[
-                          const SizedBox(height: 8),
-                          SynapBadge(
-                            label: '读取/订阅异常：${store.error}',
-                            tone: SynapTone.danger,
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-
-              // 投影行内容区
               Expanded(
-                child: store.loading && rows.isEmpty
-                    ? Center(
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2.5,
-                          color: t.accent,
-                        ),
-                      )
-                    : rows.isEmpty && lens != HostLens.kanban
-                    ? Center(
-                        child: SingleChildScrollView(
-                          padding: const EdgeInsets.all(24),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                projection == workspaceTodos
-                                    ? Icons.task_alt
-                                    : Icons.edit_note_rounded,
-                                size: 36,
-                                color: t.accent,
-                              ),
-                              const SizedBox(height: 12),
-                              Text(
-                                todayOnly
-                                    ? '今天还没有记录'
-                                    : projection == workspaceTodos
-                                    ? '没有未完成的待办'
-                                    : '还没有记录',
-                                style: t.textStyle(SynapTextRole.subtitle),
-                              ),
-                              if (!widget.preview &&
-                                  (projection == 'sys/timeline' ||
-                                      projection == workspaceTodos)) ...[
-                                const SizedBox(height: 6),
-                                Text(
-                                  projection == workspaceTodos
-                                      ? '打开一条记录，给它添加勾选。'
-                                      : '写下一句话，按回车记下。',
-                                  textAlign: TextAlign.center,
-                                  style: t.textStyle(SynapTextRole.caption),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      )
-                    : Center(
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(maxWidth: maxWidth),
-                          child: _ProjectionRows(
-                            host: host,
-                            projection: projection,
-                            pinnedViewId: _pinnedViewId,
-                            storeKey: ObjectKey(store),
-                            lens: lens,
-                            rows: rows,
-                            controller: _scroll,
-                            onLoadMore: store.hasMore ? store.loadMore : null,
-                            onLensChanged: widget.onLensChanged == null
-                                ? null
-                                : (lens) => widget.onLensChanged!(lens.name),
-                          ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: [
+                    if (widget.showHeading) ...[
+                      Flexible(
+                        child: Text(
+                          widget.page?.title ?? projection,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: t.pageTitleStyle,
                         ),
                       ),
+                      const SizedBox(width: 10),
+                    ],
+                    if (rows.isNotEmpty)
+                      Text(
+                        store.hasMore
+                            ? '${rows.length}+ 条'
+                            : '${rows.length} 条',
+                        style: t.textStyle(SynapTextRole.caption),
+                      ),
+                  ],
+                ),
               ),
+              if (store.disconnected == true) ...[
+                SynapButton(
+                  label: '重连',
+                  icon: Icons.sync_problem_rounded,
+                  kind: SynapButtonKind.danger,
+                  compact: true,
+                  onPressed: store.reconnect,
+                ),
+                const SizedBox(width: 6),
+              ],
+              SynapIconButton(
+                icon: Icons.refresh_rounded,
+                size: 17,
+                tooltip: '刷新窗口',
+                onPressed: store.refresh,
+              ),
+              if (lensMatches.isNotEmpty) ...[
+                const SizedBox(width: 6),
+                _LensMenu(
+                  matches: lensMatches,
+                  pinnedViewId: _pinnedViewId,
+                  onPick: _choice.select,
+                ),
+              ],
             ],
-          );
-        },
+          ),
+          if (store.error != null) ...[
+            const SizedBox(height: 8),
+            SynapBadge(
+              label: '读取/订阅异常：${store.error}',
+              tone: SynapTone.danger,
+            ),
+          ],
+        ],
       ),
+    );
+
+    Widget placeholder(Widget child) => LayoutBuilder(
+      builder: (context, constraints) => Column(
+        children: [
+          Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: SynapLayout.sidePadding(
+                constraints.maxWidth,
+                lensDensity == Density.card
+                    ? SynapLayout.wall
+                    : SynapLayout.column,
+              ),
+            ),
+            child: heading(),
+          ),
+          Expanded(child: Center(child: child)),
+        ],
+      ),
+    );
+
+    final Widget content;
+    if (store.loading && rows.isEmpty) {
+      content = placeholder(
+        CircularProgressIndicator(strokeWidth: 2.5, color: t.accent),
+      );
+    } else if (rows.isEmpty && lens != HostLens.kanban) {
+      content = placeholder(
+        SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 24, 24, 72),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                projection == workspaceTodos
+                    ? Icons.task_alt
+                    : Icons.edit_note_rounded,
+                size: 30,
+                color: t.textMuted,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                todayOnly
+                    ? '今天还没有记录'
+                    : projection == workspaceTodos
+                    ? '没有未完成的待办'
+                    : '还没有记录',
+                style: t.textStyle(SynapTextRole.title),
+              ),
+              if (!widget.preview &&
+                  (projection == 'sys/timeline' ||
+                      projection == workspaceTodos)) ...[
+                const SizedBox(height: 6),
+                Text(
+                  projection == workspaceTodos
+                      ? '打开一条记录，给它添加勾选。'
+                      : '写下一句话，按回车记下。',
+                  textAlign: TextAlign.center,
+                  style: t.textStyle(SynapTextRole.caption),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    } else {
+      content = _ProjectionRows(
+        host: host,
+        header: heading(),
+        projection: projection,
+        pinnedViewId: _pinnedViewId,
+        storeKey: ObjectKey(store),
+        lens: lens,
+        rows: rows,
+        controller: _scroll,
+        onLoadMore: store.hasMore ? store.loadMore : null,
+        onLensChanged: widget.onLensChanged == null
+            ? null
+            : (lens) => widget.onLensChanged!(lens.name),
+      );
+    }
+
+    return _LiveWorkspaceScope(
+      viewport: widget.preview ? null : widget.viewport,
+      child: content,
     );
   }
 }
@@ -293,9 +303,14 @@ extension _TargetPresentation on _ViewHost {
       pinned: pinned,
       beforeCall: beforeCall ?? _rowGuard(this, target),
     );
+    final isMember =
+        target.projection == _membersProjection && target.fields != null;
+    final hasMenu = (target.isStream || isMember) && target.context != null;
     final frame = composition.root(
       _DefaultRowFrame(
         composition: composition,
+        // 触屏上操作菜单常驻行尾，不再并排放一个箭头。
+        openHint: !(hasMenu && SynapReveal.touch),
         doneAction: target.isStream || target.projection == workspaceTodos
             ? _rowAction(this, target, 'done')
             : null,
@@ -308,11 +323,17 @@ extension _TargetPresentation on _ViewHost {
         host: this,
         row: target,
         attachments: attached[id] ?? const [],
+        overlayMenu: composition.matches.isEmpty,
         child: frame,
       );
     }
-    if (target.projection == _membersProjection && target.fields != null) {
-      return _MemberRowChrome(host: this, row: target, child: frame);
+    if (isMember) {
+      return _MemberRowChrome(
+        host: this,
+        row: target,
+        overlay: composition.matches.isEmpty,
+        child: frame,
+      );
     }
     return frame;
   }
@@ -324,8 +345,12 @@ class _DefaultRowFrame extends StatelessWidget {
     this.lead,
     this.trail,
     this.doneAction,
+    this.openHint = true,
   });
   final _ViewComposition composition;
+
+  /// 行尾画不画「可打开」的箭头。
+  final bool openHint;
   final HostRowAction? doneAction;
   final Widget? lead;
   final Widget? trail;
@@ -411,11 +436,9 @@ class _DefaultRowFrame extends StatelessWidget {
       );
     }
     // 待办投影用 0 表示没有时间。
-    if (atMs != null && !(isTodo && atMs == 0)) {
-      meta.add(
-        Text(formatTime(atMs), style: t.textStyle(SynapTextRole.caption)),
-      );
-    }
+    final stamp = atMs != null && !(isTodo && atMs == 0)
+        ? _TimeStamp(atMs)
+        : null;
     for (final k in const ['kind', 'subject', 'status']) {
       final val = map[k];
       if (val is String && val.trim().isNotEmpty) {
@@ -425,6 +448,8 @@ class _DefaultRowFrame extends StatelessWidget {
                 ? map['kind_label'] as String
                 : val,
             tone: k == 'kind' ? SynapTone.accent : SynapTone.neutral,
+            // 一行只有分类带底色，主题和标签退成文字。
+            plain: k == 'subject',
           ),
         );
       }
@@ -432,7 +457,7 @@ class _DefaultRowFrame extends StatelessWidget {
     final tags = traits['std/Tagged@1']?['tags'] ?? map['tags'];
     if (tags is List) {
       for (final tag in tags.whereType<String>()) {
-        meta.add(SynapBadge(label: '#$tag', tone: SynapTone.neutral));
+        meta.add(SynapBadge(label: '#$tag', plain: true));
       }
     }
 
@@ -483,9 +508,13 @@ class _DefaultRowFrame extends StatelessWidget {
         : null;
     final trailWidget =
         trail ??
-        (openId == null
+        (openId == null || !openHint
             ? null
-            : Icon(Icons.chevron_right_rounded, size: 17, color: t.textMuted));
+            : Icon(
+                Icons.chevron_right_rounded,
+                size: 15,
+                color: t.faint,
+              ));
     final checkIcon = done == true
         ? Icons.check_circle_rounded
         : Icons.radio_button_unchecked_rounded;
@@ -506,7 +535,17 @@ class _DefaultRowFrame extends StatelessWidget {
             size: 17,
             color: done ? t.ok : t.textMuted,
           ),
-          null => Icon(Icons.article_outlined, size: 16, color: t.textMuted),
+          // 普通记录只要一个行首圆点，与勾选框对齐在同一条轴上。
+          null => density == Density.row || stream
+              ? Container(
+                  width: 5,
+                  height: 5,
+                  decoration: BoxDecoration(
+                    color: t.faint,
+                    shape: BoxShape.circle,
+                  ),
+                )
+              : null,
         };
     return composition.frame(
       title: title,
@@ -515,10 +554,30 @@ class _DefaultRowFrame extends StatelessWidget {
       meta: meta,
       body: bodyWidget,
       figures: figures,
+      flat: stream,
+      stamp: stamp,
       trail: trailWidget,
       onTap: openId == null ? null : () => onOpenEntity(openId),
     );
   }
+}
+
+/// 短时间，悬停给出完整日期。
+class _TimeStamp extends StatelessWidget {
+  const _TimeStamp(this.ms, {this.clock = false});
+  final int ms;
+  final bool clock;
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+    message: formatTime(ms),
+    child: Text(
+      formatTimeShort(ms, clock: clock),
+      style: SynapTokens.of(context)
+          .textStyle(SynapTextRole.caption)
+          .copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
+    ),
+  );
 }
 
 class _TodoCheckButton extends StatefulWidget {

@@ -169,7 +169,7 @@ class _WorkspacePageDirectoryState extends State<WorkspacePageDirectory> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const SizedBox(height: 8),
+        const SizedBox(height: 10),
         Row(
           children: [
             Expanded(
@@ -183,20 +183,20 @@ class _WorkspacePageDirectoryState extends State<WorkspacePageDirectory> {
                   }),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 8,
+                      horizontal: 10,
+                      vertical: 7,
                     ),
                     child: Row(
                       children: [
+                        Text(group.label, style: t.sectionLabelStyle),
+                        const SizedBox(width: 3),
                         Icon(
                           expanded
                               ? Icons.keyboard_arrow_down_rounded
                               : Icons.chevron_right_rounded,
-                          size: 16,
+                          size: 14,
                           color: t.textMuted,
                         ),
-                        const SizedBox(width: 5),
-                        Text(group.label, style: t.sectionLabelStyle),
                         const Spacer(),
                         if (!expanded)
                           Text(

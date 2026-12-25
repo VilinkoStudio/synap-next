@@ -19,18 +19,24 @@ class _LiveTraitCard extends StatelessWidget {
     final doc = traitDef?['doc'];
     final header = doc is String && doc.isNotEmpty ? doc : traitId;
 
-    return SynapSurface(
-      padding: const EdgeInsets.all(14),
+    // 与正文同列平铺：它是同一条记录的补充，不是另一张卡。
+    return Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: SynapLayout.inset,
+        vertical: 6,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
               Expanded(
-                child: Text(header, style: t.textStyle(SynapTextRole.title)),
+                child: Text(header, style: t.textStyle(SynapTextRole.caption)),
               ),
-              if (header != traitId)
-                SynapBadge(label: traitId, tone: SynapTone.neutral),
+              if (header != traitId) ...[
+                const SizedBox(width: 12),
+                SynapBadge(label: traitId, plain: true),
+              ],
             ],
           ),
           const SizedBox(height: 10),
@@ -50,9 +56,12 @@ class _LiveTraitCard extends StatelessWidget {
                   children: [
                     SizedBox(
                       width: 104,
-                      child: Text(
-                        fieldLabel(traitId, k),
-                        style: t.textStyle(SynapTextRole.caption),
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 3),
+                        child: Text(
+                          fieldLabel(traitId, k),
+                          style: t.textStyle(SynapTextRole.caption),
+                        ),
                       ),
                     ),
                     Expanded(
@@ -158,4 +167,16 @@ class _SynapValueWidget extends StatelessWidget {
     }
     return SelectableText('$v', style: t.textStyle(SynapTextRole.code));
   }
+}
+
+/// 详情页各段的小标题，与正文左缘对齐。
+class _SectionLabel extends StatelessWidget {
+  const _SectionLabel(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: SynapLayout.inset),
+    child: Text(text, style: SynapTokens.of(context).sectionLabelStyle),
+  );
 }

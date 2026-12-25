@@ -130,6 +130,8 @@ class _ViewComposition {
     List<Widget> figures = const [],
     Widget? content,
     bool done = false,
+    bool flat = false,
+    Widget? stamp,
     VoidCallback? onTap,
   }) {
     final child = _slot('children');
@@ -137,6 +139,8 @@ class _ViewComposition {
       density: density,
       title: title,
       titleStrikethrough: done,
+      flat: flat,
+      stamp: stamp,
       titleBuilder: (fallback) => _slot('title', fallback)!,
       lead: _slot('lead', lead),
       trail: _slot('trail', trail),
@@ -173,8 +177,10 @@ class _ProjectionRows extends StatelessWidget {
     this.onLoadMore,
     this.onLensChanged,
     this.preview = false,
+    this.header,
   });
 
+  final Widget? header;
   final _ViewHost host;
   final String? projection;
   final List<WindowRow> rows;
@@ -240,6 +246,7 @@ class _ProjectionRows extends StatelessWidget {
         (attached) => HostContainer(
           key: storeKey,
           lens: lens,
+          header: header,
           rows: shown,
           controller: controller,
           embedded: embedded,

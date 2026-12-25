@@ -21,10 +21,11 @@ class SynapFrame extends StatelessWidget {
     this.media,
     this.figures = const [],
     this.trail,
+    this.stamp,
     this.children,
     this.onTap,
     this.selected = false,
-    this.embedded = false,
+    this.flat = false,
     this.titleStrikethrough = false,
   });
 
@@ -39,10 +40,15 @@ class SynapFrame extends StatelessWidget {
   final Widget? media;
   final List<Widget> figures;
   final Widget? trail;
+
+  /// 宿主给出的时间。不是插件槽位：插件接管行尾时它仍在。
+  final Widget? stamp;
   final Widget? children;
   final VoidCallback? onTap;
   final bool selected;
-  final bool embedded;
+
+  /// `card` 密度不画卡片，平铺成流里的一段。
+  final bool flat;
   final bool titleStrikethrough;
 
   @override
@@ -90,73 +96,146 @@ class SynapFrame extends StatelessWidget {
     );
   }
 
-  /// `row` 密度：开启 `lead · title · meta(限容量) · trail`，用于列表、大纲、时间线。
-  Widget _buildRow(BuildContext context) {
-    final t = SynapTokens.of(context);
-    final visibleMeta = _boundedMeta(meta, maxItems: 3, tokens: t);
+  /// `row` 密度：开启 `lead · title · meta(限容量) · stamp · trail`，
+  /// 用于列表、大纲、时间线。行平铺在内容列里，不各自成卡。
+  Widget _buildRow(BuildContext context) => _line(context, titleLines: 1);
 
+  /// 一条平铺的记录：第一行是勾选/圆点、标题、标签和时间，正文接在标题下面。
+  /// 列表行只有第一行；情景流里的记录连同正文一起铺开。
+  Widget _line(
+    BuildContext context, {
+    required int titleLines,
+    List<Widget> below = const [],
+  }) {
+    final t = SynapTokens.of(context);
     return SynapSurface(
-      padding: EdgeInsets.symmetric(
-        horizontal: embedded ? 6 : 12,
-        vertical: embedded ? 9 : 10,
+      padding: EdgeInsets.fromLTRB(
+        lead == null ? SynapLayout.inset : SynapLayout.inset - 6,
+        below.isEmpty ? 7 : 10,
+        SynapLayout.inset,
+        below.isEmpty ? 7 : 14,
       ),
       selected: selected,
-      embedded: embedded,
+      embedded: true,
       onTap: onTap,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          if (lead != null) ...[lead!, const SizedBox(width: 10)],
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _title(
-                  Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: t
-                        .textStyle(SynapTextRole.title)
-                        .copyWith(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w500,
-                          color: titleStrikethrough
-                              ? t.textMuted
-                              : t.textPrimary,
-                          decoration: titleStrikethrough
-                              ? TextDecoration.lineThrough
-                              : null,
-                        ),
-                  ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final wide = constraints.maxWidth >= SynapBreakpoints.dialogNarrow;
+          final visibleMeta = _boundedMeta(
+            meta,
+            maxItems: wide ? 3 : 4,
+            tokens: t,
+          );
+          final heading = Text(
+            title,
+            maxLines: titleLines,
+            overflow: TextOverflow.ellipsis,
+            style: t
+                .textStyle(SynapTextRole.title)
+                .copyWith(
+                  fontSize: 14.5,
+                  fontWeight: below.isEmpty ? FontWeight.w500 : FontWeight.w600,
+                  color: titleStrikethrough ? t.textMuted : t.textPrimary,
+                  decoration: titleStrikethrough
+                      ? TextDecoration.lineThrough
+                      : null,
                 ),
-                if (visibleMeta.isNotEmpty) ...[
-                  const SizedBox(height: 4),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: visibleMeta,
+          );
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (lead != null) ...[
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minWidth: 32,
+                    minHeight: 32,
                   ),
-                ],
+                  child: Center(widthFactor: 1, heightFactor: 1, child: lead),
+                ),
+                const SizedBox(width: 6),
               ],
-            ),
-          ),
-          if (trail != null) ...[const SizedBox(width: 10), trail!],
-        ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 32),
+                      child: Row(
+                        children: [
+                          Expanded(child: _title(heading)),
+                          if (wide && visibleMeta.isNotEmpty) ...[
+                            const SizedBox(width: 12),
+                            ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxWidth: constraints.maxWidth * 0.42,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                spacing: 6,
+                                children: [
+                                  for (final item in visibleMeta)
+                                    Flexible(child: item),
+                                ],
+                              ),
+                            ),
+                          ],
+                          if (stamp != null) ...[
+                            const SizedBox(width: 12),
+                            stamp!,
+                          ],
+                          if (trail != null) ...[
+                            const SizedBox(width: 6),
+                            trail!,
+                          ],
+                        ],
+                      ),
+                    ),
+                    if (!wide && visibleMeta.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: visibleMeta,
+                        ),
+                      ),
+                    ...below,
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
 
   /// `card` 密度：全部槽位开启，body 限高摘要、figures 限 4 项、children 紧凑预览。
+  /// 标签和时间落在卡片底部，先读内容。
   Widget _buildCard(BuildContext context) {
     final t = SynapTokens.of(context);
-    final visibleMeta = _boundedMeta(meta, maxItems: 4, tokens: t);
     final visibleFigures = figures.take(4).toList();
+    if (flat) {
+      return _line(
+        context,
+        titleLines: 2,
+        below: [
+          if (media != null) ...[const SizedBox(height: 6), media!],
+          if (body != null) ...[const SizedBox(height: 2), body!],
+          if (visibleFigures.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Wrap(spacing: 8, runSpacing: 8, children: visibleFigures),
+          ],
+          if (children != null) ...[const SizedBox(height: 10), children!],
+        ],
+      );
+    }
+    final visibleMeta = _boundedMeta(meta, maxItems: 4, tokens: t);
 
     return SynapSurface(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
       selected: selected,
       onTap: onTap,
       child: Column(
@@ -192,69 +271,100 @@ class SynapFrame extends StatelessWidget {
               if (trail != null) ...[const SizedBox(width: 8), trail!],
             ],
           ),
-          if (visibleMeta.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 6,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: visibleMeta,
-            ),
-          ],
           if (media != null) ...[const SizedBox(height: 10), media!],
-          if (body != null) ...[const SizedBox(height: 10), body!],
+          if (body != null) ...[const SizedBox(height: 6), body!],
           if (visibleFigures.isNotEmpty) ...[
             const SizedBox(height: 10),
             Wrap(spacing: 8, runSpacing: 8, children: visibleFigures),
           ],
           if (children != null) ...[const SizedBox(height: 10), children!],
+          if (visibleMeta.isNotEmpty || stamp != null) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (stamp != null)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: stamp,
+                  ),
+                ...visibleMeta,
+              ],
+            ),
+          ],
         ],
       ),
     );
   }
 
   /// `page` 密度：主画布整页文档感排版（全文 + 完整 children 区）。
+  ///
+  /// 标题、标签和正文缩进到列内文字线；children 里的行自带同样的缩进。
   Widget _buildPage(BuildContext context) {
     final t = SynapTokens.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
+    Widget inset(Widget child) => Padding(
+      padding: const EdgeInsets.symmetric(horizontal: SynapLayout.inset),
+      child: child,
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // 窄屏把操作放到标题下面，标题不被挤成两三个字一行。
+        final wide = constraints.maxWidth >= SynapBreakpoints.dialogNarrow;
+        final info = [
+          ...meta,
+          ?stamp,
+          if (!wide) ?trail,
+        ];
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (lead != null) ...[lead!, const SizedBox(width: 12)],
-            Expanded(
-              child: _title(
-                Text(
-                  title,
-                  style: t.pageTitleStyle.copyWith(
-                    decoration: titleStrikethrough
-                        ? TextDecoration.lineThrough
-                        : null,
+            inset(
+              Row(
+                children: [
+                  if (lead != null) ...[lead!, const SizedBox(width: 12)],
+                  Expanded(
+                    child: _title(
+                      Text(
+                        title,
+                        style: t.pageTitleStyle.copyWith(
+                          color: titleStrikethrough ? t.textMuted : null,
+                          decoration: titleStrikethrough
+                              ? TextDecoration.lineThrough
+                              : null,
+                        ),
+                      ),
+                    ),
                   ),
-                ),
+                  if (wide && trail != null) ...[
+                    const SizedBox(width: 12),
+                    trail!,
+                  ],
+                ],
               ),
             ),
-            if (trail != null) ...[const SizedBox(width: 12), trail!],
+            if (info.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              inset(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: info,
+                ),
+              ),
+            ],
+            if (media != null) ...[const SizedBox(height: 18), inset(media!)],
+            if (figures.isNotEmpty) ...[
+              const SizedBox(height: 18),
+              inset(Wrap(spacing: 10, runSpacing: 10, children: figures)),
+            ],
+            if (body != null) ...[const SizedBox(height: 16), inset(body!)],
+            if (children != null) ...[const SizedBox(height: 28), children!],
           ],
-        ),
-        if (meta.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: meta,
-          ),
-        ],
-        if (media != null) ...[const SizedBox(height: 18), media!],
-        if (figures.isNotEmpty) ...[
-          const SizedBox(height: 18),
-          Wrap(spacing: 10, runSpacing: 10, children: figures),
-        ],
-        if (body != null) ...[const SizedBox(height: 18), body!],
-        if (children != null) ...[const SizedBox(height: 24), children!],
-      ],
+        );
+      },
     );
   }
 
@@ -268,7 +378,7 @@ class SynapFrame extends StatelessWidget {
     final extra = items.length - maxItems;
     return [
       ...items.take(maxItems),
-      SynapBadge(label: '+$extra', tone: SynapTone.neutral),
+      SynapBadge(label: '+$extra', plain: true),
     ];
   }
 }
