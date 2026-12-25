@@ -24,6 +24,22 @@ pub(crate) const MAX_DEPTH: usize = 64;
 /// VM 的数字是 double，超出这个范围的整数进出 Lua 会悄悄变值。
 pub(crate) const MAX_SAFE_INT: i64 = 1 << 53;
 
+fn check_exact(n: impl Into<i128>, path: &str) -> Result<(), PluginError> {
+    let n = n.into();
+    if n.unsigned_abs() > MAX_SAFE_INT as u128 {
+        return Err(PluginError::manifest(format!(
+            "{path}: integer {n} exceeds Lua's exact range (±2^53)"
+        )));
+    }
+    Ok(())
+}
+
+fn push_integer(n: impl Into<i128>) -> mlua::Result<f64> {
+    let n = n.into();
+    check_exact(n, "integer").map_err(mlua::Error::runtime)?;
+    Ok(n as f64)
+}
+
 #[allow(clippy::useless_conversion)]
 pub(crate) fn lua_to_i64(value: mlua::Integer) -> i64 {
     i64::from(value)
@@ -70,14 +86,7 @@ fn push_at(lua: &mlua::Lua, value: &CanonicalValue, depth: usize) -> mlua::Resul
     Ok(match value {
         CanonicalValue::Null => Value::Nil,
         CanonicalValue::Bool(value) => Value::Boolean(*value),
-        CanonicalValue::Int(value) => {
-            if !(-MAX_SAFE_INT..=MAX_SAFE_INT).contains(value) {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "integer {value} cannot pass through Lua without losing precision (limit is ±2^53)"
-                )));
-            }
-            Value::Number(*value as f64)
-        }
+        CanonicalValue::Int(value) => Value::Number(push_integer(*value)?),
         CanonicalValue::Float(value) => Value::Number(*value),
         CanonicalValue::String(text) => Value::String(lua.create_string(text)?),
         CanonicalValue::Bytes(bytes) => Value::String(lua.create_string(bytes)?),
@@ -109,7 +118,7 @@ fn push_at(lua: &mlua::Lua, value: &CanonicalValue, depth: usize) -> mlua::Resul
         }
         CanonicalValue::Hlc(hlc) => {
             let table = lua.create_table_with_capacity(0, 3)?;
-            table.raw_set("physical_ms", hlc.physical_ms as i64)?;
+            table.raw_set("physical_ms", push_integer(hlc.physical_ms)?)?;
             table.raw_set("logical", i64::from(hlc.logical))?;
             table.raw_set("node_id", i64::from(hlc.node_id))?;
             Value::Table(table)
@@ -256,17 +265,9 @@ fn check_open(value: &CanonicalValue, path: &str, depth: usize) -> Result<(), Pl
     if depth > MAX_DEPTH {
         return Err(too_deep(path));
     }
-    let check_int = |n: i128| {
-        if n.abs() > i128::from(MAX_SAFE_INT) {
-            return Err(PluginError::manifest(format!(
-                "{path}: integer {n} exceeds Lua's exact range"
-            )));
-        }
-        Ok(())
-    };
     match value {
-        CanonicalValue::Int(n) => check_int(i128::from(*n))?,
-        CanonicalValue::Hlc(hlc) => check_int(i128::from(hlc.physical_ms))?,
+        CanonicalValue::Int(n) => check_exact(*n, path)?,
+        CanonicalValue::Hlc(hlc) => check_exact(hlc.physical_ms, path)?,
         CanonicalValue::Map(map) => {
             for (key, item) in map {
                 check_open(item, &format!("{path}.{key}"), depth + 1)?;
@@ -370,26 +371,20 @@ fn take_at(
             if !matches!(value, CanonicalValue::Map(_)) {
                 return Err(type_error(path, "map", &value));
             }
-            check_open(&value, path, depth)?;
             Ok(value)
         }
         TypeSpec::Bool => match value {
             Value::Boolean(value) => Ok(CanonicalValue::Bool(value)),
             other => mismatch(path, "bool", &other),
         },
-        TypeSpec::Int(kind) => match integral(&value) {
-            Some(value) => {
-                let (low, high) = kind.bounds();
-                if value < low || value > high {
-                    return Err(PluginError::manifest(format!(
-                        "{path}: {value} is out of range for {}",
-                        spec.describe()
-                    )));
-                }
-                Ok(CanonicalValue::Int(value))
-            }
-            None => mismatch(path, &spec.describe(), &value),
-        },
+        TypeSpec::Int(_) => {
+            let Some(n) = integral(&value) else {
+                return mismatch(path, &spec.describe(), &value);
+            };
+            let value = CanonicalValue::Int(n);
+            check(&value, spec, path)?;
+            Ok(value)
+        }
         TypeSpec::Float => match number(&value) {
             Some(value) => Ok(CanonicalValue::Float(value)),
             None => mismatch(path, "float", &value),
@@ -477,11 +472,14 @@ fn take_any_at(value: Value, path: &str, depth: usize) -> Result<CanonicalValue,
         Value::Nil => CanonicalValue::Null,
         ref v if v.is_null() => CanonicalValue::Null,
         Value::Boolean(value) => CanonicalValue::Bool(value),
-        Value::Integer(value) => CanonicalValue::Int(lua_to_i64(value)),
-        Value::Number(number) => match integral(&value) {
-            Some(value) => CanonicalValue::Int(value),
-            None => CanonicalValue::Float(number),
-        },
+        Value::Integer(_) | Value::Number(_) => {
+            if let Some(n) = integral(&value) {
+                check_exact(n, path)?;
+                CanonicalValue::Int(n)
+            } else {
+                CanonicalValue::Float(number(&value).expect("numeric value"))
+            }
+        }
         Value::String(text) => match text.to_str() {
             Ok(text) => CanonicalValue::String(text.to_owned()),
             Err(_) => CanonicalValue::Bytes(text.as_bytes().to_vec()),
@@ -585,9 +583,10 @@ fn is_array(entries: &[(Value, Value)]) -> bool {
 
 /// Hlc 的分量必须是范围内的整数，不接受数字字符串。
 fn hlc_part<T: TryFrom<i64>>(table: &Table, key: &str, path: &str) -> Result<T, PluginError> {
-    integral(&table.raw_get::<Value>(key)?)
-        .and_then(|value| T::try_from(value).ok())
-        .ok_or_else(|| PluginError::manifest(format!("{path}: `{key}` is not a valid hlc part")))
+    let invalid = || PluginError::manifest(format!("{path}: `{key}` is not a valid hlc part"));
+    let value = integral(&table.raw_get::<Value>(key)?).ok_or_else(invalid)?;
+    check_exact(value, path)?;
+    T::try_from(value).map_err(|_| invalid())
 }
 
 fn mismatch<T>(path: &str, expected: &str, value: &Value) -> Result<T, PluginError> {
@@ -608,7 +607,7 @@ pub(crate) fn check(
     }
     match spec {
         TypeSpec::Optional(inner) => check(value, inner, path),
-        TypeSpec::Any => Ok(()),
+        TypeSpec::Any => check_open(value, path, 0),
         TypeSpec::Map => match value {
             CanonicalValue::Map(_) => check_open(value, path, 0),
             _ => Err(type_error(path, "map", value)),
@@ -625,7 +624,7 @@ pub(crate) fn check(
                         spec.describe()
                     )))
                 } else {
-                    Ok(())
+                    check_exact(*number, path)
                 }
             }
             _ => Err(type_error(path, &spec.describe(), value)),
@@ -646,9 +645,10 @@ pub(crate) fn check(
         TypeSpec::Blob => matches!(value, CanonicalValue::Blob(_))
             .then_some(())
             .ok_or_else(|| type_error(path, "blob", value)),
-        TypeSpec::Hlc => matches!(value, CanonicalValue::Hlc(_))
-            .then_some(())
-            .ok_or_else(|| type_error(path, "hlc", value)),
+        TypeSpec::Hlc => match value {
+            CanonicalValue::Hlc(hlc) => check_exact(hlc.physical_ms, path),
+            _ => Err(type_error(path, "hlc", value)),
+        },
         TypeSpec::List(inner) => match value {
             CanonicalValue::List(items) => {
                 for (index, item) in items.iter().enumerate() {

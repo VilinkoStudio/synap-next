@@ -275,6 +275,40 @@ fn real_plugins_pass_and_their_typos_are_located() {
 }
 
 #[test]
+fn nonstrict_only_relaxes_the_next_declaration() {
+    if analyzer().is_none() {
+        return;
+    }
+    let node = Node::start();
+    let source = r#"--!strict
+plugin "mixed" { api = 1 }
+local 名: number = 1
+local __ue5908d: string = "two"
+local n: number = 名
+--!nonstrict
+projection "mixed/legacy" {
+  from = "std/Checkable@1", index = true,
+  map = function(t) return { t.id }, t.Titled.title end,
+}
+projection "mixed/current" {
+  from = "std/Checkable@1", index = true,
+  map = function(t) return { t.id }, t.Titled and t.Titled.title or "" end,
+}
+"#;
+    let source = source.replace('\n', "\r\n");
+    node.passes(&source, None);
+    node.rejects(&source, "--!nonstrict", "", "t.Titled.title", None);
+    node.rejects(
+        &source,
+        "t.Titled and t.Titled.title or \"\"",
+        "t.Titled.title",
+        "t.Titled.title",
+        None,
+    );
+    node.rejects(&source, "n: number = 名", "n: string = 名", "名", None);
+}
+
+#[test]
 fn checking_never_runs_the_file() {
     if analyzer().is_none() {
         return;

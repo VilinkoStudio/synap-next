@@ -242,9 +242,9 @@ impl Syntax {
         }
         let start = edits.last().map_or(0, |edit| edit.span.end);
         let (tokens, mode, directives) = lex(source, start).map_err(located)?;
-        // `--!optimize` 这类文件头会改变编译结果，不交给编译器。
+        // 文件头由宿主解释。否则 Luau 会用文件头覆盖每一遍分析指定的模式。
         for at in directives {
-            edits.push(Edit::runtime(at..at + 3, "-- ", 0));
+            edits.push(Edit::replace(at..at + 3, "-- "));
         }
         if let Some(lexeme) = tokens.iter().find(|lexeme| lexeme.is_weak_mode(source)) {
             return Err(located((
@@ -402,8 +402,11 @@ impl Syntax {
     pub(crate) fn is_strict(&self, declaration: Option<usize>) -> bool {
         self.mode == Some(Mode::Strict)
             && !declaration.is_some_and(|index| {
-                let line = self.line_index(self.declarations[index].span.start);
-                line > 0 && self.source[self.line_span(line - 1)].trim() == NONSTRICT
+                let start = self.declarations[index].span.start;
+                let line = self.line_index(start);
+                line > 0
+                    && self.source[self.line_span(line - 1)].trim() == NONSTRICT
+                    && self.source[self.line_starts[line]..start].trim().is_empty()
             })
     }
 
@@ -578,8 +581,15 @@ fn mangled(name: &str) -> String {
     if name.is_ascii() {
         return name.to_owned();
     }
-    let bytes: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
-    format!("__u{bytes}")
+    // 用户可以声明 `__u...`，只有宿主保留的前缀不会遮蔽原有变量。
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(RESERVED.len() + 2 + name.len() * 2);
+    encoded.push_str(RESERVED);
+    encoded.push_str("_u");
+    for byte in name.bytes() {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
 }
 
 /// 字符串写成只含 ASCII 的字面量。
@@ -628,11 +638,14 @@ fn lex(source: &str, start: usize) -> Parse<Lexed> {
                 // 文件头的热注释决定检查模式；第一个记号之后的不算。
                 if tokens.is_empty() && source[start..at].starts_with("--!") {
                     directives.push(start);
-                    match source[start..at].trim_end() {
-                        "--!strict" => mode = Some(Mode::Strict),
-                        NONSTRICT => mode = Some(Mode::Nonstrict),
-                        "--!nocheck" => mode = Some(Mode::Nocheck),
-                        _ => {}
+                    // 与 Luau 一致，第一条模式指令决定文件默认值。
+                    if mode.is_none() {
+                        mode = match source[start..at].trim_end() {
+                            "--!strict" => Some(Mode::Strict),
+                            NONSTRICT => Some(Mode::Nonstrict),
+                            "--!nocheck" => Some(Mode::Nocheck),
+                            _ => None,
+                        };
                     }
                 }
                 continue;

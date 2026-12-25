@@ -154,6 +154,24 @@ fn luau_definitions_restore_without_the_file() {
 }
 
 #[test]
+fn unicode_locals_do_not_shadow_ascii_names() {
+    let source = r#"
+plugin "names" { api = 1 }
+schema "names/item" {
+  fields = { a = "i64", b = "i64" }, args = {},
+  construct = function()
+    local 名 = 1
+    local __ue5908d = 2
+    名, __ue5908d = __ue5908d, 名
+    return { a = 名, b = __ue5908d }
+  end,
+}
+"#;
+    let value = construct(&load(&[source]), "names/item@1", json!({})).unwrap();
+    assert_eq!(to_json(&value)["$self"], json!({ "a": 2, "b": 1 }));
+}
+
+#[test]
 fn editing_one_definition_leaves_its_neighbours_alone() {
     let before = canonical(MODERN);
     let edit = |from: &str, to: &str| {
