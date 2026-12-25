@@ -60,6 +60,19 @@ class PlanTest(TempCase):
             block = re.search(rf"<!-- guide:{channel} -->\n(.*?)<!-- /guide -->", text, re.S)
             self.assertEqual(block[1], release.guide(MANIFEST, "<版本>", channel), "用 release.py guide 重新生成")
 
+    def test_windows_product_version_includes_build(self):
+        build = release.pubspec_build()
+        exe = self.temp / "synap_app.exe"
+
+        def check(value):
+            exe.write_bytes(f"ProductVersion\0\0{value}\0".encode("utf-16-le"))
+            release.check_client_version("windows", self.temp, VERSION)
+
+        check(f"{VERSION}+{build}")
+        for wrong in (VERSION, f"{VERSION}+{build + 1}", f"9.9.9+{build}"):
+            with self.subTest(wrong), self.assertRaisesRegex(release.ReleaseError, "包里写的版本"):
+                check(wrong)
+
     def test_android_abi_version_codes(self):
         codes = {arch: release.android_version_code(arch, 2) for arch in ("armeabi-v7a", "arm64-v8a", "x86_64")}
         self.assertEqual(codes, {"armeabi-v7a": 1002, "arm64-v8a": 2002, "x86_64": 4002})

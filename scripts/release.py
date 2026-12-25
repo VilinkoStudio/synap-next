@@ -279,6 +279,16 @@ def pubspec_build(path=ROOT / "client" / "pubspec.yaml"):
     return int(match[1]) if match else 1
 
 
+def check_client_version(layout, root, version):
+    shown = declared_version(layout, root)
+    if layout == "windows":
+        # Runner.rc 的 ProductVersion 是完整的 FLUTTER_VERSION，包含构建号。
+        version = f"{version}+{pubspec_build()}"
+    elif layout == "macos":
+        version = apple_version(version)
+    need(shown == version, f"包里写的版本是 {shown}，应为 {version}")
+
+
 def check_android(artifact, root, files, target, layout, version):
     stray = sorted({name.split("/")[1] for name in files if name.startswith("lib/")} - {target["arch"]})
     need(not stray, f"混入了其他 ABI：{stray}")
@@ -358,9 +368,7 @@ def check(manifest, target, artifact, label, version, commit, smoke=True, node_a
             stamp = json.loads(files["synap-build.json"].read_text(encoding="utf-8"))
             need(stamp == build_stamp(target, version, commit), f"synap-build.json 与本次构建不符：{stamp}")
         elif target["layout"] != "android":
-            shown = declared_version(target["layout"], root)
-            wanted = apple_version(version) if target["layout"] == "macos" else version
-            need(shown == wanted, f"包里写的版本是 {shown}，应为 {wanted}")
+            check_client_version(target["layout"], root, version)
         if target["layout"] in ("linux", "server"):
             glibc = max(filter(None, (elf_facts(files[name])["glibc"] for name in native)), key=version_key)
             limit = layout.get("glibc_max")
