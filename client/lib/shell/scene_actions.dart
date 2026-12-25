@@ -4,12 +4,81 @@ import 'package:flutter/material.dart';
 import '../backend/record_actions.dart';
 import '../backend/synap_backend.dart';
 import '../backend/workspace_controller.dart';
+import '../backend/workspace_pages.dart';
 import '../scene/declarative_view.dart';
 import '../scene/view_matcher.dart';
 import '../scene/view_types.dart';
 import '../store/ui_settings.dart';
 import '../views/create_form.dart';
 import '../views/generic_trait_view.dart' show refIdOf;
+import 'delete_confirmation.dart';
+
+bool entityAllowsDeletion(Map entity) {
+  final heads = entity['heads'] ?? 1;
+  return entity['deleted'] != true &&
+      entity['error'] == null &&
+      heads == 1 &&
+      entity['stale'] != true &&
+      entity['writable'] != false &&
+      entity['schema'] is String &&
+      entity['schema'] != workspacePageSchema &&
+      entity['traits'] is Map;
+}
+
+DeleteTarget deletionTargetOf(Map entity) {
+  final traits = entity['traits'];
+  final context = traits is Map ? traits['std/Context@1'] : null;
+  if (context is Map && context['members'] is List) {
+    return DeleteTarget.context;
+  }
+  final schema = entity['schema'];
+  if (schema == 'std/record@1' || schema == 'synap.workspace/note@1') {
+    return DeleteTarget.note;
+  }
+  if (traits is Map && traits['std/HasText@1'] is Map) {
+    return DeleteTarget.note;
+  }
+  return DeleteTarget.record;
+}
+
+String deletionTitleOf(Map entity, String fallbackId) {
+  final traits = entity['traits'];
+  if (traits is Map) {
+    final titled = traits['std/Titled@1'];
+    final title = titled is Map ? titled['title'] : null;
+    if (title is String && title.trim().isNotEmpty) return title.trim();
+    final text = traits['std/HasText@1'];
+    final body = text is Map ? text['body'] : null;
+    if (body is String && body.trim().isNotEmpty) {
+      return body.trim().split('\n').first;
+    }
+  }
+  return fallbackId;
+}
+
+bool contextListsMember(Map contextEntity, String memberId) {
+  if (contextEntity['deleted'] == true || contextEntity['error'] != null) {
+    return false;
+  }
+  final traits = contextEntity['traits'];
+  final context = traits is Map ? traits['std/Context@1'] : null;
+  final members = context is Map ? context['members'] : null;
+  if (members is! List) return false;
+  for (final item in members) {
+    if (refIdOf(item) == memberId || item == memberId) return true;
+  }
+  return false;
+}
+
+Future<bool> isIdentifiedMember({
+  required SynapBackend backend,
+  required String contextId,
+  required String memberId,
+}) async {
+  if (contextId == memberId) return false;
+  final context = await backend.getEntity(contextId);
+  return contextListsMember(context, memberId);
+}
 
 Map<String, dynamic> _traits(Map entity) {
   if (entity['deleted'] == true ||
@@ -234,16 +303,28 @@ Future<void> showSceneRowActions(
   required SynapBackend backend,
   required String contextId,
   required String entityId,
+  WorkspaceController? workspace,
 }) async {
   try {
+    final generation = workspace?.generation;
     final source = await backend.getEntity(entityId);
     final traits = _traits(source);
     final catalog = await backend.catalog();
-    Future<void> check([RecordEntry? entry]) async {
+    final member = await isIdentifiedMember(
+      backend: backend,
+      contextId: contextId,
+      memberId: entityId,
+    );
+    bool bound() =>
+        workspace == null ||
+        (workspace.isBoundTo(backend) && workspace.generation == generation);
+
+    Future<Map<String, dynamic>> check([RecordEntry? entry]) async {
       final current = await backend.getEntity(entityId);
       final now = _traits(current);
       if (!context.mounted ||
           current['schema'] != source['schema'] ||
+          !bound() ||
           (entry != null &&
               !recordEntries(
                 catalog,
@@ -251,9 +332,15 @@ Future<void> showSceneRowActions(
               ).any((v) => v.schema == entry.schema))) {
         throw StateError('原文已变化，请重新打开');
       }
+      return current;
     }
 
-    if (!context.mounted) return;
+    if (!context.mounted || !bound()) return;
+    final title = deletionTitleOf(source, entityId);
+    final canDelete =
+        workspace != null &&
+        workspace.canDelete(entityId) &&
+        entityAllowsDeletion(source);
     final id = await _choose(context, [
       if (QuickRecord.fromCatalog(catalog) == QuickRecord.record)
         (
@@ -301,6 +388,92 @@ Future<void> showSceneRowActions(
               selection: '',
               create: submit,
             );
+          },
+        ),
+      if (member)
+        (
+          icon: Icons.playlist_remove,
+          label: DeleteTarget.membership.label,
+          run: () async {
+            await check();
+            if (!context.mounted) return null;
+            if (!await isIdentifiedMember(
+              backend: backend,
+              contextId: contextId,
+              memberId: entityId,
+            )) {
+              throw StateError('成员关系已变化，请重新打开');
+            }
+            if (!context.mounted || !bound()) return null;
+            final confirmed = await confirmDeletion(
+              context,
+              DeleteTarget.membership,
+              title: title,
+            );
+            if (!confirmed) return null;
+            await check();
+            if (!await isIdentifiedMember(
+              backend: backend,
+              contextId: contextId,
+              memberId: entityId,
+            )) {
+              throw StateError('成员关系已变化，请重新打开');
+            }
+            if (!context.mounted || !bound()) return null;
+            if (workspace != null) {
+              await workspace.removeFromContext(contextId, entityId);
+            } else {
+              await backend.callEntity(
+                contextId,
+                'std/Context@1',
+                'remove_member',
+                {
+                  'member': {r'$ref': entityId},
+                },
+              );
+            }
+            if (context.mounted) {
+              ScaffoldMessenger.of(
+                context,
+              ).showSnackBar(const SnackBar(content: Text('已移出情景')));
+            }
+            return null;
+          },
+        ),
+      if (canDelete)
+        (
+          icon: Icons.delete_outline,
+          label: deletionTargetOf(source).label,
+          run: () async {
+            final current = await check();
+            if (!bound() ||
+                !entityAllowsDeletion(current) ||
+                !workspace.canDelete(entityId)) {
+              throw StateError('当前记录不能删除');
+            }
+            if (!context.mounted) return null;
+            final target = deletionTargetOf(current);
+            final confirmed = await confirmDeletion(
+              context,
+              target,
+              title: deletionTitleOf(current, entityId),
+            );
+            if (!confirmed) return null;
+            final latest = await check();
+            if (!context.mounted ||
+                !bound() ||
+                !entityAllowsDeletion(latest) ||
+                deletionTargetOf(latest) != target ||
+                !workspace.canDelete(entityId)) {
+              throw StateError('当前记录不能删除');
+            }
+            await workspace.deleteEntity(entityId);
+            if (context.mounted) {
+              ScaffoldMessenger.of(
+                context,
+              ).showSnackBar(const SnackBar(content: Text('已删除')));
+            }
+            return null;
           },
         ),
     ]);

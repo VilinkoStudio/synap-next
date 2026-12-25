@@ -10,6 +10,7 @@ import '../backend/workspace_pages.dart';
 import '../design/synap_kit.dart';
 import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
+import '../shell/delete_confirmation.dart';
 import '../shell/scene_actions.dart';
 import '../store/range_store.dart';
 import '../store/ui_settings.dart';
@@ -40,3 +41,17 @@ part 'live_host/stream.dart';
 /// 012 §三.1 把默认卡框放在匹配阶梯最后一档；用户显式切到它时，声明式 view 必须
 /// 整体让位（而不是清掉 pin 后又自动命中最高特异性的那条 view）。
 const String kDefaultFrameLens = '__default__';
+
+class _LiveWorkspaceScope extends InheritedWidget {
+  const _LiveWorkspaceScope({required this.workspace, required super.child});
+
+  final WorkspaceController? workspace;
+
+  static WorkspaceController? maybeOf(BuildContext context) => context
+      .dependOnInheritedWidgetOfExactType<_LiveWorkspaceScope>()
+      ?.workspace;
+
+  @override
+  bool updateShouldNotify(_LiveWorkspaceScope oldWidget) =>
+      !identical(workspace, oldWidget.workspace);
+}

@@ -276,6 +276,7 @@ class LiveSessionController extends ChangeNotifier {
       await workspace.bind(
         backend,
         projs,
+        protectedPages: (catalog['protected_pages'] as List?)?.cast<String>(),
         initialPage: settings?.text(key),
         remember: (id) => settings?.setText(key, id),
         onDirectoryChanged: () =>

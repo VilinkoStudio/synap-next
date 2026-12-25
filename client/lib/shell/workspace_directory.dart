@@ -6,6 +6,7 @@ import '../design/synap_kit.dart';
 import '../design/synap_tokens.dart';
 import '../views/generic_trait_view.dart' show shortId;
 
+import 'delete_confirmation.dart';
 part 'workspace_page_menu.dart';
 
 typedef DirectoryItem = ({
