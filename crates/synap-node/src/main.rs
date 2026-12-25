@@ -756,15 +756,15 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         }
         let sync_stop = stop_rx.clone();
         let (sync_status, mut sync_state) =
-            tokio::sync::watch::channel(synap_net::SyncState::Connecting);
+            tokio::sync::watch::channel(synap_net::RelayStatus::connecting());
         tokio::spawn(async move {
-            synap_net::run_sync(library, config, sync_stop, sync_status).await;
+            synap_net::run_sync(library, config, sync_stop, Arc::default(), sync_status).await;
         });
         tokio::spawn(async move {
             while sync_state.changed().await.is_ok() {
                 eprintln!(
                     "synap-sync: {}",
-                    sync_state_line(&sync_state.borrow_and_update())
+                    sync_state_line(&sync_state.borrow_and_update().state)
                 );
             }
         });
@@ -804,12 +804,7 @@ fn sync_state_line(state: &synap_net::SyncState) -> String {
         synap_net::SyncState::Connecting => "connecting".to_owned(),
         synap_net::SyncState::Syncing => "reconciling".to_owned(),
         synap_net::SyncState::Live => "live".to_owned(),
-        synap_net::SyncState::Retrying {
-            message,
-            retry_secs,
-        } => {
-            format!("{message}; retry in {retry_secs}s")
-        }
+        synap_net::SyncState::Retrying { trouble, .. } => format!("{trouble}; will retry"),
     }
 }
 

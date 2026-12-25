@@ -16,8 +16,9 @@ use iroh::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// ALPN protocol spoken by pool admission.
-pub const ALPN: &[u8] = b"synap/pool/1";
+/// Admission and the replication that follows it. A peer that offers another
+/// version is turned away during the TLS handshake and reported as such.
+pub const ALPN: &[u8] = b"synap/pool/2";
 
 const CERT_VERSION: u8 = 1;
 const CHAIN_VERSION: u8 = 1;
@@ -221,7 +222,7 @@ pub enum Role {
 }
 
 /// A verified chain of membership credentials.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Membership {
     pool: Pool,
     certs: Vec<Vec<u8>>,

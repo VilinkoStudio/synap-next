@@ -4,11 +4,9 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import 'live_session.dart';
-import 'sync_peers.dart';
+import 'sync_trouble.dart';
 
-const String _badData = '设备直连返回了无法识别的数据';
-const String _genericError = '设备直连服务暂不可用，请稍后重试';
-const String _closedError = '设备直连已关闭';
+export 'sync_trouble.dart';
 
 /// A backend that can own the local vault's device-to-device trust pool.
 ///
@@ -16,14 +14,17 @@ const String _closedError = '设备直连已关闭';
 /// not expose the pool directly.
 abstract interface class SyncPoolHost {
   SyncPool get syncPool;
+
+  /// The network may be back or the app has been brought to the front: look
+  /// for absent devices and relays now. Never fails and shows nothing.
+  void wakeSync();
 }
 
 /// The trust pool of the currently opened local vault, or `null` when the
 /// session is not a ready local connection offering a pool.
 SyncPool? syncPoolOf(LiveSessionController session) {
   if (session.mode != BackendMode.localFfi || session.connecting) return null;
-  final backend = session.backend;
-  if (backend case final SyncPoolHost host) {
+  if (session.backend case final SyncPoolHost host) {
     try {
       return host.syncPool;
     } on StateError {
@@ -33,118 +34,156 @@ SyncPool? syncPoolOf(LiveSessionController session) {
   return null;
 }
 
-/// One paired device in the current pool.
+/// Is that device around? Says nothing about what it holds.
+enum PoolContact {
+  /// A member this device has never met.
+  never,
+  away,
+  dialing,
+  present,
+
+  /// Admitted, but nobody has seen it open the library yet.
+  granted,
+}
+
+enum ExchangeStage { checking, receiving, sending, settled }
+
+/// Counted in changes. Only present when both numbers are really known.
+typedef Progress = ({int done, int total});
+
+typedef PoolExchange = ({ExchangeStage stage, Progress? progress});
+
+/// The last time a device proved what it holds: everything this device had,
+/// except for [behind] changes. [exact] is false when there may be more.
+typedef PoolReceipt = ({DateTime at, int behind, bool exact});
+
+/// Another device of the pool, as this device knows it.
 @immutable
 class PoolDevice {
   const PoolDevice({
     required this.id,
     required this.name,
-    required this.state,
+    required this.contact,
     this.canInvite = false,
-    this.lastSync,
+    this.lastSeen,
+    this.retryAt,
+    this.exchange,
+    this.receipt,
+    this.trouble,
+    this.grantedAt,
   });
-
-  static const String connecting = 'connecting';
-  static const String syncing = 'syncing';
-  static const String live = 'live';
-  static const String offline = 'offline';
-  static const String error = 'error';
 
   final String id;
   final String name;
-  final String state;
+  final PoolContact contact;
   final bool canInvite;
-  final DateTime? lastSync;
+  final DateTime? lastSeen;
+  final DateTime? retryAt;
+  final PoolExchange? exchange;
+  final PoolReceipt? receipt;
+  final String? trouble;
+  final DateTime? grantedAt;
+
+  // [retryAt] moves with every attempt and is only a detail for reports.
+  Object get _facts => (
+    id,
+    name,
+    contact,
+    canInvite,
+    lastSeen,
+    exchange,
+    receipt,
+    trouble,
+    grantedAt,
+  );
 
   @override
   bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is PoolDevice &&
-          other.id == id &&
-          other.name == name &&
-          other.state == state &&
-          other.canInvite == canInvite &&
-          other.lastSync == lastSync;
+      other is PoolDevice && other._facts == _facts;
 
   @override
-  int get hashCode => Object.hash(id, name, state, canInvite, lastSync);
+  int get hashCode => _facts.hashCode;
 }
 
-/// The in-flight pairing session, if any.
+enum PairingStep {
+  inviting,
+  joining,
+  confirm,
+  waiting,
+  copying,
+  installing,
+  complete,
+  error,
+}
+
+/// The pairing in progress or just finished, if any.
 @immutable
 class PoolPairing {
   const PoolPairing({
-    required this.state,
+    required this.step,
     required this.outgoing,
-    this.code,
     this.peerName = '',
-    this.message = '',
+    this.code,
     this.directory,
     this.expiresAt,
+    this.progress,
+    this.trouble,
   });
 
-  static const String inviting = 'inviting';
-  static const String joining = 'joining';
-  static const String confirm = 'confirm';
-  static const String waiting = 'waiting';
-  static const String complete = 'complete';
-  static const String error = 'error';
-
-  final String state;
+  final PairingStep step;
 
   /// True when this device generated the invitation.
   final bool outgoing;
-
-  /// Six-digit confirmation code shown during the confirm state.
-  final String? code;
   final String peerName;
-  final String message;
+
+  /// Six digits, only while they have to be compared.
+  final String? code;
+
+  /// Where the new copy is, on the device that joins.
   final String? directory;
   final DateTime? expiresAt;
+  final Progress? progress;
+  final String? trouble;
+
+  Object get _facts =>
+      (step, outgoing, peerName, code, directory, expiresAt, progress, trouble);
 
   @override
   bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is PoolPairing &&
-          other.state == state &&
-          other.outgoing == outgoing &&
-          other.code == code &&
-          other.peerName == peerName &&
-          other.message == message &&
-          other.directory == directory &&
-          other.expiresAt == expiresAt;
+      other is PoolPairing && other._facts == _facts;
 
   @override
-  int get hashCode => Object.hash(
-    state,
-    outgoing,
-    code,
-    peerName,
-    message,
-    directory,
-    expiresAt,
-  );
+  int get hashCode => _facts.hashCode;
 }
+
+enum PoolNetwork { off, starting, listening, failed }
 
 /// Immutable view of the pool exposed by the native host.
 @immutable
 class PoolSnapshot {
   const PoolSnapshot({
+    this.asOf,
     this.enabled = false,
     this.paused = false,
     this.canInvite = false,
     this.name = '',
     this.id = '',
     this.deviceId = '',
-    this.error,
+    this.network = PoolNetwork.off,
+    this.trouble,
     this.devices = const <PoolDevice>[],
     this.pairing,
   });
 
-  /// Whether direct device sync was enabled and persisted for this vault.
+  /// When the kernel said this. Not part of equality.
+  final DateTime? asOf;
+
+  /// Whether this library has device sync at all.
   final bool enabled;
   final bool paused;
   final bool canInvite;
+
+  /// What the others call this device.
   final String name;
 
   /// Stable pool fingerprint.
@@ -152,63 +191,64 @@ class PoolSnapshot {
 
   /// Identity of this device inside the pool.
   final String deviceId;
-  final String? error;
+  final PoolNetwork network;
+  final String? trouble;
   final List<PoolDevice> devices;
   final PoolPairing? pairing;
 
-  @override
-  bool operator ==(Object other) {
-    if (identical(this, other)) return true;
-    if (other is! PoolSnapshot ||
-        other.enabled != enabled ||
-        other.paused != paused ||
-        other.canInvite != canInvite ||
-        other.name != name ||
-        other.id != id ||
-        other.deviceId != deviceId ||
-        other.error != error ||
-        other.pairing != pairing ||
-        other.devices.length != devices.length) {
-      return false;
-    }
-    for (var i = 0; i < devices.length; i++) {
-      if (other.devices[i] != devices[i]) return false;
-    }
-    return true;
-  }
-
-  @override
-  int get hashCode => Object.hash(
+  Object get _facts => (
     enabled,
     paused,
     canInvite,
     name,
     id,
     deviceId,
-    error,
-    Object.hashAll(devices),
+    network,
+    trouble,
     pairing,
   );
+
+  @override
+  bool operator ==(Object other) =>
+      other is PoolSnapshot &&
+      other._facts == _facts &&
+      listEquals(other.devices, devices);
+
+  @override
+  int get hashCode => Object.hash(_facts, Object.hashAll(devices));
 }
 
 /// The trust pool of the currently opened local vault.
 ///
-/// Commands are serialized and throw [SyncPeerError] with a user-safe message.
-/// [refresh] never throws, coalesces concurrent calls and leaves [busy] alone.
+/// Requests run one after the other. Commands throw [SyncTrouble]; a failure
+/// belongs to whoever asked and is not kept here. [refresh] never throws and
+/// joins a refresh that has not started yet.
 abstract class SyncPool extends ChangeNotifier {
+  /// A command is on its way.
   bool get busy;
-  String? get error;
+
+  /// Whether [snapshot] was ever read.
+  bool get loaded;
+
+  /// Why the last [refresh] failed.
+  SyncTrouble? get trouble;
   PoolSnapshot get snapshot;
 
+  /// A name for this device that its owner will recognise.
+  String get suggestedName;
+
+  /// A directory next to the current library that does not exist yet.
+  String suggestCopyPath();
+
   Future<void> refresh();
-  Future<void> enable(String name);
   Future<void> pause(bool paused);
   Future<void> rename(String name);
   Future<void> reconnect();
 
   /// Start an invitation and return its text. The invitation is only returned;
-  /// it is never stored in the model or repeated in errors.
-  Future<String> invite(bool allowInvite);
+  /// it is never stored in the model or repeated in errors. [name] turns
+  /// device sync on first if this library does not have it yet.
+  Future<String> invite({required bool allowInvite, String? name});
 
   Future<void> join({
     required String invitation,
@@ -216,441 +256,254 @@ abstract class SyncPool extends ChangeNotifier {
     required String directory,
   });
   Future<void> confirm(String code);
+
+  /// Stop the pairing, or put a finished one away.
   Future<void> cancel();
+
+  /// Stop listing a device that was admitted but never showed up.
+  Future<void> dismiss(String id);
 }
 
-class _PoolResponse {
-  const _PoolResponse(this.snapshot, this.invitation);
-
-  final PoolSnapshot snapshot;
-  final String? invitation;
-}
-
-class _PoolDataException implements Exception {
-  const _PoolDataException(this.message);
-
-  final String message;
-}
-
-/// Injected-request implementation of [SyncPool].
-///
-/// The native host owns timers and lifecycle; this controller performs only
-/// the requests it is asked to perform.
+/// [SyncPool] on top of the bridge's JSON command.
 class SyncPoolController extends SyncPool {
-  SyncPoolController({required this._call});
+  SyncPoolController({
+    required this._call,
+    this.suggestedName = '',
+    this._copyPath,
+  });
 
   final Future<String> Function(String request) _call;
+  final String Function()? _copyPath;
+
+  @override
+  final String suggestedName;
 
   PoolSnapshot _snapshot = const PoolSnapshot();
-  PoolSnapshot _lastSnapshot = const PoolSnapshot();
-  String? _error;
-  String? _lastError;
-  bool _lastBusy = false;
-  int _busyCount = 0;
+  SyncTrouble? _trouble;
+  bool _loaded = false;
+  int _commands = 0;
   bool _disposed = false;
   Future<void> _queue = Future<void>.value();
-  Future<void>? _refreshFuture;
-  int? _refreshEpoch;
-
-  /// Incremented whenever a command starts, succeeds or fails. A refresh only
-  /// applies its result if no command raced with it.
-  int _commandEpoch = 0;
+  Future<void>? _nextRefresh;
 
   @override
-  bool get busy => _busyCount > 0;
+  bool get busy => _commands > 0;
 
   @override
-  String? get error => _error;
+  bool get loaded => _loaded;
+
+  @override
+  SyncTrouble? get trouble => _trouble;
 
   @override
   PoolSnapshot get snapshot => _snapshot;
 
-  // Native revisions arriving during a command must not be lost to its older
-  // response. Drain the command queue before reading the latest snapshot.
-  Future<void> invalidated() async {
-    while (busy && !_disposed) {
-      await _queue;
-    }
-    await refresh();
-  }
+  @override
+  String suggestCopyPath() => _copyPath?.call() ?? '';
 
   @override
-  Future<void> refresh() {
-    if (_disposed) return Future<void>.value();
-    final running = _refreshFuture;
-    final epoch = _commandEpoch;
-    if (running != null && _refreshEpoch == epoch) return running;
-    late final Future<void> tracked;
-    tracked = _refreshNow(epoch).whenComplete(() {
-      if (identical(_refreshFuture, tracked)) {
-        _refreshFuture = null;
-        _refreshEpoch = null;
-      }
-    });
-    _refreshFuture = tracked;
-    _refreshEpoch = epoch;
-    return tracked;
-  }
-
-  Future<void> _refreshNow(int epoch) async {
+  Future<void> refresh() => _nextRefresh ??= _enqueue(() async {
+    // From here on a new change needs a new look.
+    _nextRefresh = null;
+    if (_disposed) return;
     try {
-      final raw = await _call(
-        jsonEncode(<String, Object?>{'action': 'status'}),
-      );
-      if (_disposed || epoch != _commandEpoch || _busyCount > 0) return;
-      final response = _decodeResponse(raw);
-      if (_disposed || epoch != _commandEpoch || _busyCount > 0) return;
-      _snapshot = response.snapshot;
-      _error = null;
-      _notifyIfChanged();
+      await _request('status', const {});
+      _put(trouble: null);
     } catch (error) {
-      if (_disposed || epoch != _commandEpoch || _busyCount > 0) return;
-      _error = _safeError(error);
-      _notifyIfChanged();
+      _put(trouble: SyncTrouble.from(error));
     }
+  });
+
+  @override
+  Future<void> pause(bool paused) => _command('pause', {'paused': paused});
+
+  @override
+  Future<void> rename(String name) => _command('rename', {'name': name});
+
+  @override
+  Future<void> reconnect() => _command('reconnect');
+
+  @override
+  Future<String> invite({required bool allowInvite, String? name}) async {
+    final reply = await _command('invite', {
+      'allow_invite': allowInvite,
+      'name': ?name,
+    });
+    if (reply['invitation'] case final String text when text.isNotEmpty) {
+      return text;
+    }
+    throw const SyncTrouble(SyncTrouble.badData);
   }
-
-  @override
-  Future<void> enable(String name) =>
-      _command<void>('enable', <String, Object?>{'name': name}, (_) {});
-
-  @override
-  Future<void> pause(bool paused) =>
-      _command<void>('pause', <String, Object?>{'paused': paused}, (_) {});
-
-  @override
-  Future<void> rename(String name) =>
-      _command<void>('rename', <String, Object?>{'name': name}, (_) {});
-
-  @override
-  Future<void> reconnect() =>
-      _command<void>('reconnect', const <String, Object?>{}, (_) {});
-
-  @override
-  Future<String> invite(bool allowInvite) => _command<String>(
-    'invite',
-    <String, Object?>{'allow_invite': allowInvite},
-    (response) => response.invitation!,
-    requireInvitation: true,
-  );
 
   @override
   Future<void> join({
     required String invitation,
     required String name,
     required String directory,
-  }) => _command<void>(
-    'join',
-    <String, Object?>{
-      'invitation': invitation,
-      'name': name,
-      'directory': directory,
-    },
-    (_) {},
-    secret: invitation,
-  );
+  }) => _command('join', {
+    'invitation': invitation,
+    'name': name,
+    'directory': directory,
+  });
 
   @override
-  Future<void> confirm(String code) =>
-      _command<void>('confirm', <String, Object?>{'code': code}, (_) {});
+  Future<void> confirm(String code) => _command('confirm', {'code': code});
 
   @override
-  Future<void> cancel() =>
-      _command<void>('cancel', const <String, Object?>{}, (_) {});
+  Future<void> cancel() => _command('cancel');
 
-  Future<T> _command<T>(
-    String action,
-    Map<String, Object?> args,
-    T Function(_PoolResponse response) parse, {
-    bool requireInvitation = false,
-    String? secret,
-  }) {
-    if (_disposed) return Future<T>.error(const SyncPeerError(_closedError));
-    _busyCount++;
-    _commandEpoch++;
-    _notifyIfChanged();
+  @override
+  Future<void> dismiss(String id) => _command('dismiss', {'id': id});
 
-    final result = _queue.then<T>((_) async {
-      try {
-        if (_disposed) throw const SyncPeerError(_closedError);
-        _error = null;
-        _notifyIfChanged();
-        try {
-          final request = jsonEncode(<String, Object?>{
-            'action': action,
-            ...args,
-          });
-          final raw = await _call(request);
-          final response = _decodeResponse(
-            raw,
-            requireInvitation: requireInvitation,
-          );
-          final value = parse(response);
-          if (!_disposed) {
-            _snapshot = response.snapshot;
-            _error = null;
-            _commandEpoch++;
-            _notifyIfChanged();
-          }
-          return value;
-        } catch (error) {
-          final message = _safeError(error, secret: secret);
-          if (!_disposed) {
-            _error = message;
-            _commandEpoch++;
-            _notifyIfChanged();
-          }
-          throw SyncPeerError(message);
-        }
-      } finally {
-        _busyCount--;
-        _notifyIfChanged();
-      }
-    });
+  Future<Map<String, Object?>> _command(
+    String action, [
+    Map<String, Object?> args = const {},
+  ]) async {
+    _commands++;
+    _notify();
+    try {
+      return await _enqueue(() => _request(action, args));
+    } catch (error) {
+      throw SyncTrouble.from(error);
+    } finally {
+      _commands--;
+      _notify();
+    }
+  }
+
+  /// One at a time, so an answer can never overwrite a newer one.
+  Future<T> _enqueue<T>(Future<T> Function() work) {
+    final result = _queue.then((_) => work());
     _queue = result.then<void>((_) {}, onError: (Object _) {});
     return result;
   }
 
-  _PoolResponse _decodeResponse(String raw, {bool requireInvitation = false}) {
-    Object? decoded;
+  Future<Map<String, Object?>> _request(
+    String action,
+    Map<String, Object?> args,
+  ) async {
+    if (_disposed) throw const SyncTrouble(SyncTrouble.closed);
+    final raw = await _call(jsonEncode({'action': action, ...args}));
+    final Object? reply;
     try {
-      decoded = jsonDecode(raw);
-    } catch (_) {
-      throw const _PoolDataException(_badData);
+      reply = jsonDecode(raw);
+    } on FormatException {
+      throw const SyncTrouble(SyncTrouble.badData);
     }
-    final response = _asMap(decoded);
-    final poolRaw = response?['pool'];
-    if (poolRaw is! Map) throw const _PoolDataException(_badData);
-    final snapshot = _parseSnapshot(poolRaw);
-    String? invitation;
-    if (requireInvitation) {
-      final rawInvitation = response?['invitation'];
-      if (rawInvitation is! String || rawInvitation.trim().isEmpty) {
-        throw const _PoolDataException(_badData);
-      }
-      invitation = rawInvitation;
+    if (reply case {'pool': final Map<String, Object?> pool}) {
+      _put(snapshot: _readSnapshot(pool), trouble: _trouble);
+      return reply as Map<String, Object?>;
     }
-    return _PoolResponse(snapshot, invitation);
+    throw const SyncTrouble(SyncTrouble.badData);
   }
 
-  PoolSnapshot _parseSnapshot(Map<Object?, Object?> raw) {
-    final devicesRaw = raw['devices'];
-    final devices = <PoolDevice>[];
-    if (devicesRaw is List) {
-      for (final entry in devicesRaw) {
-        final device = _parseDevice(entry);
-        if (device != null) devices.add(device);
-      }
-    }
-    final pairingRaw = raw['pairing'];
-    return PoolSnapshot(
-      enabled: raw['enabled'] == true,
-      paused: raw['paused'] == true,
-      canInvite: raw['can_invite'] == true,
-      name: _wireString(raw['name']),
-      id: _wireString(raw['id']),
-      deviceId: _wireString(raw['device_id']),
-      error: _snapshotError(raw['error']),
-      devices: List<PoolDevice>.unmodifiable(devices),
-      pairing: pairingRaw is Map ? _parsePairing(pairingRaw) : null,
-    );
-  }
-
-  PoolDevice? _parseDevice(Object? raw) {
-    if (raw is! Map) return null;
-    final id = raw['id'];
-    if (id is! String || id.isEmpty) return null;
-    final name = raw['name'];
-    final rawState = raw['state'];
-    final state = rawState is String && _deviceStates.contains(rawState)
-        ? rawState
-        : PoolDevice.offline;
-    return PoolDevice(
-      id: id,
-      name: name is String ? name : '',
-      state: state,
-      canInvite: raw['can_invite'] == true,
-      lastSync: _parseMillis(raw['last_sync']),
-    );
-  }
-
-  PoolPairing? _parsePairing(Map<Object?, Object?> raw) {
-    final rawState = raw['state'];
-    if (rawState is! String || !_pairingStates.contains(rawState)) return null;
-    final rawCode = raw['code'];
-    final code = rawCode is String && _sixDigits.hasMatch(rawCode)
-        ? rawCode
-        : null;
-    final rawPeerName = raw['peer_name'];
-    final rawDirectory = raw['directory'];
-    String? directory;
-    if (rawDirectory is String) {
-      final trimmed = rawDirectory.trim();
-      if (trimmed.isNotEmpty) directory = trimmed;
-    }
-    return PoolPairing(
-      state: rawState,
-      outgoing: raw['outgoing'] == true,
-      code: code,
-      peerName: rawPeerName is String ? rawPeerName.trim() : '',
-      message: _safeOptionalText(raw['message']),
-      directory: directory,
-      expiresAt: _parseMillis(raw['expires_at']),
-    );
-  }
-
-  static const Set<String> _deviceStates = <String>{
-    PoolDevice.connecting,
-    PoolDevice.syncing,
-    PoolDevice.live,
-    PoolDevice.offline,
-    PoolDevice.error,
-  };
-
-  static const Set<String> _pairingStates = <String>{
-    PoolPairing.inviting,
-    PoolPairing.joining,
-    PoolPairing.confirm,
-    PoolPairing.waiting,
-    PoolPairing.complete,
-    PoolPairing.error,
-  };
-
-  static final RegExp _sixDigits = RegExp(r'^\d{6}$');
-  static final RegExp _cjk = RegExp(r'[\u3400-\u4dbf\u4e00-\u9fff]');
-  static final RegExp _controlChars = RegExp(
-    r'[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]',
-  );
-  static final RegExp _longToken = RegExp(r'[A-Za-z0-9+/=_-]{20,}');
-  static final RegExp _secretAssignment = RegExp(
-    r'(ticket|secret|token|bearer|password)\s*[:=]',
-    caseSensitive: false,
-  );
-
-  static Map<Object?, Object?>? _asMap(Object? value) {
-    if (value is Map) return value;
-    return null;
-  }
-
-  static String _wireString(Object? value) => value is String ? value : '';
-
-  static DateTime? _parseMillis(Object? value) {
-    final int millis;
-    if (value is int) {
-      millis = value;
-    } else if (value is num && value.isFinite) {
-      millis = value.round();
-    } else {
-      return null;
-    }
-    try {
-      return DateTime.fromMillisecondsSinceEpoch(millis);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  static String? _snapshotError(Object? value) {
-    if (value is! String) return null;
-    final raw = _normalize(value);
-    if (raw.isEmpty) return null;
-    return _sanitizeModelText(raw) ?? _genericError;
-  }
-
-  static String _safeOptionalText(Object? value) {
-    if (value is! String) return '';
-    final raw = _normalize(value);
-    if (raw.isEmpty) return '';
-    return _sanitizeModelText(raw) ?? '';
-  }
-
-  static String _normalize(String value) => value
-      .replaceAll(_controlChars, ' ')
-      .replaceAll(RegExp(r'\s+'), ' ')
-      .trim();
-
-  static String? _sanitizeModelText(String raw) {
-    final text = _normalize(raw);
-    if (text.isEmpty) return null;
-    if (_secretAssignment.hasMatch(text)) return null;
-    if (_longToken.hasMatch(text)) return null;
-    return _clip(text);
-  }
-
-  static String? _sanitizeMessage(String raw, {String? secret}) {
-    var text = raw;
-    if (secret != null && secret.isNotEmpty) {
-      text = text.replaceAll(secret, '••••••');
-    }
-    text = _normalize(text);
-    if (text.isEmpty) return null;
-    // The native bridge only forwards safe Chinese user messages. Reject
-    // anything that looks like a raw exception, credential assignment or
-    // long opaque ticket.
-    if (!_cjk.hasMatch(text)) return null;
-    if (_secretAssignment.hasMatch(text)) return null;
-    if (_longToken.hasMatch(text)) return null;
-    return _clip(text);
-  }
-
-  static String _clip(String text) =>
-      text.length <= 240 ? text : '${text.substring(0, 240)}…';
-
-  static String _safeError(Object error, {String? secret}) {
-    if (error is _PoolDataException) return error.message;
-    final source = error is String ? error : error.toString();
-    final message = _extractEnvelopeMessage(source);
-    if (message == null) return _genericError;
-    return _sanitizeMessage(message, secret: secret) ?? _genericError;
-  }
-
-  static String? _extractEnvelopeMessage(String source) {
-    var text = source;
-    if (text.startsWith('Bad state: ')) {
-      text = text.substring('Bad state: '.length);
-    } else if (text.startsWith('Exception: ')) {
-      text = text.substring('Exception: '.length);
-    }
-    Object? decoded;
-    try {
-      decoded = jsonDecode(text);
-    } catch (_) {
-      final start = text.indexOf('{');
-      if (start <= 0) return null;
-      try {
-        decoded = jsonDecode(text.substring(start));
-      } catch (_) {
-        return null;
-      }
-    }
-    final map = _asMap(decoded);
-    if (map == null) return null;
-    final inner = _asMap(map['error']);
-    if (inner == null) return null;
-    final message = inner['message'];
-    return message is String ? message : null;
-  }
-
-  void _notifyIfChanged() {
+  void _put({PoolSnapshot? snapshot, required SyncTrouble? trouble}) {
     if (_disposed) return;
-    final currentBusy = _busyCount > 0;
-    if (_snapshot == _lastSnapshot &&
-        _error == _lastError &&
-        currentBusy == _lastBusy) {
-      return;
-    }
-    _lastSnapshot = _snapshot;
-    _lastError = _error;
-    _lastBusy = currentBusy;
-    notifyListeners();
+    final next = snapshot ?? _snapshot;
+    final changed =
+        next != _snapshot ||
+        trouble != _trouble ||
+        (snapshot != null && !_loaded);
+    _snapshot = next;
+    _trouble = trouble;
+    _loaded = _loaded || snapshot != null;
+    if (changed) _notify();
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
   }
 
   @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    _refreshFuture = null;
-    _refreshEpoch = null;
     super.dispose();
   }
+}
+
+PoolSnapshot _readSnapshot(Map<String, Object?> raw) => PoolSnapshot(
+  asOf: _time(raw['as_of']),
+  enabled: raw['enabled'] == true,
+  paused: raw['paused'] == true,
+  canInvite: raw['can_invite'] == true,
+  name: _text(raw['name']) ?? '',
+  id: _text(raw['id']) ?? '',
+  deviceId: _text(raw['device_id']) ?? '',
+  network: _oneOf(PoolNetwork.values, raw['network']) ?? PoolNetwork.off,
+  trouble: _text(raw['trouble']),
+  devices: List.unmodifiable([
+    if (raw['devices'] case final List<Object?> devices)
+      for (final device in devices)
+        if (device is Map<String, Object?>) ?_readDevice(device),
+  ]),
+  pairing: switch (raw['pairing']) {
+    final Map<String, Object?> pairing => _readPairing(pairing),
+    _ => null,
+  },
+);
+
+PoolDevice? _readDevice(Map<String, Object?> raw) {
+  final id = _text(raw['id']);
+  final contact = _oneOf(PoolContact.values, raw['contact']);
+  if (id == null || contact == null) return null;
+  return PoolDevice(
+    id: id,
+    name: _text(raw['name']) ?? '',
+    contact: contact,
+    canInvite: raw['can_invite'] == true,
+    lastSeen: _time(raw['last_seen']),
+    retryAt: _time(raw['retry_at']),
+    exchange: _readExchange(raw['exchange']),
+    receipt: _readReceipt(raw['receipt']),
+    trouble: _text(raw['trouble']),
+    grantedAt: _time(raw['granted_at']),
+  );
+}
+
+PoolExchange? _readExchange(Object? raw) {
+  if (raw is! Map<String, Object?>) return null;
+  final stage = _oneOf(ExchangeStage.values, raw['stage']);
+  return stage == null ? null : (stage: stage, progress: _readProgress(raw));
+}
+
+PoolReceipt? _readReceipt(Object? raw) => switch (raw) {
+  {'at': final int at, 'behind': final int behind, 'exact': final bool exact} =>
+    (at: _time(at)!, behind: behind, exact: exact),
+  _ => null,
+};
+
+Progress? _readProgress(Object? raw) => switch (raw) {
+  {'done': final int done, 'total': final int total}
+      when total > 0 && done >= 0 && done <= total =>
+    (done: done, total: total),
+  _ => null,
+};
+
+PoolPairing? _readPairing(Map<String, Object?> raw) {
+  final step = _oneOf(PairingStep.values, raw['state']);
+  if (step == null) return null;
+  return PoolPairing(
+    step: step,
+    outgoing: raw['outgoing'] == true,
+    peerName: _text(raw['peer_name']) ?? '',
+    code: _text(raw['code']),
+    directory: _text(raw['directory']),
+    expiresAt: _time(raw['expires_at']),
+    progress: _readProgress(raw['progress']),
+    trouble: _text(raw['trouble']),
+  );
+}
+
+String? _text(Object? value) =>
+    value is String && value.isNotEmpty ? value : null;
+
+DateTime? _time(Object? value) =>
+    value is int ? DateTime.fromMillisecondsSinceEpoch(value) : null;
+
+T? _oneOf<T extends Enum>(List<T> values, Object? name) {
+  for (final value in values) {
+    if (value.name == name) return value;
+  }
+  return null;
 }

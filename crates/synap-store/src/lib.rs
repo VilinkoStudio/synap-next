@@ -50,6 +50,7 @@ pub use roots::{RootHash, RootRecord, MAIN_ROOT};
 pub use round::{
     EntityState, EntityUnit, NamespaceWrite, ProjectionDriver, Watch, WatchEvent, World,
 };
+pub use sync::Difference;
 pub use tables::{BLOCKS, DRAFTS, META, NODES, ROOTS, SYNC_IDS};
 pub use view::View;
 pub use volume::{CreatedVolume, Volume, VolumeLock};

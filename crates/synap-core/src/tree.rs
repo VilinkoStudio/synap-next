@@ -448,6 +448,28 @@ pub fn get(
     }
 }
 
+/// 首键为 `first` 的子树 `hash` 是不是整棵在这棵树里。规范树里同哈希即同内容、
+/// 同区间，所以只需沿 `first` 那条路径往下看，不展开兄弟。
+pub fn holds(
+    source: &impl NodeSource,
+    root: Option<NodeHash>,
+    first: &[u8],
+    hash: &NodeHash,
+) -> Result<bool, TreeError> {
+    let Some(mut at) = root else {
+        return Ok(false);
+    };
+    loop {
+        if at == *hash {
+            return Ok(true);
+        }
+        match load_node(source, &at)? {
+            Node::Leaf { .. } => return Ok(false),
+            Node::Internal { children, .. } => at = descend(&children, first)?,
+        }
+    }
+}
+
 /// 范围扫描。`to` 为 `Unbounded` 即扫到头；`reverse` 时按降序返回。
 /// `limit == 0` 即空。子树区间与查询区间无交集即整棵跳过。
 pub fn range(

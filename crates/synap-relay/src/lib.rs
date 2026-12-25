@@ -15,7 +15,7 @@ pub mod http;
 pub mod mailbox;
 pub mod proto;
 pub mod store;
-pub use store::{MemoryRelayStore, RedisRelayStore, RelayBackend, RelayStore};
+pub use store::{MemoryRelayStore, RedisRelayStore, RelayBackend, RelayStore, Unavailable};
 
 pub use auth::RelayAuth;
 pub use http::{build_router, AppState};

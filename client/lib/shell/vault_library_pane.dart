@@ -5,7 +5,7 @@ import '../backend/sync_pool.dart';
 import '../backend/vault_maintenance.dart';
 import '../design/synap_kit.dart';
 import '../design/synap_tokens.dart';
-import 'pool_pairing.dart';
+import 'sync/pairing_dialog.dart';
 import 'vault_directory_field.dart';
 
 enum VaultLibraryFlow { open, create }
@@ -80,17 +80,12 @@ class _VaultLibraryPaneState extends State<VaultLibraryPane> {
 
   Future<void> _joinPool(SyncPool pool) async {
     if (_busy || widget.session.connecting) return;
-    try {
-      await showPoolPairing(
-        context,
-        session: widget.session,
-        pool: pool,
-        outgoing: false,
-      );
-    } catch (error) {
-      if (mounted) setState(() => _message = '$error');
-      return;
-    }
+    await showPairing(
+      context,
+      session: widget.session,
+      pool: pool,
+      outgoing: false,
+    );
     if (!mounted) return;
     final currentDir = widget.session.localVaultDir;
     if (_path.text != currentDir) {
@@ -232,10 +227,10 @@ class _VaultLibraryPaneState extends State<VaultLibraryPane> {
               const SizedBox(height: 16),
             ],
             if (widget.showJoin && session.mode == BackendMode.localFfi) ...[
-              const Text('加入资料库'),
+              const Text('加入别处的资料库'),
               const SizedBox(height: 6),
               Text(
-                '通过另一台设备的邀请，在新的空目录中建立资料库副本；不会打开或覆盖当前资料库。',
+                '用另一台设备发来的邀请，在这台设备上新建一份副本。当前资料库不会被改动。',
                 style: t.textStyle(SynapTextRole.caption),
               ),
               const SizedBox(height: 8),
@@ -247,7 +242,7 @@ class _VaultLibraryPaneState extends State<VaultLibraryPane> {
                     children: [
                       SynapButton(
                         key: const ValueKey('vault-join-pool'),
-                        label: '加入资料库…',
+                        label: '粘贴邀请…',
                         icon: Icons.group_add_outlined,
                         onPressed: busy || pool == null
                             ? null

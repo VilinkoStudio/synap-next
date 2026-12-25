@@ -30,9 +30,22 @@ class FfiBackend extends SynapBackend
   SyncPeersController? _syncPeers;
   SyncPoolController? _pool;
   StreamSubscription<void>? _poolChanges;
+  String? _syncSession;
 
   @override
   SyncPool get syncPool => _pool ?? (throw StateError('资料库尚未打开'));
+
+  @override
+  void wakeSync() {
+    final session = _syncSession;
+    if (session == null || _closed) return;
+    // 没开同步或已暂停时内核会拒绝，那正是不需要做什么的时候。
+    // 有变化会从状态订阅里出来，这里不等结果。
+    bridge
+        .bridgePool(session: session, request: '{"action":"reconnect"}')
+        .ignore();
+    bridge.bridgeSync(session: session, action: 'nudge').ignore();
+  }
 
   /// 本实例开出的 watch 订阅；`close()` 逐个取消，不依赖关库顺带清理。
   final Set<BigInt> _subs = <BigInt>{};
@@ -84,9 +97,12 @@ class FfiBackend extends SynapBackend
           deviceId.isEmpty) {
         return;
       }
+      _syncSession = session;
       final pool = _pool = SyncPoolController(
         call: (request) =>
             bridge.bridgePool(session: session, request: request),
+        suggestedName: _deviceName(),
+        copyPath: () => _siblingOf(dataDir),
       );
       final subId = BigInt.from(_nextSubId++);
       _subs.add(subId);
@@ -96,7 +112,7 @@ class FfiBackend extends SynapBackend
             if (source == 'relay') {
               await _syncPeers?.refresh();
             } else {
-              await pool.invalidated();
+              await pool.refresh();
             }
           })
           .listen(null, onError: (Object _) => pool.refresh());
@@ -423,6 +439,24 @@ class FfiBackend extends SynapBackend
     await _poolChanges?.cancel();
     _poolChanges = null;
   }
+}
+
+/// 这台机器的名字。手机上系统只给得出 `localhost`，换成人认得的叫法。
+String _deviceName() {
+  final host = Platform.localHostname.split('.').first;
+  if (host.isNotEmpty && host != 'localhost') return host;
+  return Platform.isAndroid || Platform.isIOS ? '我的手机' : '我的电脑';
+}
+
+/// 新副本放在当前库旁边。带上时间，不会撞上已有的目录。
+String _siblingOf(String vault) {
+  String two(int value) => '$value'.padLeft(2, '0');
+  final now = DateTime.now();
+  final name =
+      'synap-${now.year}${two(now.month)}${two(now.day)}'
+      '-${two(now.hour)}${two(now.minute)}${two(now.second)}';
+  final parent = Directory(vault).absolute.parent.path;
+  return '$parent${Platform.pathSeparator}$name';
 }
 
 /// 本地客户端默认数据目录（与 agent 记忆库 `~/.local/share/synap/memory` 隔离）。

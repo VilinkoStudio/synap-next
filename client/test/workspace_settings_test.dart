@@ -352,7 +352,7 @@ void main() {
     expect(find.text('创建工作区'), findsNothing);
     expect(find.text('打开已有库'), findsNothing);
     expect(find.text('添加远端节点'), findsOneWidget);
-    expect(find.text('加入资料库…'), findsNothing);
+    expect(find.byKey(const ValueKey('vault-join-pool')), findsNothing);
     expect(find.textContaining('本地 FFI 初始化提示'), findsOneWidget);
     expect(find.byType(VaultLibraryPane), findsNothing);
   });
