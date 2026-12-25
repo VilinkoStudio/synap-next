@@ -7,8 +7,9 @@ on:
   push:
     tags: ["v*"]
 
+# 只有 publish 能写仓库。
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref_name }}
@@ -17,10 +18,14 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      version: ${{ steps.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # git-cliff 要完整历史来算 tag 范围
+          persist-credentials: false
 
       - name: 校验 tag
         run: |
@@ -35,236 +40,98 @@ jobs:
             echo "::error::$tag 指向的提交不在 main 上"; exit 1; }
 
           # tag 必须与 pubspec 版本一致：Flutter 构建读的是 pubspec
-          if [ -f client/pubspec.yaml ]; then
-            declared="$(sed -n 's/^version:[[:space:]]*//p' client/pubspec.yaml | head -1)"
-            declared="${declared%%+*}"
-            test "${tag#v}" = "$declared" || {
-              echo "::error::tag $tag 与 client/pubspec.yaml 的 $declared 不一致"; exit 1; }
-          fi
+          declared="$(sed -n 's/^version:[[:space:]]*//p' client/pubspec.yaml | head -1)"
+          declared="${declared%%+*}"
+          test "${tag#v}" = "$declared" || {
+            echo "::error::tag $tag 与 client/pubspec.yaml 的 $declared 不一致"; exit 1; }
+
+      - name: 生成构建计划
+        id: plan
+        run: |
+          plan="$(python3 scripts/release.py plan --targets release)"
+          {
+            echo "plan=$plan"
+            echo "version=${GITHUB_REF_NAME#v}"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: taiki-e/install-action@v2
         with:
           tool: git-cliff
 
-      # 只用本地 git 历史，不调 GitHub API：本地 `git cliff --latest` 就是这里的结果
+      # 变更部分只用本地 git 历史，不调 GitHub API：本地 `git cliff --latest` 就是这里的结果
       - name: 生成 release notes
-        run: git cliff --config cliff.toml --latest --strip header --output RELEASE_NOTES.md
+        run: |
+          git cliff --config cliff.toml --latest --strip header --output CHANGES.md
+          {
+            echo "## 下载"
+            echo
+            python3 scripts/release.py guide --label "$GITHUB_REF_NAME"
+            echo
+            echo "怎么核验、怎么运行、从旧版升级要注意什么，见[下载说明]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/019-distribution.md)。"
+            echo
+            cat CHANGES.md
+          } > RELEASE_NOTES.md
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-notes
           path: RELEASE_NOTES.md
+          if-no-files-found: error
 
-  build-server:
+  build:
     needs: prepare
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Rust 工具链
-        uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          toolchain: nightly-2026-02-28
-
-      - name: Rust 编译缓存
-        uses: Swatinem/rust-cache@v2
-
-      - name: 构建服务端二进制
-        run: |
-          cargo build --release -p synap-node -p synap-relay
-          tar -C target/release -czf "synap-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" \
-            synap-node synap-relay
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: server-linux-x86_64
-          path: synap-*-linux-x86_64.tar.gz
-
-  build-client-linux:
-    needs: prepare
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Linux 桌面依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libsecret-1-dev
-
-      - name: Rust 工具链
-        uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          toolchain: nightly-2026-02-28
-
-      - name: Rust 编译缓存
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            .
-            crates/synap-bridge
-
-      - name: Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: 3.50.1
-          cache: true
-
-      - name: 构建 Linux 客户端
-        run: |
-          cd client
-          flutter pub get
-          flutter build linux --release
-          tar -C build/linux/x64/release/bundle -czf "../synap-client-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" .
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: client-linux-x86_64
-          path: synap-client-*-linux-x86_64.tar.gz
-
-  build-client-windows:
-    needs: prepare
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: 配置 MSVC 环境
-        uses: ilammy/msvc-dev-cmd@v1
-
-      - name: 安装 NASM（aws-lc-sys 需要）
-        shell: pwsh
-        run: |
-          choco install nasm -y
-          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
-      - name: Rust 工具链
-        uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          toolchain: nightly-2026-02-28
-          target: x86_64-pc-windows-msvc
-
-      - name: Rust 编译缓存
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            .
-            crates/synap-bridge
-
-      - name: Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: 3.50.1
-          cache: true
-
-      - name: 构建 Windows 客户端
-        env:
-          CARGO_BUILD_WARNINGS: warn
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          cd client
-          flutter pub get
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          flutter build windows --release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath "..\synap-client-${env:GITHUB_REF_NAME}-windows-x86_64.zip" -Force
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: client-windows-x86_64
-          path: synap-client-*-windows-x86_64.zip
-
-  build-client-android:
-    needs: prepare
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Java 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: 安装 32 位宿主编译依赖（LuaJIT armv7 需要）
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-multilib
-
-      - name: Android NDK 28.2
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
-
-      - name: Rust 工具链
-        uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          toolchain: nightly-2026-02-28
-          target: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-
-      - name: Rust 编译缓存
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            .
-            crates/synap-bridge
-
-      - name: Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: 3.50.1
-          cache: true
-
-      - name: 构建 Android APK
-        env:
-          CARGO_BUILD_WARNINGS: warn
-        run: |
-          cd client
-          flutter pub get
-          flutter build apk --release
-          cp build/app/outputs/flutter-apk/app-release.apk "../synap-client-${GITHUB_REF_NAME}-android.apk"
-
-      - name: 检查 APK 内的 Android 桥接库
-        shell: bash
-        run: |
-          apk="synap-client-${GITHUB_REF_NAME}-android.apk"
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            so="$RUNNER_TEMP/libsynap_bridge-$abi.so"
-            unzip -p "$apk" "lib/$abi/libsynap_bridge.so" > "$so"
-            symbols=$(readelf --dyn-syms --wide "$so")
-            if grep -Eq '[[:space:]]UND[[:space:]]+__clear_cache(@|$)' <<< "$symbols"; then
-              echo "::error::$abi 的 libsynap_bridge.so 仍依赖外部 __clear_cache"
-              exit 1
-            fi
-          done
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: client-android
-          path: synap-client-*-android.apk
+    uses: ./.github/workflows/build.yml
+    with:
+      plan: ${{ needs.prepare.outputs.plan }}
+      label: ${{ github.ref_name }}
+      version: ${{ needs.prepare.outputs.version }}
 
   publish:
-    needs:
-      - prepare
-      - build-server
-      - build-client-linux
-      - build-client-windows
-      - build-client-android
+    needs: [prepare, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      LABEL: ${{ github.ref_name }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # 要找上一个 tag
+          persist-credentials: false
+
+      # 每个 artifact 放进各自的目录：合并下载会让同名文件先互相覆盖，再查就晚了。
       - uses: actions/download-artifact@v4
         with:
-          merge-multiple: true
-          path: dist
+          pattern: "{client,server}-*"
+          path: artifacts
 
-      - uses: softprops/action-gh-release@v3
+      - uses: actions/download-artifact@v4
         with:
-          name: ${{ github.ref_name }}
-          body_path: dist/RELEASE_NOTES.md
-          files: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/*.apk
-          fail_on_unmatched_files: true
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: false
+          name: release-notes
+          path: notes
+
+      - name: 核对全部产物
+        run: |
+          python3 scripts/release.py collect --targets release --in artifacts --out dist
+          previous="$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_SHA^" || true)"
+          python3 scripts/release.py report --sizes "dist/synap-$LABEL-sizes.json" \
+            --previous-tag "$previous" > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+      # 先传到草稿，从草稿下载回来核对，再公开。中途失败时用户看不到缺件的版本。
+      - name: 发布
+        run: |
+          state="$(gh release view "$LABEL" --json isDraft --jq .isDraft 2>/dev/null || echo none)"
+          case "$state" in
+            false) echo "::error::$LABEL 已经发布，已发布的版本不改"; exit 1 ;;
+            true) gh release delete "$LABEL" --yes ;; # 上次失败留下的草稿
+          esac
+          flags=()
+          if [[ "$LABEL" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$LABEL" dist/* --draft --verify-tag \
+            --title "$LABEL" --notes-file notes/RELEASE_NOTES.md "${flags[@]}"
+          gh release download "$LABEL" --dir downloaded
+          python3 scripts/release.py verify --dir downloaded
+          gh release edit "$LABEL" --draft=false

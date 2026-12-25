@@ -1,0 +1,93 @@
+name: release-preview
+
+# 发布预演：和正式发布走同一套构建、校验与汇总，但只读仓库，不建 Release。
+# 手动触发时选目标；macos-dmg 也调用它。
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: release、preview、all，或逗号分隔的目标 id（写错会列出全部可选项）
+        type: string
+        default: client-android-arm64-v8a
+  workflow_call:
+    inputs:
+      targets:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      label: ${{ steps.plan.outputs.label }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: 生成构建计划
+        id: plan
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          plan="$(python3 scripts/release.py plan --targets "$TARGETS")"
+          version="$(sed -n 's/^version:[[:space:]]*//p' client/pubspec.yaml | head -1)"
+          version="${version%%+*}"
+          {
+            echo "plan=$plan"
+            echo "version=$version"
+            echo "label=$version-${GITHUB_SHA::7}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    uses: ./.github/workflows/build.yml
+    with:
+      plan: ${{ needs.prepare.outputs.plan }}
+      label: ${{ needs.prepare.outputs.label }}
+      version: ${{ needs.prepare.outputs.version }}
+
+  summary:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # 要找上一个 tag
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: 核对产物并生成摘要
+        env:
+          TARGETS: ${{ inputs.targets }}
+          LABEL: ${{ needs.prepare.outputs.label }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/release.py collect --targets "$TARGETS" --in artifacts --out dist
+          previous="$(git describe --tags --abbrev=0 --match 'v*' || true)"
+          {
+            echo "预演产物，不是正式发布。"
+            echo
+            python3 scripts/release.py report --sizes "dist/synap-$LABEL-sizes.json" --previous-tag "$previous"
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+      # 安装包已经在各自的 artifact 里，这里只留摘要和体积，不再存一份。
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: |
+            dist/SHA256SUMS
+            dist/synap-*-sizes.json
+          if-no-files-found: error
+          retention-days: 14
