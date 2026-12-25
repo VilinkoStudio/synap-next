@@ -95,37 +95,6 @@ class ViewMeta {
       'ViewMeta($id@$revision, slot=$slot, density=$densities)';
 }
 
-/// 匹配目标：实体能力（schema / traits）或投影行（projection / row 字段）。
-class ViewTarget {
-  const ViewTarget({
-    this.id,
-    this.schema,
-    this.projection,
-    this.traits = const <String>[],
-    this.params = const <String, dynamic>{},
-  });
-
-  final String? id;
-  final String? schema;
-  final String? projection;
-  final List<String> traits;
-  final Map<String, dynamic> params;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is ViewTarget &&
-          id == other.id &&
-          schema == other.schema &&
-          projection == other.projection &&
-          traits.length == other.traits.length &&
-          traits.every(other.traits.contains);
-
-  @override
-  int get hashCode =>
-      Object.hash(id, schema, projection, Object.hashAllUnordered(traits));
-}
-
 /// 一条命中候选及其阶梯级别，便于 UI 显示与单测断言。
 class ViewMatch {
   const ViewMatch(this.meta, this.specificity, this.score);

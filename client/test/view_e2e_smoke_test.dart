@@ -343,6 +343,9 @@ class _TestWorkspace extends WorkspaceController {
   final WorkspacePage page;
   final RangeStore _store;
 
+  @override
+  bool isBoundTo(SynapBackend backend) => identical(_store.backend, backend);
+
   late final WorkspaceViewport _viewport = _TestViewport(
     this,
     page: page,

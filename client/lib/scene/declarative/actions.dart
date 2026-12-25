@@ -50,6 +50,13 @@ extension _RendererActions on _DeclarativeViewRendererState {
     }
   }
 
+  // 宿主可能已经解绑，但 Flutter 还没有替换上一帧的 Widget。
+  bool _current(DeclarativeViewRenderer origin) =>
+      mounted &&
+      identical(widget.backend, origin.backend) &&
+      widget.data.entityId == origin.data.entityId &&
+      (origin.data.isCurrent?.call() ?? true);
+
   Future<void> _runCall(Map<String, dynamic> action, _Scope scope) async {
     final entityId = widget.data.entityId;
     final trait = action['trait'];
@@ -64,29 +71,21 @@ extension _RendererActions on _DeclarativeViewRendererState {
     }
     final args = _evalArgs(action['args'], scope);
 
+    final origin = widget;
     _update(() => _busy = true);
     try {
-      final data = widget.data;
-      final backend = widget.backend;
-      final guard = data.beforeCall;
-      if (guard != null) {
-        await guard(trait, method);
-        if (!mounted ||
-            !identical(backend, widget.backend) ||
-            widget.data.entityId != entityId) {
-          return;
-        }
-      }
-      await backend.callEntity(entityId, trait, method, args);
-      final refresh = data.afterCall;
+      final guard = origin.data.beforeCall;
+      if (guard != null) await guard(trait, method);
+      if (!_current(origin)) return;
+      await origin.backend.callEntity(entityId, trait, method, args);
+      if (!_current(origin)) return;
+      final refresh = origin.data.afterCall;
       if (refresh != null) await refresh();
-      if (!mounted) return;
-      _snack('已更新');
+      if (_current(origin)) _snack('已更新');
     } catch (error) {
-      if (!mounted) return;
-      _snack('写入失败：${_shortError(error)}');
+      if (_current(origin)) _snack('写入失败：${_shortError(error)}');
     } finally {
-      if (mounted) _update(() => _busy = false);
+      if (_current(origin)) _update(() => _busy = false);
     }
   }
 
@@ -98,15 +97,23 @@ extension _RendererActions on _DeclarativeViewRendererState {
     }
     final prefill = _evalArgs(action['args'], scope);
 
+    final origin = widget;
+    final backend = origin.backend;
+    // 表单可以比行本身活得久。提交只要求原库仍有效，返回页面则需要原行。
+    final isCurrent = origin.data.isCurrent ?? () => _current(origin);
+    Future<String> create(Map<String, dynamic> values) {
+      if (!isCurrent()) throw StateError('资料库已切换，请重新打开表单');
+      return backend.createEntity(schema, values);
+    }
+
     _update(() => _busy = true);
     try {
-      final backend = widget.backend;
       final info = await backend.schemaInfo(schema);
-      if (!mounted || !identical(backend, widget.backend)) return;
+      if (!mounted || !_current(origin)) return;
 
       final missing = _missingConstructArgs(info, prefill);
       final id = missing.isEmpty
-          ? await backend.createEntity(schema, prefill)
+          ? await create(prefill)
           : await openEntryForm(
               context,
               backend,
@@ -115,17 +122,15 @@ extension _RendererActions on _DeclarativeViewRendererState {
               parameters: missing,
               prefill: null,
               selection: '',
-              create: (values) =>
-                  backend.createEntity(schema, {...prefill, ...values}),
+              create: (values) => create({...prefill, ...values}),
             );
-      if (!mounted || id == null) return;
+      if (id == null || !_current(origin)) return;
       _snack('已新建记录');
       widget.onOpenEntity?.call(id);
     } catch (error) {
-      if (!mounted) return;
-      _snack('新建失败：${_shortError(error)}');
+      if (_current(origin)) _snack('新建失败：${_shortError(error)}');
     } finally {
-      if (mounted) _update(() => _busy = false);
+      if (_current(origin)) _update(() => _busy = false);
     }
   }
 

@@ -31,12 +31,17 @@ class LiveEntityPageView extends StatefulWidget {
   State<LiveEntityPageView> createState() => _LiveEntityPageViewState();
 }
 
+const _recordChanged = '页面已换成另一条记录，这里的内容没有保存';
+
 class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   Map<String, dynamic>? _entity;
   Map<String, dynamic>? _schema;
   final Map<String, Map<String, dynamic>> _traitDefs = {};
   String? _error;
-  bool _saving = false;
+
+  /// 正在进行的保存。换目标会清掉它，迟到的旧保存就解不了新目标的锁。
+  Object? _save;
+  bool get _saving => _save != null;
   bool _showHostPanel = false;
   bool _editingBody = false;
   String? _bodyEditError;
@@ -44,6 +49,10 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   String _selection = '';
   int _loadVersion = 0;
   String? _verifiedContextId;
+
+  /// 取不到的根视图每次重建都会重试。已经退回普通页面的就留在普通页面，
+  /// 不用加载圈替掉正在读写的内容。
+  Object? _failedRoot;
 
   late ViewMatcher _matcher = ViewMatcher.fromCatalog(widget.catalog);
   final _choice = SavedViewChoice();
@@ -68,12 +77,10 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
   }
 
   void _bindChoice() {
-    final projections = widget.catalog?['projections'] as List? ?? [];
-    final supported = projections.any(
-      (p) => p is Map && p['name'] == 'synap.settings/view_preferences',
-    );
     _choice.bind(
-      supported ? widget.backend : null,
+      _publishes(widget.catalog, 'synap.settings/view_preferences')
+          ? widget.backend
+          : null,
       'entity/${widget.entityId}',
     );
   }
@@ -99,7 +106,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       _entity = null;
       _error = null;
       _traitDefs.clear();
-      _saving = false;
+      _save = null;
       _showHostPanel = false;
       _editingBody = false;
       _bodyEditError = null;
@@ -240,7 +247,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       }
       await workspace.deleteEntity(entityId);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || !currentTarget()) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(behavior: SnackBarBehavior.floating, content: Text('删除失败：$e')),
       );
@@ -284,7 +291,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       }
       if (!currentTarget() || _verifiedContextId != contextId) return;
       await workspace.removeFromContext(contextId, entityId);
-      if (!mounted) return;
+      if (!mounted || !currentTarget()) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           behavior: SnackBarBehavior.floating,
@@ -293,7 +300,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       );
       unawaited(_resolveMembership(_loadVersion));
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || !currentTarget()) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(behavior: SnackBarBehavior.floating, content: Text('移出失败：$e')),
       );
@@ -329,28 +336,50 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     Map<String, dynamic> args,
     String okMsg,
   ) async {
+    if (!_writable || _saving) return;
+    final current = _openedRecord();
     final source = _entity;
-    setState(() => _saving = true);
+    final save = Object();
+    setState(() => _save = save);
     try {
       await widget.backend.callEntity(widget.entityId, trait, method, args);
-      if (!mounted || source != _entity) return;
+      if (!mounted || !current() || source != _entity) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(behavior: SnackBarBehavior.floating, content: Text(okMsg)),
       );
       await _load();
     } catch (e) {
-      if (!mounted || source != _entity) return;
+      if (!mounted || !current() || source != _entity) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(behavior: SnackBarBehavior.floating, content: Text('写入失败：$e')),
       );
     } finally {
-      if (mounted) setState(() => _saving = false);
+      _finish(save);
     }
+  }
+
+  void _finish(Object save) {
+    if (mounted && identical(_save, save)) setState(() => _save = null);
+  }
+
+  /// 对话框和全屏编辑打开时的那条记录是否还在这一页上。同 ID 换库不算；
+  /// 刷新目录或重读同一条记录不影响。
+  bool Function() _openedRecord() {
+    final backend = widget.backend;
+    final entityId = widget.entityId;
+    final bound = _bindingOf(widget.viewport, backend, () => mounted);
+    return () =>
+        mounted &&
+        bound() &&
+        identical(widget.backend, backend) &&
+        widget.entityId == entityId;
   }
 
   bool get _writable {
     final e = _entity;
-    if (e == null) return false;
+    if (e == null || (widget.viewport != null && !_boundWorkspace)) {
+      return false;
+    }
     return _canWriteRecord(e) && _schema != null;
   }
 
@@ -376,10 +405,12 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
 
   Future<void> _saveBodyEdit() async {
     if (!_writable || _saving) return;
+    final current = _openedRecord();
     final source = _entity;
     final nextBody = _bodyEditCtrl.text;
+    final save = Object();
     setState(() {
-      _saving = true;
+      _save = save;
       _bodyEditError = null;
     });
     try {
@@ -389,7 +420,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         'set_body',
         {'body': nextBody},
       );
-      if (!mounted || source != _entity) return;
+      if (!mounted || !current() || source != _entity) return;
       setState(() {
         _editingBody = false;
         _bodyEditError = null;
@@ -402,68 +433,80 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
       );
       await _load();
     } catch (e) {
-      if (!mounted || source != _entity) return;
+      if (!mounted || !current() || source != _entity) return;
       setState(() => _bodyEditError = '写入失败：$e');
     } finally {
-      if (mounted) setState(() => _saving = false);
+      _finish(save);
     }
   }
 
   Future<void> _openBodyFocusEditor(String titleStr) async {
-    final result = await Navigator.of(context).push<bool>(
-      MaterialPageRoute<bool>(
-        fullscreenDialog: true,
-        builder: (ctx) {
-          final t = SynapTokens.of(ctx);
-          return Scaffold(
-            backgroundColor: t.canvasBg,
-            appBar: AppBar(
-              title: Text(
-                titleStr.isEmpty ? '专注编辑正文' : titleStr,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: t.textStyle(SynapTextRole.title),
-              ),
-              leading: IconButton(
-                tooltip: '退出全屏',
-                icon: const Icon(Icons.close_fullscreen_rounded),
-                onPressed: () => Navigator.pop(ctx, false),
-              ),
-              actions: [
-                Padding(
-                  padding: const EdgeInsets.only(right: 12),
-                  child: SynapButton(
-                    label: '保存',
-                    kind: SynapButtonKind.primary,
-                    compact: true,
-                    onPressed: () => Navigator.pop(ctx, true),
-                  ),
+    final isCurrent = _openedRecord();
+    // 详情页可能在全屏路由之前销毁。路由独占控制器，退场动画结束后再释放。
+    final editor = TextEditingController.fromValue(_bodyEditCtrl.value);
+    final route = MaterialPageRoute<bool>(
+      fullscreenDialog: true,
+      builder: (ctx) {
+        final t = SynapTokens.of(ctx);
+        // 记录换掉后不关编辑器，写下的内容还能复制走。
+        void save() => isCurrent() && _writable && !_saving
+            ? Navigator.pop(ctx, true)
+            : ScaffoldMessenger.of(ctx).showSnackBar(
+                const SnackBar(
+                  behavior: SnackBarBehavior.floating,
+                  content: Text(_recordChanged),
                 ),
-              ],
+              );
+        return Scaffold(
+          backgroundColor: t.canvasBg,
+          appBar: AppBar(
+            title: Text(
+              titleStr.isEmpty ? '专注编辑正文' : titleStr,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: t.textStyle(SynapTextRole.title),
             ),
-            body: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 860),
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: SynapMarkdownEditor(
-                    controller: _bodyEditCtrl,
-                    expand: true,
-                    autofocus: true,
-                    hintText: '写下正文，支持 Markdown…',
-                    onSubmit: () => Navigator.pop(ctx, true),
-                    onCancel: () => Navigator.pop(ctx, false),
-                  ),
+            leading: IconButton(
+              tooltip: '退出全屏',
+              icon: const Icon(Icons.close_fullscreen_rounded),
+              onPressed: () => Navigator.pop(ctx, false),
+            ),
+            actions: [
+              Padding(
+                padding: const EdgeInsets.only(right: 12),
+                child: SynapButton(
+                  label: '保存',
+                  kind: SynapButtonKind.primary,
+                  compact: true,
+                  onPressed: save,
                 ),
               ),
+            ],
+          ),
+          body: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 860),
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: SynapMarkdownEditor(
+                  controller: editor,
+                  expand: true,
+                  autofocus: true,
+                  hintText: '写下正文，支持 Markdown…',
+                  onSubmit: save,
+                  onCancel: () => Navigator.pop(ctx, false),
+                ),
+              ),
             ),
-          );
-        },
-      ),
+          ),
+        );
+      },
     );
-    if (result == true && mounted) {
-      await _saveBodyEdit();
-    }
+    unawaited(route.completed.then((_) => editor.dispose()));
+    final result = await Navigator.of(context).push(route);
+    if (!isCurrent()) return;
+    _bodyEditCtrl.value = editor.value;
+    if (result == true) await _saveBodyEdit();
   }
 
   Future<void> _editDialog(
@@ -472,13 +515,19 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     int maxLines = 8,
     required Future<void> Function(String) onSave,
   }) async {
+    final isCurrent = _openedRecord();
     await showDialog<void>(
       context: context,
       builder: (_) => _LiveTextEditDialog(
         title: title,
         initial: initial,
         maxLines: maxLines,
-        onSave: onSave,
+        onSave: (text) async {
+          if (!isCurrent() || !_writable || _saving) {
+            throw StateError(_recordChanged);
+          }
+          await onSave(text);
+        },
       ),
     );
   }
@@ -569,11 +618,9 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
     final heads = entity['heads'] as int? ?? 1;
     final unknownPlugin = entity['schema'] is String && _schema == null;
 
-    final projections = widget.catalog?['projections'];
     final showMembers =
         traits['std/Context@1']?['members'] is List &&
-        projections is List &&
-        projections.any((p) => p is Map && p['name'] == _membersProjection);
+        _publishes(widget.catalog, _membersProjection);
     final remainingTraits = Map<String, dynamic>.of(traits)
       ..remove('std/Titled@1')
       ..remove('std/HasText@1')
@@ -632,29 +679,7 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         ),
     ];
 
-    final schemaId = entity['schema'] is String
-        ? entity['schema'] as String
-        : null;
-    final target = ViewTarget(
-      id: widget.entityId,
-      schema: schemaId,
-      traits: _traitValues(traits).keys.toList(),
-    );
-    final data = ViewData(
-      entityId: widget.entityId,
-      traits: traits,
-      beforeCall: (trait, _) async {
-        if (!_writable ||
-            _saving ||
-            !identical(_entity, entity) ||
-            !target.traits.contains(trait)) {
-          throw StateError('该记录不可写或已变化');
-        }
-      },
-      afterCall: () async {
-        if (mounted && identical(_entity, entity)) await _load();
-      },
-    );
+    final target = _Evidence.entity(widget.entityId, entity);
     final matcher = _matcher;
 
     final canEditBody = bodyStr != null && _writable && !_saving;
@@ -790,17 +815,33 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
             ],
           );
 
+    final backend = widget.backend;
     final composition = _ViewComposition(
       _ViewHost(
-        backend: widget.backend,
+        backend: backend,
         matcher: matcher,
         catalog: widget.catalog,
         open: widget.onOpenEntity,
+        isCurrent: _bindingOf(
+          widget.viewport,
+          backend,
+          () => mounted && identical(widget.backend, backend),
+        ),
       ),
       Density.page,
       target,
-      data,
       pinned: _pinnedViewId,
+      beforeCall: (trait, _) async {
+        if (!_writable ||
+            _saving ||
+            !identical(_entity, entity) ||
+            !target.capabilities.contains(trait)) {
+          throw StateError('该记录不可写或已变化');
+        }
+      },
+      afterCall: () async {
+        if (mounted && identical(_entity, entity)) await _load();
+      },
     );
     final lensMatches = composition.matches;
     final pageFrame = composition.frame(
@@ -919,20 +960,20 @@ class _LiveEntityPageViewState extends State<LiveEntityPageView> {
         heads != 1) {
       return ordinary(composition.root(pageFrame));
     }
+    final slot = (ObjectKey(widget.backend), matcher, root, widget.entityId);
     return FutureBuilder<Map<String, dynamic>?>(
-      key: ValueKey((
-        ObjectKey(widget.backend),
-        matcher,
-        root,
-        widget.entityId,
-      )),
+      key: ValueKey(slot),
       future: matcher.loadAst(widget.backend, root),
       builder: (context, snapshot) {
-        if (snapshot.connectionState != ConnectionState.done) {
+        if (snapshot.connectionState != ConnectionState.done &&
+            _failedRoot != slot) {
           return const Center(child: CircularProgressIndicator());
         }
-        if (!snapshot.hasData) return ordinary(pageFrame);
-        final group = PageTabs.bind(snapshot.data, data);
+        if (!snapshot.hasData) {
+          _failedRoot = slot;
+          return ordinary(pageFrame);
+        }
+        final group = PageTabs.bind(snapshot.data, composition.data);
         if (group == null) return ordinary(composition.root(pageFrame));
         return _SceneStream(
           host: composition.children,
