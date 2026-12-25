@@ -18,18 +18,9 @@ on:
       - ".github/workflows/macos-dmg.yml"
       - ".github/workflows/build.yml"
       - ".github/workflows/release-preview.yml"
-  # 开发线覆盖整个内核；PR 只在客户端、桥接层或打包配置变化时生成预览包。
+  # 事件的 paths 可能只包含栈顶这一层；在分配 macOS runner 前检查累计改动。
   pull_request:
     branches: [main]
-    paths:
-      - "client/**"
-      - "crates/synap-bridge/**"
-      - ".fvmrc"
-      - "release/**"
-      - "scripts/release.py"
-      - ".github/workflows/macos-dmg.yml"
-      - ".github/workflows/build.yml"
-      - ".github/workflows/release-preview.yml"
 
 permissions:
   contents: read
@@ -39,7 +30,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 只有栈顶的普通 PR（或不在 Stack 里的 PR）才检查是否需要预览包。
   preview:
+    if: github.event_name == 'pull_request' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.filter.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.stack.base.sha || github.event.pull_request.base.sha }}
+        run: |
+          if ! git rev-parse --verify --quiet "$BASE_SHA^{commit}" >/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          fi
+          changed="$(git diff --no-renames --name-only "$BASE_SHA" HEAD -- \
+            client/ crates/synap-bridge/ .fvmrc release/ scripts/release.py \
+            .github/workflows/macos-dmg.yml .github/workflows/build.yml .github/workflows/release-preview.yml)"
+          if [ -n "$changed" ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-dmg:
+    needs: preview
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.preview.outputs.needed == 'true') }}
     uses: ./.github/workflows/release-preview.yml
     with:
       targets: client-macos-universal

@@ -137,7 +137,7 @@ workflow 先校验三件事，任一不满足直接失败：
 - tag 指向的提交在 `main` 上；
 - tag 版本与 `client/pubspec.yaml` 一致。
 
-校验通过后构建 `release/targets.json` 里 `channel` 为 `release` 的全部目标，逐包检查，和清单核对无误才创建 GitHub Release。少一个包就不发布。发布说明由下载表和 `cliff.toml` 从上一个 tag 到当前 tag 的提交生成；带 `-` 的版本（如 `v0.2.0-rc.1`）自动标为 prerelease。
+校验通过后构建 `release/targets.json` 里 `channel` 为 `release` 的全部目标，逐包检查，和清单核对无误才创建 GitHub Release。少一个包就不发布。上传先建成草稿，下载回来按 `SHA256SUMS` 核对后才公开；中途失败只留下草稿，用户看不到缺件的版本。发布说明由下载表和 `cliff.toml` 从上一个 tag 到当前 tag 的提交生成；带 `-` 的版本（如 `v0.2.0-rc.1`）自动标为 prerelease。
 
 清单、预演、每个包检查了什么、怎么加新的平台，见 [019 下载与发布](docs/019-distribution.md)。
 

@@ -44,7 +44,7 @@ flowchart LR
 * **离线维护：** `synap-node gc --data-dir <库目录>` 独占已有卷，默认只统计。`--collect` 回收不可达记录；`--compact` 先回收再压实。命令不通过 HTTP 或 MCP 远程执行，见 [014 回收](014-gc.md)。
 * **App HTTP / WebSocket：** 与客户端相同的窄腰契约，给界面和外部应用取数。
 * **MCP：** 独立 listener 上的 AI 工具面；外部 agent 直接连，或经 `synap-cli` 从 stdio 转发。
-* **同步对端：** `serve` 打开已启用设备直连的库时恢复本机成员身份和暂停状态，不自动创建成员。也可用 `--relay` 连接持久盲中继。邀请和加入只在原生客户端操作，见 [017](017-trust-pool.md)。
+* **同步对端：** `serve` 打开已启用设备直连的库时恢复本机成员身份和暂停状态，不自动创建成员。也可用 `--relay` 连接持久盲中继；连接状态和出错原因写进日志，不含地址和密钥。邀请和加入只在原生客户端操作，见 [017](017-trust-pool.md)。
 * **托管 Web 客户端：** Web 客户端由 `client/` 构建（Flutter Web 纯 Dart，无 Rust/wasm 内核），浏览器经 `synap-http` 连接本节点的库。`serve --web-dir <目录>`（环境变量 `SYNAP_NODE_WEB_DIR`）把 `flutter build web --release` 的产物或发布的 `synap-web-*` 解压目录挂到 App listener 的根路径，和 `/v1/*` 同源；不给就只提供接口。节点只读这个目录，不为界面保存任何状态。
 * **多个库：** 像 CouchDB 的多个数据库一样，一个节点可以承载多个相互隔离的库，各自装各自的插件。个人数据是一个库，自己其他项目的小数据可以是另一个库。
 

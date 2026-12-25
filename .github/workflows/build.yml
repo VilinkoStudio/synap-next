@@ -70,12 +70,20 @@ jobs:
       - name: 构建服务端二进制
         run: cargo build --release --locked -p synap-node -p synap-relay
 
+      # `synap-node check` 用同目录下的静态分析器，和节点、中继一起发布。
+      - name: 构建 Luau 静态分析器
+        run: |
+          cmake -S tools/luau-check -B target/luau-check -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/luau-check --target synap-luau-check --parallel
+          cp target/luau-check/synap-luau-check target/release/
+
       - name: 打包并校验
         run: |
           file="$(python3 scripts/release.py name --target "$ID")"
           python3 scripts/release.py stamp --target "$ID" > target/release/synap-build.json
           mkdir out
-          tar -C target/release -czf "out/$file" synap-node synap-relay synap-build.json
+          tar -C target/release -czf "out/$file" \
+            synap-node synap-relay synap-luau-check synap-build.json
           python3 scripts/release.py check --target "$ID" --file "out/$file"
 
       - uses: actions/upload-artifact@v4

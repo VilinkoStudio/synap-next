@@ -97,7 +97,7 @@ jobs:
           if grep -Eq '^(design/|\.github/workflows/ci\.yml$)' <<< "$changed"; then
             design=true
           fi
-          if echo "$changed" | grep -Eq '^(release/|scripts/(test_)?release\.py$|docs/019-distribution\.md$|\.github/workflows/)'; then
+          if grep -Eq '^(release/|scripts/(test_)?release\.py$|docs/019-distribution\.md$|tools/luau-check/|\.github/workflows/)' <<< "$changed"; then
             release=true
           fi
 

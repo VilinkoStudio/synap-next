@@ -41,7 +41,11 @@ class TempCase(unittest.TestCase):
 class PlanTest(TempCase):
     def test_release_set_and_single_preview(self):
         ids = {t["id"] for group in release.plan(MANIFEST, "release").values() for t in group}
-        self.assertLessEqual({"client-android-arm64-v8a", "server-linux-arm64", "client-macos-universal"}, ids)
+        self.assertLessEqual({
+            "client-android-arm64-v8a", "client-android-armeabi-v7a", "client-android-x86_64",
+            "client-windows-x86_64", "client-macos-universal", "client-linux-x86_64",
+            "server-linux-x86_64", "server-linux-arm64", "client-web",
+        }, ids)
         self.assertNotIn("client-linux-arm64", ids, "预览目标不能进正式发布")
         web = release.plan(MANIFEST, "client-web")
         self.assertEqual([t["id"] for t in web["server"]], ["server-linux-x86_64"], "网页要靠节点验证")
@@ -55,6 +59,15 @@ class PlanTest(TempCase):
         for channel in ("release", "preview"):
             block = re.search(rf"<!-- guide:{channel} -->\n(.*?)<!-- /guide -->", text, re.S)
             self.assertEqual(block[1], release.guide(MANIFEST, "<版本>", channel), "用 release.py guide 重新生成")
+
+    def test_android_abi_version_codes(self):
+        codes = {arch: release.android_version_code(arch, 2) for arch in ("armeabi-v7a", "arm64-v8a", "x86_64")}
+        self.assertEqual(codes, {"armeabi-v7a": 1002, "arm64-v8a": 2002, "x86_64": 4002})
+        pubspec = self.temp / "pubspec.yaml"
+        pubspec.write_text("name: app\nversion: 1.2.3-rc.1+7\n", encoding="utf-8")
+        self.assertEqual(release.pubspec_build(pubspec), 7)
+        pubspec.write_text("name: app\nversion: 1.2.3\n", encoding="utf-8")
+        self.assertEqual(release.pubspec_build(pubspec), 1)
 
 
 class CollectTest(TempCase):
@@ -180,14 +193,17 @@ class CheckTest(TempCase):
         self.manifest = copy.deepcopy(MANIFEST)
         self.manifest["layouts"]["server"].pop("glibc_max")
 
-    def check(self, arch, program=None, mode=0o755, twice=False, stamp_commit=COMMIT):
+    def check(self, arch, program=None, mode=0o755, twice=False, stamp_commit=COMMIT, skip=()):
         target = release.get_target(self.manifest, f"server-linux-{arch}")
         artifact = self.temp / release.file_name(target, LABEL)
         stamp = self.temp / "synap-build.json"
         stamp.write_text(json.dumps(release.build_stamp(target, VERSION, stamp_commit)), encoding="utf-8")
         with tarfile.open(artifact, "w:gz") as archive:
             archive.add(stamp, "synap-build.json")
-            for name in ("synap-node", "synap-relay", *(["./synap-node"] if twice else [])):
+            names = [name for name in ("synap-node", "synap-relay", "synap-luau-check") if name not in skip]
+            if twice:
+                names.append("./synap-node")
+            for name in names:
                 info = archive.gettarinfo(program or self.program, name)
                 info.mode = mode
                 with open(program or self.program, "rb") as file:
@@ -196,7 +212,8 @@ class CheckTest(TempCase):
 
     def test_real_program(self):
         record = self.check(self.host)
-        self.assertEqual(record["components"]["node"], self.program.stat().st_size)
+        for part in ("node", "relay", "luau-check"):
+            self.assertEqual(record["components"][part], self.program.stat().st_size)
         self.assertRegex(record["glibc"], r"^2\.\d+$")
 
     def test_rejections(self):
@@ -208,6 +225,7 @@ class CheckTest(TempCase):
             ("重复路径", dict(arch=self.host, twice=True)),
             ("与本次构建不符", dict(arch=self.host, stamp_commit="d" * 40)),
             ("被截断", dict(arch=self.host, program=cut)),
+            ("缺少 synap-luau-check", dict(arch=self.host, skip=("synap-luau-check",))),
         ]
         for message, options in cases:
             with self.subTest(message), self.assertRaisesRegex(release.ReleaseError, message):

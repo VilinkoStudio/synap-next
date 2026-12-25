@@ -25,7 +25,7 @@
 - `synap-client-` 开头的是有界面的客户端，自带本地库，不需要另外装节点。`synap-` 开头的是没有界面的个人节点和中继，两个程序都在包里。
 - `v0.1.0-alpha.1` 只有一个 Android 通用包，三种架构装在一起，约 100 MiB。之后每种架构单独一个包。
 
-下面这些只有预览，没有放进正式发布。它们由维护者手动构建，登录 GitHub 后在 [Actions](https://github.com/VilinkoStudio/synap-next/actions/workflows/release-preview.yml) 的运行记录里下载，14 天后过期。文件名里是提交号而不是版本号，不要和正式版混用。
+下面这些只有预览，没有放进正式发布。它们由维护者手动构建，登录 GitHub 后在 [Actions](https://github.com/VilinkoStudio/synap-next/actions/workflows/release-preview.yml) 的运行记录里下载，14 天后过期。文件名里是版本号加提交号，不要和正式版混用。
 
 <!-- guide:preview -->
 | 你的设备 | 下载 |
@@ -70,6 +70,8 @@ mkdir synap && tar -xzf synap-<版本>-linux-arm64.tar.gz -C synap
 ./synap/synap-node serve --data-dir ./data        # 首次运行会建库
 ```
 
+包里还有 `synap-luau-check`，`synap-node check` 用它做插件静态检查；开库、同步和运行都不依赖它。
+
 **用浏览器打开节点**：解压网页，启动时告诉节点它在哪里，再打开 <http://127.0.0.1:8790>。
 
 ```bash
@@ -85,7 +87,7 @@ mkdir synap-web && tar -xzf synap-web-<版本>.tar.gz -C synap-web
 
 **Android 目前不能保证覆盖安装。** 正式的签名密钥还没有配置，每次构建用的是当时机器上生成的调试密钥。两次发布的签名不同，系统会拒绝更新，只能先卸载。**卸载会删掉手机里的本地库。** 升级前先在「设置 → 数据与备份」备份或导出，把结果移出 Synap 的目录，确认能读到后再卸载。
 
-从通用包换到分包也是这样。另外，分包的内部版本号按架构加了前缀（armeabi-v7a、arm64-v8a、x86_64 分别从 1001、2001、4001 起），比通用包的 1 大。装过分包后，系统会把换回通用包当成降级。
+从通用包换到分包也是这样。另外，Flutter 给分包的内部版本号是「架构前缀 × 1000 + pubspec 的 build 号（`+` 后面的数字）」：armeabi-v7a 加 1000、arm64-v8a 加 2000、x86_64 加 4000。例如 `0.2.0-alpha.1+2` 的三个包分别是 1002、2002、4002，比旧通用包 `v0.1.0-alpha.1` 的 1 大；以后 build 号增加，三个包一起增加。装过分包后，系统会把换回通用包当成降级。
 
 ## 4. 发布清单
 
@@ -93,7 +95,7 @@ mkdir synap-web && tar -xzf synap-web-<版本>.tar.gz -C synap-web
 
 - `channel` 为 `release` 的目标每次都发，少一个就不发布。`preview` 只在预演里构建。
 - 从预览转正，要先有一次通过的预演，再由有设备的人实际打开过，然后改这一个字段。
-- `layouts` 写同一类包里必须有什么，各架构共用。
+- `layouts` 写同一类包里必须有什么，各架构共用。服务端每种架构都带 `synap-node`、`synap-relay` 和 `synap-luau-check`，打包后逐个检查架构、权限和能否运行。
 
 改完清单后更新 §1 的两张表，否则测试会失败：
 
@@ -146,10 +148,10 @@ gh workflow run release-preview.yml --ref main -f targets=release               
 | 包 | 结构 | 在 CI 里运行 |
 |---|---|---|
 | 全部 | 文件名、必需文件、没有重复路径、每个原生文件的架构 | |
-| Android | 只有一个 ABI，依赖都在包里或由系统提供，没有外部 `__clear_cache`，包名、版本、签名有效 | 不运行 |
+| Android | 只有一个 ABI，依赖都在包里或由系统提供，没有外部 `__clear_cache`，包名、版本、与 ABI 对应的 versionCode、签名有效 | 不运行 |
 | Windows、Linux 客户端 | 版本；Linux 另查可执行权限和动态依赖 | 加载随包的本地内核 |
 | macOS | 映像完整，所有程序和框架都是双架构，签名没有损坏，版本 | 在 ARM64 上加载本地内核，Intel 那一半不运行 |
-| 节点和中继 | 可执行权限、glibc 不高于 2.36、构建信息 | 在 Debian 12 里建库、写入、重开后读回；中继启动应答 |
+| 节点、中继和静态分析器 | 可执行权限、glibc 不高于 2.36、构建信息 | 在 Debian 12 里建库、写入、重开后读回；中继启动应答；静态分析器报告版本 |
 | 网页 | 版本、从根路径加载、渲染引擎随包 | 由同一次构建的节点托管，逐个取回资源 |
 
 记录里写着 `没有运行` 的，只能证明包的结构，不能当作支持该设备的证据。
@@ -160,6 +162,7 @@ gh workflow run release-preview.yml --ref main -f targets=release               
 
 - 「下载」是安装包本身，「解包」是里面全部文件的大小之和。后者包含 Flutter、Dart、Rust 和其他，不要再和下载大小相加。
 - universal 包含两份架构，不能和单架构的包直接比。
+- 服务端包里的 `synap-luau-check` 算「其他」，不和 Rust 写的节点、中继混在一起。
 - 通用 APK 换成分包后显示「不可比」。变小是因为不再重复分发，不是内核优化。
 - 体积变化只提示，不阻断发布。大小来自哪个依赖，见 [018](018-footprint.md)。
 

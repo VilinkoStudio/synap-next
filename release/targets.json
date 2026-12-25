@@ -38,9 +38,13 @@
       "smoke": "bridge"
     },
     "server": {
-      "components": { "node": ["synap-node"], "relay": ["synap-relay"] },
+      "components": {
+        "node": ["synap-node"],
+        "relay": ["synap-relay"],
+        "luau-check": ["synap-luau-check"]
+      },
       "require": ["synap-build.json"],
-      "executable": ["synap-node", "synap-relay"],
+      "executable": ["synap-node", "synap-relay", "synap-luau-check"],
       "glibc_max": "2.36",
       "smoke": "server"
     },

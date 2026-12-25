@@ -53,6 +53,8 @@ ANDROID_SYSTEM = {
     for name in "c m dl log android z EGL GLESv2 GLESv3 vulkan jnigraphics nativewindow "
     "OpenSLES aaudio mediandk camera2ndk stdc++".split()
 }
+# Flutter 给 --split-per-abi 的 versionCode 是 ABI 前缀 × 1000 + pubspec 的 build 号。
+ANDROID_ABI_CODES = {"armeabi-v7a": 1, "arm64-v8a": 2, "x86_64": 4}
 
 
 class ReleaseError(Exception):
@@ -130,20 +132,34 @@ def native_machines(path):
         need(len(head) >= 52 and head[5] == 1, f"{path.name} 的 ELF 头不完整")
         wide = head[4] == 2
         need(len(head) >= (64 if wide else 52), f"{path.name} 的 ELF 头不完整")
-        table = struct.unpack_from("<Q", head, 40)[0] if wide else struct.unpack_from("<I", head, 32)[0]
-        entry, count = struct.unpack_from("<HH", head, 58 if wide else 46)
-        need(table + entry * count <= path.stat().st_size, f"{path.name} 被截断")
+        size = path.stat().st_size
+        if wide:
+            phoff = struct.unpack_from("<Q", head, 32)[0]
+            phentsize, phnum = struct.unpack_from("<HH", head, 54)
+            shoff = struct.unpack_from("<Q", head, 40)[0]
+            shentsize, shnum = struct.unpack_from("<HH", head, 58)
+        else:
+            phoff = struct.unpack_from("<I", head, 28)[0]
+            phentsize, phnum = struct.unpack_from("<HH", head, 42)
+            shoff = struct.unpack_from("<I", head, 32)[0]
+            shentsize, shnum = struct.unpack_from("<HH", head, 46)
+        need(phnum == 0 or (phentsize >= (56 if wide else 32) and phoff + phentsize * phnum <= size),
+             f"{path.name} 被截断")  # fmt: skip
+        need(shnum == 0 or (shentsize >= (64 if wide else 40) and shoff + shentsize * shnum <= size),
+             f"{path.name} 被截断")  # fmt: skip
         return {ELF_MACHINES.get(struct.unpack_from("<H", head, 18)[0], "unknown")}
     if head[:2] == b"MZ" and len(head) >= 64:
         offset = struct.unpack_from("<I", head, 60)[0]
-        need(head[offset : offset + 4] == b"PE\0\0", f"{path.name} 的 PE 头不完整")
+        need(offset + 6 <= len(head) and head[offset : offset + 4] == b"PE\0\0", f"{path.name} 的 PE 头不完整")
         return {PE_MACHINES.get(struct.unpack_from("<H", head, offset + 4)[0], "unknown")}
     if head[:4] == b"\xcf\xfa\xed\xfe":
+        need(len(head) >= 8, f"{path.name} 的 Mach-O 头不完整")
         return {MACHO_CPUS.get(struct.unpack_from("<I", head, 4)[0], "unknown")}
     # Java class 和 universal Mach-O 的魔数相同，靠切片数区分。
     if head[:4] == b"\xca\xfe\xba\xbe" and len(head) >= 8:
         count = struct.unpack_from(">I", head, 4)[0]
         if 0 < count <= 8:
+            need(len(head) >= 8 + 20 * count, f"{path.name} 的 Mach-O 头不完整")
             return {
                 MACHO_CPUS.get(struct.unpack_from(">I", head, 8 + 20 * index)[0], "unknown")
                 for index in range(count)
@@ -253,6 +269,16 @@ def apple_version(version):
     return ".".join(part for part in re.sub(r"[^\d.]", "", version).split(".") if part)
 
 
+def android_version_code(arch, build):
+    return ANDROID_ABI_CODES[arch] * 1000 + build
+
+
+def pubspec_build(path=ROOT / "client" / "pubspec.yaml"):
+    text = Path(path).read_text(encoding="utf-8")
+    match = re.search(r"^version:\s*\S+\+(\d+)\s*$", text, re.M)
+    return int(match[1]) if match else 1
+
+
 def check_android(artifact, root, files, target, layout, version):
     stray = sorted({name.split("/")[1] for name in files if name.startswith("lib/")} - {target["arch"]})
     need(not stray, f"混入了其他 ABI：{stray}")
@@ -267,11 +293,15 @@ def check_android(artifact, root, files, target, layout, version):
     need(match, "读不出 APK 的包名和版本")
     need(match[1] == layout["app_id"], f"包名是 {match[1]}，应为 {layout['app_id']}")
     need(match[3] == version, f"APK 写的版本是 {match[3]}，应为 {version}")
+    code, build = int(match[2]), pubspec_build()
+    expected_code = android_version_code(target["arch"], build)
+    need(code == expected_code,
+         f"APK 的 versionCode 是 {code}，应为 {expected_code}（{target['arch']} 加 build {build}）")  # fmt: skip
     signature = run(android_tool("apksigner"), "verify", "--print-certs", artifact)
     digest = re.search(r"certificate SHA-256 digest: (\w+)", signature)
     need(digest, "读不出 APK 签名证书")
     return {
-        "version_code": int(match[2]),
+        "version_code": code,
         "signer_sha256": digest[1],
         "signing": "debug" if "CN=Android Debug" in signature else "release",
     }
@@ -409,7 +439,9 @@ def node_command(node, temp, *extra):
 
 def smoke_server(root, files, target, layout, node_archive):
     need(MACHINES[target["arch"]] == {host_machine()}, f"这台机器是 {host_machine()}，跑不了 {target['arch']}")
-    node, relay = files["synap-node"], files["synap-relay"]
+    node, relay, analyzer = files["synap-node"], files["synap-relay"], files["synap-luau-check"]
+    version = run(analyzer, "--version").strip()
+    need(version.startswith("synap-luau-check luau "), f"静态分析器版本输出异常：{version}")
     text = "发布前的一次读写"
     with tempfile.TemporaryDirectory(prefix="synap-smoke-") as name:
         temp = Path(name)
@@ -421,7 +453,7 @@ def smoke_server(root, files, target, layout, node_archive):
             need(text in run(node, "get", "--url", url, entity), "写入后读不回原文")
         with service(node_command(node, temp), "synap-node app on", temp / "second") as url:
             need(text in run(node, "get", "--url", url, entity), "重开库后读不回原文")
-    return "节点建库、写入、重开后读回；中继启动并应答"
+    return "节点建库、写入、重开后读回；中继启动并应答；静态分析器可以运行"
 
 
 def smoke_bridge(root, files, target, layout, node_archive):
@@ -588,7 +620,8 @@ def report(manifest, summary, baseline):
             size = baseline["assets"].get(name) if baseline else None
             change = [delta(record["size_bytes"], size) if size else "不可比", "不可比"]
         cells = [record["size_bytes"], record["unpacked_bytes"]]
-        cells += [parts.get("flutter"), parts.get("dart"), rust or None, parts["other"]]
+        other = parts.get("other", 0) + parts.get("luau-check", 0)
+        cells += [parts.get("flutter"), parts.get("dart"), rust or None, other]
         lines.append(f"| {record['id']} | " + " | ".join([*("—" if c is None else mib(c) for c in cells), *change]) + " |")
     lines += ["", f"对照 {baseline['label']}。「不可比」表示那一版没有同一种包，或没有记录解包大小。"
               if baseline else "没有可用的上一版数据，全部不可比。"]  # fmt: skip
