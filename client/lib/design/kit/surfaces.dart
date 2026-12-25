@@ -413,7 +413,12 @@ class SynapScrollCanvas extends StatelessWidget {
       builder: (context, constraints) {
         final hPad = SynapLayout.margin(constraints.maxWidth);
         return SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(hPad, 24, hPad, bottomPadding),
+          padding: EdgeInsets.fromLTRB(
+            hPad,
+            SynapLayout.pageTop,
+            hPad,
+            bottomPadding,
+          ),
           child: Center(
             child: ConstrainedBox(
               constraints: BoxConstraints(maxWidth: maxWidth),

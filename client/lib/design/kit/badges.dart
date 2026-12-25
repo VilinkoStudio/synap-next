@@ -25,13 +25,13 @@ class SynapBadge extends StatelessWidget {
     final (hue, bg) = t.tone(tone);
     // 小字压在同色相的浅底上，往正文色靠一些才读得清。
     final fg = Color.lerp(hue, t.textPrimary, 0.3)!;
-    final radius = t.style == PlatformStyle.windows ? 4.0 : 999.0;
+    final corner = t.style == PlatformStyle.windows ? 4.0 : 999.0;
 
     final content = Container(
       padding: EdgeInsets.symmetric(horizontal: plain ? 2 : 8, vertical: 2.5),
       decoration: BoxDecoration(
         color: plain ? null : bg,
-        borderRadius: BorderRadius.circular(radius),
+        borderRadius: BorderRadius.circular(corner),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -57,9 +57,22 @@ class SynapBadge extends StatelessWidget {
     );
 
     if (onTap == null) return content;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(onTap: onTap, child: content),
+    return Semantics(
+      button: true,
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: onTap,
+          mouseCursor: SystemMouseCursors.click,
+          borderRadius: BorderRadius.circular(corner),
+          splashFactory: t.useSplash
+              ? InkRipple.splashFactory
+              : NoSplash.splashFactory,
+          hoverColor: t.hoverBg,
+          focusColor: t.hoverBg,
+          child: content,
+        ),
+      ),
     );
   }
 }
