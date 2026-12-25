@@ -324,7 +324,15 @@ def check_macos(root):
         ["codesign", "-dv", "--verbose=2", str(root / "Synap.app")], capture_output=True, text=True, check=True
     ).stderr
     # ad-hoc 只能说明文件没被改过，不代表 Apple 认得发布者。
-    return {"signing": "ad-hoc" if "Signature=adhoc" in detail else "certificate"}
+    adhoc = "Signature=adhoc" in detail
+    if adhoc:
+        # codesign 的默认展示格式不是 plist；显式要求 XML，再读实际签入的权限。
+        entitlements = plistlib.loads(run(
+            "codesign", "-d", "--entitlements", "-", "--xml", root / "Synap.app"
+        ).encode())
+        expected = plistlib.loads((ROOT / "client/macos/Runner/Release.entitlements").read_bytes())
+        need(entitlements == expected, f"ad-hoc 包的签名权限与 Release 不符：{sorted(entitlements)}")
+    return {"signing": "ad-hoc" if adhoc else "certificate"}
 
 
 def check_web(root):
