@@ -34,6 +34,8 @@ concurrency:
 
 jobs:
   build-dmg:
+    # 预览包只构建栈顶的集成版本；每层的代码检查仍由 ci.yml 执行。
+    if: github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
     runs-on: macos-15
     timeout-minutes: 60
     env:
