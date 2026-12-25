@@ -11,6 +11,7 @@
 //! synap-node call   <id> --trait <name@major> --method <name> --args <json> [--draft <id>]
 //! synap-node rows   --projection <name> [--key '["prefix"]'] [--limit N] [--draft <id>]
 //! synap-node draft  open|list|changeset|undo|apply|discard|batch
+//! synap-node ingest --data-dir <dir> --source <name> --from <file> [--id-field <key>] [--stage | --apply]
 //! synap-node status
 //! synap-node version
 //! synap-node export --data-dir <dir> --out <dir>      # 节点停着时用
@@ -24,6 +25,10 @@
 //! `synap-node --version` 仍是本机这个二进制的版本，不访问服务器。
 
 mod client;
+mod ingest;
+
+// 安装定义会同步建索引；大库的重建和草稿审阅不能按普通查询的十秒限时。
+const MAINTENANCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -73,6 +78,8 @@ enum Commands {
     Rows(RowsArgs),
     /// 开草稿、看变更集、撤销、应用或丢掉。
     Draft(DraftArgs),
+    /// 在线归档思源笔记本 ZIP 或 JSON 对象数组。默认试跑，不改 main。
+    Ingest(ingest::Args),
     /// 把库导出成明文目录：一个实体一个 Markdown 文件，加上插件源码。节点停着时用。
     Export(ExportArgs),
     /// 从明文目录按差异导入：没变的不写，改了的接新版本。节点停着时用。
@@ -350,7 +357,13 @@ async fn main() -> anyhow::Result<()> {
             });
             // `--draft` 对 `--install` 同样生效：装进那份草稿暂存，而不是装到 main。
             let path = args.remote.data_path("/v1/plugins")?;
-            let body = client::send_json(&args.remote.url, "POST", &path, Some(&payload))?;
+            let body = client::send_with_timeout(
+                &args.remote.url,
+                "POST",
+                &path,
+                Some(&payload),
+                MAINTENANCE_TIMEOUT,
+            )?;
             println!("{}", serde_json::to_string_pretty(&body)?);
             Ok(())
         }
@@ -428,6 +441,11 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Gc(args) => gc_command(args),
         Commands::Draft(args) => draft_command(args),
+        Commands::Ingest(args) => {
+            let report = ingest::run(args)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         Commands::Import(args) => {
             let from = args.from.clone();
             let options = synap_runtime::ImportOptions {

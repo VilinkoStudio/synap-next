@@ -18,6 +18,17 @@ pub fn send_json(
     path: &str,
     body: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value, ClientError> {
+    send_with_timeout(base, method, path, body, Duration::from_secs(10))
+}
+
+/// 插件可能改变全库的投影定义；等待重建完成，不因普通查询的响应时限中断或重发写入。
+pub fn send_with_timeout(
+    base: &str,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    response_timeout: Duration,
+) -> Result<serde_json::Value, ClientError> {
     let (host, port) = parse_base(base)?;
     let addr = (host.as_str(), port)
         .to_socket_addrs_first()
@@ -32,7 +43,7 @@ pub fn send_json(
         }
     })?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(response_timeout))
         .map_err(|err| ClientError::Io(err.to_string()))?;
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))

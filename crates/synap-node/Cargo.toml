@@ -22,11 +22,14 @@ synap-pool.workspace = true
 synap-runtime.workspace = true
 synap-store.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
+regex-lite = "0.1"
+sha2.workspace = true
+zip = { version = "3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
 
