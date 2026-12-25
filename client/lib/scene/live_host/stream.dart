@@ -226,15 +226,17 @@ class _SceneStreamState extends State<_SceneStream>
                     Padding(
                       padding: const EdgeInsets.fromLTRB(
                         SynapLayout.inset,
-                        24,
+                        SynapLayout.pageTop,
                         SynapLayout.inset,
                         6,
                       ),
-                      child: Text(
-                        title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: t.pageTitleStyle,
+                      child: ScrolledTitleAnchor(
+                        child: Text(
+                          title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: t.pageTitleStyle,
+                        ),
                       ),
                     ),
                   Row(

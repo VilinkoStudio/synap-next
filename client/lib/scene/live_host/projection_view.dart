@@ -118,7 +118,7 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
     Widget heading() => Padding(
       padding: EdgeInsets.fromLTRB(
         SynapLayout.inset,
-        widget.showHeading ? 24 : 12,
+        widget.showHeading ? SynapLayout.pageTop : SynapLayout.inset,
         SynapLayout.inset - 8,
         10,
       ),
@@ -134,11 +134,13 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
                   children: [
                     if (widget.showHeading) ...[
                       Flexible(
-                        child: Text(
-                          widget.page?.title ?? projection,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: t.pageTitleStyle,
+                        child: ScrolledTitleAnchor(
+                          child: Text(
+                            widget.page?.title ?? projection,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: t.pageTitleStyle,
+                          ),
                         ),
                       ),
                       const SizedBox(width: 10),

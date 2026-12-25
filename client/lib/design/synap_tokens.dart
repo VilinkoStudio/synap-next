@@ -43,6 +43,15 @@ abstract final class SynapLayout {
   /// 列内文字到列边的距离。
   static const double inset = 12;
 
+  /// 页面大标题与画布顶部的距离。
+  static const double pageTop = 24;
+
+  /// 行首控件（勾选/圆点）的占位宽度。
+  static const double lead = 32;
+
+  /// 行首控件与正文的距离。
+  static const double leadGap = 6;
+
   /// 内容列到画布边的最小距离。
   static double margin(double width) =>
       width < SynapBreakpoints.padding ? 4 : 20;
@@ -410,7 +419,7 @@ SynapTokens _appleTokens(bool dark) {
       onAccent: Color(0xFFFFFFFF),
       textPrimary: Color(0xFF1D1D1F),
       textSecondary: Color(0xFF48484A),
-      textMuted: Color(0xFF8E8E93),
+      textMuted: Color(0xFF69696E),
       ok: Color(0xFF248A3D),
       okSoft: Color(0x1A34C759),
       warn: Color(0xFFB25000),
@@ -448,7 +457,7 @@ SynapTokens _appleTokens(bool dark) {
     onAccent: Color(0xFFFFFFFF),
     textPrimary: Color(0xFFF2F2F7),
     textSecondary: Color(0xFFC7C7CC),
-    textMuted: Color(0xFF8E8E93),
+    textMuted: Color(0xFFA1A1A6),
     ok: Color(0xFF30D158),
     okSoft: Color(0x2630D158),
     warn: Color(0xFFFF9F0A),
@@ -489,7 +498,7 @@ SynapTokens _windowsTokens(bool dark) {
       onAccent: Color(0xFFFFFFFF),
       textPrimary: Color(0xFF1B1B1B),
       textSecondary: Color(0xFF5D5D5D),
-      textMuted: Color(0xFF767676),
+      textMuted: Color(0xFF666666),
       ok: Color(0xFF0F7B0F),
       okSoft: Color(0x1A0F7B0F),
       warn: Color(0xFF9D5D00),
@@ -527,7 +536,7 @@ SynapTokens _windowsTokens(bool dark) {
     onAccent: Color(0xFF001E2E),
     textPrimary: Color(0xFFF3F3F3),
     textSecondary: Color(0xFFC8C8C8),
-    textMuted: Color(0xFF969696),
+    textMuted: Color(0xFFA6A6A6),
     ok: Color(0xFF6CCB5F),
     okSoft: Color(0x246CCB5F),
     warn: Color(0xFFFCE100),
@@ -571,7 +580,7 @@ SynapTokens _materialTokens(bool dark) {
     onAccent: scheme.onPrimary,
     textPrimary: scheme.onSurface,
     textSecondary: scheme.onSurfaceVariant,
-    textMuted: scheme.onSurfaceVariant.withValues(alpha: 0.75),
+    textMuted: Color.lerp(scheme.onSurfaceVariant, scheme.surface, 0.15)!,
     ok: dark ? const Color(0xFF81C995) : const Color(0xFF137333),
     okSoft: (dark ? const Color(0xFF81C995) : const Color(0xFF137333))
         .withValues(alpha: 0.16),
@@ -619,8 +628,10 @@ SynapTokens _linuxTokens(bool dark) {
     accentSoft: adw.AdwColors.colorMixTransparent(c.accentColor, dark ? 0.24 : 0.14),
     onAccent: c.accentForeground,
     textPrimary: c.windowForeground,
-    textSecondary: c.secondaryForeground,
-    textMuted: adw.AdwColors.colorMixTransparent(c.windowForeground, 0.55),
+    textSecondary: dark
+        ? const Color(0xFFC6C6C8)
+        : const Color(0xFF5E5E62),
+    textMuted: dark ? const Color(0xFFB0B0B3) : const Color(0xFF6B6B6F),
     ok: c.successColor,
     okSoft: adw.AdwColors.colorMixTransparent(c.successColor, dark ? 0.22 : 0.14),
     warn: c.warningColor,
@@ -662,7 +673,7 @@ SynapTokens _webTokens(bool dark) {
       onAccent: Color(0xFFFFFFFF),
       textPrimary: Color(0xFF111827),
       textSecondary: Color(0xFF4B5563),
-      textMuted: Color(0xFF6B7280),
+      textMuted: Color(0xFF57606A),
       ok: Color(0xFF059669),
       okSoft: Color(0x18059669),
       warn: Color(0xFFD97706),
@@ -700,7 +711,7 @@ SynapTokens _webTokens(bool dark) {
     onAccent: Color(0xFF042F2E),
     textPrimary: Color(0xFFF3F4F6),
     textSecondary: Color(0xFFD1D5DB),
-    textMuted: Color(0xFF9CA3AF),
+    textMuted: Color(0xFFA3ACB9),
     ok: Color(0xFF34D399),
     okSoft: Color(0x2234D399),
     warn: Color(0xFFFBBF24),

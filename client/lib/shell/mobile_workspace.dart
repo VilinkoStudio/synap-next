@@ -77,6 +77,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     searchFocus.dispose();
     search.dispose();
     captureDraft.dispose();
+    _pastTitle.dispose();
     super.dispose();
   }
 
@@ -527,7 +528,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     final page = (viewport.currentPage?.id, viewport.currentEntityId);
     if (page != _titlePage) {
       _titlePage = page;
-      _pastTitle = ValueNotifier(false);
+      _pastTitle = replaceScrolledTitleNotifier(_pastTitle);
     }
     return PopScope(
       canPop: viewport.entityStack.isEmpty,

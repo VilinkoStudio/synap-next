@@ -275,11 +275,11 @@ class _DirectoryRow extends StatelessWidget {
             onPressed: remove,
             leadingIcon: Icon(
               Icons.delete_outline,
-              color: Theme.of(context).colorScheme.error,
+              color: SynapTokens.of(context).danger,
             ),
             child: Text(
               deletion.target.label,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
+              style: TextStyle(color: SynapTokens.of(context).danger),
             ),
           ),
       ],
