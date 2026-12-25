@@ -241,7 +241,10 @@ mod tests {
             left.blockset_root().unwrap(),
             right.blockset_root().unwrap()
         );
-        assert_eq!(compare(&left, &right), (Difference::default(), 0));
+        let (difference, asked) = compare(&left, &right);
+        assert_eq!(difference.main, left.blockset_root().unwrap());
+        assert!(difference.missing.is_empty() && difference.surplus.is_empty());
+        assert_eq!(asked, 0);
 
         let mut blind = MemoryNodes::new();
         let mut root = None;

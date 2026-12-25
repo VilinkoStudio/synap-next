@@ -21,6 +21,8 @@ use crate::volume::Volume;
 /// 对端和本地 main 各多出哪些身份，按字节序。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Difference {
+    /// 比较时 main 的根。
+    pub main: Option<NodeHash>,
     /// 对端有，本地没有。
     pub missing: Vec<SyncId>,
     /// 本地有，对端没有。
@@ -93,7 +95,10 @@ impl Volume {
             local: ReadNodes::new(&view.txn, Sealing::Plain),
             fetched,
         };
-        let mut difference = Difference::default();
+        let mut difference = Difference {
+            main: view.record().blockset,
+            ..Difference::default()
+        };
         for change in tree::diff(&nodes, remote, view.record().blockset)? {
             let id = sync_id(&change.key)?;
             if change.after.is_none() {

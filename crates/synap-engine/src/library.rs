@@ -69,6 +69,15 @@ pub struct MainSince {
     pub added: Option<Vec<SyncId>>,
 }
 
+/// main 比几个旧 `blockset` 根各多出多少身份，同一次库线程操作读出。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainBehind {
+    /// 现在的 `blockset` 根。
+    pub main: Option<NodeHash>,
+    /// 与传入的旧根逐个对应。旧根的节点已经被回收时是 `None`。
+    pub behind: Vec<Option<usize>>,
+}
+
 /// 节点哈希配密文帧：同步对账里搬运的最小单位。
 type NodeBlobs = Vec<(NodeHash, Vec<u8>)>;
 /// 同步身份配密文帧：中继与对端之间交换的最小单位。
@@ -189,6 +198,10 @@ enum Job {
     SyncSince {
         base: Option<NodeHash>,
         reply: mpsc::Sender<Result<MainSince, LibraryError>>,
+    },
+    SyncBehind {
+        bases: Vec<Option<NodeHash>>,
+        reply: mpsc::Sender<Result<MainBehind, LibraryError>>,
     },
     SyncLacks {
         ids: Vec<SyncId>,
@@ -715,6 +728,20 @@ fn engine_thread(
                     Ok(MainSince {
                         added: volume.blockset_since(base)?,
                         root: volume.blockset_root()?,
+                    })
+                })();
+                let _ = reply.send(result.map_err(store_error));
+            }
+            Job::SyncBehind { bases, reply } => {
+                let result = (|| {
+                    let volume = engine.volume();
+                    let mut behind = Vec::with_capacity(bases.len());
+                    for base in bases {
+                        behind.push(volume.blockset_since(base)?.map(|added| added.len()));
+                    }
+                    Ok(MainBehind {
+                        main: volume.blockset_root()?,
+                        behind,
                     })
                 })();
                 let _ = reply.send(result.map_err(store_error));
@@ -1519,6 +1546,12 @@ impl EngineLibrary {
         self.ask(Job::SyncSince { base, reply }, rx)
     }
 
+    /// main 比每个 `bases` 各多出多少身份。
+    pub fn sync_behind(&self, bases: Vec<Option<NodeHash>>) -> Result<MainBehind, LibraryError> {
+        let (reply, rx) = mpsc::channel();
+        self.ask(Job::SyncBehind { bases, reply }, rx)
+    }
+
     /// 这些身份里 main 还没有的。
     pub fn sync_lacks(&self, ids: Vec<SyncId>) -> Result<Vec<SyncId>, LibraryError> {
         let (reply, rx) = mpsc::channel();
@@ -1628,7 +1661,11 @@ impl MainWatcher for EngineLibrary {
 }
 
 fn compare_error(err: SyncError) -> LibraryError {
-    LibraryError::internal(err.to_string())
+    match err {
+        SyncError::Protocol(_) => LibraryError::new(400, err.to_string()),
+        SyncError::TooLarge => LibraryError::new(413, err.to_string()),
+        SyncError::Store(err) => store_error(err),
+    }
 }
 
 fn store_error(err: StoreError) -> LibraryError {
