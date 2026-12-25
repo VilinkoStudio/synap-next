@@ -55,6 +55,7 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       client: ${{ steps.filter.outputs.client }}
       design: ${{ steps.filter.outputs.design }}
+      release: ${{ steps.filter.outputs.release }}
     steps:
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request'
@@ -71,6 +72,7 @@ jobs:
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "client=true" >> "$GITHUB_OUTPUT"
             echo "design=true" >> "$GITHUB_OUTPUT"
+            echo "release=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -84,6 +86,7 @@ jobs:
           rust=false
           client=false
           design=false
+          release=false
 
           if grep -Eq '^(Cargo\.toml|Cargo\.lock|\.cargo/|crates/|evals/|tools/|\.github/workflows/ci\.yml$)' <<< "$changed"; then
             rust=true
@@ -94,10 +97,14 @@ jobs:
           if grep -Eq '^(design/|\.github/workflows/ci\.yml$)' <<< "$changed"; then
             design=true
           fi
+          if grep -Eq '^(release/|scripts/(test_)?release\.py$|docs/019-distribution\.md$|tools/luau-check/|\.github/workflows/)' <<< "$changed"; then
+            release=true
+          fi
 
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "client=$client" >> "$GITHUB_OUTPUT"
           echo "design=$design" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
 
   verify-rust:
     needs: changes
@@ -185,9 +192,20 @@ jobs:
             exit 1
           fi
 
+  # 只测清单和校验脚本，几秒；真正的构建预演见 release-preview.yml。
+  verify-release:
+    needs: changes
+    if: needs.changes.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 发布清单与校验脚本
+        run: python3 -B scripts/test_release.py
+
   # 保持必填状态检查名为 verify（与 main 分支保护规则一致）。
   verify:
-    needs: [changes, verify-rust, verify-client, verify-design]
+    needs: [changes, verify-rust, verify-client, verify-design, verify-release]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -200,7 +218,8 @@ jobs:
           for result in \
             "${{ needs.verify-rust.result }}" \
             "${{ needs.verify-client.result }}" \
-            "${{ needs.verify-design.result }}"; do
+            "${{ needs.verify-design.result }}" \
+            "${{ needs.verify-release.result }}"; do
             case "$result" in
               success|skipped) ;;
               *) echo "::error::前置检查未通过：$result"; exit 1 ;;

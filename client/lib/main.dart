@@ -4,6 +4,7 @@ import 'dart:ui' show AppExitResponse;
 import 'package:adwaitter/adwaitter.dart' as adw;
 import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:fluent_ui/fluent_ui.dart' show FluentLocalizations;
+import 'package:flutter/foundation.dart' show kIsWeb, kReleaseMode;
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
@@ -21,7 +22,7 @@ import 'shell/workspace_history.dart';
 ///
 /// - 原生端（Android/iOS/Linux/macOS/Windows）：随构建内置 `synap-bridge`（FFI），
 ///   默认直连本地内置库（`~/.local/share/synap/client-vault`），可在设置里切远端节点；
-/// - Web（`dart.library.js_interop`）：纯 Dart 薄客户端，无 Rust/FRB，默认走 HTTP 远端节点。
+/// - Web（`dart.library.js_interop`）：纯 Dart 薄客户端，无 Rust/FRB，默认连托管它的节点。
 ///
 /// 启动时可选预览参数：
 ///   `flutter run --dart-define=PREVIEW_PLATFORM=apple|windows|material|linux|web`
@@ -38,10 +39,13 @@ Future<void> main() async {
   }
 
   const preview = String.fromEnvironment('PREVIEW_PLATFORM', defaultValue: '');
-  const nodeUrl = String.fromEnvironment(
-    'SYNAP_NODE_URL',
-    defaultValue: 'http://127.0.0.1:8790',
-  );
+  const configuredNode = String.fromEnvironment('SYNAP_NODE_URL');
+  // 发布的网页由节点托管，接口就在同一个地址上；别的设备打开时不能指向它自己的回环地址。
+  final nodeUrl = configuredNode.isNotEmpty
+      ? configuredNode
+      : kIsWeb && kReleaseMode
+      ? Uri.base.origin
+      : 'http://127.0.0.1:8790';
 
   final settings = await UiSettings.open();
   runApp(
