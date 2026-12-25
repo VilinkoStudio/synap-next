@@ -32,6 +32,7 @@ class WorkspaceController extends ChangeNotifier {
   String get projectionLens => _lens.value ?? 'row';
   late final List<String> entityStack = UnmodifiableListView(_stack);
   String? get currentEntityId => _stack.lastOrNull;
+  bool isBoundTo(SynapBackend backend) => identical(_backend, backend);
 
   WorkspacePage? pageById(String? id) =>
       allPages.where((p) => p.id == id).firstOrNull ??

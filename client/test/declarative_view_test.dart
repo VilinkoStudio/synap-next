@@ -675,7 +675,9 @@ class _FakeBackend extends SynapBackend {
     };
     return <String, dynamic>{
       'id': id,
-      'revision': 'fake-$id',
+      'revision': (_catalog()['views'] as List).singleWhere(
+        (view) => view['id'] == id,
+      )['revision'],
       'render': render,
     };
   }

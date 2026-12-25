@@ -10,6 +10,7 @@ import '../backend/workspace_pages.dart';
 import '../design/synap_kit.dart';
 import '../design/synap_logo.dart';
 import '../design/synap_tokens.dart';
+import '../shell/scene_actions.dart';
 import '../store/range_store.dart';
 import '../store/ui_settings.dart';
 import '../views/create_form.dart' show openEntryForm;
@@ -32,6 +33,7 @@ part 'live_host/lens_menu.dart';
 part 'live_host/embed_slots.dart';
 part 'live_host/view_composition.dart';
 part 'live_host/reference_previews.dart';
+part 'live_host/stream.dart';
 
 /// Lens 菜单里「默认八槽卡框」的显式选择：与 `null`（自动匹配）区分开。
 ///

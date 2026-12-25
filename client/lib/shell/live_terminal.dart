@@ -15,6 +15,7 @@ import '../design/synap_tokens.dart';
 import '../scene/live_host_views.dart';
 import '../store/range_store.dart';
 import '../views/create_form.dart';
+import 'scene_actions.dart';
 
 part 'terminal_activity.dart';
 part 'terminal_composer.dart';
@@ -40,24 +41,57 @@ class LiveSceneTerminal extends StatefulWidget {
 
 enum _Panel { history, tasks, entry }
 
+/// Drafts survive desktop remounts keyed by vault, page and drill-down target.
+final _composerDrafts = Expando<Map<String, String>>();
+final _composerSaved =
+    Expando<Map<String, ({String id, String text, String? into})>>();
+
+String _composerSlot(WorkspaceController workspace) =>
+    '${workspace.currentPage?.id ?? ''}\u0000${workspace.currentEntityId ?? ''}';
+
+Map<String, String> _draftsOf(SynapBackend backend) =>
+    _composerDrafts[backend] ??= <String, String>{};
+
+Map<String, ({String id, String text, String? into})> _savedOf(
+  SynapBackend backend,
+) => _composerSaved[backend] ??=
+    <String, ({String id, String text, String? into})>{};
+
 class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
   final focus = FocusNode();
   _Panel? panel;
   String? selectedId, replyTo, completionId;
-  ({String id, String text})? saved;
+  ({String id, String text, String? into})? saved;
   bool collapsed = false;
   Timer? completionTimer;
   late Map<String, String> statuses;
+  SynapBackend? _owner;
+  String _slot = '';
+  String draft = '';
+  int _scope = 0;
+  int _resolve = 0;
+  String? _rootContextId;
 
   String get scene => widget.session.workspace.currentPage?.id ?? 'workspace';
   LiveAiEntry? entry(String? id) =>
       widget.ai.entries.where((e) => e.id == id).firstOrNull;
+
+  String get hint {
+    if (replyTo != null) return '继续追问…';
+    final page = widget.session.workspace.currentPage;
+    if (_rootContextId != null && page != null) {
+      return '在「${page.title}」里记下一点什么…';
+    }
+    return '记下此刻的想法…';
+  }
 
   @override
   void initState() {
     super.initState();
     statuses = {for (final e in widget.ai.entries) e.id: e.status};
     widget.ai.addListener(updated);
+    widget.session.addListener(sessionChanged);
+    _adoptScope(notify: false);
   }
 
   @override
@@ -68,7 +102,91 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
       widget.ai.addListener(updated);
       statuses = {for (final e in widget.ai.entries) e.id: e.status};
     }
+    if (old.session != widget.session) {
+      old.session.removeListener(sessionChanged);
+      widget.session.addListener(sessionChanged);
+      _adoptScope();
+    }
   }
+
+  void sessionChanged() => _adoptScope();
+
+  void _adoptScope({bool notify = true}) {
+    final backend = widget.session.backend;
+    final slot = _composerSlot(widget.session.workspace);
+    final vaultChanged = !identical(_owner, backend);
+    final slotChanged = slot != _slot;
+    if (!vaultChanged && !slotChanged) {
+      if (notify && mounted) setState(() {});
+      return;
+    }
+    if (_owner != null && _slot.isNotEmpty) {
+      _draftsOf(_owner!)[_slot] = draft;
+    }
+    _owner = backend;
+    _slot = slot;
+    draft = backend == null ? '' : (_draftsOf(backend)[slot] ?? '');
+    saved = backend == null ? null : _savedOf(backend)[slot];
+    _scope++;
+    _rootContextId = null;
+    if (notify && mounted) setState(() {});
+    _refreshContext();
+  }
+
+  void rememberDraft(String text) {
+    draft = text;
+    final backend = _owner;
+    if (backend == null) return;
+    _draftsOf(backend)[_slot] = text;
+  }
+
+  void _clearSubmittedDraft(
+    SynapBackend backend,
+    String slot,
+    String submitted,
+  ) {
+    final drafts = _draftsOf(backend);
+    if (drafts[slot] == submitted) drafts.remove(slot);
+    if (identical(_owner, backend) && _slot == slot && draft == submitted) {
+      draft = '';
+    }
+  }
+
+  void _storeSaved(
+    SynapBackend backend,
+    String slot,
+    ({String id, String text, String? into}) record,
+  ) {
+    _savedOf(backend)[slot] = record;
+    if (identical(_owner, backend) && _slot == slot) saved = record;
+  }
+
+  Future<void> _refreshContext() async {
+    final token = ++_resolve;
+    final backend = widget.session.backend;
+    final workspace = widget.session.workspace;
+    final pageId = workspace.currentPage?.id;
+    final entityId = workspace.currentEntityId;
+    String? contextId;
+    try {
+      contextId = await workspace.resolveCaptureContext();
+    } catch (_) {
+      contextId = null;
+    }
+    if (!mounted || token != _resolve) return;
+    if (!identical(backend, widget.session.backend)) return;
+    if (workspace.currentPage?.id != pageId ||
+        workspace.currentEntityId != entityId) {
+      return;
+    }
+    if (_rootContextId == contextId) return;
+    setState(() => _rootContextId = contextId);
+  }
+
+  bool _sameTarget(SynapBackend backend, String? pageId, String? entityId) =>
+      identical(backend, widget.session.backend) &&
+      widget.session.workspace.currentPage?.id == pageId &&
+      widget.session.workspace.currentEntityId == entityId;
 
   void updated() {
     final entries = widget.ai.entries;
@@ -108,6 +226,10 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
 
   @override
   void dispose() {
+    if (_owner != null && _slot.isNotEmpty) {
+      _draftsOf(_owner!)[_slot] = draft;
+    }
+    widget.session.removeListener(sessionChanged);
     widget.ai.removeListener(updated);
     completionTimer?.cancel();
     focus.dispose();
@@ -119,21 +241,62 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     widget.session.workspace.openEntity(id);
   }
 
+  Future<String?> moreCreate(String text) async {
+    final backend = widget.session.backend;
+    if (backend == null) throw StateError('请先连接一个库');
+    final workspace = widget.session.workspace;
+    final pageId = workspace.currentPage?.id;
+    final entityId = workspace.currentEntityId;
+    final slot = _composerSlot(workspace);
+    final title = _rootContextId == null ? null : workspace.currentPage?.title;
+    final submittedDraft = draft;
+    final id = await showSceneCreateMenu(
+      context,
+      backend: backend,
+      workspace: workspace,
+      initialText: text,
+    );
+    if (id == null) return null;
+    if (!identical(backend, widget.session.backend)) return id;
+    _clearSubmittedDraft(backend, slot, submittedDraft);
+    _storeSaved(backend, slot, (id: id, text: text.trim(), into: title));
+    if (mounted && _sameTarget(backend, pageId, entityId)) {
+      setState(() {});
+    }
+    return id;
+  }
+
   Future<bool> submit(_Command? command, String text) async {
     if (command == _Command.createRecord) {
       final backend = widget.session.backend;
       if (backend == null) throw StateError('请先连接一个库');
-      final target = await widget.session.workspace.resolveCaptureContext();
-      if (!mounted || !identical(backend, widget.session.backend)) return false;
+      final workspace = widget.session.workspace;
+      final pageId = workspace.currentPage?.id;
+      final entityId = workspace.currentEntityId;
+      final slot = _composerSlot(workspace);
+      final submittedDraft = draft;
+      final target = await workspace.resolveCaptureContext();
+      if (!_sameTarget(backend, pageId, entityId)) {
+        throw StateError('当前页面已变化，请重新保存');
+      }
+      if (!mounted) return false;
       final id = await openCreateForm(
         context,
         backend,
         widget.session.catalog,
         initialText: text,
-        create: (schema, args) => createInScene(backend, schema, args, target),
+        create: (schema, args) {
+          if (!mounted || !_sameTarget(backend, pageId, entityId)) {
+            throw StateError('当前页面已变化，请重新保存');
+          }
+          return createInScene(backend, schema, args, target);
+        },
       );
-      if (id != null && mounted && identical(backend, widget.session.backend)) {
-        openEntity(id);
+      if (id != null && identical(backend, widget.session.backend)) {
+        _clearSubmittedDraft(backend, slot, submittedDraft);
+        if (mounted && _sameTarget(backend, pageId, entityId)) {
+          openEntity(id);
+        }
       }
       return id != null;
     }
@@ -142,20 +305,36 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
       final backend = widget.session.backend;
       if (backend == null) throw StateError('请先连接一个库');
       final writer = QuickRecord.fromCatalog(widget.session.catalog);
-      if (writer == null) throw StateError('当前库不支持随手记，请用「按类型新建」');
-      final id = await writer.save(
-        backend,
-        text,
-        contextId: await widget.session.workspace.resolveCaptureContext(),
-      );
-      if (mounted && identical(backend, widget.session.backend)) {
-        setState(() => saved = (id: id, text: text.trim()));
+      if (writer == null) throw StateError('当前库不支持随手记，请用「更多创建」');
+      final workspace = widget.session.workspace;
+      final pageId = workspace.currentPage?.id;
+      final entityId = workspace.currentEntityId;
+      final slot = _composerSlot(workspace);
+      final title = workspace.currentPage?.title;
+      final submittedDraft = draft;
+      final target = await workspace.resolveCaptureContext();
+      if (!_sameTarget(backend, pageId, entityId)) {
+        throw StateError('当前页面已变化，请重新保存');
       }
+      final id = await writer.save(backend, text, contextId: target);
+      if (!identical(backend, widget.session.backend)) return true;
+      _clearSubmittedDraft(backend, slot, submittedDraft);
+      _storeSaved(backend, slot, (
+        id: id,
+        text: text.trim(),
+        into: target == null ? null : title,
+      ));
+      if (mounted) setState(() {});
       return true;
     }
     if (!widget.ai.isConfigured) {
       throw StateError(widget.ai.supported ? '请先设置 AI' : '当前连接不支持 AI');
     }
+    final backend = widget.session.backend;
+    final pageId = widget.session.workspace.currentPage?.id;
+    final entityId = widget.session.workspace.currentEntityId;
+    final slot = _composerSlot(widget.session.workspace);
+    final submittedDraft = draft;
     if (parent != null && command == null) {
       await widget.ai.draftAction(
         itemId: parent,
@@ -170,7 +349,13 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
         intentHint: command?.hint,
       );
     }
-    if (mounted && replyTo == parent && parent != null) {
+    if (backend != null) {
+      _clearSubmittedDraft(backend, slot, submittedDraft);
+    }
+    if (mounted &&
+        (backend == null || _sameTarget(backend, pageId, entityId)) &&
+        replyTo == parent &&
+        parent != null) {
       setState(() => replyTo = null);
     }
     return true;
@@ -200,6 +385,8 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
     } else if (panel != null) {
       setState(() => panel = null);
     } else if (saved != null) {
+      final backend = _owner;
+      if (backend != null) _savedOf(backend).remove(_slot);
       setState(() => saved = null);
     } else {
       return false;
@@ -308,38 +495,19 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (saved case final record?)
-                  Row(
-                    children: [
-                      Icon(Icons.check_circle_outline, size: 16, color: t.ok),
-                      SizedBox(width: t.gap(SynapGap.xs)),
-                      Text('已记下', style: t.textStyle(SynapTextRole.caption)),
-                      Expanded(
-                        child: TextButton(
-                          onPressed: () {
-                            setState(() => saved = null);
-                            openEntity(record.id);
-                          },
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  record.text,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                              const Text('查看'),
-                              const Icon(Icons.chevron_right, size: 16),
-                            ],
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: '收起保存提示',
-                        onPressed: () => setState(() => saved = null),
-                        icon: const Icon(Icons.close, size: 16),
-                      ),
-                    ],
+                  _SavedNotice(
+                    record: record,
+                    onOpen: () {
+                      final backend = _owner;
+                      if (backend != null) _savedOf(backend).remove(_slot);
+                      setState(() => saved = null);
+                      openEntity(record.id);
+                    },
+                    onDismiss: () {
+                      final backend = _owner;
+                      if (backend != null) _savedOf(backend).remove(_slot);
+                      setState(() => saved = null);
+                    },
                   ),
                 if (done != null)
                   _CompletionNotice(
@@ -398,7 +566,12 @@ class _LiveSceneTerminalState extends State<LiveSceneTerminal> {
                     reply: entry(replyTo),
                     configured: widget.ai.isConfigured,
                     supported: widget.ai.supported,
+                    hint: hint,
+                    draft: draft,
+                    scope: _scope,
+                    onDraft: rememberDraft,
                     onSubmit: submit,
+                    onMoreCreate: moreCreate,
                     onSettings: widget.onSettings,
                     onCancelReply: () => setState(() => replyTo = null),
                     onHistory: entries.isEmpty

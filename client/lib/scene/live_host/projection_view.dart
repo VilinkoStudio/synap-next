@@ -278,18 +278,44 @@ class _ProjectionRowRenderer {
     VoidCallback? onLoadMore,
     ValueChanged<HostLens>? onLensChanged,
   }) {
-    Widget layout(_PreviewRows covers) => HostContainer(
-      key: key,
-      lens: lens,
-      rows: rows,
-      controller: controller,
-      embedded: embedded,
-      itemDensity: itemDensity,
-      onLoadMore: onLoadMore,
-      onLensChanged: onLensChanged,
-      rowAction: action,
-      buildRow: (row, density) => build(row, density, covers: covers),
-    );
+    Widget layout(_PreviewRows covers) {
+      Widget withAttachments(_AttachmentRows attached) => HostContainer(
+        key: key,
+        lens: lens,
+        rows: rows,
+        controller: controller,
+        embedded: embedded,
+        itemDensity: itemDensity,
+        onLoadMore: onLoadMore,
+        onLensChanged: onLensChanged,
+        rowAction: action,
+        buildRow: (row, density) =>
+            build(row, density, covers: covers, attached: attached),
+      );
+      final backend = host.backend;
+      final projections = host.catalog?['projections'];
+      final streamIds = <String>{};
+      for (final row in rows) {
+        final value = row.value;
+        if (!_isStreamRow(value)) continue;
+        final id = refIdOf((value as Map)['id']);
+        if (id != null && !host.ancestors.contains(id)) streamIds.add(id);
+      }
+      if (backend == null ||
+          streamIds.isEmpty ||
+          projections is! List ||
+          !projections.any(
+            (p) => p is Map && p['name'] == _attachmentsProjection,
+          )) {
+        return withAttachments(const {});
+      }
+      return _StreamAttachmentWindows(
+        backend: backend,
+        ids: streamIds,
+        builder: withAttachments,
+      );
+    }
+
     final projections = host.catalog?['projections'];
     final backend = host.backend;
     final density = itemDensity ?? lens.density;
@@ -313,7 +339,7 @@ class _ProjectionRowRenderer {
     final ids = <String>{};
     for (final row in rows) {
       final value = row.value;
-      if (value is! Map) continue;
+      if (value is! Map || _isStreamRow(value)) continue;
       if (!needsEntity && _firstLine(value['title']) != null) continue;
       final id = refIdOf(value[needsEntity ? 'id' : 'subject']);
       if (id != null && !host.ancestors.contains(id)) ids.add(id);
@@ -326,6 +352,9 @@ class _ProjectionRowRenderer {
     final backend = host.backend;
     final map = row.value;
     if (backend == null || map is! Map) return null;
+    if (_isStreamRow(map) && field == 'done') {
+      return _streamCheckAction(host, row);
+    }
     final id = refIdOf(map['id']);
     final value = map[field];
     final trait = switch (field) {
@@ -368,19 +397,25 @@ class _ProjectionRowRenderer {
     WindowRow row,
     Density density, {
     _PreviewRows covers = const {},
+    _AttachmentRows attached = const {},
     Widget? lead,
     Widget? trail,
     Future<void> Function(String, String)? beforeCall,
   }) {
     final raw = row.value;
     final map = raw is Map ? raw.cast<String, dynamic>() : null;
+    final stream = _isStreamRow(map);
+    final itemDensity = stream && density == Density.row
+        ? Density.card
+        : density;
     final id = refIdOf(map?['id']);
     if (id != null && host.ancestors.contains(id)) {
-      return host.link(id, density);
+      return host.link(id, itemDensity);
     }
     // Todo previews are indexed by source. A todo can itself be a source of
     // another row; that must never replace its own projection evidence.
-    final cover = id == null || projection == workspaceTodos
+    // Stream rows already carry schema and lightweight traits.
+    final cover = id == null || projection == workspaceTodos || stream
         ? null
         : covers[id];
     final schema = cover?['schema'] ?? map?['schema'];
@@ -420,12 +455,13 @@ class _ProjectionRowRenderer {
       entityId: id,
       row: projection == null ? null : map,
       traits: traits,
-      beforeCall:
-          beforeCall ?? (id == null || backend == null ? null : validate),
+      beforeCall: stream
+          ? beforeCall
+          : beforeCall ?? (id == null || backend == null ? null : validate),
     );
     final composition = _ViewComposition(
       host,
-      density,
+      itemDensity,
       target,
       data,
       pinned: pinnedViewId,
@@ -433,17 +469,29 @@ class _ProjectionRowRenderer {
     final subject = projection == workspaceTodos
         ? refIdOf(map?['subject'])
         : null;
-    return composition.root(
+    final frame = composition.root(
       _DefaultRowFrame(
         composition: composition,
         row: row,
         cover: cover,
         sourceLabel: subject == null ? null : _sourceLabel(covers[subject]),
-        doneAction: projection == workspaceTodos ? action(row, 'done') : null,
+        doneAction: stream
+            ? _streamCheckAction(host, row)
+            : projection == workspaceTodos
+            ? action(row, 'done')
+            : null,
         lead: lead,
         trail: trail,
         projection: projection,
+        stream: stream,
       ),
+    );
+    if (!stream || map == null) return frame;
+    return _StreamRowChrome(
+      host: host,
+      row: map,
+      attachments: id == null ? const [] : attached[id] ?? const [],
+      child: frame,
     );
   }
 }
@@ -458,6 +506,7 @@ class _DefaultRowFrame extends StatelessWidget {
     this.lead,
     this.trail,
     this.doneAction,
+    this.stream = false,
   });
   final _ViewComposition composition;
   final WindowRow row;
@@ -467,6 +516,7 @@ class _DefaultRowFrame extends StatelessWidget {
   final HostRowAction? doneAction;
   final Widget? lead;
   final Widget? trail;
+  final bool stream;
 
   @override
   Widget build(BuildContext context) {
@@ -491,12 +541,17 @@ class _DefaultRowFrame extends StatelessWidget {
         _firstLine(map['label']);
     final body = traits['std/HasText@1']?['body'] ?? cover?['excerpt'];
     String? excerpt = body is String ? body : null;
+    if (stream) {
+      final raw = map['excerpt'];
+      if (raw is String && raw.trim().isNotEmpty) excerpt = raw;
+    }
     for (final k in const ['excerpt', 'body', 'text', 'summary']) {
       if (excerpt != null) break;
       final value = map[k];
       if (value is String && value.trim().isNotEmpty) excerpt = value.trim();
     }
     title ??= _firstLine(excerpt);
+    if (stream) title ??= '记录';
     if (isTodo) title ??= sourceLabel ?? (subject == null ? '无标题待办' : '来源暂无预览');
     if (projection == 'std/attachments') {
       title ??= done == null ? '关联记录' : '待办事项';
@@ -552,7 +607,9 @@ class _DefaultRowFrame extends StatelessWidget {
       if (val is String && val.trim().isNotEmpty) {
         meta.add(
           SynapBadge(
-            label: val,
+            label: k == 'kind' && map['kind_label'] is String
+                ? map['kind_label'] as String
+                : val,
             tone: k == 'kind' ? SynapTone.accent : SynapTone.neutral,
           ),
         );
@@ -568,8 +625,9 @@ class _DefaultRowFrame extends StatelessWidget {
     // card 密度下把其余数值/短标量落到 figures 槽
     final figures = <Widget>[];
     if (density == Density.card) {
-      const consumed = {
+      final consumed = {
         'id',
+        'kind_label',
         'title',
         'name',
         'label',
@@ -584,6 +642,7 @@ class _DefaultRowFrame extends StatelessWidget {
         'status',
         'tags',
         'done',
+        if (stream) ...['context', 'previous', 'source', 'schema'],
       };
       final extraKeys =
           map.keys
@@ -599,14 +658,17 @@ class _DefaultRowFrame extends StatelessWidget {
       }
     }
 
-    final bodyWidget =
-        (density == Density.card || density == Density.page) &&
-            excerpt != null &&
-            excerpt != title
+    final showExcerpt =
+        excerpt != null &&
+        excerpt != title &&
+        (stream || density == Density.card || density == Density.page);
+    final bodyWidget = showExcerpt
         ? Text(
             excerpt,
-            maxLines: density == Density.page ? null : 4,
-            overflow: TextOverflow.ellipsis,
+            maxLines: stream || density == Density.page ? null : 4,
+            overflow: stream || density == Density.page
+                ? TextOverflow.visible
+                : TextOverflow.ellipsis,
             style: t.textStyle(SynapTextRole.body),
           )
         : null;

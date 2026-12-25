@@ -17,6 +17,7 @@ part 'declarative/expr.dart';
 part 'declarative/nodes.dart';
 part 'declarative/nodes_inputs.dart';
 part 'declarative/nodes_widgets.dart';
+part 'declarative/page_tabs.dart';
 part 'declarative/slot.dart';
 part 'declarative/style.dart';
 
