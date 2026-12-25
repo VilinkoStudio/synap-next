@@ -113,13 +113,36 @@ class SavedViewChoice extends ValueNotifier<String?> {
   StreamSubscription<WatchFrame>? _sub;
   Future<void> _pending = Future.value();
 
-  Map<String, dynamic> get _query => {
+  Map<String, dynamic> get _query => _forScope(_scope);
+
+  static Map<String, dynamic> _forScope(String scope) => {
     'choice': {
       'projection': 'synap.settings/view_preferences',
-      'prefix': [_scope],
+      'prefix': [scope],
       'window': {'kind': 'page', 'limit': 1},
     },
   };
+
+  static String? _fromFrame(Map<String, dynamic> frame) {
+    final rows = frame['results']['choice']['rows'] as List;
+    final choice = rows.isEmpty ? '' : rows.first['value']['choice'] as String;
+    return choice.isEmpty ? null : choice;
+  }
+
+  static Future<String?> readEntity(
+    SynapBackend backend,
+    Map<String, dynamic> catalog,
+    String id,
+  ) async {
+    final projections = catalog['projections'];
+    if (projections is! List ||
+        !projections.any(
+          (p) => p is Map && p['name'] == 'synap.settings/view_preferences',
+        )) {
+      return null;
+    }
+    return _fromFrame(await backend.read(_forScope('entity/$id')));
+  }
 
   void bind(SynapBackend? backend, String scope) {
     if (identical(_backend, backend) && _scope == scope) return;
@@ -132,11 +155,7 @@ class SavedViewChoice extends ValueNotifier<String?> {
         .listen(
           (frame) {
             if (frame['type'] != 'snapshot') return;
-            final rows = frame['results']['choice']['rows'] as List;
-            final choice = rows.isEmpty
-                ? ''
-                : rows.first['value']['choice'] as String;
-            value = choice.isEmpty ? null : choice;
+            value = _fromFrame(frame);
           },
           onError: (Object error) {
             debugPrint('读取视图偏好失败：$error');

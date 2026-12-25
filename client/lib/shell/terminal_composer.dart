@@ -97,7 +97,12 @@ class _TerminalComposer extends StatefulWidget {
     required this.reply,
     required this.configured,
     required this.supported,
+    required this.hint,
+    required this.draft,
+    required this.scope,
+    required this.onDraft,
     required this.onSubmit,
+    required this.onMoreCreate,
     required this.onSettings,
     required this.onHistory,
     required this.onCancelReply,
@@ -105,7 +110,11 @@ class _TerminalComposer extends StatefulWidget {
   final FocusNode focus;
   final LiveAiEntry? reply;
   final bool configured, supported;
+  final String hint, draft;
+  final int scope;
+  final ValueChanged<String> onDraft;
   final Future<bool> Function(_Command?, String) onSubmit;
+  final Future<String?> Function(String) onMoreCreate;
   final VoidCallback onSettings, onCancelReply;
   final VoidCallback? onHistory;
 
@@ -114,7 +123,7 @@ class _TerminalComposer extends StatefulWidget {
 }
 
 class _TerminalComposerState extends State<_TerminalComposer> {
-  final input = TextEditingController();
+  late final input = TextEditingController(text: widget.draft);
   final portal = OverlayPortalController();
   final link = LayerLink();
   int highlighted = 0;
@@ -149,7 +158,28 @@ class _TerminalComposerState extends State<_TerminalComposer> {
     widget.focus.addListener(syncMenu);
   }
 
+  @override
+  void didUpdateWidget(_TerminalComposer old) {
+    super.didUpdateWidget(old);
+    if (old.focus != widget.focus) {
+      old.focus.removeListener(syncMenu);
+      widget.focus.addListener(syncMenu);
+    }
+    if (old.scope != widget.scope) {
+      acceptedPrefix = null;
+      dismissed = null;
+      error = null;
+      if (input.text != widget.draft) {
+        input.value = TextEditingValue(
+          text: widget.draft,
+          selection: TextSelection.collapsed(offset: widget.draft.length),
+        );
+      }
+    }
+  }
+
   void syncMenu() {
+    widget.onDraft(input.text);
     if (acceptedPrefix case final prefix?) {
       if (!input.text.startsWith(prefix)) acceptedPrefix = null;
     }
@@ -209,8 +239,8 @@ class _TerminalComposerState extends State<_TerminalComposer> {
     return false;
   }
 
-  void ask() {
-    const prefix = '/ask ';
+  void handToAi() {
+    const prefix = '/ai ';
     acceptedPrefix = prefix;
     setText(prefix + input.text);
   }
@@ -241,6 +271,7 @@ class _TerminalComposerState extends State<_TerminalComposer> {
   Future<void> submit({_Command? command, String? prefill}) async {
     if (sending || input.value.composing.isValid) return;
     final original = input.text;
+    final scope = widget.scope;
     final mode = command ?? _Command.parse(original);
     final body = command != null
         ? prefill ?? ''
@@ -259,9 +290,42 @@ class _TerminalComposerState extends State<_TerminalComposer> {
     widget.focus.requestFocus();
     try {
       final accepted = await widget.onSubmit(mode, body);
-      if (mounted && accepted && input.text == original) input.clear();
+      if (mounted &&
+          accepted &&
+          widget.scope == scope &&
+          input.text == original) {
+        input.clear();
+      }
     } catch (e) {
-      if (mounted) setState(() => error = '提交失败 · $e');
+      if (mounted && widget.scope == scope) {
+        setState(() => error = '提交失败 · $e');
+      }
+    } finally {
+      if (mounted) setState(() => sending = false);
+    }
+  }
+
+  Future<void> moreCreate() async {
+    if (sending || input.value.composing.isValid) return;
+    final original = input.text;
+    final scope = widget.scope;
+    if (portal.isShowing) portal.hide();
+    setState(() {
+      sending = true;
+      error = null;
+    });
+    try {
+      final id = await widget.onMoreCreate(original);
+      if (mounted &&
+          id != null &&
+          widget.scope == scope &&
+          input.text == original) {
+        input.clear();
+      }
+    } catch (e) {
+      if (mounted && widget.scope == scope) {
+        setState(() => error = '提交失败 · $e');
+      }
     } finally {
       if (mounted) setState(() => sending = false);
     }
@@ -346,6 +410,7 @@ class _TerminalComposerState extends State<_TerminalComposer> {
         child: CompositedTransformTarget(
           link: link,
           child: SynapSurface(
+            subtle: true,
             padding: EdgeInsets.all(t.gap(SynapGap.xs)),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -392,7 +457,7 @@ class _TerminalComposerState extends State<_TerminalComposer> {
                     final field = _SubmitField(
                       input: input,
                       focus: widget.focus,
-                      hint: reply != null ? '继续追问…' : '记下此刻的想法…',
+                      hint: reply != null ? '继续追问…' : widget.hint,
                       onSubmit: sendOrChoose,
                       onMenuKey: menuKey,
                     );
@@ -404,14 +469,9 @@ class _TerminalComposerState extends State<_TerminalComposer> {
                     final actions = Row(
                       children: [
                         IconButton(
-                          tooltip: '按类型新建',
+                          tooltip: '更多创建',
                           icon: const Icon(Icons.add),
-                          onPressed: sending
-                              ? null
-                              : () => submit(
-                                  command: _Command.createRecord,
-                                  prefill: input.text.trim(),
-                                ),
+                          onPressed: sending ? null : moreCreate,
                         ),
                         if (mode != null || reply != null)
                           SynapBadge(
@@ -429,8 +489,8 @@ class _TerminalComposerState extends State<_TerminalComposer> {
                           TextButton(
                             onPressed: sending || value.composing.isValid
                                 ? null
-                                : ask,
-                            child: const Text('问 AI'),
+                                : handToAi,
+                            child: const Text('交给 AI'),
                           ),
                         if (!widget.configured &&
                             widget.supported &&

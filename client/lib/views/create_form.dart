@@ -16,24 +16,31 @@ Future<String?> openCreateForm(
 }) {
   final schemas = <String>[
     for (final s in (catalog?['schemas'] as List? ?? const []))
-      if (s is Map && s['id'] is String && s['id'] != 'synap.workspace/page_migration@1')
+      if (s is Map &&
+          s['id'] is String &&
+          s['id'] != 'synap.workspace/page_migration@1')
         s['id'] as String,
   ]..sort();
   if (schemas.isEmpty) {
-    ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('目录里没有可用的 schema')));
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('目录里没有可用的 schema')));
     return Future.value(null);
   }
-  var schema = schemas.firstWhere((s) => s.startsWith('lab/'),
-      orElse: () => schemas.first);
+  var schema = schemas.firstWhere(
+    (s) => s.startsWith('lab/'),
+    orElse: () => schemas.first,
+  );
   if (initialText.isNotEmpty) {
     final matched = schemas.where((s) => s.contains(initialText)).firstOrNull;
-    final note = schemas.where((s) => s == 'synap.workspace/note@1').firstOrNull;
+    final note = schemas
+        .where((s) => s == 'synap.workspace/note@1')
+        .firstOrNull;
     schema = matched ?? note ?? schema;
   }
   return showDialog<String>(
     context: context,
-    useRootNavigator:false,
+    useRootNavigator: false,
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setLocal) => AlertDialog(
         title: const Text('新建记录'),
@@ -47,7 +54,9 @@ Future<String?> openCreateForm(
                 initialValue: schema,
                 isExpanded: true,
                 decoration: const InputDecoration(
-                    labelText: '类型', border: OutlineInputBorder()),
+                  labelText: '类型',
+                  border: OutlineInputBorder(),
+                ),
                 items: [
                   for (final s in schemas)
                     DropdownMenuItem(value: s, child: Text(s)),
@@ -74,8 +83,9 @@ Future<String?> openCreateForm(
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('取消')),
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
         ],
       ),
     ),
@@ -134,45 +144,47 @@ class _ArgType {
     }
     if (s.startsWith('[') && s.endsWith(']')) {
       return _ArgType(
-          optional: optional,
-          base: 'list',
-          item: s.substring(1, s.length - 1).trim());
+        optional: optional,
+        base: 'list',
+        item: s.substring(1, s.length - 1).trim(),
+      );
     }
     return _ArgType(optional: optional, base: s);
   }
 
   bool get isInt => const {
-        'u8',
-        'u16',
-        'u32',
-        'u64',
-        'i8',
-        'i16',
-        'i32',
-        'i64',
-        'int'
-      }.contains(base);
+    'u8',
+    'u16',
+    'u32',
+    'u64',
+    'i8',
+    'i16',
+    'i32',
+    'i64',
+    'int',
+  }.contains(base);
   bool get isFloat => base == 'float' || base == 'f64';
   bool get isText => base == 'text' || base == 'string';
 }
 
 class _ArgForm extends StatefulWidget {
-  const _ArgForm(
-      {super.key,
-      required this.backend,
-      required this.schema,
-      required this.initialText,
-      this.parameters,
-      this.prefill,
-      required this.create,
-      required this.onCreated});
+  const _ArgForm({
+    super.key,
+    required this.backend,
+    required this.schema,
+    required this.initialText,
+    this.parameters,
+    this.prefill,
+    required this.create,
+    required this.onCreated,
+  });
 
   final SynapBackend backend;
   final String schema;
   final String initialText;
   final Map<String, dynamic>? parameters;
   final String? prefill;
-  final Future<String> Function(String, Map<String,dynamic>) create;
+  final Future<String> Function(String, Map<String, dynamic>) create;
   final void Function(String id) onCreated;
 
   @override
@@ -215,9 +227,13 @@ class _ArgFormState extends State<_ArgForm> {
         final candidates = widget.parameters == null
             ? ['title', 'text', 'body', ...args.keys]
             : [if (widget.prefill != null) widget.prefill!];
-        final field = candidates.where(
-          (name) => args.containsKey(name) && _ArgType.parse('${args[name]}').isText,
-        ).firstOrNull;
+        final field = candidates
+            .where(
+              (name) =>
+                  args.containsKey(name) &&
+                  _ArgType.parse('${args[name]}').isText,
+            )
+            .firstOrNull;
         if (field != null) {
           _text[field] = TextEditingController(text: widget.initialText);
         }
@@ -254,8 +270,7 @@ class _ArgFormState extends State<_ArgForm> {
   String? _supported(String name, _ArgType type) {
     if (type.isText || type.isInt || type.isFloat) return 'text';
     if (type.base == 'bool') return 'bool';
-    if (type.base == 'list' &&
-        (type.item == 'text' || type.item == 'string')) {
+    if (type.base == 'list' && (type.item == 'text' || type.item == 'string')) {
       return 'text';
     }
     if (type.base == 'ref') return 'text';
@@ -328,20 +343,18 @@ class _ArgFormState extends State<_ArgForm> {
       return v;
     }
     if (type.base == 'ref') {
-      return {
-        r'$ref': text,
-      };
+      return {r'$ref': text};
     }
     if (type.base == 'list' && type.item == 'ref') {
       return [
         for (final part in text.split(RegExp(r'[,，\n]')))
-          if (part.trim().isNotEmpty) {r'$ref': part.trim()}
+          if (part.trim().isNotEmpty) {r'$ref': part.trim()},
       ];
     }
     if (type.base == 'list') {
       return [
         for (final part in text.split(RegExp(r'[,，\n]')))
-          if (part.trim().isNotEmpty) part.trim()
+          if (part.trim().isNotEmpty) part.trim(),
       ];
     }
     throw FormatException('「$name」暂不支持');
@@ -357,22 +370,21 @@ class _ArgFormState extends State<_ArgForm> {
     }
     final args = _args;
     if (args == null) {
-      return const Text(
-          '该类型没有可用的通用创建表单（自动组合或旧构造器缺少参数签名）仍可浏览已有记录。');
+      return const Text('该类型没有可用的通用创建表单（自动组合或旧构造器缺少参数签名）仍可浏览已有记录。');
     }
     final names = args.keys.toList()..sort();
-    final required =
-        names.where((n) => !_ArgType.parse('${args[n]}').optional);
-    final optional =
-        names.where((n) => _ArgType.parse('${args[n]}').optional);
+    final required = names.where((n) => !_ArgType.parse('${args[n]}').optional);
+    final optional = names.where((n) => _ArgType.parse('${args[n]}').optional);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (_info?['doc'] is String && (_info?['doc'] as String).isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: Text('${_info?['doc']}',
-                style: TextStyle(color: Colors.grey.shade700)),
+            child: Text(
+              '${_info?['doc']}',
+              style: TextStyle(color: Colors.grey.shade700),
+            ),
           ),
         for (final n in [...required, ...optional]) _field(n, '${args[n]}'),
         if (_blocked != null) ...[
@@ -395,21 +407,28 @@ class _ArgFormState extends State<_ArgForm> {
   Widget _field(String name, String rawType) {
     final type = _ArgType.parse(rawType);
     final kind = _supported(name, type);
-    final label = widget.parameters != null && name == 'title'
-        ? '标题'
-        : '$name（$rawType${type.optional ? '' : ' · 必填'}）';
+    final label = widget.parameters == null
+        ? '$name（$rawType${type.optional ? '' : ' · 必填'}）'
+        : switch (name) {
+            'title' => '标题',
+            'text' || 'body' => '正文',
+            'source' => '来源（可选）',
+            'tags' => '标签（可选）',
+            _ => name,
+          };
     if (kind == 'omit') {
       return Padding(
         padding: const EdgeInsets.only(bottom: 8),
-        child: Text('$name：不支持输入已留空',
-            style: TextStyle(color: Colors.grey.shade600)),
+        child: Text(
+          '$name：不支持输入已留空',
+          style: TextStyle(color: Colors.grey.shade600),
+        ),
       );
     }
     if (kind == null) {
       return Padding(
         padding: const EdgeInsets.only(bottom: 8),
-        child: Text('$label：暂无输入控件',
-            style: const TextStyle(color: Colors.red)),
+        child: Text('$label：暂无输入控件', style: const TextStyle(color: Colors.red)),
       );
     }
     if (type.base == 'bool') {
@@ -418,7 +437,9 @@ class _ArgFormState extends State<_ArgForm> {
         child: DropdownButtonFormField<bool?>(
           initialValue: _bool[name],
           decoration: InputDecoration(
-              labelText: label, border: const OutlineInputBorder()),
+            labelText: label,
+            border: const OutlineInputBorder(),
+          ),
           items: [
             if (type.optional)
               const DropdownMenuItem(value: null, child: Text('未填写')),
@@ -429,15 +450,13 @@ class _ArgFormState extends State<_ArgForm> {
         ),
       );
     }
-    final controller =
-        _text.putIfAbsent(name, () => TextEditingController());
+    final controller = _text.putIfAbsent(name, () => TextEditingController());
     final multiline = _multiline.putIfAbsent(
-        name,
-        () =>
-            type.isText &&
-            (name == 'text' ||
-                name == 'body' ||
-                (type.item != null)));
+      name,
+      () =>
+          type.isText &&
+          (name == 'text' || name == 'body' || (type.item != null)),
+    );
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: TextField(
@@ -450,7 +469,9 @@ class _ArgFormState extends State<_ArgForm> {
             ? [FilteringTextInputFormatter.allow(RegExp(r'-?[0-9]'))]
             : null,
         decoration: InputDecoration(
-            labelText: label, border: const OutlineInputBorder()),
+          labelText: label,
+          border: const OutlineInputBorder(),
+        ),
         onChanged: (_) => setState(() {}),
       ),
     );

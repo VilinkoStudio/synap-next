@@ -106,6 +106,8 @@ flowchart LR
 
 当前客户端同级优先选要求更多 Trait 的视图，再比较 Schema 和投影约束，同分按视图 ID 排序。选「默认八槽卡框」会跳过插件匹配。视图被移除后，刷新目录可选中其余候选；已选视图的描述加载失败时，当前槽位直接显示默认内容。
 
+实体页的 `page` 密度根视图也走这套匹配。选中后，`viewInfo` 返回标准渲染树；页签条和「更多创建」只看这棵树里的显式声明，见 [§6.6](#6-页面根上的页签与菜单可选声明)。
+
 ### 2. 什么时候按投影匹配，什么时候按 Trait 匹配
 
 `match.projection` 适合为一个已知的投影定制行；`match.traits` 适合让不同类型共用相同的部件。投影的 `from` 约束输入，`map` 决定行实际带出什么。只有一个同名的 `rating` 或 `done` 字段，不能证明该行对应的实体具备某个 Trait。
@@ -241,15 +243,15 @@ view "coffee/brew_card@1" {
 
 | 类别 | 原语 | 说明 |
 | --- | --- | --- |
-| **取值与表达式** | `ui.get(path)` · `ui.arg(name)` · `ui.density()` · `ui.param(name)` | `get` 读已声明的 `<Trait短名>.<field>`、投影 `row.<field>`、`each` 绑定的循环变量或 `id`；`arg` 读交互控件新值 |
+| **取值与表达式** | `ui.get(path)` · `ui.arg(name)` · `ui.density()` · `ui.param(name)` | `get` 读已声明的 `<Trait短名>.<field>`、投影 `row.<field>`、`each` 绑定的循环变量或 `id`；`get("id")` 仍是文本 ID。`arg` 读交互控件新值。`param` 读宿主参数：`entity_ref` 是当前实体的类型化引用，`input` 是终端当前输入 |
 | **运算与格式化** | `ui.coalesce(…)` · `ui.fmt(tpl, …)` · `ui.eq / ne / gt / gte / lt / lte` · `ui.and_ / or_ / not_` | 由宿主对当前数据求值，`fmt` 用 `{0}`、`{1}` 等占位符 |
 | **控制流** | `ui.when(cond, then_ui, else_ui?)` · `ui.switch(expr, cases, default?)` · `ui.each(list_expr, var_name, item_ui)` | 仅有的三种动态结构，无任意循环 |
-| **布局容器** | `ui.col({ gap, align }, children)` · `ui.row({ gap, align, wrap }, children)` · `ui.section({ title, collapsible? }, child)` | `gap` 仅收语义 token（`"xs" \| "sm" \| "md" \| "lg"`），不收像素值 |
+| **布局容器** | `ui.col({ gap, align }, children)` · `ui.row({ gap, align, wrap }, children)` · `ui.section({ title, collapsible? }, child)` | `gap` 仅收语义 token（`"xs" \| "sm" \| "md" \| "lg"`），不收像素值。普通 `section` 仍画标题和子内容；页面根上带 `lens = "tab"` 的分区见 [§6.6](#6-页面根上的页签与菜单可选声明) |
 | **文本与标签** | `ui.text(expr, { role, max_lines? })` · `ui.markdown(expr)` · `ui.badge(expr, { tone? })` · `ui.tag_list(list_expr)` | `role` 取 `"title" \| "subtitle" \| "body" \| "caption" \| "code"`；`tone` 取 `"neutral" \| "accent" \| "ok" \| "warn" \| "danger"` |
 | **量化与媒体** | `ui.metric({ label, value, unit? })` · `ui.progress({ value, max })` · `ui.bar_chart({ items, label, value })` · `ui.sparkline({ points })` · `ui.media({ blob })` | 统一走宿主主题色板与明暗适配 |
 | **交互控件** | `ui.button({ label, icon?, kind?, on_tap })` · `ui.toggle({ value, label?, on_change })` · `ui.stars({ value, max?, on_change })` · `ui.select({ value, options, on_change })` | 写入提交、禁用防重与错误回显由宿主统一承接（[011 §7](011-default-view.md#七编辑)） |
 | **窄腰动作** | `ui.call(trait_id, method, args)` · `ui.construct(schema_id, prefill_args)` · `ui.open(ref_expr)` | 仅允许这三类动作描述；`construct` 若有未填必填项则弹出预填好的新建表单 |
-| **递归组合** | `ui.embed({ ref, density? })` · `ui.container({ projection, key_prefix?, lens?, item_density? })` | `embed` 默认使用 `card`；容器默认按布局分配子项密度 |
+| **递归组合** | `ui.embed({ ref, density? })` · `ui.container({ projection, key_prefix?, lens?, item_density? })` | `embed` 默认使用 `card`；容器默认按布局分配子项密度。`key_prefix` 可以是类型化引用或文本前缀。`lens = "tab"` 只在页面根的分区容器上提升为页签；其他 `lens` 保持原容器排法 |
 
 ### 5. 安装期四重静态校验
 
@@ -263,6 +265,39 @@ view "coffee/brew_card@1" {
 | **4. 大版本兼容性** | 同名同 `@major` 更新时，不可改 `slot`、不可删已支持的 `density`、不可收窄 `match` | ``view `…@1` removes density `row`; bump to `@2` `` |
 
 静态校验检查契约形状，不保证运行时每条记录都能写。只读扩展、多头冲突等仍由内核裁决，详见 [011 §7](011-default-view.md#七编辑)。
+
+### 6. 页面根上的页签与菜单（可选声明）
+
+带 `std/Context@1` 的实体页仍按第 3 节选择 `page` 密度的根视图。当根 `ui.col` 的直接子项全部是下述页签分区或创建按钮，且至少有一个分区时，宿主按声明顺序展示页签。每个不可折叠的 `ui.section` 用 `title` 作为页签名，子项是一个 `lens = "tab"` 的 `ui.container`。只订阅当前页签，切换时释放旧窗口。混入其他内容的布局仍完整地按原树渲染。
+
+项目页面根视图可以这样声明。该视图的 `match` 仍可绑定 `project/space@1` 以及 `std/Titled@1`、`std/Context@1`、`project/Stream@1`，因为渲染树要读这些字段。页签和菜单仍只看渲染树里的显式声明。
+
+```lua
+ui.col({ align = "stretch" }, {
+  ui.section({ title = "记录" }, ui.container({
+    projection = "project/feed",
+    lens = "tab",
+    item_density = "row",
+    key_prefix = ui.param("entity_ref"),
+  })),
+  -- 「未解决」「决策」同样声明
+  ui.button({
+    label = "决策",
+    on_tap = ui.construct("mem/note@1", {
+      text = ui.param("input"),
+      kind = "decision",
+      subject = ui.get("Stream.subject"),
+    }),
+  }),
+  -- 「摩擦」「待办」同样声明
+})
+```
+
+`ui.param("entity_ref")` 是当前实体的类型化引用，适合作为投影前缀。`ui.get("id")` 仍是文本 ID，已有视图可以继续用它做字符串前缀。`ui.coalesce` 先取类型化引用，没有时再退回文本 ID。
+
+创建入口用同层的 `ui.button` 声明。`on_tap` 必须是 `ui.construct`，且恰好有一个参数直接绑定 `ui.param("input")`。宿主按声明顺序将按钮放进「更多创建」，把输入框文字预填到这个参数，其他未指定的参数交给表单。提交时复核当前视图、动作和预设值。
+
+固定视图和保存的视角选择优先。没有匹配视图时使用默认卡框；单独的普通分区、其他 `lens` 与字符串前缀的行为不变。
 
 ---
 

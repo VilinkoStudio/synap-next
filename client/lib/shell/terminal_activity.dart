@@ -218,6 +218,60 @@ class _TaskCapsule extends StatelessWidget {
   }
 }
 
+class _SavedNotice extends StatelessWidget {
+  const _SavedNotice({
+    required this.record,
+    required this.onOpen,
+    required this.onDismiss,
+  });
+  final ({String id, String text, String? into}) record;
+  final VoidCallback onOpen, onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = SynapTokens.of(context);
+    final into = record.into?.trim();
+    final status = into == null || into.isEmpty ? '已记入库' : '已记入「$into」';
+    return Row(
+      children: [
+        Icon(Icons.check_circle_outline, size: 16, color: t.ok),
+        SizedBox(width: t.gap(SynapGap.xs)),
+        Flexible(
+          child: Text(
+            status,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: t.textStyle(SynapTextRole.caption),
+          ),
+        ),
+        Expanded(
+          child: TextButton(
+            onPressed: onOpen,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    record.text,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const Text('打开'),
+                const Icon(Icons.chevron_right, size: 16),
+              ],
+            ),
+          ),
+        ),
+        IconButton(
+          tooltip: '收起保存提示',
+          onPressed: onDismiss,
+          icon: const Icon(Icons.close, size: 16),
+        ),
+      ],
+    );
+  }
+}
+
 class _CompletionNotice extends StatelessWidget {
   const _CompletionNotice({required this.entry, required this.onOpen});
   final LiveAiEntry entry;

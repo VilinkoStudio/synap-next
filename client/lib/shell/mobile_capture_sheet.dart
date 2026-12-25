@@ -5,6 +5,7 @@ import '../backend/record_actions.dart';
 import '../backend/workspace_pages.dart';
 import '../store/projection_rows.dart';
 import '../views/create_form.dart';
+import 'scene_actions.dart';
 
 /// 记一条之后要露出当前页面的场景终端，可选先打开某个情景页。
 class MobileTerminalRequest {
@@ -21,11 +22,13 @@ class MobileCaptureSheet extends StatefulWidget {
     super.key,
     required this.controller,
     required this.session,
+    required this.workspace,
     this.initialContext,
     this.initialLabel,
   });
   final TextEditingController controller;
   final LiveSessionController session;
+  final WorkspaceController workspace;
   final String? initialContext;
   final String? initialLabel;
   @override
@@ -35,11 +38,13 @@ class MobileCaptureSheet extends StatefulWidget {
 class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
   late String target = widget.initialContext ?? '';
   final contexts = <String, String>{};
+  final focus = FocusNode();
   bool saving = false;
   bool loading = false;
   String? error;
   QuickRecord? get writer => QuickRecord.fromCatalog(widget.session.catalog);
   String? get contextId => target.isEmpty ? null : target;
+  bool get _composing => widget.controller.value.composing.isValid;
 
   @override
   void initState() {
@@ -52,6 +57,12 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
           : label.trim();
     }
     _loadContexts();
+  }
+
+  @override
+  void dispose() {
+    focus.dispose();
+    super.dispose();
   }
 
   Future<void> _loadContexts() async {
@@ -92,7 +103,20 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
     }
   }
 
+  Future<void> _releaseIme() async {
+    focus.unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
+    await Future<void>.delayed(Duration.zero);
+  }
+
+  Future<void> _finish(Object? result) async {
+    await _releaseIme();
+    if (!mounted) return;
+    Navigator.pop(context, result);
+  }
+
   Future<void> submit({bool form = false}) async {
+    if (_composing) return;
     final raw = widget.controller.text;
     final backend = widget.session.backend;
     if (saving || (!form && raw.trim().isEmpty) || backend == null) {
@@ -103,8 +127,9 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
       error = null;
     });
     try {
+      final String? id;
       if (form) {
-        final id = await openCreateForm(
+        id = await openCreateForm(
           context,
           backend,
           widget.session.catalog,
@@ -113,11 +138,11 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
         );
         if (id == null) return;
       } else {
-        await writer!.save(backend, raw, contextId: contextId);
+        id = await writer!.save(backend, raw, contextId: contextId);
       }
       if (!mounted || !identical(backend, widget.session.backend)) return;
       if (!form && widget.controller.text == raw) widget.controller.clear();
-      Navigator.pop(context);
+      await _finish(id);
     } catch (e) {
       if (mounted) setState(() => error = '$e');
     } finally {
@@ -125,12 +150,55 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
     }
   }
 
-  void _openTerminal() =>
-      Navigator.pop(context, MobileTerminalRequest(contextId));
+  Future<void> _moreCreate() async {
+    if (_composing) return;
+    final backend = widget.session.backend;
+    if (saving || backend == null) return;
+    setState(() {
+      saving = true;
+      error = null;
+    });
+    try {
+      final id = await showSceneCreateMenu(
+        context,
+        backend: backend,
+        workspace: widget.workspace,
+        destination: (id: contextId),
+        initialText: widget.controller.text,
+      );
+      if (id == null) return;
+      if (!mounted || !identical(backend, widget.session.backend)) return;
+      widget.controller.clear();
+      await _finish(id);
+    } catch (e) {
+      if (mounted) setState(() => error = '$e');
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
+  }
+
+  Future<void> _openTerminal() async {
+    if (saving) return;
+    await _finish(MobileTerminalRequest(contextId));
+  }
+
+  Future<void> _dismiss() async {
+    if (saving) return;
+    await _finish(null);
+  }
+
+  String? get _scopeHint {
+    final id = contextId;
+    if (id == null) return null;
+    final label = contexts[id];
+    final name = (label == null || label.trim().isEmpty) ? id : label.trim();
+    return '将记入「$name」';
+  }
 
   @override
   Widget build(BuildContext context) {
     final choices = contexts.entries.toList();
+    final hint = _scopeHint;
     return PopScope(
       canPop: !saving,
       child: SafeArea(
@@ -155,14 +223,19 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
                   ),
                   IconButton(
                     tooltip: '关闭',
-                    onPressed: saving ? null : () => Navigator.pop(context),
+                    onPressed: saving ? null : _dismiss,
                     icon: const Icon(Icons.close),
                   ),
                 ],
               ),
+              if (hint != null) ...[
+                Text(hint, style: Theme.of(context).textTheme.bodyMedium),
+                const SizedBox(height: 8),
+              ],
               if (loading) const LinearProgressIndicator(),
               if (choices.isNotEmpty)
                 DropdownButtonFormField<String>(
+                  isExpanded: true,
                   initialValue: choices.any((e) => e.key == target)
                       ? target
                       : '',
@@ -183,10 +256,11 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
                 const SizedBox(height: 12),
                 TextField(
                   controller: widget.controller,
+                  focusNode: focus,
                   autofocus: true,
                   enabled: !saving,
-                  textInputAction: TextInputAction.done,
-                  onSubmitted: (_) => submit(),
+                  keyboardType: TextInputType.multiline,
+                  textInputAction: TextInputAction.newline,
                   minLines: 2,
                   maxLines: 5,
                   decoration: const InputDecoration(hintText: '记下此刻的想法…'),
@@ -197,6 +271,12 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
                   child: Text(saving ? '保存中…' : '保存'),
                 ),
               ],
+              TextButton(
+                onPressed: saving || widget.session.backend == null
+                    ? null
+                    : _moreCreate,
+                child: const Text('更多创建'),
+              ),
               TextButton(
                 onPressed: saving || widget.session.backend == null
                     ? null

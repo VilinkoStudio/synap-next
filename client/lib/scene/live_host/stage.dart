@@ -115,6 +115,7 @@ class LiveHostStage extends StatelessWidget {
         backend: session.backend!,
         entityId: entityId,
         onTitle: onEntityTitle,
+        showStreamHeading: showProjectionHeading,
         catalog: session.catalog,
         onOpenEntity: workspace.openEntity,
         pinnedViewId: workspace.currentEntityId == null ? page?.viewId : null,
