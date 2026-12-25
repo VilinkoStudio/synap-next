@@ -128,11 +128,20 @@ impl StoredEntry {
     }
 }
 
+struct WorkerControl {
+    shutdown: watch::Sender<bool>,
+    wakeup: Arc<Notify>,
+}
+
 pub struct BridgeQueueStore {
     library: Arc<EngineLibrary>,
     device: synap_store::DeviceId,
     entries: Mutex<Vec<StoredEntry>>,
     watchers: Mutex<HashMap<u64, StreamSink<String>>>,
+    // 退下来的 worker 仍可写回。通知只发给当前代，旧代不能消耗新代的唤醒。
+    worker: Mutex<Option<WorkerControl>>,
+    #[cfg(test)]
+    blocked: Notify,
 }
 
 impl BridgeQueueStore {
@@ -210,7 +219,24 @@ impl BridgeQueueStore {
             device,
             entries: Mutex::new(entries),
             watchers: Mutex::default(),
+            worker: Mutex::new(None),
+            #[cfg(test)]
+            blocked: Notify::new(),
         })
+    }
+
+    fn replace_worker(&self, worker: Option<WorkerControl>) {
+        let mut current = self.worker.lock().expect("ai worker lock");
+        if let Some(old) = current.take() {
+            let _ = old.shutdown.send(true);
+        }
+        *current = worker;
+    }
+
+    fn wake_worker(&self) {
+        if let Some(current) = self.worker.lock().expect("ai worker lock").as_ref() {
+            current.wakeup.notify_one();
+        }
     }
 
     fn save(&self, entry: &StoredEntry) -> Result<(), String> {
@@ -304,11 +330,13 @@ impl BridgeQueueStore {
                 .map_err(|e| e.message)?;
             guard.push(entry.clone());
         }
+        self.wake_worker();
         self.notify_all(config);
         Ok(entry)
     }
 
     pub fn apply_worker_event(&self, event: WorkerEvent, config: &AiConfigState) {
+        let mut released_scene = false;
         {
             let mut guard = self.entries.lock().expect("ai entries lock");
             let id = match &event {
@@ -387,11 +415,15 @@ impl BridgeQueueStore {
                     if e.status == "processing" {
                         e.status = "failed".into();
                         e.error = Some(reason.clone());
+                        released_scene = true;
                     }
                     e.push_step("error", "整理失败", Some(reason), Some(false));
                 }
                 WorkerEvent::Finished { .. } => {}
             }
+        }
+        if released_scene {
+            self.wake_worker();
         }
         self.notify_all(config);
     }
@@ -414,7 +446,13 @@ impl BridgeQueueStore {
         let mut next = entry.clone();
         edit(&mut next);
         self.save(&next)?;
+        let released_scene = entry.status == "processing" && next.status != "processing";
+        let pending_again = entry.status != "pending" && next.status == "pending";
         *entry = next;
+        drop(entries);
+        if released_scene || pending_again {
+            self.wake_worker();
+        }
         Ok(())
     }
 
@@ -461,21 +499,32 @@ impl QueueStore for BridgeQueueStore {
             recent.extend(thread.into_iter().rev());
             out.push(entry.to_queue_item(recent));
         }
+        #[cfg(test)]
+        if out.is_empty() && !blocked.is_empty() {
+            self.blocked.notify_one();
+        }
         Ok(out)
     }
 
     async fn claim(&self, item_id: &str, _worker_id: &str) -> Result<bool, String> {
         let mut guard = self.entries.lock().expect("ai entries lock");
-        let Some(entry) = guard.iter_mut().find(|e| e.id == item_id) else {
+        let Some(index) = guard.iter().position(|e| e.id == item_id) else {
             return Ok(false);
         };
-        if entry.status != "pending" {
+        let entry = &guard[index];
+        // 在取出候选到认领之间，另一代可能已认领了同场景任务，或前一条被重试。
+        if entry.status != "pending"
+            || guard.iter().enumerate().any(|(i, other)| {
+                other.scene_id == entry.scene_id
+                    && (other.status == "processing" || (i < index && other.status == "pending"))
+            })
+        {
             return Ok(false);
         }
         let mut claimed = entry.clone();
         claimed.status = "processing".into();
         self.save(&claimed)?;
-        *entry = claimed;
+        guard[index] = claimed;
         Ok(true)
     }
 
@@ -549,8 +598,6 @@ impl QueueStore for BridgeQueueStore {
 pub struct AiRuntime {
     pub config: Mutex<AiConfigState>,
     pub store: Arc<BridgeQueueStore>,
-    shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
-    wakeup: Mutex<Option<Arc<Notify>>>,
 }
 
 impl AiRuntime {
@@ -561,16 +608,11 @@ impl AiRuntime {
         Ok(Self {
             config: Mutex::new(AiConfigState::default()),
             store: Arc::new(BridgeQueueStore::open(library, device)?),
-            shutdown_tx: Mutex::new(None),
-            wakeup: Mutex::new(None),
         })
     }
 
     pub fn stop_worker(&self) {
-        if let Some(tx) = self.shutdown_tx.lock().expect("shutdown lock").take() {
-            let _ = tx.send(true);
-        }
-        self.wakeup.lock().expect("wakeup lock").take();
+        self.store.replace_worker(None);
     }
 
     pub fn restart_worker(
@@ -622,10 +664,11 @@ impl AiRuntime {
         )
         .with_events(tx);
 
-        let wakeup = worker.wakeup_handle();
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        *self.shutdown_tx.lock().expect("shutdown lock") = Some(shutdown_tx);
-        *self.wakeup.lock().expect("wakeup lock") = Some(Arc::clone(&wakeup));
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        self.store.replace_worker(Some(WorkerControl {
+            shutdown,
+            wakeup: worker.wakeup_handle(),
+        }));
 
         let this = Arc::clone(self);
         rt.spawn(async move {
@@ -637,7 +680,6 @@ impl AiRuntime {
         rt.spawn(async move {
             worker.run(shutdown_rx).await;
         });
-        wakeup.notify_one();
     }
 
     pub fn enqueue(
@@ -648,13 +690,8 @@ impl AiRuntime {
         intent_hint: IntentHint,
     ) -> Result<StoredEntry, String> {
         let cfg = self.config.lock().expect("ai config lock").clone();
-        let entry = self
-            .store
-            .enqueue(scene_id, scene_title, text, intent_hint, None, &cfg)?;
-        if let Some(notify) = self.wakeup.lock().expect("wakeup lock").as_ref() {
-            notify.notify_one();
-        }
-        Ok(entry)
+        self.store
+            .enqueue(scene_id, scene_title, text, intent_hint, None, &cfg)
     }
 
     pub fn draft_action(
@@ -684,9 +721,6 @@ impl AiRuntime {
                     },
                     &cfg,
                 )?;
-                if let Some(wakeup) = self.wakeup.lock().expect("wakeup").as_ref() {
-                    wakeup.notify_one();
-                }
                 Ok(json!({"ok":true}).to_string())
             }
             "follow_up" => {
@@ -701,9 +735,6 @@ impl AiRuntime {
                     Some(entry.id),
                     &cfg,
                 )?;
-                if let Some(wakeup) = self.wakeup.lock().expect("wakeup").as_ref() {
-                    wakeup.notify_one();
-                }
                 serde_json::to_string(&child).map_err(|e| e.to_string())
             }
             "preview" => {
@@ -842,9 +873,6 @@ impl AiRuntime {
                     },
                     &cfg,
                 )?;
-                if let Some(notify) = self.wakeup.lock().expect("wakeup lock").as_ref() {
-                    notify.notify_one();
-                }
                 Ok(json!({"ok": true}).to_string())
             }
             other => Err(format!("unknown ai draft action `{other}`")),
@@ -866,7 +894,7 @@ fn clip_str(s: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use synap_ai::{ModelError, ModelReply, ModelRequest};
+    use synap_ai::{ChatMessage, ModelError, ModelReply, ModelRequest};
 
     struct QuestionModel;
 
@@ -1204,5 +1232,121 @@ projection "synap.terminal/entries" {
         );
         session.library.close();
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    struct ReplacementModel {
+        gate: Option<(Notify, Notify)>,
+        fail: bool,
+        seen: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ChatModel for ReplacementModel {
+        async fn complete(&self, request: ModelRequest) -> Result<ModelReply, ModelError> {
+            let Some(ChatMessage::User { content }) = request.messages.last() else {
+                panic!("missing user input");
+            };
+            self.seen.lock().unwrap().push(content.clone());
+            if let Some((entered, release)) = &self.gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            if self.fail {
+                return Err(ModelError::new("503 unavailable"));
+            }
+            QuestionModel.complete(request).await
+        }
+
+        fn name(&self) -> &str {
+            "replacement"
+        }
+    }
+
+    fn restart_with_in_flight_input(attempts: u16, fail: bool, expected: &[&str]) {
+        let path = std::env::temp_dir().join(format!(
+            "terminal-generation-{}",
+            synap_core::EntityId::new()
+        ));
+        let session = synap_engine::open_session(&path, "generation").unwrap();
+        let ai = Arc::new(AiRuntime::open(session.library.clone(), session.device_id).unwrap());
+        let enqueue = |text: &str| {
+            ai.enqueue("travel".into(), None, text.into(), IntentHint::Answer)
+                .unwrap()
+                .id
+        };
+        let first = enqueue("A1");
+        let second = enqueue("A2");
+        if attempts != 0 {
+            ai.store
+                .update_entry(&first, |e| e.attempts = attempts, &AiConfigState::default())
+                .unwrap();
+        }
+        let old = Arc::new(ReplacementModel {
+            gate: Some((Notify::new(), Notify::new())),
+            fail,
+            seen: Mutex::default(),
+        });
+        let new = Arc::new(ReplacementModel {
+            gate: None,
+            fail: false,
+            seen: Mutex::default(),
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = |model| {
+            ai.start_worker(
+                &rt,
+                model,
+                Arc::new(LibraryToolHost::new(session.library.clone())),
+            )
+        };
+        rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                start(old.clone());
+                let (entered, release) = old.gate.as_ref().unwrap();
+                entered.notified().await;
+                ai.stop_worker();
+                start(new.clone());
+                // 新一代已读到 A1 processing、A2 pending，没有其他唤醒来源。
+                ai.store.blocked.notified().await;
+                release.notify_one();
+                while ai.store.get_entry(&second).unwrap().status != "answered" {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("replacement must drain the scene without another enqueue");
+        });
+        assert_eq!(old.seen.lock().unwrap().as_slice(), ["A1"]);
+        assert_eq!(new.seen.lock().unwrap().as_slice(), expected);
+        let entry = ai.store.get_entry(&first).unwrap();
+        if fail && expected == ["A2"] {
+            assert_eq!(entry.status, "failed");
+            assert!(entry.error.unwrap().contains("503 unavailable"));
+        } else {
+            assert_eq!(entry.status, "answered");
+            assert_eq!(entry.attempts, u16::from(fail));
+        }
+        ai.stop_worker();
+        drop(rt);
+        session.library.close();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn replacement_resumes_the_scene_after_completion() {
+        restart_with_in_flight_input(0, false, &["A2"]);
+    }
+
+    #[test]
+    fn replacement_retries_the_first_input_before_the_next() {
+        restart_with_in_flight_input(0, true, &["A1", "A2"]);
+    }
+
+    #[test]
+    fn replacement_resumes_the_scene_after_permanent_failure() {
+        restart_with_in_flight_input(WorkerConfig::default().max_attempts - 1, true, &["A2"]);
     }
 }
