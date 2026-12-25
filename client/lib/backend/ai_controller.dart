@@ -111,6 +111,7 @@ class AiController extends ChangeNotifier {
   bool _receivedSnapshot = false;
   String? _localVault;
   StreamSubscription<void>? _profiles;
+  StreamSubscription<void>? _decisions;
   Future<void> _pendingRefresh = Future.value();
   bool _ready = false;
   bool _supported = false;
@@ -128,6 +129,7 @@ class AiController extends ChangeNotifier {
     _generation = generation;
     _backend = backend;
     _profiles?.cancel();
+    _decisions?.cancel();
     _sub?.cancel();
     _sub = null;
     if (_subId case final id?) aiWatchCancel(BigInt.from(id));
@@ -139,12 +141,18 @@ class AiController extends ChangeNotifier {
     _supported = false;
     _enabled = false;
     _hasApiKey = false;
+    _hasDecisionApiKey = false;
+    _canWrite = true;
+    _decisionError = null;
     _entries = const [];
     _receivedSnapshot = false;
     _lastError = null;
     _baseUrl = const ModelService().url;
     _model = const ModelService().model;
     _sessionApiKey = '';
+    _decisionEndpoint = const DecisionService().endpoint;
+    _decisionModel = const DecisionService().model;
+    _decisionApiKey = '';
     notifyListeners();
     if (backend == null) return;
     bool current() =>
@@ -163,6 +171,25 @@ class AiController extends ChangeNotifier {
       onError: failed,
       onDone: () => failed('配置订阅已断开，请重新连接'),
     );
+    _decisions = UiSettings.decisionChanges(backend).listen(
+      (_) {
+        _refresh(backend, generation).catchError((Object e) {
+          if (!current()) return;
+          _decisionError = '$e';
+          notifyListeners();
+        });
+      },
+      onError: (Object e) {
+        if (!current()) return;
+        _decisionError = '$e';
+        notifyListeners();
+      },
+      onDone: () {
+        if (!current()) return;
+        _decisionError = '决策配置订阅已断开，请重新连接';
+        notifyListeners();
+      },
+    );
   }
 
   Future<void> _refresh(SynapBackend backend, int generation) {
@@ -172,20 +199,37 @@ class AiController extends ChangeNotifier {
       if (!current()) return;
       final profile = await UiSettings.readService(backend);
       if (!current()) return;
+      var decision = DecisionService(
+        endpoint: _decisionEndpoint,
+        model: _decisionModel,
+        key: _decisionApiKey,
+      );
+      String? decisionError;
+      try {
+        decision = await UiSettings.readDecision(backend);
+      } catch (error) {
+        decisionError = '$error';
+      }
+      if (!current()) return;
+      final canWrite = await UiSettings.canWriteMain(
+        backend,
+        remoteHttp: _session?.mode == BackendMode.remoteHttp,
+      );
+      if (!current()) return;
       final vault = _localVault;
       // 没有独立开关：本机直连库且配好 key + model 即自动整理。
       final enabled =
           vault != null &&
           profile.key.isNotEmpty &&
           profile.model.trim().isNotEmpty;
-      final changed =
+      final chatChanged =
           !_ready ||
           _enabled != enabled ||
           _baseUrl != profile.url ||
           _model != profile.model ||
           _sessionApiKey != profile.key;
       if (vault != null) {
-        if (changed) {
+        if (chatChanged) {
           await aiConfigure(
             dataDir: vault,
             enabled: enabled,
@@ -228,6 +272,12 @@ class AiController extends ChangeNotifier {
       _baseUrl = profile.url;
       _model = profile.model;
       _sessionApiKey = profile.key;
+      _decisionEndpoint = decision.endpoint;
+      _decisionModel = decision.model;
+      _decisionApiKey = decision.key;
+      _hasDecisionApiKey = decision.key.isNotEmpty;
+      _canWrite = canWrite;
+      _decisionError = decisionError;
       _ready = true;
       notifyListeners();
     });
@@ -242,6 +292,12 @@ class AiController extends ChangeNotifier {
   String _model = const ModelService().model;
   String _sessionApiKey = '';
   bool _hasApiKey = false;
+  String _decisionEndpoint = const DecisionService().endpoint;
+  String _decisionModel = const DecisionService().model;
+  String _decisionApiKey = '';
+  bool _hasDecisionApiKey = false;
+  bool _canWrite = true;
+  String? _decisionError;
   String? _lastError;
   List<LiveAiEntry> _entries = const [];
   StreamSubscription<String>? _sub;
@@ -253,6 +309,13 @@ class AiController extends ChangeNotifier {
   String get baseUrl => _baseUrl;
   String get model => _model;
   bool get hasApiKey => _hasApiKey;
+  String get decisionEndpoint => _decisionEndpoint;
+  String get decisionModel => _decisionModel;
+  bool get hasDecisionApiKey => _hasDecisionApiKey;
+  bool get decisionConfigured =>
+      _decisionEndpoint.trim().isNotEmpty && _decisionModel.trim().isNotEmpty;
+  bool get canWrite => _canWrite;
+  String? get decisionError => _decisionError;
   String? get lastError => _lastError;
   List<LiveAiEntry> get entries => _entries;
 
@@ -327,6 +390,7 @@ class AiController extends ChangeNotifier {
     final cleanUrl = _normalizeBaseUrl(baseUrl);
     final backend = _backend;
     if (backend == null || !_ready) throw StateError('请先连接并加载当前库的设置');
+    if (!_canWrite) throw StateError('当前连接不能写入库内设置');
     if (cleanUrl != _baseUrl && _hasApiKey && apiKey.trim().isEmpty) {
       throw StateError('更改端点时请重新填写 API Key');
     }
@@ -346,6 +410,47 @@ class AiController extends ChangeNotifier {
     } catch (e) {
       if (identical(backend, _backend)) {
         _lastError = '$e';
+        notifyListeners();
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> configureDecision({
+    required String endpoint,
+    required String apiKey,
+    required String model,
+  }) async {
+    _decisionError = null;
+    final cleanEndpoint = endpoint.trim();
+    final cleanModel = model.trim();
+    final backend = _backend;
+    if (backend == null || !_ready) throw StateError('请先连接并加载当前库的设置');
+    if (!_canWrite) throw StateError('当前连接不能写入库内设置');
+    if (cleanEndpoint.isEmpty || cleanModel.isEmpty) {
+      throw StateError('决策服务需要完整推理地址和模型名');
+    }
+    if (cleanEndpoint != _decisionEndpoint &&
+        _hasDecisionApiKey &&
+        apiKey.trim().isEmpty) {
+      throw StateError('更改决策端点时请重新填写 API Key');
+    }
+    try {
+      if (cleanEndpoint != _decisionEndpoint ||
+          cleanModel != _decisionModel ||
+          apiKey.trim().isNotEmpty ||
+          !_hasDecisionApiKey) {
+        await UiSettings.saveDecision(
+          backend,
+          cleanEndpoint,
+          cleanModel,
+          apiKey.trim(),
+        );
+      }
+      await _refresh(backend, _session?.generation ?? 0);
+    } catch (e) {
+      if (identical(backend, _backend)) {
+        _decisionError = '$e';
         notifyListeners();
       }
       rethrow;
@@ -462,6 +567,7 @@ class AiController extends ChangeNotifier {
     _session = null;
     _backend = null;
     _profiles?.cancel();
+    _decisions?.cancel();
     _sub?.cancel();
     _sub = null;
     final id = _subId;
