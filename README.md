@@ -173,7 +173,7 @@ flowchart LR
            └───────────────────────────────┬──────────────────────────────┘
                                            ▼
 ┌─ Rust 无头内核（不含界面代码，不含具体业务） ──────────────────────────────────────┐
-│ synap-runtime · engine   对象类型系统 / LuaJIT 沙箱 / 增量投影 / 草稿              │
+│ synap-runtime · engine   对象类型系统 / Luau 沙箱 / 增量投影 / 草稿                │
 │ synap-store   · sync     不可变加密块 / redb / 状态树 / 无冲突同步与中继           │
 │ synap-core               底层原语、编解码、时钟、变更增量与冲突定义                │
 └────────────────────────────────────────────────────────────────────────────────────┘
@@ -210,7 +210,7 @@ Synap 的底层模型并不是凭空发明的。回头看，CouchDB 在二十年
 
 ### 1. 无头节点（当前最稳的一条路）
 
-需要 Rust 工具链与 C 编译器（LuaJIT 随源码编译）：
+需要 Rust 工具链与 C++ 编译器（Luau 随源码编译）：
 
 ```bash
 cargo install --locked --git https://github.com/VilinkoStudio/synap-next.git synap-node
@@ -272,7 +272,7 @@ Synap 是[旧 Synap](https://github.com/VilinkoStudio/Synap) 之后的一次重�
 | `crates/synap-core` | 块、ID、编解码、时钟、变更增量与冲突原语（零重依赖） |
 | `crates/synap-store` | `redb` 落盘、压缩加密管道、内容寻址状态树、GC 与同步状态机 |
 | `crates/synap-sync` · `synap-net` | 块集合对账与交换协议 · 节点与客户端共用的中继连接 |
-| `crates/synap-runtime` | LuaJIT 沙箱、对象类型系统、增量投影、草稿与明文导入导出 |
+| `crates/synap-runtime` | Luau 沙箱、对象类型系统、增量投影、草稿与明文导入导出 |
 | `crates/synap-engine` · `synap-surface` | 多接入面共享的库会话引擎与中立契约层 |
 | `crates/synap-http` · `synap-mcp` · `synap-bridge` | 同一语义的三个接入面：App REST / AI MCP / Flutter FFI |
 | `crates/synap-node` · `synap-relay` · `synap-cli` | 个人无头节点 · 盲中继 · MCP stdio 转发器 |
