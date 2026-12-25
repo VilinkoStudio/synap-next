@@ -78,6 +78,9 @@ class _Backend extends SynapBackend with DraftWrites {
   final writes = <Map<String, dynamic>>[];
   final members = <Map<String, dynamic>>[];
   final searches = <String>[];
+  final deleted = <String>[];
+  var noteIsMember = false;
+  Future<void> Function(String id)? beforeRead;
   final _changes = StreamController<void>.broadcast();
   var _next = 0;
 
@@ -92,7 +95,9 @@ class _Backend extends SynapBackend with DraftWrites {
     'writable': true,
     'traits': {
       'std/Titled@1': {'title': id},
-      'std/Context@1': {'members': <dynamic>[]},
+      'std/Context@1': {
+        'members': [if (id == _spaceA && noteIsMember) _ref(_row)],
+      },
       'project/Stream@1': {'subject': subject},
     },
   };
@@ -173,6 +178,7 @@ class _Backend extends SynapBackend with DraftWrites {
 
   @override
   Future<Map<String, dynamic>> getEntity(String id) async {
+    if (beforeRead != null) await beforeRead!(id);
     if (id == _spaceA) return _space(_spaceA, '主题甲');
     if (id == _spaceB) return _space(_spaceB, '主题乙');
     if (id == _row) {
@@ -277,6 +283,11 @@ class _Backend extends SynapBackend with DraftWrites {
   ) async => {'applied': true};
 
   @override
+  Future<void> deleteEntity(String id, {String? draft}) async {
+    deleted.add(id);
+  }
+
+  @override
   Future<void> close() => _changes.close();
 }
 
@@ -335,6 +346,7 @@ class _HostState extends State<_Host> {
               backend: widget.backend,
               contextId: widget.workspace.currentPage!.entityId!,
               entityId: _row,
+              workspace: widget.workspace,
             );
             return null;
           }),
@@ -352,18 +364,21 @@ Future<({_Backend backend, WorkspaceController workspace})> _open(
   required Size size,
   String initialText = '先记下决定',
   String page = _pageA,
+  List<String>? protectedPages,
+  bool noteIsMember = false,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-  final backend = _Backend();
+  final backend = _Backend()..noteIsMember = noteIsMember;
   addTearDown(backend.close);
   final workspace = WorkspaceController();
   addTearDown(workspace.dispose);
   await workspace.bind(
     backend,
     [workspacePages, workspaceAllPages],
+    protectedPages: protectedPages,
     initialPage: page,
     remember: (_) {},
     onDirectoryChanged: () {},
@@ -563,6 +578,145 @@ void main() {
         'subject': {r'$ref': _row},
       });
       expect(todo['draft'], isNull);
+    });
+
+    testWidgets('$label 行操作取消删除笔记不写入', (tester) async {
+      final env = await _open(
+        tester,
+        size: size,
+        initialText: '',
+        protectedPages: const [],
+        noteIsMember: true,
+      );
+      await tester.tap(find.text('打开行操作'));
+      await tester.pumpAndSettle();
+      expect(find.text('删除笔记'), findsOneWidget);
+      expect(find.text('移出情景'), findsOneWidget);
+      await tester.tap(find.text('删除笔记'));
+      await tester.pumpAndSettle();
+      expect(find.text('删除笔记？'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(env.backend.deleted, isEmpty);
+      expect(
+        env.backend.members.where((call) => call['method'] == 'remove_member'),
+        isEmpty,
+      );
+    });
+
+    testWidgets('$label 行操作确认删除笔记只删记录', (tester) async {
+      final env = await _open(
+        tester,
+        size: size,
+        initialText: '',
+        protectedPages: const [],
+        noteIsMember: true,
+      );
+      await tester.tap(find.text('打开行操作'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除笔记'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('删除笔记'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(env.backend.deleted, [_row]);
+      expect(
+        env.backend.members.where((call) => call['method'] == 'remove_member'),
+        isEmpty,
+      );
+    });
+
+    for (final action in ['删除笔记', '移出情景']) {
+      testWidgets('$label 确认$action 后读取期间切库不写入', (tester) async {
+        final env = await _open(
+          tester,
+          size: size,
+          protectedPages: const [],
+          noteIsMember: true,
+        );
+        await tester.tap(find.text('打开行操作'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(action));
+        await tester.pumpAndSettle();
+        final next = _Backend();
+        addTearDown(next.close);
+        final switchingOn = action == '移出情景' ? _spaceA : _row;
+        env.backend.beforeRead = (id) async {
+          if (id != switchingOn) return;
+          env.backend.beforeRead = null;
+          await env.workspace.bind(
+            next,
+            [workspacePages, workspaceAllPages],
+            protectedPages: const [],
+            initialPage: _pageA,
+            remember: (_) {},
+            onDirectoryChanged: () {},
+            onError: (error) => fail('$error'),
+          );
+        };
+        await tester.tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text(action),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(env.workspace.isBoundTo(next), isTrue);
+        for (final backend in [env.backend, next]) {
+          expect(backend.deleted, isEmpty);
+          expect(backend.members, isEmpty);
+        }
+      });
+    }
+
+    testWidgets('$label 移出情景与删除分开，旧宿主仍可移出', (tester) async {
+      final env = await _open(
+        tester,
+        size: size,
+        initialText: '',
+        noteIsMember: true,
+      );
+      await tester.tap(find.text('打开行操作'));
+      await tester.pumpAndSettle();
+      expect(find.text('删除笔记'), findsNothing);
+      expect(find.text('移出情景'), findsOneWidget);
+      await tester.tap(find.text('移出情景'));
+      await tester.pumpAndSettle();
+      expect(find.text('移出情景？'), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('移出情景'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(env.backend.deleted, isEmpty);
+      expect(
+        env.backend.members.where(
+          (call) =>
+              call['id'] == _spaceA &&
+              call['method'] == 'remove_member' &&
+              (call['args']['member'] as Map)[r'$ref'] == _row,
+        ),
+        isNotEmpty,
+      );
+    });
+
+    testWidgets('$label 非成员不因行操作上下文提供移出', (tester) async {
+      await _open(
+        tester,
+        size: size,
+        initialText: '',
+        protectedPages: const [],
+      );
+      await tester.tap(find.text('打开行操作'));
+      await tester.pumpAndSettle();
+      expect(find.text('删除笔记'), findsOneWidget);
+      expect(find.text('移出情景'), findsNothing);
     });
   }
 }

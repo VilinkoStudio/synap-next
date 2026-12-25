@@ -119,6 +119,7 @@ class LiveHostStage extends StatelessWidget {
         catalog: session.catalog,
         onOpenEntity: workspace.openEntity,
         pinnedViewId: workspace.currentEntityId == null ? page?.viewId : null,
+        workspace: workspace,
       );
     }
 
@@ -142,6 +143,7 @@ class LiveHostStage extends StatelessWidget {
       showHeading: showProjectionHeading,
       onOpenEntity: workspace.openEntity,
       onLensChanged: workspace.setProjectionLens,
+      workspace: workspace,
     );
   }
 }

@@ -319,6 +319,14 @@ view "test.draftui/card@1" {
             NodeState::new("test".into(), dir.display().to_string()).with_library(lib.clone()),
         ));
         let path = format!("/v1/entities/{entity}");
+        let (status, catalog) = get(router.clone(), "/v1/catalog").await;
+        assert_eq!(status, StatusCode::OK, "{catalog}");
+        let catalog = json(&catalog);
+        let preset = catalog["protected_pages"][0].as_str().unwrap();
+        let preset_path = format!("/v1/entities/{preset}");
+        let (status, body) = request(router.clone(), "DELETE", &preset_path).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(lib.get_entity(preset).unwrap()["deleted"], false);
         let preview = format!("{path}?draft={}", draft["id"].as_str().unwrap());
         for (target, expected) in [
             (format!("{path}?draft="), StatusCode::BAD_REQUEST),

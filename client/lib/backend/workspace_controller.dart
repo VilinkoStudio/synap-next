@@ -31,6 +31,31 @@ class WorkspaceController extends ChangeNotifier {
     return methods is Map && methods.containsKey('set_icon');
   }
 
+  // A missing policy means an old host cannot guarantee safe cleanup.
+  Set<String>? _protectedPages;
+  bool canDelete(String id) =>
+      _backend != null && _protectedPages?.contains(id) == false;
+
+  Future<void> deleteEntity(String id) async {
+    final backend = _connection;
+    if (!canDelete(id)) throw StateError('当前连接不允许删除此项');
+    final generation = _generation;
+    await backend.deleteEntity(id);
+    if (generation != _generation || !isBoundTo(backend)) return;
+
+    // Page watches own the directory and root selection. A detail can also be
+    // open above a completely unrelated page, which will not get a new frame.
+    if (_stack.contains(id)) {
+      _stack.removeWhere((entry) => entry == id);
+      notifyListeners();
+    }
+  }
+
+  Future<void> removeFromContext(String contextId, String memberId) =>
+      _connection.callEntity(contextId, 'std/Context@1', 'remove_member', {
+        'member': {r'$ref': memberId},
+      });
+
   bool get canReorderPages => _backend is DraftWrites;
   int _generation = 0;
   int get generation => _generation;
@@ -89,6 +114,7 @@ class WorkspaceController extends ChangeNotifier {
   Future<void> bind(
     SynapBackend backend,
     List<String> projections, {
+    List<String>? protectedPages,
     required String? initialPage,
     required ValueChanged<String> remember,
     required VoidCallback onDirectoryChanged,
@@ -96,6 +122,7 @@ class WorkspaceController extends ChangeNotifier {
   }) async {
     _generation++;
     _backend = backend;
+    _protectedPages = protectedPages?.toSet();
     _remember = remember;
     _saveLens = projections.contains('synap.settings/view_preferences');
     if (!projections.contains(workspacePages)) {
@@ -327,6 +354,7 @@ class WorkspaceController extends ChangeNotifier {
 
   Future<void> unbind() async {
     _backend = null;
+    _protectedPages = null;
     _remember = null;
     _pendingPage = null;
     _current = null;

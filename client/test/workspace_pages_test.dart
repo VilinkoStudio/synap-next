@@ -31,6 +31,7 @@ void main() {
     await workspace.bind(
       main,
       [for (final p in catalog['projections']) p['name'] as String],
+      protectedPages: (catalog['protected_pages'] as List).cast<String>(),
       initialPage: null,
       remember: (_) {},
       onDirectoryChanged: () {},
@@ -55,7 +56,11 @@ void main() {
     final other = await main.createEntity(workspaceContextSchema, {
       'title': '不固定',
     });
-    await QuickRecord.record.save(main, '别处的记录', contextId: other);
+    final otherMember = await QuickRecord.record.save(
+      main,
+      '别处的记录',
+      contextId: other,
+    );
     await workspace.createContext(title: '雨天');
     await until(
       () =>
@@ -134,6 +139,37 @@ void main() {
     await until(() => workspace.currentPage?.icon == 'context');
     expect(workspace.groupOf(workspace.currentPage!), PageGroup.pinned);
     expect(await workspace.resolveCaptureContext(), isNull);
+    expect(workspace.canDelete(original.first), isFalse);
+    await expectLater(workspace.deleteEntity(original.first), throwsStateError);
+    await expectLater(main.deleteEntity(original.first), throwsA(anything));
+    await workspace.deleteEntity(filtered);
+    await until(() => workspace.pageById(filtered) == null);
+    expect((await main.getEntity(context))['deleted'], isFalse);
+    await main.callEntity(other, 'std/Context@1', 'add_member', {
+      'member': {r'$ref': member},
+    });
+    Future<List<String>> members(String id) async {
+      final entity = await main.getEntity(id);
+      final refs = entity['traits']['std/Context@1']['members'] as List;
+      return [for (final ref in refs) ref[r'$ref'] as String];
+    }
+
+    await workspace.removeFromContext(context, member);
+    expect(await members(context), isEmpty);
+    expect(await members(other), unorderedEquals([otherMember, member]));
+    expect((await main.getEntity(member))['deleted'], isFalse);
+    await main.callEntity(context, 'std/Context@1', 'add_member', {
+      'member': {r'$ref': member},
+    });
+    await workspace.deleteEntity(member);
+    await until(() => workspace.pageById(pinned.id) == null);
+    expect(workspace.currentPage?.id, isNot(pinned.id));
+    expect((await main.getEntity(member))['deleted'], isTrue);
+    expect(await members(context), isEmpty);
+    expect(await members(other), [otherMember]);
+    await workspace.deleteEntity(context);
+    await until(() => workspace.pageById(page.id) == null);
+    expect((await main.getEntity(other))['deleted'], isFalse);
     await DemoPreset.seed(main);
     await DemoPreset.seed(main);
     final pages = await readWorkspacePages(main);

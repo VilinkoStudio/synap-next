@@ -108,6 +108,9 @@ pub enum EngineError {
     /// Internal definitions may only be changed through definition operations.
     #[error("cannot delete runtime definition `{0}`")]
     RuntimeDefinition(EntityId),
+    /// Host-protected entities may be read, edited and hidden, but not deleted.
+    #[error("entity `{0}` is protected and cannot be deleted")]
+    Protected(EntityId),
     /// 单实体多 Head 需要 merge，本层还没实现。
     #[error("entity `{entity}` has {heads} heads; merge is not implemented")]
     MultipleHeads {
@@ -240,6 +243,8 @@ pub struct Engine {
     /// 见过的 Schema 修订 → 插件 id。旧修订上的数据用当前代码读。
     versions: BTreeMap<BlockHash, String>,
     startup_plugins: BTreeSet<String>,
+    /// Host-chosen entity ids whose deletion is refused.
+    protected_pages: BTreeSet<EntityId>,
     clock: Clock,
     pool: Arc<Pool>,
     issues: Arc<Mutex<Vec<Issue>>>,
@@ -1099,6 +1104,7 @@ impl Engine {
             versions,
             clock,
             startup_plugins: BTreeSet::new(),
+            protected_pages: BTreeSet::new(),
             pool: Arc::clone(&pool),
             issues: Arc::clone(&issues),
         };
@@ -1113,6 +1119,17 @@ impl Engine {
         // 收件箱：每个源码开草稿、装、应用。失败记 issue，main 的 defs 不动。
         engine.accept_sources(sources);
         Ok(engine)
+    }
+
+    /// Protect host-chosen entity ids from deletion while leaving ordinary
+    /// writes (rename, hide, restore) available. Intended for startup use.
+    pub fn protect_pages(&mut self, pages: impl IntoIterator<Item = EntityId>) {
+        self.protected_pages.extend(pages);
+    }
+
+    /// Entity ids whose deletion this engine currently refuses.
+    pub fn protected_pages(&self) -> &BTreeSet<EntityId> {
+        &self.protected_pages
     }
 
     /// 记下来但没有阻断运行的问题，最早的在前。
@@ -1537,6 +1554,9 @@ impl Engine {
         }
         if head.header.is_tombstone {
             return Err(EngineError::Deleted(entity));
+        }
+        if self.protected_pages.contains(&entity) {
+            return Err(EngineError::Protected(entity));
         }
         Ok(Block {
             header: BlockHeader {
@@ -2108,12 +2128,14 @@ impl Engine {
     /// 调用方看到底哪一项变了。无关的修改不挡重放。
     pub fn apply_draft(&mut self, id: &str, rebase: bool) -> Result<DraftApply, EngineError> {
         if self.volume.draft_base_is_main(id)? {
+            self.reject_protected_tombstones(&Volume::draft_root_name(id))?;
             self.volume.fast_forward_draft(id)?;
             return self.reload_applied();
         }
         if !rebase {
             return Err(StoreError::DraftStale.into());
         }
+        self.reject_protected_tombstones(&Volume::draft_root_name(id))?;
         // 重放开始时的 main；换根时再核对，重放期间 main 动了就拒绝。
         let expected = self.volume.root(MAIN_ROOT)?;
         let steps = self.volume.draft_steps(id)?;
@@ -2169,6 +2191,31 @@ impl Engine {
             return Err(err.into());
         }
         self.reload_applied()
+    }
+
+    /// A draft that would add a tombstone for a protected entity is refused
+    /// even when it was recorded before the host registered protection.
+    fn reject_protected_tombstones(&self, draft_root: &str) -> Result<(), EngineError> {
+        if self.protected_pages.is_empty() {
+            return Ok(());
+        }
+        let draft = self.volume.view(draft_root)?;
+        let main = self.volume.view(MAIN_ROOT)?;
+        for &entity in &self.protected_pages {
+            let main_heads = main.heads(&entity)?;
+            for hash in draft.heads(&entity)? {
+                if main_heads.contains(&hash) {
+                    continue;
+                }
+                if draft
+                    .block(&hash)?
+                    .is_some_and(|block| block.header.is_tombstone)
+                {
+                    return Err(EngineError::Protected(entity));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 重放到这一步之前，核对此步记下的依赖是否还成立。
@@ -2718,7 +2765,13 @@ impl Engine {
                 let mut blocks = Vec::new();
                 for item in args["blocks"].as_array().into_iter().flatten() {
                     let bytes = unhex(item.as_str().unwrap_or(""))?;
-                    blocks.push(Block::from_canonical_bytes(&bytes)?);
+                    let block = Block::from_canonical_bytes(&bytes)?;
+                    if block.header.is_tombstone
+                        && self.protected_pages.contains(&block.header.entity_id)
+                    {
+                        return Err(EngineError::Protected(block.header.entity_id));
+                    }
+                    blocks.push(block);
                 }
                 let registry = self.registry_at(root)?;
                 self.commit_target(root, &registry)?.commit(

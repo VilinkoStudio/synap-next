@@ -6,7 +6,7 @@
 
 use serde_json::{json, Value};
 use synap_engine::open_session;
-use synap_surface::{Library, MetadataQuery};
+use synap_surface::{DraftCommand, Library, MetadataQuery};
 
 fn rows(library: &dyn Library, projection: &str) -> Vec<Value> {
     library.rows(projection, None, 80).unwrap()
@@ -219,10 +219,137 @@ schema "test.board/board" {
     assert!(!remaining.contains(&travel_page), "{after_delete:?}");
     assert!(!remaining.contains(&travel_again), "{after_delete:?}");
     assert!(remaining.contains(&board_page), "{after_delete:?}");
-    assert!(
-        ids(&rows(library, "synap.workspace/all_pages")).contains(&travel_page),
-        "目标删除后页面本身仍可留在 all_pages"
-    );
+    let pages = ids(&rows(library, "synap.workspace/all_pages"));
+    for page in [&travel_page, &travel_again] {
+        assert!(!pages.contains(page));
+        assert_eq!(library.get_entity(page).unwrap()["deleted"], true);
+    }
+    assert!(pages.contains(&note_page));
+    assert!(pages.contains(&board_page));
+    assert_eq!(library.get_entity(&note).unwrap()["deleted"], false);
+}
+
+#[test]
+fn deleting_a_note_cleans_only_its_memberships_and_pins_in_one_undoable_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = open_session(&temp.path().join("vault"), "note-delete").unwrap();
+    let library = &*session.library;
+    let note = library
+        .create_entity(
+            "synap.workspace/note@1",
+            json!({"title":"路线", "text":"山路"}),
+        )
+        .unwrap();
+    let keep = library
+        .create_entity(
+            "synap.workspace/note@1",
+            json!({"title":"照片", "text":"树林"}),
+        )
+        .unwrap();
+    let context = |title: &str| {
+        library
+            .create_entity(
+                "std/context@1",
+                json!({"title": title, "members":[{"$ref":note},{"$ref":keep}]}),
+            )
+            .unwrap()
+    };
+    let travel = context("旅行");
+    let writing = context("写作");
+    let pin = library
+        .create_entity(
+            "synap.workspace/page@2",
+            json!({"title":"路线入口", "entity":{"$ref":note},"listed":false}),
+        )
+        .unwrap();
+    let id = library.draft(DraftCommand::Open).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let members = |target: &str, draft: Option<&str>| {
+        library.get_in(target, draft).unwrap()["traits"]["std/Context@1"]["members"].clone()
+    };
+    let before = json!([{"$ref":note},{"$ref":keep}]);
+    let after = json!([{"$ref": keep}]);
+    library.delete_in(&note, Some(&id)).unwrap();
+    // Draft reads are also steps. Inspect the change without logging a get,
+    // so undo(1) must restore the note, both memberships and the hidden pin.
+    let review = library
+        .draft(DraftCommand::Changeset {
+            id: id.clone(),
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(review["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(review["entities"]["deleted"], 2);
+    library
+        .draft(DraftCommand::Undo {
+            id: id.clone(),
+            n: Some(1),
+        })
+        .unwrap();
+    assert_eq!(library.get_in(&pin, Some(&id)).unwrap()["deleted"], false);
+    assert_eq!(library.get_in(&note, Some(&id)).unwrap()["deleted"], false);
+    for ctx in [&travel, &writing] {
+        assert_eq!(members(ctx, Some(&id)), before);
+    }
+    library.delete_in(&note, Some(&id)).unwrap();
+    for ctx in [&travel, &writing] {
+        assert_eq!(members(ctx, Some(&id)), after);
+        assert_eq!(members(ctx, None), before);
+    }
+    assert_eq!(library.get_in(&pin, Some(&id)).unwrap()["deleted"], true);
+    assert_eq!(library.get_entity(&pin).unwrap()["deleted"], false);
+    library.draft(DraftCommand::Discard { id }).unwrap();
+    library.delete_entity(&note).unwrap();
+    for ctx in [&travel, &writing] {
+        assert_eq!(members(ctx, None), after);
+    }
+    assert_eq!(library.get_entity(&pin).unwrap()["deleted"], true);
+    assert_eq!(library.get_entity(&note).unwrap()["deleted"], true);
+    assert_eq!(library.get_entity(&keep).unwrap()["deleted"], false);
+}
+
+#[test]
+fn oversized_cleanup_preserves_the_note_and_every_hidden_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = open_session(&temp.path().join("vault"), "many-pins").unwrap();
+    let library = &*session.library;
+    let note = library
+        .create_entity(
+            "synap.workspace/note@1",
+            json!({"title":"路线", "text":"山路"}),
+        )
+        .unwrap();
+    let id = library.draft(DraftCommand::Open).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pin = json!({
+        "op": "construct",
+        "schema": "synap.workspace/page@2",
+        "args": {"title": "隐藏入口", "entity": {"$ref": note}, "listed": false}
+    });
+    let limit = synap_runtime::BATCH_OP_LIMIT;
+    for count in [limit, 1] {
+        library
+            .draft(DraftCommand::Batch {
+                id: id.clone(),
+                ops: Value::Array(vec![pin.clone(); count]),
+            })
+            .unwrap();
+    }
+    let links = || {
+        library
+            .rows_in("synap.workspace/entity_pages", None, limit + 1, Some(&id))
+            .unwrap()
+    };
+    let before = links();
+    assert_eq!(before.len(), limit + 1);
+    assert!(library.delete_in(&note, Some(&id)).is_err());
+    assert_eq!(library.get_in(&note, Some(&id)).unwrap()["deleted"], false);
+    assert_eq!(links(), before);
+    library.draft(DraftCommand::Discard { id }).unwrap();
 }
 
 #[test]

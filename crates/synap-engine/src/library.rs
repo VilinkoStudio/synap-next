@@ -293,6 +293,7 @@ impl EngineLibrary {
             .spawn(move || {
                 let borrowed: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
                 match Engine::open(volume, &borrowed, 0).and_then(|mut engine| {
+                    engine.protect_pages(protected_preset_ids());
                     // 只有存储故障会从这里上抛：那种情况库不可信，不能靠一条 Issue 掩盖。
                     // 可选预设（缺插件、坏 payload、多 Head）只记 Issue，库照常打开。
                     let issues = seed_workspace_pages(&mut engine)?;
@@ -433,10 +434,7 @@ fn engine_thread(
                 draft,
                 reply,
             } => {
-                let result = match draft.as_deref() {
-                    Some(id) => engine.delete_in_draft(id, entity),
-                    None => engine.delete(entity),
-                };
+                let result = crate::deletion::delete(&mut engine, entity, draft.as_deref());
                 if draft.is_none() && result.is_ok() {
                     broadcast_main(&engine, &watch_tx);
                 }
@@ -526,8 +524,8 @@ fn engine_thread(
                 reply,
             } => {
                 let root = root_name(draft.as_deref());
-                let wants_issues = draft.is_none()
-                    && matches!(&query, MetadataQuery::Catalog | MetadataQuery::Describe);
+                let catalogue = matches!(&query, MetadataQuery::Catalog | MetadataQuery::Describe);
+                let wants_issues = draft.is_none() && catalogue;
                 let mut result = match query {
                     MetadataQuery::Catalog => engine.catalog_at(&root),
                     MetadataQuery::Schema(name) => engine.schema_info_at(&root, &name),
@@ -538,6 +536,15 @@ fn engine_thread(
                     MetadataQuery::View(id) => engine.view_info_at(&root, &id),
                     MetadataQuery::Describe => engine.describe_at(&root),
                 };
+                if catalogue {
+                    if let Ok(value) = &mut result {
+                        value["protected_pages"] = serde_json::json!(engine
+                            .protected_pages()
+                            .iter()
+                            .map(|id| id.to_string())
+                            .collect::<Vec<_>>());
+                    }
+                }
                 if wants_issues {
                     if let Ok(value) = &mut result {
                         append_startup_issues(value, &startup_issues);
@@ -811,6 +818,16 @@ fn preset_issue(subject: &str, message: &str) -> Issue {
 
 fn builtin_entity(raw: &str) -> EntityId {
     raw.parse().expect("builtin page id")
+}
+
+/// Host-protected workspace page ids: the current presets plus the retired
+/// all-contexts page that legacy vaults still migrate away.
+fn protected_preset_ids() -> Vec<EntityId> {
+    PRESETS
+        .iter()
+        .map(|page| builtin_entity(page.id))
+        .chain(std::iter::once(builtin_entity(PRESET_CONTEXTS_ID)))
+        .collect()
 }
 
 fn preset_args(target: &PresetTarget) -> CanonicalValue {
@@ -1923,7 +1940,8 @@ fn engine_error(err: synap_runtime::EngineError) -> LibraryError {
         synap_runtime::EngineError::Store(StoreError::DraftMissing(draft)) => {
             LibraryError::draft_missing(draft)
         }
-        synap_runtime::EngineError::RuntimeDefinition(_) => LibraryError::forbidden(message),
+        synap_runtime::EngineError::RuntimeDefinition(_)
+        | synap_runtime::EngineError::Protected(_) => LibraryError::forbidden(message),
         synap_runtime::EngineError::Deleted(_) => {
             LibraryError::coded(409, ErrorCode::Internal, message)
         }
@@ -1979,6 +1997,7 @@ pub fn with_engine<T>(
     let borrowed: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
     let mut engine = Engine::open(opened.into_volume(), &borrowed, 0)
         .map_err(|err| SessionError::Engine(err.to_string()))?;
+    engine.protect_pages(protected_preset_ids());
     for issue in engine.issues() {
         eprintln!("warning: {}: {}", issue.subject, issue.message);
     }
@@ -2150,7 +2169,7 @@ mod tests {
                 assert!(row["value"]["id"]["$ref"].is_string(), "{row:?}");
                 assert!(row["value"].get("tags").is_none(), "{row:?}");
             }
-            // 用户隐藏、改名、删除；重开时都不能被预设补种或迁移复写。
+            // 用户隐藏、改名；受保护的预设不能被删除，重开时都不能被预设补种或迁移复写。
             library
                 .call_entity(
                     RECENT,
@@ -2167,7 +2186,10 @@ mod tests {
                     json!({"title":"我的待办"}),
                 )
                 .unwrap();
-            library.delete_in(TODAY, None).unwrap();
+            let error = library
+                .delete_in(TODAY, None)
+                .expect_err("预设页受保护，不能删除");
+            assert!(error.message.contains("protected"), "{error:?}");
             root_after_edits = library.root().unwrap();
         }
         for round in 0..2 {
@@ -2185,17 +2207,17 @@ mod tests {
                 library.get_entity(TODOS).unwrap()["fields"]["title"],
                 "我的待办"
             );
-            assert_eq!(library.get_entity(TODAY).unwrap()["deleted"], true);
+            assert_eq!(library.get_entity(TODAY).unwrap()["deleted"], false);
             let visible = library.read_group(&all).unwrap()["results"]["all"]["rows"]
                 .as_array()
                 .unwrap()
                 .clone();
-            assert_eq!(visible.len(), 3);
+            assert_eq!(visible.len(), 4);
             let titles: Vec<_> = visible
                 .iter()
                 .map(|row| row["value"]["title"].as_str().unwrap())
                 .collect();
-            assert_eq!(titles, vec!["最近", "我的待办", "待处理"]);
+            assert_eq!(titles, vec!["最近", "今日", "我的待办", "待处理"]);
             drop(library);
         }
     }
@@ -4133,5 +4155,132 @@ schema "test.context/board" {
                 .is_ok(),
             "the real draft is still usable"
         );
+    }
+
+    #[test]
+    fn protected_workspace_presets_are_advertised_and_cannot_be_deleted() {
+        use serde_json::json;
+        const RECENT: &str = "00000000-0000-7000-8000-000000000101";
+        const ATTENTION: &str = "00000000-0000-7000-8000-000000000102";
+        const CONTEXTS: &str = "00000000-0000-7000-8000-000000000103";
+        const TODAY: &str = "00000000-0000-7000-8000-000000000104";
+        const TODOS: &str = "00000000-0000-7000-8000-000000000105";
+        let dir = temp_dir();
+        let library = open_session(&dir.0, "protected").unwrap().library;
+        let expected: BTreeSet<String> = [RECENT, ATTENTION, CONTEXTS, TODAY, TODOS]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for query in [MetadataQuery::Catalog, MetadataQuery::Describe] {
+            let metadata = library.metadata(query, None).unwrap();
+            let listed: BTreeSet<String> = metadata["protected_pages"]
+                .as_array()
+                .unwrap_or_else(|| panic!("protected_pages missing: {metadata}"))
+                .iter()
+                .map(|id| id.as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(listed, expected, "{metadata}");
+        }
+        let root = library.root().unwrap();
+
+        let error = library
+            .delete_in(RECENT, None)
+            .expect_err("main delete of protected preset");
+        assert_eq!(error.status, 403, "{error:?}");
+        assert!(error.message.contains("protected"), "{error:?}");
+        assert!(error.message.contains(RECENT), "{error:?}");
+        assert_eq!(library.root().unwrap(), root);
+        assert_eq!(library.get_entity(RECENT).unwrap()["deleted"], false);
+
+        let draft = library.draft(DraftCommand::Open).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let error = library
+            .delete_in(TODAY, Some(&draft))
+            .expect_err("draft delete of protected preset");
+        assert!(error.message.contains("protected"), "{error:?}");
+        assert_eq!(library.root().unwrap(), root);
+        assert_eq!(library.get_entity(TODAY).unwrap()["deleted"], false);
+        let changes = library
+            .draft(DraftCommand::Changeset {
+                id: draft.clone(),
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(changes["entities"]["deleted"], 0, "{changes}");
+
+        let error = library
+            .draft(DraftCommand::Batch {
+                id: draft,
+                ops: json!([{ "op": "delete", "entity": TODOS }]),
+            })
+            .expect_err("batch delete of protected preset");
+        assert!(error.message.contains("batch op 0"), "{error:?}");
+        assert!(error.message.contains("protected"), "{error:?}");
+        assert_eq!(library.root().unwrap(), root);
+        assert_eq!(library.get_entity(TODOS).unwrap()["deleted"], false);
+    }
+
+    #[test]
+    fn renamed_protected_preset_can_hide_and_restore_but_not_delete() {
+        use serde_json::json;
+        const RECENT: &str = "00000000-0000-7000-8000-000000000101";
+        const TODOS: &str = "00000000-0000-7000-8000-000000000105";
+        let dir = temp_dir();
+        let library = open_session(&dir.0, "preset-edits").unwrap().library;
+        library
+            .call_entity(
+                TODOS,
+                "std/Titled@1",
+                "set_title",
+                json!({"title":"我的待办"}),
+            )
+            .unwrap();
+        library
+            .call_entity(
+                TODOS,
+                "synap.workspace/Page@2",
+                "set_listed",
+                json!({"listed": false}),
+            )
+            .unwrap();
+        let hidden = library.get_entity(TODOS).unwrap();
+        assert_eq!(hidden["fields"]["title"], "我的待办");
+        assert_eq!(hidden["fields"]["listed"], false);
+        let root = library.root().unwrap();
+        let error = library
+            .delete_in(TODOS, None)
+            .expect_err("renamed hidden preset is still protected");
+        assert!(error.message.contains("protected"), "{error:?}");
+        assert_eq!(library.root().unwrap(), root);
+
+        library
+            .call_entity(
+                TODOS,
+                "synap.workspace/Page@2",
+                "set_listed",
+                json!({"listed": true}),
+            )
+            .unwrap();
+        let restored = library.get_entity(TODOS).unwrap();
+        assert_eq!(restored["deleted"], false);
+        assert_eq!(restored["fields"]["title"], "我的待办");
+        assert_eq!(restored["fields"]["listed"], true);
+
+        // Same source projection as the recent preset, but a custom page id.
+        let custom = library
+            .create_entity(
+                "synap.workspace/page@2",
+                json!({
+                    "title": "自定义时间线",
+                    "projection": "sys/timeline",
+                    "position": 5,
+                }),
+            )
+            .unwrap();
+        library.delete_entity(&custom).unwrap();
+        assert_eq!(library.get_entity(&custom).unwrap()["deleted"], true);
+        assert_eq!(library.get_entity(RECENT).unwrap()["deleted"], false);
     }
 }

@@ -7,12 +7,14 @@ class _SceneStream extends StatefulWidget {
   const _SceneStream({
     required this.host,
     this.lens,
+    this.actions,
     required this.tabs,
     required this.title,
   });
 
   final _ViewHost host;
   final Widget? lens;
+  final Widget? actions;
   final List<PageTab> tabs;
   final String? title;
 
@@ -248,6 +250,7 @@ class _SceneStreamState extends State<_SceneStream>
                   ),
                 ),
                 ?widget.lens,
+                ?widget.actions,
               ],
             ),
             Expanded(child: _body(context, hPad)),

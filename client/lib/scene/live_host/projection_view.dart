@@ -14,6 +14,7 @@ class LiveProjectionView extends StatefulWidget {
     this.showHeading = true,
     this.onLensChanged,
     this.preview = false,
+    this.workspace,
   });
 
   final RangeStore store;
@@ -23,6 +24,7 @@ class LiveProjectionView extends StatefulWidget {
   final bool showHeading, preview;
   final ValueChanged<String>? onLensChanged;
   final String lens;
+  final WorkspaceController? workspace;
 
   @override
   State<LiveProjectionView> createState() => _LiveProjectionViewState();
@@ -108,152 +110,155 @@ class _LiveProjectionViewState extends State<LiveProjectionView> {
       projection: projection,
     );
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final hPad = constraints.maxWidth < SynapBreakpoints.padding
-            ? 16.0
-            : 32.0;
-        final maxWidth = lensDensity == Density.card ? 1120.0 : 820.0;
+    return _LiveWorkspaceScope(
+      workspace: widget.preview ? null : widget.workspace,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final hPad = constraints.maxWidth < SynapBreakpoints.padding
+              ? 16.0
+              : 32.0;
+          final maxWidth = lensDensity == Density.card ? 1120.0 : 820.0;
 
-        return Column(
-          children: [
-            // 顶部投影状态与刷新条
-            Padding(
-              padding: EdgeInsets.fromLTRB(hPad, 20, hPad, 10),
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: maxWidth),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (widget.showHeading)
-                                  Text(
-                                    widget.page?.title ?? projection,
-                                    style: t.pageTitleStyle,
-                                  ),
-                                const SizedBox(height: 4),
-                                if (rows.isNotEmpty)
-                                  Text(
-                                    '${rows.length} 条',
-                                    style: t.textStyle(SynapTextRole.caption),
-                                  ),
-                              ],
-                            ),
-                          ),
-                          if (store.disconnected == true) ...[
-                            SynapButton(
-                              label: '重连',
-                              icon: Icons.sync_problem_rounded,
-                              kind: SynapButtonKind.danger,
-                              compact: true,
-                              onPressed: store.reconnect,
-                            ),
-                            const SizedBox(width: 6),
-                          ],
-                          SynapIconButton(
-                            icon: Icons.refresh_rounded,
-                            tooltip: '刷新窗口',
-                            onPressed: store.refresh,
-                          ),
-                          if (lensMatches.isNotEmpty) ...[
-                            const SizedBox(width: 6),
-                            _LensMenu(
-                              matches: lensMatches,
-                              pinnedViewId: _pinnedViewId,
-                              onPick: _choice.select,
-                            ),
-                          ],
-                        ],
-                      ),
-                      if (store.error != null) ...[
-                        const SizedBox(height: 8),
-                        SynapBadge(
-                          label: '读取/订阅异常：${store.error}',
-                          tone: SynapTone.danger,
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-            ),
-
-            // 投影行内容区
-            Expanded(
-              child: store.loading && rows.isEmpty
-                  ? Center(
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2.5,
-                        color: t.accent,
-                      ),
-                    )
-                  : rows.isEmpty && lens != HostLens.kanban
-                  ? Center(
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.all(24),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
+          return Column(
+            children: [
+              // 顶部投影状态与刷新条
+              Padding(
+                padding: EdgeInsets.fromLTRB(hPad, 20, hPad, 10),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: maxWidth),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
                           children: [
-                            Icon(
-                              projection == workspaceTodos
-                                  ? Icons.task_alt
-                                  : Icons.edit_note_rounded,
-                              size: 36,
-                              color: t.accent,
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  if (widget.showHeading)
+                                    Text(
+                                      widget.page?.title ?? projection,
+                                      style: t.pageTitleStyle,
+                                    ),
+                                  const SizedBox(height: 4),
+                                  if (rows.isNotEmpty)
+                                    Text(
+                                      '${rows.length} 条',
+                                      style: t.textStyle(SynapTextRole.caption),
+                                    ),
+                                ],
+                              ),
                             ),
-                            const SizedBox(height: 12),
-                            Text(
-                              todayOnly
-                                  ? '今天还没有记录'
-                                  : projection == workspaceTodos
-                                  ? '没有未完成的待办'
-                                  : '还没有记录',
-                              style: t.textStyle(SynapTextRole.subtitle),
+                            if (store.disconnected == true) ...[
+                              SynapButton(
+                                label: '重连',
+                                icon: Icons.sync_problem_rounded,
+                                kind: SynapButtonKind.danger,
+                                compact: true,
+                                onPressed: store.reconnect,
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            SynapIconButton(
+                              icon: Icons.refresh_rounded,
+                              tooltip: '刷新窗口',
+                              onPressed: store.refresh,
                             ),
-                            if (!widget.preview &&
-                                (projection == 'sys/timeline' ||
-                                    projection == workspaceTodos)) ...[
-                              const SizedBox(height: 6),
-                              Text(
-                                projection == workspaceTodos
-                                    ? '打开一条记录，给它添加勾选。'
-                                    : '写下一句话，按回车记下。',
-                                textAlign: TextAlign.center,
-                                style: t.textStyle(SynapTextRole.caption),
+                            if (lensMatches.isNotEmpty) ...[
+                              const SizedBox(width: 6),
+                              _LensMenu(
+                                matches: lensMatches,
+                                pinnedViewId: _pinnedViewId,
+                                onPick: _choice.select,
                               ),
                             ],
                           ],
                         ),
-                      ),
-                    )
-                  : Center(
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(maxWidth: maxWidth),
-                        child: _ProjectionRows(
-                          host: host,
-                          projection: projection,
-                          pinnedViewId: _pinnedViewId,
-                          storeKey: ObjectKey(store),
-                          lens: lens,
-                          rows: rows,
-                          controller: _scroll,
-                          onLoadMore: store.hasMore ? store.loadMore : null,
-                          onLensChanged: widget.onLensChanged == null
-                              ? null
-                              : (lens) => widget.onLensChanged!(lens.name),
+                        if (store.error != null) ...[
+                          const SizedBox(height: 8),
+                          SynapBadge(
+                            label: '读取/订阅异常：${store.error}',
+                            tone: SynapTone.danger,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+
+              // 投影行内容区
+              Expanded(
+                child: store.loading && rows.isEmpty
+                    ? Center(
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.5,
+                          color: t.accent,
+                        ),
+                      )
+                    : rows.isEmpty && lens != HostLens.kanban
+                    ? Center(
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                projection == workspaceTodos
+                                    ? Icons.task_alt
+                                    : Icons.edit_note_rounded,
+                                size: 36,
+                                color: t.accent,
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                todayOnly
+                                    ? '今天还没有记录'
+                                    : projection == workspaceTodos
+                                    ? '没有未完成的待办'
+                                    : '还没有记录',
+                                style: t.textStyle(SynapTextRole.subtitle),
+                              ),
+                              if (!widget.preview &&
+                                  (projection == 'sys/timeline' ||
+                                      projection == workspaceTodos)) ...[
+                                const SizedBox(height: 6),
+                                Text(
+                                  projection == workspaceTodos
+                                      ? '打开一条记录，给它添加勾选。'
+                                      : '写下一句话，按回车记下。',
+                                  textAlign: TextAlign.center,
+                                  style: t.textStyle(SynapTextRole.caption),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      )
+                    : Center(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(maxWidth: maxWidth),
+                          child: _ProjectionRows(
+                            host: host,
+                            projection: projection,
+                            pinnedViewId: _pinnedViewId,
+                            storeKey: ObjectKey(store),
+                            lens: lens,
+                            rows: rows,
+                            controller: _scroll,
+                            onLoadMore: store.hasMore ? store.loadMore : null,
+                            onLensChanged: widget.onLensChanged == null
+                                ? null
+                                : (lens) => widget.onLensChanged!(lens.name),
+                          ),
                         ),
                       ),
-                    ),
-            ),
-          ],
-        );
-      },
+              ),
+            ],
+          );
+        },
+      ),
     );
   }
 }
@@ -486,13 +491,18 @@ class _ProjectionRowRenderer {
         stream: stream,
       ),
     );
-    if (!stream || map == null) return frame;
-    return _StreamRowChrome(
-      host: host,
-      row: map,
-      attachments: id == null ? const [] : attached[id] ?? const [],
-      child: frame,
-    );
+    if (stream && map != null) {
+      return _StreamRowChrome(
+        host: host,
+        row: map,
+        attachments: id == null ? const [] : attached[id] ?? const [],
+        child: frame,
+      );
+    }
+    if (projection == _membersProjection && map != null) {
+      return _MemberRowChrome(host: host, row: map, child: frame);
+    }
+    return frame;
   }
 }
 

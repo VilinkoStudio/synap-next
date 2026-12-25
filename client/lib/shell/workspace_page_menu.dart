@@ -2,13 +2,42 @@ part of 'workspace_directory.dart';
 
 Future<void> _change(
   BuildContext context,
-  Future<void> Function() write,
-) async {
+  Future<void> Function() write, {
+  String failure = '整理侧栏失败',
+}) async {
   try {
     await write();
   } catch (error) {
-    if (context.mounted) _report(context, '整理侧栏失败：$error');
+    if (context.mounted) _report(context, '$failure：$error');
   }
+}
+
+/// Deletion target is the page for views and pins, the context entity otherwise.
+({String id, DeleteTarget target, String title})? _deletionOf(
+  WorkspaceController workspace,
+  WorkspacePage page,
+) {
+  if (workspace.groupOf(page) == PageGroup.contexts) {
+    final entityId = page.entityId;
+    if (entityId == null ||
+        !workspace.canDelete(page.id) ||
+        !workspace.canDelete(entityId)) {
+      return null;
+    }
+    final real = workspace.contextTitle(entityId)?.trim();
+    final name = (real == null || real.isEmpty) ? page.title : real;
+    return (
+      id: entityId,
+      target: DeleteTarget.context,
+      title: name == page.title ? name : '$name（入口「${page.title}」）',
+    );
+  }
+  if (!workspace.canDelete(page.id)) return null;
+  return (
+    id: page.id,
+    target: page.projection != null ? DeleteTarget.view : DeleteTarget.page,
+    title: page.title,
+  );
 }
 
 /// Only registered projection pages have the window and prefix needed to open a view.
@@ -159,8 +188,44 @@ class _DirectoryRow extends StatelessWidget {
     }
 
     void toggle() => apply(() => workspace.setPageListed(id, !page.listed));
+    final deletion = _deletionOf(workspace, page);
+    Future<void> remove() async {
+      final plan = deletion;
+      if (plan == null ||
+          !context.mounted ||
+          generation != workspace.generation) {
+        return;
+      }
+      final confirmed = await confirmDeletion(
+        context,
+        plan.target,
+        title: plan.title,
+      );
+      if (!confirmed ||
+          !context.mounted ||
+          generation != workspace.generation) {
+        return;
+      }
+      final latest = workspace.pageById(id);
+      if (latest == null) return;
+      final next = _deletionOf(workspace, latest);
+      if (next == null || next.id != plan.id || next.target != plan.target) {
+        return;
+      }
+      await _change(
+        context,
+        () => workspace.deleteEntity(plan.id),
+        failure: '删除失败',
+      );
+    }
+
+    final menuHeight = MediaQuery.sizeOf(context).height - 48;
     return MenuAnchor(
       key: ValueKey((workspace, generation, id)),
+      consumeOutsideTap: true,
+      style: MenuStyle(
+        maximumSize: WidgetStatePropertyAll(Size(320, menuHeight)),
+      ),
       menuChildren: [
         MenuItemButton(
           onPressed: rename,
@@ -204,6 +269,18 @@ class _DirectoryRow extends StatelessWidget {
           ),
           child: Text(page.listed ? '从侧栏移除' : '恢复到侧栏'),
         ),
+        if (deletion != null)
+          MenuItemButton(
+            onPressed: remove,
+            leadingIcon: Icon(
+              Icons.delete_outline,
+              color: Theme.of(context).colorScheme.error,
+            ),
+            child: Text(
+              deletion.target.label,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
       ],
       builder: (_, controller, child) => GestureDetector(
         onSecondaryTapUp: (details) =>
