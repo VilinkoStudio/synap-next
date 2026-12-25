@@ -6,6 +6,7 @@
 
 mod api;
 pub mod watch;
+mod web;
 
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use serde::Serialize;
 use synap_surface::NodeState;
 
 use crate::api::library_routes;
+pub use crate::web::with_web_dir;
 
 pub fn build_app_router(state: Arc<NodeState>) -> Router {
     build_app_router_with_watch(state, None)
