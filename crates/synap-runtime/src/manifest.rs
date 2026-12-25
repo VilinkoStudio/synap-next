@@ -484,8 +484,11 @@ fn install(lua: &Lua, sink: &Sink) -> mlua::Result<()> {
         "frequencies",
         lua.create_function(crate::search::frequencies)?,
     )?;
+    for (name, library) in crate::plugin::libraries(lua)? {
+        synap.set(name, read_only(lua, library, "synap library is read-only")?)?;
+    }
     synap.set("api", crate::HOST_API)?;
-    globals.set("synap", synap)?;
+    globals.set("synap", read_only(lua, synap, "`synap` is read-only")?)?;
 
     install_ui(lua, &globals)?;
 
@@ -957,10 +960,16 @@ fn install_ui(lua: &Lua, globals: &Table) -> mlua::Result<()> {
         .set_name("ui")
         .into_function()?
         .call(())?;
-    let deny = lua.create_function(|_, _: (Table, Value, Value)| -> mlua::Result<()> {
-        Err(mlua::Error::RuntimeError(
-            "`ui` is read-only during declaration".to_owned(),
-        ))
+    globals.set(
+        "ui",
+        read_only(lua, api, "`ui` is read-only during declaration")?,
+    )
+}
+
+// 代理本身不存键：即使覆盖已有函数也必须经过 __newindex。
+fn read_only(lua: &Lua, api: Table, message: &'static str) -> mlua::Result<Table> {
+    let deny = lua.create_function(move |_, _: (Table, Value, Value)| -> mlua::Result<()> {
+        Err(mlua::Error::runtime(message))
     })?;
     let proxy = lua.create_table()?;
     let metatable = lua.create_table()?;
@@ -968,8 +977,7 @@ fn install_ui(lua: &Lua, globals: &Table) -> mlua::Result<()> {
     metatable.raw_set("__newindex", deny)?;
     metatable.raw_set("__metatable", false)?;
     proxy.set_metatable(Some(metatable))?;
-    globals.set("ui", proxy)?;
-    Ok(())
+    Ok(proxy)
 }
 
 type Curried = fn(&Lua, &Sink, &str, &Table) -> Result<(), PluginError>;
