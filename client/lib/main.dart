@@ -134,7 +134,7 @@ class _SynapClientAppState extends State<SynapClientApp> {
       onHide: () => unawaited(_liveSession.flushWritings()),
       onExitRequested: () async {
         if (await _liveSession.flushWritings()) return AppExitResponse.exit;
-        final overlay = _router.navigatorKey.currentState?.overlay;
+        final overlay = _router.navigatorKey?.currentState?.overlay;
         if (overlay == null || !overlay.mounted) return AppExitResponse.cancel;
         final leave = await showDialog<bool>(
           context: overlay.context,

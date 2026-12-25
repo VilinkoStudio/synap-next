@@ -271,8 +271,9 @@ class Writing extends ChangeNotifier {
   bool get _dirty {
     if (_ended != null) return false;
     if (_sending == null) {
-      if ((_paused && _inFlight == null) || home == WritingHome.unsupported)
+      if ((_paused && _inFlight == null) || home == WritingHome.unsupported) {
         return false;
+      }
       if (isBlank) return _stored;
     }
     return _inFlight != null || _kept?.matches(_wanted, _target) != true;
@@ -307,8 +308,9 @@ class Writing extends ChangeNotifier {
         } on WritingRefused catch (refused) {
           _inFlight = null;
           if (refused.reason != WritingReason.moved &&
-              refused.reason != WritingReason.settled)
+              refused.reason != WritingReason.settled) {
             rethrow;
+          }
           // 只有本窗口发过这一版的正式保存，回执才是在回答它。
           if ((refused.receipt, _sent) case (final receipt?, final sent?)) {
             _settle(receipt, sent);
@@ -341,8 +343,9 @@ class Writing extends ChangeNotifier {
     } on WritingRefused catch (error) {
       // 别处已经改过：这里只丢弃本窗口的旧版本，不删对方的工作稿。
       if (error.reason != WritingReason.moved &&
-          error.reason != WritingReason.settled)
+          error.reason != WritingReason.settled) {
         rethrow;
+      }
     }
     _restart();
   }

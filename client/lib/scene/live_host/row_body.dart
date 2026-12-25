@@ -52,8 +52,9 @@ class _RowBodyState extends State<_RowBody> {
         old.id == widget.id && identical(old.host.backend, widget.host.backend);
     if (sameRow &&
         old.passage.text == widget.passage.text &&
-        old.passage.isBody == widget.passage.isBody)
+        old.passage.isBody == widget.passage.isBody) {
       return;
+    }
     _request++;
     _whole = null;
     _error = null;

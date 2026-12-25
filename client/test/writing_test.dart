@@ -189,6 +189,10 @@ void main() {
     await expectLater(writing.discard(), throwsStateError);
     expect(writing.text.text, '不要了');
     expect(shelf.unfinished, [writing]);
+    vault.failure = null;
+    await tester.pump(_soon);
+    expect(writing.state, WritingState.kept);
+    expect(vault.drafts.values.single['body'], '不要了');
   });
 
   testWidgets('删空了草稿也跟着没有，再写是新的一份', (tester) async {

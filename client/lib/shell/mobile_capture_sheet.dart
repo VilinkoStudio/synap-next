@@ -4,6 +4,7 @@ import '../backend/live_session.dart';
 import '../backend/record_actions.dart';
 import '../backend/writing_host.dart';
 import '../design/markdown/markdown_editor.dart' show MarkdownUndo;
+import '../design/synap_tokens.dart';
 import '../views/create_form.dart';
 import '../writing/writing.dart';
 import '../writing/writing_view.dart';
@@ -79,7 +80,11 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
           ? id
           : label.trim();
     }
-    if (writing.target case NewRecord(chosen: true, :final context?, :final into)) {
+    if (writing.target case NewRecord(
+      chosen: true,
+      :final context?,
+      :final into,
+    )) {
       contexts.putIfAbsent(context, () => into ?? context);
     }
     _aim();
