@@ -2,8 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synap_client/shell/scrolled_title.dart';
 
-Widget _host(Widget child) =>
-    MaterialApp(home: Scaffold(body: SizedBox(width: 400, height: 400, child: child)));
+Widget _host(Widget child) => MaterialApp(
+  home: Scaffold(body: SizedBox(width: 400, height: 400, child: child)),
+);
 
 void main() {
   testWidgets('标题仍有一部分在视口里时不算滚出去', (tester) async {
@@ -55,9 +56,7 @@ void main() {
     expect(past.value, isFalse);
   });
 
-  testWidgets('固定页头和滚动内容分开时，滚动内容不让顶栏重复标题', (
-    tester,
-  ) async {
+  testWidgets('固定页头和滚动内容分开时，滚动内容不让顶栏重复标题', (tester) async {
     final past = ValueNotifier(false);
     addTearDown(past.dispose);
     final scroll = ScrollController();
@@ -75,7 +74,8 @@ void main() {
                 child: ListView.builder(
                   controller: scroll,
                   itemCount: 80,
-                  itemBuilder: (_, i) => SizedBox(height: 50, child: Text('行$i')),
+                  itemBuilder: (_, i) =>
+                      SizedBox(height: 50, child: Text('行$i')),
                 ),
               ),
             ],
@@ -122,7 +122,9 @@ void main() {
   testWidgets('页面没有标出标题时顶栏标题可见', (tester) async {
     final past = ValueNotifier(false);
     addTearDown(past.dispose);
-    await tester.pumpWidget(_host(ScrolledPastTitle(past: past, child: const SizedBox())));
+    await tester.pumpWidget(
+      _host(ScrolledPastTitle(past: past, child: const SizedBox())),
+    );
     await tester.pump();
     await tester.pump();
     expect(past.value, isTrue);

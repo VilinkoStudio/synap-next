@@ -99,30 +99,34 @@ class _TerminalComposer extends StatefulWidget {
     required this.configured,
     required this.supported,
     required this.hint,
-    required this.draft,
+    required this.input,
+    required this.writing,
     required this.scope,
-    required this.onDraft,
+    required this.onChanged,
     required this.onSubmit,
     required this.onMoreCreate,
     required this.onSettings,
     required this.onHistory,
     required this.onCancelReply,
-    required this.captureLabel,
-    this.onCaptureTarget,
+    this.destination,
+    this.unfinished,
     this.onExpand,
   });
   final FocusNode focus;
   final LiveAiEntry? reply;
   final bool configured, supported;
-  final String hint, draft;
+  final String hint;
+
+  /// 输入框里的文字。它跟着写作走，展开、换页和重建都不经过这里抄来抄去。
+  final MarkdownController input;
+  final Writing? writing;
   final int scope;
-  final ValueChanged<String> onDraft;
+  final VoidCallback onChanged;
   final Future<bool> Function(_Command?, String) onSubmit;
-  final Future<String?> Function(String) onMoreCreate;
+  final Future<String?> Function() onMoreCreate;
   final VoidCallback onSettings, onCancelReply;
   final VoidCallback? onHistory;
-  final String captureLabel;
-  final VoidCallback? onCaptureTarget;
+  final Widget? destination, unfinished;
   final VoidCallback? onExpand;
 
   @override
@@ -130,7 +134,7 @@ class _TerminalComposer extends StatefulWidget {
 }
 
 class _TerminalComposerState extends State<_TerminalComposer> {
-  late final input = TextEditingController(text: widget.draft);
+  MarkdownController get input => widget.input;
   final portal = OverlayPortalController();
   final link = LayerLink();
   int highlighted = 0;
@@ -172,21 +176,19 @@ class _TerminalComposerState extends State<_TerminalComposer> {
       old.focus.removeListener(syncMenu);
       widget.focus.addListener(syncMenu);
     }
+    if (!identical(old.input, widget.input)) {
+      old.input.removeListener(syncMenu);
+      widget.input.addListener(syncMenu);
+    }
     if (old.scope != widget.scope) {
       acceptedPrefix = null;
       dismissed = null;
       error = null;
-      if (input.text != widget.draft) {
-        input.value = TextEditingValue(
-          text: widget.draft,
-          selection: TextSelection.collapsed(offset: widget.draft.length),
-        );
-      }
     }
   }
 
   void syncMenu() {
-    widget.onDraft(input.text);
+    widget.onChanged();
     if (acceptedPrefix case final prefix?) {
       if (!input.text.startsWith(prefix)) acceptedPrefix = null;
     }
@@ -204,7 +206,6 @@ class _TerminalComposerState extends State<_TerminalComposer> {
   void dispose() {
     widget.focus.removeListener(syncMenu);
     input.removeListener(syncMenu);
-    input.dispose();
     super.dispose();
   }
 
@@ -296,13 +297,7 @@ class _TerminalComposerState extends State<_TerminalComposer> {
     });
     widget.focus.requestFocus();
     try {
-      final accepted = await widget.onSubmit(mode, body);
-      if (mounted &&
-          accepted &&
-          widget.scope == scope &&
-          input.text == original) {
-        input.clear();
-      }
+      await widget.onSubmit(mode, body);
     } catch (e) {
       if (mounted && widget.scope == scope) {
         setState(() => error = '提交失败 · $e');
@@ -314,7 +309,6 @@ class _TerminalComposerState extends State<_TerminalComposer> {
 
   Future<void> moreCreate() async {
     if (sending || input.value.composing.isValid) return;
-    final original = input.text;
     final scope = widget.scope;
     if (portal.isShowing) portal.hide();
     setState(() {
@@ -322,13 +316,7 @@ class _TerminalComposerState extends State<_TerminalComposer> {
       error = null;
     });
     try {
-      final id = await widget.onMoreCreate(original);
-      if (mounted &&
-          id != null &&
-          widget.scope == scope &&
-          input.text == original) {
-        input.clear();
-      }
+      await widget.onMoreCreate();
     } catch (e) {
       if (mounted && widget.scope == scope) {
         setState(() => error = '提交失败 · $e');
@@ -487,12 +475,18 @@ class _TerminalComposerState extends State<_TerminalComposer> {
                           .copyWith(color: t.danger),
                     ),
                   ),
-                _SubmitField(
-                  input: input,
-                  focus: widget.focus,
-                  hint: reply != null ? '继续追问…' : widget.hint,
-                  onSubmit: sendOrChoose,
-                  onMenuKey: menuKey,
+                if (widget.writing case final writing?)
+                  WritingTrouble(writing: writing),
+                // 输入框不随命令、草稿状态或窗口宽度重建，保留组词和撤销记录。
+                MarkdownUndo(
+                  controller: input,
+                  child: _SubmitField(
+                    input: input,
+                    focus: widget.focus,
+                    hint: reply != null ? '继续追问…' : widget.hint,
+                    onSubmit: sendOrChoose,
+                    onMenuKey: menuKey,
+                  ),
                 ),
                 ValueListenableBuilder<TextEditingValue>(
                   valueListenable: input,
@@ -511,7 +505,19 @@ class _TerminalComposerState extends State<_TerminalComposer> {
                         : plain
                         ? '记下'
                         : '发送';
-                    return Row(
+                    final details = Row(
+                      children: [
+                        if (widget.destination case final destination?)
+                          Flexible(child: destination),
+                        Expanded(
+                          child: widget.writing == null
+                              ? const SizedBox.shrink()
+                              : WritingStatus(writing: widget.writing!),
+                        ),
+                        ?widget.unfinished,
+                      ],
+                    );
+                    final controls = Row(
                       children: [
                         SynapIconButton(
                           tooltip: '更多创建',
@@ -525,15 +531,10 @@ class _TerminalComposerState extends State<_TerminalComposer> {
                             label: mode?.token ?? '追问中',
                             tone: SynapTone.accent,
                           ),
-                        Expanded(
-                          child: plain && widget.onCaptureTarget != null
-                              ? CaptureDestinationButton(
-                                  label: widget.captureLabel,
-                                  enabled: !sending,
-                                  onPressed: widget.onCaptureTarget,
-                                )
-                              : const SizedBox.shrink(),
-                        ),
+                        if (plain && !compact)
+                          Expanded(child: details)
+                        else
+                          const Spacer(),
                         if (widget.onHistory != null && (!compact || plain))
                           SynapIconButton(
                             icon: Icons.history_rounded,
@@ -590,6 +591,11 @@ class _TerminalComposerState extends State<_TerminalComposer> {
                           ),
                         ),
                       ],
+                    );
+                    if (!plain || !compact) return controls;
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [details, controls],
                     );
                   },
                 ),

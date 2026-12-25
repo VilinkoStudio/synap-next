@@ -8,6 +8,7 @@ import 'sync_peers_io.dart';
 import 'sync_pool.dart';
 import 'synap_backend.dart';
 import 'vault_security_io.dart';
+import 'writing_host.dart';
 
 /// `SynapBackend` 的本地实现：经 `synap-bridge`（FFI）直连本机 Rust 内核（007 §一）。
 ///
@@ -16,7 +17,7 @@ import 'vault_security_io.dart';
 /// Web 构建永不 import 本文件（见 `backend_factory.dart` 条件导出）。
 class FfiBackend extends SynapBackend
     with DraftWrites
-    implements PluginManagement, SyncPeerHost, SyncPoolHost {
+    implements PluginManagement, SyncPeerHost, SyncPoolHost, WritingHost {
   FfiBackend({String? dataDir, this.serverName = 'synap-local'})
     : dataDir = dataDir ?? defaultLocalVaultDir();
 
@@ -144,6 +145,18 @@ class FfiBackend extends SynapBackend
     if (decoded is Map<String, dynamic>) return decoded;
     if (decoded is Map) return decoded.cast<String, dynamic>();
     throw StateError('synap-bridge 返回了非对象 JSON：$raw');
+  }
+
+  @override
+  Future<Map<String, dynamic>> writing(Map<String, dynamic> command) async {
+    await _ensureOpen();
+    try {
+      return _decodeMap(
+        await bridge.bridgeWriting(commandJson: jsonEncode(command)),
+      );
+    } on String catch (raw) {
+      throw WritingRefused.parse(raw) ?? StateError(raw);
+    }
   }
 
   @override

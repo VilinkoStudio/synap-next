@@ -2,10 +2,12 @@ import 'package:flutter/material.dart';
 
 import '../backend/live_session.dart';
 import '../backend/record_actions.dart';
-import '../design/markdown/markdown_editor.dart';
-import '../design/synap_kit.dart';
+import '../backend/writing_host.dart';
+import '../design/markdown/markdown_editor.dart' show MarkdownUndo;
 import '../design/synap_tokens.dart';
 import '../views/create_form.dart';
+import '../writing/writing.dart';
+import '../writing/writing_view.dart';
 import 'capture_destination.dart';
 import 'scene_actions.dart';
 
@@ -29,13 +31,13 @@ class MobileCaptureSaved {
 class MobileCaptureSheet extends StatefulWidget {
   const MobileCaptureSheet({
     super.key,
-    required this.controller,
+    required this.writing,
     required this.session,
     required this.viewport,
     this.initialContext,
     this.initialLabel,
   });
-  final TextEditingController controller;
+  final Writing writing;
   final LiveSessionController session;
   final WorkspaceViewport viewport;
   final String? initialContext;
@@ -52,7 +54,13 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
     return false;
   }
 
-  late String target = widget.initialContext ?? '';
+  Writing get writing => widget.writing;
+
+  /// 人特意选过的去处，没选就是打开时所在的情景。空串是不指定。
+  String get target => switch (writing.target) {
+    NewRecord(chosen: true, :final context) => context ?? '',
+    _ => widget.initialContext ?? '',
+  };
   final contexts = <String, String>{};
   final focus = FocusNode();
   bool saving = false;
@@ -60,7 +68,6 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
   String? error;
   QuickRecord? get writer => QuickRecord.fromCatalog(widget.session.catalog);
   String? get contextId => target.isEmpty ? null : target;
-  bool get _composing => widget.controller.value.composing.isValid;
 
   @override
   void initState() {
@@ -73,13 +80,44 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
           ? id
           : label.trim();
     }
+    if (writing.target case NewRecord(
+      chosen: true,
+      :final context?,
+      :final into,
+    )) {
+      contexts.putIfAbsent(context, () => into ?? context);
+    }
+    _aim();
+    writing.addListener(_changed);
     _loadContexts();
   }
 
   @override
   void dispose() {
+    writing.removeListener(_changed);
     focus.dispose();
     super.dispose();
+  }
+
+  void _changed() {
+    if (mounted) setState(() {});
+  }
+
+  NewRecord _record({required bool chosen, required String id}) => NewRecord(
+    place: switch (writing.target) {
+      NewRecord(:final place) => place,
+      BodyEdit() => '',
+    },
+    context: id.isEmpty ? null : id,
+    into: id.isEmpty ? null : captureDestinationLabel(id, contexts),
+    chosen: chosen,
+  );
+
+  /// 没特意选过去处时，草稿跟着记下打开时所在的情景。
+  void _aim() {
+    if (writing.target case NewRecord(chosen: false)) {
+      writing.aim(_record(chosen: false, id: target));
+    }
   }
 
   Future<void> _loadContexts() async {
@@ -112,48 +150,63 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
     Navigator.pop(context, result);
   }
 
-  Future<void> submit({bool form = false}) async {
-    if (_composing || !_stillCurrent()) return;
-    final raw = widget.controller.text;
-    final backend = widget.session.backend;
-    if (saving || (!form && raw.trim().isEmpty) || backend == null) {
-      return;
-    }
-    final target = contextId;
-    final into = target == null
+  Future<WritingReceipt?> _submit() => writing.submit(
+    to: writing.isEdit
         ? null
-        : captureDestinationLabel(target, contexts);
+        : () async {
+            if (!_openedAt.isCurrent) {
+              throw StateError('当前页面已变化，请重新保存');
+            }
+            return switch (writing.target) {
+              NewRecord(:final chosen) => _record(chosen: chosen, id: target),
+              final other => other,
+            };
+          },
+  );
+
+  Future<void> submit() async {
+    if (saving || writing.isBlank || !_stillCurrent()) return;
+    final into = _into;
+    setState(() => saving = true);
+    final receipt = await _submit();
+    if (!mounted) return;
+    setState(() => saving = false);
+    // 保存期间又写了字的，留在这里接着写。
+    if (receipt != null && writing.isOver) {
+      await _finish(MobileCaptureSaved(receipt.entity, into: into));
+    }
+  }
+
+  String? get _into =>
+      contextId == null ? null : captureDestinationLabel(contextId, contexts);
+
+  Future<void> _form() async {
+    final backend = widget.session.backend;
+    if (saving || backend == null || !_stillCurrent()) return;
+    final target = contextId;
+    final into = _into;
     setState(() {
       saving = true;
       error = null;
     });
     try {
-      final String? id;
-      if (form) {
-        id = await openCreateForm(
-          context,
-          backend,
-          widget.session.catalog,
-          create: (schema, args) {
-            if (!mounted || !_openedAt.isCurrent) {
-              throw StateError('当前页面已变化，请重新保存');
-            }
-            return createInScene(backend, schema, args, target);
-          },
-        );
-        if (id == null) return;
-      } else {
-        if (!_openedAt.isCurrent) {
-          throw StateError('当前页面已变化，请重新保存');
-        }
-        id = await writer!.save(backend, raw, contextId: target);
-      }
-      if (!mounted ||
+      final id = await openCreateForm(
+        context,
+        backend,
+        widget.session.catalog,
+        create: (schema, args) {
+          if (!mounted || !_openedAt.isCurrent) {
+            throw StateError('当前页面已变化，请重新保存');
+          }
+          return createInScene(backend, schema, args, target);
+        },
+      );
+      if (id == null ||
+          !mounted ||
           !identical(backend, widget.session.backend) ||
           !_openedAt.isCurrent) {
         return;
       }
-      if (!form && widget.controller.text == raw) widget.controller.clear();
       await _finish(MobileCaptureSaved(id, into: into));
     } catch (e) {
       if (mounted) setState(() => error = '$e');
@@ -163,13 +216,12 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
   }
 
   Future<void> _moreCreate() async {
-    if (_composing || !_stillCurrent()) return;
+    if (!_stillCurrent()) return;
     final backend = widget.session.backend;
     if (saving || backend == null) return;
     final target = contextId;
-    final into = target == null
-        ? null
-        : captureDestinationLabel(target, contexts);
+    final into = _into;
+    final text = writing.text.text;
     setState(() {
       saving = true;
       error = null;
@@ -180,15 +232,16 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
         backend: backend,
         viewport: widget.viewport,
         destination: (id: target),
-        initialText: widget.controller.text,
+        initialText: text,
+        writing: writing,
       );
       if (id == null) return;
+      await writing.consumed(text);
       if (!mounted ||
           !identical(backend, widget.session.backend) ||
           !_openedAt.isCurrent) {
         return;
       }
-      widget.controller.clear();
       await _finish(MobileCaptureSaved(id, into: into));
     } catch (e) {
       if (mounted) setState(() => error = '$e');
@@ -206,49 +259,15 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
     if (saving || writer == null) return;
     await _releaseIme();
     if (!mounted) return;
-    final saveNow = await Navigator.of(context).push<bool>(
-      MaterialPageRoute<bool>(
-        fullscreenDialog: true,
-        builder: (ctx) {
-          final t = SynapTokens.of(ctx);
-          return Scaffold(
-            backgroundColor: t.canvasBg,
-            appBar: AppBar(
-              title: Text(_scopeHint, style: t.textStyle(SynapTextRole.title)),
-              leading: IconButton(
-                tooltip: '收起',
-                icon: const Icon(Icons.close_fullscreen_rounded),
-                onPressed: () => Navigator.pop(ctx, false),
-              ),
-              actions: [
-                Padding(
-                  padding: const EdgeInsets.only(right: 12),
-                  child: SynapButton(
-                    label: '保存',
-                    kind: SynapButtonKind.primary,
-                    compact: true,
-                    onPressed: () => Navigator.pop(ctx, true),
-                  ),
-                ),
-              ],
-            ),
-            body: Padding(
-              padding: const EdgeInsets.all(12),
-              child: SynapMarkdownEditor(
-                controller: widget.controller,
-                expand: true,
-                autofocus: true,
-                hintText: '记下此刻的想法，支持 Markdown…',
-                onSubmit: () => Navigator.pop(ctx, true),
-                onCancel: () => Navigator.pop(ctx, false),
-              ),
-            ),
-          );
-        },
-      ),
+    final into = _into;
+    final receipt = await openWritingPage(
+      context,
+      writing,
+      title: _scopeHint,
+      onSubmit: _submit,
     );
-    if (saveNow == true && mounted) {
-      await submit();
+    if (receipt != null && mounted) {
+      await _finish(MobileCaptureSaved(receipt.entity, into: into));
     }
   }
 
@@ -258,6 +277,7 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
   }
 
   String get _scopeHint {
+    if (writing.isEdit) return '接着改刚保存的那条';
     final id = contextId;
     if (id == null) return '将记入$captureLibraryLabel';
     return '将记入「${captureDestinationLabel(id, contexts)}」';
@@ -307,7 +327,7 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
               ),
               const SizedBox(height: 16),
               if (loading) const LinearProgressIndicator(),
-              if (choices.isNotEmpty)
+              if (choices.isNotEmpty && !writing.isEdit)
                 DropdownButtonFormField<String>(
                   isExpanded: true,
                   initialValue: choices.any((e) => e.key == target)
@@ -324,21 +344,28 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
                   ],
                   onChanged: saving
                       ? null
-                      : (id) => setState(() => target = id ?? ''),
+                      : (id) =>
+                            writing.aim(_record(chosen: true, id: id ?? '')),
                 ),
               if (writer != null) ...[
                 const SizedBox(height: 12),
-                TextField(
-                  controller: widget.controller,
-                  focusNode: focus,
-                  autofocus: true,
-                  enabled: !saving,
-                  keyboardType: TextInputType.multiline,
-                  textInputAction: TextInputAction.newline,
-                  minLines: 2,
-                  maxLines: 5,
-                  decoration: const InputDecoration(hintText: '记下此刻的想法…'),
+                MarkdownUndo(
+                  controller: writing.text,
+                  child: TextField(
+                    controller: writing.text,
+                    focusNode: focus,
+                    autofocus: true,
+                    enabled: !saving,
+                    keyboardType: TextInputType.multiline,
+                    textInputAction: TextInputAction.newline,
+                    minLines: 2,
+                    maxLines: 5,
+                    decoration: const InputDecoration(hintText: '记下此刻的想法…'),
+                  ),
                 ),
+                const SizedBox(height: 4),
+                WritingStatus(writing: writing),
+                WritingTrouble(writing: writing),
                 const SizedBox(height: 12),
                 FilledButton(
                   onPressed: saving ? null : () => submit(),
@@ -354,7 +381,7 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
               TextButton(
                 onPressed: saving || widget.session.backend == null
                     ? null
-                    : () => submit(form: true),
+                    : _form,
                 child: const Text('按类型新建'),
               ),
               if (widget.session.mode == BackendMode.localFfi &&
@@ -364,6 +391,8 @@ class _MobileCaptureSheetState extends State<MobileCaptureSheet> {
                   onPressed: saving ? null : _openTerminal,
                   label: const Text('打开场景终端'),
                 ),
+              if (widget.session.writings case final shelf?)
+                UnfinishedWritings(shelf: shelf, here: writing),
               if (error != null)
                 Text(
                   error!,

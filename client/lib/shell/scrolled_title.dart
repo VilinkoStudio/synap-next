@@ -3,9 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 
 /// 换页时换一份新的标题可见性通知；旧页迟到的滚动改不到新页顶栏。
-ValueNotifier<bool> replaceScrolledTitleNotifier(
-  ValueNotifier<bool> previous,
-) {
+ValueNotifier<bool> replaceScrolledTitleNotifier(ValueNotifier<bool> previous) {
   WidgetsBinding.instance.addPostFrameCallback((_) => previous.dispose());
   return ValueNotifier(false);
 }

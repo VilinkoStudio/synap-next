@@ -10,6 +10,8 @@ import 'package:synap_client/design/synap_tokens.dart';
 import 'package:synap_client/scene/live_host_views.dart';
 import 'package:synap_client/store/range_store.dart';
 
+import 'writing_host_fixture.dart';
+
 const previews = 'synap.workspace/previews';
 const attachments = 'std/attachments';
 const todos = 'synap.workspace/todos';
@@ -90,7 +92,7 @@ class _HostSubscription extends Fake implements StreamSubscription<WatchFrame> {
 }
 
 /// 一份假库。帧、读取、写入、视图加载各自可以停住，由用例决定先后。
-class HostBackend extends Fake implements SynapBackend {
+class HostBackend extends Fake with WritingHostFixture implements SynapBackend {
   HostBackend({
     this.catalogValue = const {},
     Map<String, Map<String, dynamic>>? entities,

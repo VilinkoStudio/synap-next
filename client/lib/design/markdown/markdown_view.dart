@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:markdown/markdown.dart' as md;
 
 import '../synap_tokens.dart';
+import 'markdown_controller.dart' show markdownHeadingStyle;
 
 /// 宿主统一的安全 Markdown 渲染器（011 §3）。
 ///
@@ -20,7 +21,6 @@ class SynapMarkdownView extends StatelessWidget {
     this.compact = false,
     this.maxLines,
     this.baseStyle,
-    this.onToggleTask,
     this.blockSpacing = 10,
   });
 
@@ -33,19 +33,13 @@ class SynapMarkdownView extends StatelessWidget {
   final int? maxLines;
   final TextStyle? baseStyle;
 
-  /// 传入后，渲染出的 GFM 任务复选框可点击切换；回调参数为全文第 `index` 个任务（从 0 开始）。
-  final ValueChanged<int>? onToggleTask;
   final double blockSpacing;
 
-  static final md.Document _doc = md.Document(
+  // 链接定义和脚注记在 Document 里，每篇各用一个，不能带到下一篇。
+  static List<md.Node> _parse(String source) => md.Document(
     extensionSet: md.ExtensionSet.gitHubFlavored,
     encodeHtml: false,
-  );
-
-  List<md.Node> _parse(String source) {
-    final lines = source.replaceAll('\r\n', '\n').split('\n');
-    return _doc.parseLines(lines);
-  }
+  ).parseLines(source.replaceAll('\r\n', '\n').split('\n'));
 
   @override
   Widget build(BuildContext context) {
@@ -64,14 +58,11 @@ class SynapMarkdownView extends StatelessWidget {
       );
     }
 
-    final taskCounter = _TaskCounter();
     final children = _renderBlocks(
       context,
       nodes,
       base,
       t,
-      taskCounter,
-      onToggleTask,
       blockSpacing,
     );
     if (children.isEmpty) return const SizedBox.shrink();
@@ -90,10 +81,6 @@ class SynapMarkdownView extends StatelessWidget {
       child: content,
     );
   }
-}
-
-class _TaskCounter {
-  int next = 0;
 }
 
 class _CompactMarkdownText extends StatelessWidget {
@@ -293,13 +280,11 @@ List<Widget> _renderBlocks(
   List<md.Node> nodes,
   TextStyle base,
   SynapTokens t,
-  _TaskCounter taskCounter,
-  ValueChanged<int>? onToggleTask,
   double spacing,
 ) {
   final widgets = <Widget>[];
   for (final node in nodes) {
-    final w = _renderBlock(context, node, base, t, taskCounter, onToggleTask);
+    final w = _renderBlock(context, node, base, t);
     if (w == null) continue;
     if (widgets.isNotEmpty) widgets.add(SizedBox(height: spacing));
     widgets.add(w);
@@ -312,8 +297,6 @@ Widget? _renderBlock(
   md.Node node,
   TextStyle base,
   SynapTokens t,
-  _TaskCounter taskCounter,
-  ValueChanged<int>? onToggleTask,
 ) {
   if (node is md.Text) {
     final trimmed = node.text.trim();
@@ -335,20 +318,7 @@ Widget? _renderBlock(
     case 'h5':
     case 'h6':
       final level = int.parse(node.tag.substring(1));
-      final size = switch (level) {
-        1 => 24.0,
-        2 => 20.0,
-        3 => 17.5,
-        4 => 15.5,
-        _ => 14.5,
-      };
-      final hStyle = base.copyWith(
-        fontSize: size,
-        fontWeight: FontWeight.w700,
-        height: 1.32,
-        letterSpacing: level <= 2 ? -0.3 : -0.1,
-        color: level == 6 ? t.textSecondary : t.textPrimary,
-      );
+      final hStyle = markdownHeadingStyle(base, level, t);
       return Padding(
         padding: EdgeInsets.only(top: level <= 2 ? 4 : 2),
         child: _buildInlineText(context, node.children ?? const [], hStyle, t),
@@ -378,8 +348,6 @@ Widget? _renderBlock(
         node.children ?? const [],
         base.copyWith(color: t.textSecondary),
         t,
-        taskCounter,
-        onToggleTask,
         8,
       );
       return Container(
@@ -406,8 +374,6 @@ Widget? _renderBlock(
         node,
         base,
         t,
-        taskCounter,
-        onToggleTask,
         ordered: node.tag == 'ol',
       );
 
@@ -438,9 +404,7 @@ Widget _renderList(
   BuildContext context,
   md.Element listNode,
   TextStyle base,
-  SynapTokens t,
-  _TaskCounter taskCounter,
-  ValueChanged<int>? onToggleTask, {
+  SynapTokens t, {
   required bool ordered,
 }) {
   final start = int.tryParse(listNode.attributes['start'] ?? '') ?? 1;
@@ -457,24 +421,14 @@ Widget _renderList(
     if (isTask) {
       final checkbox = children.removeAt(0) as md.Element;
       final checked = checkbox.attributes.containsKey('checked');
-      final idx = taskCounter.next++;
       marker = Padding(
         padding: const EdgeInsets.only(top: 3),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: onToggleTask == null ? null : () => onToggleTask(idx),
-          child: MouseRegion(
-            cursor: onToggleTask == null
-                ? MouseCursor.defer
-                : SystemMouseCursors.click,
-            child: Icon(
-              checked
-                  ? Icons.check_box_rounded
-                  : Icons.check_box_outline_blank_rounded,
-              size: 18,
-              color: checked ? t.ok : t.textMuted,
-            ),
-          ),
+        child: Icon(
+          checked
+              ? Icons.check_box_rounded
+              : Icons.check_box_outline_blank_rounded,
+          size: 18,
+          color: checked ? t.ok : t.textMuted,
         ),
       );
     } else if (ordered) {
@@ -569,8 +523,6 @@ Widget _renderList(
                     blockNodes,
                     base,
                     t,
-                    taskCounter,
-                    onToggleTask,
                     6,
                   ),
                 ],

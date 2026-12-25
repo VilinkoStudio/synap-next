@@ -348,7 +348,7 @@ const fn capability(
 /// Every operation the application contract exposes, with its real targets
 /// and hosts. Keep this table and the call sites in sync; the surfaces test
 /// the rows they own against actual calls.
-pub const CAPABILITIES: [Capability; 23] = [
+pub const CAPABILITIES: [Capability; 24] = [
     capability("status", true, false, [true, true, true, true]),
     capability("read", true, true, [true, true, false, false]),
     capability("watch", true, false, [true, true, false, false]),
@@ -372,6 +372,8 @@ pub const CAPABILITIES: [Capability; 23] = [
     capability("draft.apply", false, true, [true, true, true, true]),
     capability("draft.discard", false, false, [true, true, true, true]),
     capability("draft.batch", false, false, [true, true, true, true]),
+    // Unsaved writing is private to the person typing: no node CLI, no AI.
+    capability("writing", true, false, [true, true, false, false]),
     capability("vault.maintenance", true, false, [false, true, true, false]),
 ];
 
@@ -550,6 +552,94 @@ pub trait Library: VaultFacts {
     /// 参数已经过 [`DraftCommand::from_parts`] 校验；未知 id 是普通错误，
     /// 不会 panic，也不会退回 main。
     fn draft(&self, command: DraftCommand) -> Result<serde_json::Value, LibraryError>;
+
+    /// 工作稿：自动保存、恢复、放弃和正式保存一份还没写完的正文。
+    ///
+    /// 默认拒绝：只有真正持有库的实现才有地方安全地存它。
+    fn writing(&self, command: WritingCommand) -> Result<serde_json::Value, LibraryError> {
+        let _ = command;
+        Err(LibraryError::forbidden(
+            "unsaved writing is not supported by this library",
+        ))
+    }
+}
+
+/// One command on the writings of `owner`, on the shared wire shape
+/// (`POST /v1/writings` and the FFI `bridge_writing`).
+///
+/// A writing is text a person has not saved yet. It lives in the vault file of
+/// the machine that holds the library, outside every tree: its pages are
+/// encrypted, it is never synced or exported, and it never reaches main until
+/// [`WritingCommand::Publish`]. `owner` keeps the installations that share one
+/// node from listing each other's text; it is not an access check, whoever may
+/// call this surface may name any owner.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WritingCommand {
+    /// Everything not settled yet, most recent first: `{"writings":[…]}`.
+    /// Stale settled receipts are cleaned up while listing.
+    List { owner: String },
+    /// Autosave. `expected` is the revision the caller last saw, 0 at first.
+    /// Returns `{"revision"}`. Repeating the same body and target at the same
+    /// or the immediately preceding revision returns the stored revision.
+    ///
+    /// After settlement this is a [`ErrorCode::WritingConflict`]: the conflict
+    /// carries a receipt only when `expected` is the settled revision, because
+    /// only the caller that submitted that revision may adopt the receipt.
+    Put {
+        owner: String,
+        id: String,
+        expected: u64,
+        body: String,
+        #[serde(default)]
+        target: serde_json::Value,
+    },
+    /// Give it up. A late `put` can no longer bring it back.
+    ///
+    /// `expected` is required: a discard at another revision of an open writing
+    /// is `moved`, so a stale window cannot remove work saved since it last
+    /// looked. Discarding an already settled writing is idempotent. `expected:
+    /// 0` without a stored writing records a tombstone; a non-zero expectation
+    /// without one is `moved` with revision 0.
+    Discard {
+        owner: String,
+        id: String,
+        expected: u64,
+    },
+    /// Save revision `revision` to main, once. Returns `{"entity","head"}`;
+    /// repeating the call at the settled revision returns the same receipt. A
+    /// different revision after settlement is `settled` without a receipt.
+    Publish {
+        owner: String,
+        id: String,
+        revision: u64,
+        write: WritingWrite,
+    },
+}
+
+/// What a formal save writes. The body comes from the stored writing; a
+/// receipt never contains the body or the host target, only `entity` and `head`.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WritingWrite {
+    /// Construct one record, optionally as a member of `context`.
+    Create {
+        schema: String,
+        #[serde(default)]
+        args: serde_json::Value,
+        #[serde(default)]
+        context: Option<String>,
+    },
+    /// Replace the body of `entity`, if it is still the one at `base`.
+    Edit { entity: String, base: String },
+}
+
+impl WritingCommand {
+    /// The one parser both transports use.
+    pub fn parse(value: serde_json::Value) -> Result<Self, LibraryError> {
+        serde_json::from_value(value)
+            .map_err(|err| LibraryError::invalid(format!("writing command: {err}")))
+    }
 }
 
 /// The closed set of error codes every surface puts on its wire.
@@ -582,6 +672,9 @@ pub enum ErrorCode {
     Forbidden,
     /// No vault is open on this node.
     NotOpen,
+    /// A writing (unsaved text) was refused; `details.reason` says why. The
+    /// text and the record it aims at are both untouched.
+    WritingConflict,
     /// The draft was applied to main, but reloading the new main failed.
     /// The write is committed: do not retry it as a write.
     AppliedReload,
@@ -603,6 +696,7 @@ impl ErrorCode {
             ErrorCode::NotFound => "not_found",
             ErrorCode::Forbidden => "forbidden",
             ErrorCode::NotOpen => "not_open",
+            ErrorCode::WritingConflict => "writing_conflict",
             ErrorCode::AppliedReload => "applied_reload",
             ErrorCode::Internal => "internal",
         }
@@ -622,6 +716,7 @@ impl ErrorCode {
             ErrorCode::NotFound,
             ErrorCode::Forbidden,
             ErrorCode::NotOpen,
+            ErrorCode::WritingConflict,
             ErrorCode::AppliedReload,
             ErrorCode::Internal,
         ]

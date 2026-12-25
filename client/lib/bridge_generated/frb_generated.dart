@@ -64,7 +64,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 1997807111;
+  int get rustContentHash => 54078306;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -240,6 +240,8 @@ abstract class RustLibApi extends BaseApi {
     required BigInt subId,
     required String queriesJson,
   });
+
+  Future<String> crateApiBridgeWriting({required String commandJson});
 }
 
 class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
@@ -1441,6 +1443,36 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiBridgeWatchStartConstMeta => const TaskConstMeta(
     debugName: "bridge_watch_start",
     argNames: ["sink", "subId", "queriesJson"],
+  );
+
+  @override
+  Future<String> crateApiBridgeWriting({required String commandJson}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(commandJson, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 36,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiBridgeWritingConstMeta,
+        argValues: [commandJson],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiBridgeWritingConstMeta => const TaskConstMeta(
+    debugName: "bridge_writing",
+    argNames: ["commandJson"],
   );
 
   @protected

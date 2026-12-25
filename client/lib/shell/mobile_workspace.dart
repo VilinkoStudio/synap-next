@@ -39,12 +39,10 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
   final _nav = GlobalKey<NavigatorState>();
   final search = TextEditingController();
   final searchFocus = FocusNode();
-  final captureDraft = TextEditingController();
-  final _drafts = <String, String>{};
   bool _cover = true;
   bool _capturing = false;
-  int? _draftGeneration;
-  Object? _draftBackend;
+  int? _generation;
+  Object? _backend;
   String? _titledFor;
   String _entityTitle = '';
   ({String id, Object backend, int generation, String? into})? _saved;
@@ -57,8 +55,8 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
   void initState() {
     super.initState();
     live.addListener(_syncVault);
-    _draftGeneration = live.generation;
-    _draftBackend = live.backend;
+    _generation = live.generation;
+    _backend = live.backend;
   }
 
   @override
@@ -67,7 +65,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     if (oldWidget.session != widget.session) {
       oldWidget.session.removeListener(_syncVault);
       live.addListener(_syncVault);
-      _clearVaultDrafts();
+      _forgetSaved();
     }
   }
 
@@ -76,41 +74,21 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
     live.removeListener(_syncVault);
     searchFocus.dispose();
     search.dispose();
-    captureDraft.dispose();
     _pastTitle.dispose();
     super.dispose();
   }
 
   void _syncVault() {
-    if (live.generation == _draftGeneration &&
-        identical(live.backend, _draftBackend)) {
+    if (live.generation == _generation && identical(live.backend, _backend)) {
       return;
     }
-    _clearVaultDrafts();
+    _forgetSaved();
   }
 
-  void _clearVaultDrafts() {
-    _draftGeneration = live.generation;
-    _draftBackend = live.backend;
-    _drafts.clear();
-    captureDraft.clear();
+  void _forgetSaved() {
+    _generation = live.generation;
+    _backend = live.backend;
     _saved = null;
-  }
-
-  String _draftKey({required bool narrow}) {
-    if (_cover && narrow) return 'directory';
-    final page = viewport.currentPage?.id ?? '';
-    final entity = viewport.currentEntityId;
-    return entity == null ? 'page:$page' : 'page:$page/entity:$entity';
-  }
-
-  void _storeDraft(String key) {
-    final text = captureDraft.text;
-    if (text.isEmpty) {
-      _drafts.remove(key);
-    } else {
-      _drafts[key] = text;
-    }
   }
 
   bool _narrow(BuildContext context) =>
@@ -177,7 +155,8 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
   }
 
   Future<void> _capture() async {
-    if (_capturing || live.backend == null) return;
+    final shelf = live.writings;
+    if (_capturing || live.backend == null || shelf == null) return;
     _capturing = true;
     try {
       final backend = live.backend;
@@ -185,7 +164,7 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       final narrow = _narrow(context);
       final origin = viewport.origin;
       final cover = _cover;
-      final key = _draftKey(narrow: narrow);
+      final place = cover && narrow ? 'directory' : writingPlace(viewport);
       String? initial;
       try {
         if (!cover || !narrow) {
@@ -202,18 +181,13 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       if (!mounted || !origin.isCurrent || _cover != cover) {
         return;
       }
-      final restored = _drafts[key] ?? '';
-      captureDraft.value = TextEditingValue(
-        text: restored,
-        selection: TextSelection.collapsed(offset: restored.length),
-      );
       final page = viewport.currentPage;
       final result = await showModalBottomSheet<Object?>(
         context: context,
         isScrollControlled: true,
         useSafeArea: true,
         builder: (ctx) => MobileCaptureSheet(
-          controller: captureDraft,
+          writing: shelf.at(viewport, place),
           session: live,
           viewport: viewport,
           initialContext: initial,
@@ -224,12 +198,9 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
       );
       if (!mounted) return;
       if (live.generation != generation || !identical(live.backend, backend)) {
-        captureDraft.clear();
         return;
       }
       if (result is MobileCaptureSaved && result.id.isNotEmpty) {
-        _storeDraft(key);
-        captureDraft.clear();
         setState(() {
           _saved = (
             id: result.id,
@@ -240,7 +211,6 @@ class _MobileWorkspaceState extends State<MobileWorkspace> {
         });
         return;
       }
-      _storeDraft(key);
       if (result is! MobileTerminalRequest) return;
       if (!origin.isCurrent) return;
       final chosen = result.contextId;

@@ -18,7 +18,9 @@ double _contrast(Color a, Color b) {
 Widget _app(Widget child, {PlatformStyle style = PlatformStyle.apple}) =>
     MaterialApp(
       theme: buildSynapThemeData(style, Brightness.light),
-      home: Scaffold(body: Center(child: child)),
+      home: Scaffold(
+        body: SynapHoverScope(active: false, child: Center(child: child)),
+      ),
     );
 
 void main() {
@@ -102,16 +104,12 @@ void main() {
   });
 
   testWidgets('可点的标签进入语义树并可用键盘触发', (tester) async {
-    final semantics = tester.ensureSemantics();
-    addTearDown(semantics.dispose);
     var taps = 0;
     await tester.pumpWidget(
       _app(SynapBadge(label: '展开同类记录', onTap: () => taps++)),
     );
-    final data = tester
-        .getSemantics(find.text('展开同类记录'))
-        .getSemanticsData();
-    expect(data.hasFlag(SemanticsFlag.isButton), isTrue);
+    final data = tester.getSemantics(find.text('展开同类记录')).getSemanticsData();
+    expect(data.flagsCollection.isButton, isTrue);
     expect(data.hasAction(SemanticsAction.tap), isTrue);
 
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);

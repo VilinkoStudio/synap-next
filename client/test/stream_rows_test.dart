@@ -26,6 +26,7 @@ class _StreamBackend extends Fake implements SynapBackend {
   final Map<String, dynamic> catalogValue;
   final bool holdAttachments;
   final hydrated = <String>[];
+  String? entityBody;
   final writes = <Map<String, dynamic>>[];
   final watches = <_Watch>[];
   final held = <_Watch>[];
@@ -103,6 +104,7 @@ class _StreamBackend extends Fake implements SynapBackend {
       'heads': 1,
       'traits': {
         'std/Checkable@1': {'done': false},
+        if (entityBody != null) 'std/HasText@1': {'body': entityBody},
       },
     };
   }
@@ -273,6 +275,62 @@ void main() {
     await tester.tap(find.text('上一条'));
     await tester.tap(find.text('关联资料'));
     expect(opened, ['note-0', 'doc-1']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('同一段字，凭证据决定按 Markdown 读、照字面读，还是按需读全文', (tester) async {
+    final long = '# 雪\n\n${List.generate(60, (i) => '第 $i 段').join('\n\n')}';
+    final backend = _StreamBackend(
+      rows: [
+        for (final (id, row) in [
+          ('body', _streamRow(id: 'body', context: 's', excerpt: '今天**下雪**')),
+          ('long', _streamRow(id: 'long', context: 's', excerpt: long)),
+          (
+            'cut',
+            {
+              ..._streamRow(id: 'cut', context: 's', title: '# 摘录'),
+              'excerpt': '```\n半截 **围栏',
+            },
+          ),
+        ])
+          {'key': id, 'value': row},
+      ],
+    );
+    addTearDown(backend.close);
+    final store = RangeStore(backend: backend, projection: 'any/rows')..start();
+    addTearDown(store.dispose);
+    await _pump(
+      tester,
+      ListenableBuilder(
+        listenable: store,
+        builder: (_, _) => LiveProjectionView(
+          store: store,
+          catalog: backend.catalogValue,
+          lens: 'row',
+          onOpenEntity: (_) {},
+        ),
+      ),
+    );
+    expect(find.text('今天下雪'), findsOneWidget, reason: '完整正文直接读，标记不露出来');
+    expect(find.text('雪'), findsOneWidget);
+    expect(find.text('第 59 段'), findsNothing, reason: '长文先放开头');
+    expect(find.text('# 摘录'), findsOneWidget, reason: '标题照字面');
+    expect(find.text('```\n半截 **围栏'), findsOneWidget, reason: '摘录照字面');
+    expect(backend.hydrated, isEmpty);
+
+    backend.entityBody = '```\n半截 **围栏\n```\n\n后半篇';
+    await tester.ensureVisible(find.text('展开全文').last);
+    await tester.tap(find.text('展开全文').last);
+    await tester.pumpAndSettle();
+    expect(backend.hydrated, ['cut'], reason: '只读人点开的那一条');
+    expect(find.text('半截 **围栏'), findsOneWidget);
+    expect(find.text('后半篇'), findsOneWidget);
+    expect(find.text('# 摘录'), findsOneWidget);
+    await tester.ensureVisible(find.text('展开全文').first);
+    await tester.tap(find.text('展开全文').first);
+    await tester.pumpAndSettle();
+    expect(find.text('第 59 段', skipOffstage: false), findsOneWidget);
+    expect(backend.hydrated, ['cut']);
     expect(tester.takeException(), isNull);
   });
 

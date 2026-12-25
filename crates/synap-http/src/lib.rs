@@ -1209,6 +1209,32 @@ projection "test.targets/notes" {
             "the AI tools never delete outside a reviewed draft batch"
         );
         assert_eq!(find("get_many")["hosts"], serde_json::json!(["http", "ai"]));
+        assert_eq!(
+            find("writing")["hosts"],
+            serde_json::json!(["http", "ffi"]),
+            "unsaved text is never offered to the AI tools"
+        );
+        // Unsaved text takes the same command on every transport, and a
+        // refusal carries the reason instead of a bare status.
+        let writing =
+            |body: serde_json::Value| send_json(router.clone(), "POST", "/v1/writings", Some(body));
+        let (status, body) = writing(serde_json::json!({
+            "op": "put", "owner": "web", "id": "w1", "expected": 0, "body": "写到一半"
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json(&body)["revision"], 1);
+        let (_, body) = writing(serde_json::json!({"op": "list", "owner": "web"})).await;
+        assert_eq!(json(&body)["writings"][0]["body"], "写到一半");
+        let (status, body) = writing(serde_json::json!({
+            "op": "put", "owner": "web", "id": "w1", "expected": 7, "body": "另一页"
+        }))
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(json(&body)["error"]["code"], "writing_conflict");
+        assert_eq!(json(&body)["error"]["details"]["reason"], "moved");
+        let (status, _) = writing(serde_json::json!({"op": "list"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(find("draft.apply")["targets"], serde_json::json!(["draft"]));
 
         // A stale comparison must not expose the changed text, or fall back to main.
