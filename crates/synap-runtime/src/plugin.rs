@@ -74,6 +74,8 @@ struct Sandbox {
     ticks: Arc<AtomicU64>,
     limit_ticks: Arc<AtomicU64>,
     preempted: Arc<AtomicBool>,
+    #[cfg(feature = "measure")]
+    _counted: crate::measure::Counted,
 }
 
 impl Sandbox {
@@ -242,6 +244,8 @@ end
             ticks,
             limit_ticks,
             preempted,
+            #[cfg(feature = "measure")]
+            _counted: crate::measure::Counted::new(),
         })
     }
 

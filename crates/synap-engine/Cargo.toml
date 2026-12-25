@@ -18,3 +18,6 @@ thiserror.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 tempfile = "3"
+
+[dev-dependencies]
+synap-runtime = { workspace = true, features = ["measure"] }
